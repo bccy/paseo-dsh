@@ -81,13 +81,31 @@ export function SweepNative({
 }: SweepNativeProps) {
   const [box, setBox] = useState<Box | null>(null);
   const progress = useRef(new Animated.Value(0)).current;
+  const loopStartedRef = useRef(false);
   const conveyorLayers = useMemo(() => buildConveyorLayers(peakOpacity), [peakOpacity]);
 
+  const width = box?.width ?? 0;
+  const height = box?.height ?? 0;
+  const periodPx = width / SWEEP_BEAMS;
+  const { sweepX, counterX } = useMemo(
+    () => ({
+      sweepX: progress.interpolate({ inputRange: [0, 1], outputRange: [0, periodPx] }),
+      counterX: progress.interpolate({ inputRange: [0, 1], outputRange: [0, -periodPx] }),
+    }),
+    [progress, periodPx],
+  );
+
   useEffect(() => {
-    if (!active) return;
-    // Wrap in Animated.sequence with an explicit 0ms reset to 0: on iOS RN
-    // (`useNativeDriver: true`), looping a bare `Animated.timing` can stop
-    // after the first iteration instead of wrapping cleanly back to 0.
+    if (!active) {
+      loopStartedRef.current = false;
+      progress.setValue(0);
+      return;
+    }
+    if (periodPx <= 0) return;
+    // Start the native-driver loop strictly AFTER `box` is measured and the
+    // `Animated.View` conveyor layers are mounted, keeping `sweepX`/`counterX`
+    // memoized across 60fps ink-trail renders and re-binding immediately (0ms)
+    // when `periodPx` resizes so tool commands on Paper/Fabric always shimmer.
     const loop = Animated.loop(
       Animated.sequence([
         Animated.timing(progress, {
@@ -103,19 +121,21 @@ export function SweepNative({
         }),
       ]),
     );
-    const start = setTimeout(() => loop.start(), SWEEP_DELAY_MS);
+    if (loopStartedRef.current) {
+      loop.start();
+      return () => {
+        loop.stop();
+      };
+    }
+    const start = setTimeout(() => {
+      loopStartedRef.current = true;
+      loop.start();
+    }, SWEEP_DELAY_MS);
     return () => {
       clearTimeout(start);
       loop.stop();
-      progress.setValue(0);
     };
-  }, [active, progress]);
-
-  const width = box?.width ?? 0;
-  const height = box?.height ?? 0;
-  const periodPx = width / SWEEP_BEAMS;
-  const sweepX = progress.interpolate({ inputRange: [0, 1], outputRange: [0, periodPx] });
-  const counterX = progress.interpolate({ inputRange: [0, 1], outputRange: [0, -periodPx] });
+  }, [active, periodPx, progress]);
 
   return (
     <View

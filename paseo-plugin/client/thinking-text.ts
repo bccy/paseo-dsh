@@ -119,13 +119,12 @@ export function normalizeLeftScrollStream(text: string): string {
 }
 
 /**
- * Adaptive character-by-character cursor advancement for calm, readable
- * leftward marquee scrolling across both DSH chunks and Antigravity
- * translated sentences.
+ * Buffered generation-rate character cursor for the fallback collapsed thinking stream.
  *
- * - Base reading pace: ~13 chars/sec (~77ms/char) — comfortable Chinese scan speed.
- * - Gentle catch-up under backlog: caps at ~26 chars/sec (~38ms/char) and <=1 char/frame
- *   so text never turns into an unreadable blur.
+ * Spreads bursty/translated paragraph arrivals across a `1.35s` cushion horizon so
+ * sentence-by-sentence chunks glide continuously until the next paragraph arrives
+ * (never rushing in 200ms and stalling), while steady-state speed (`backlog / 1.35`)
+ * still locks 1:1 onto fast continuous generation.
  */
 export function advanceLeftScrollCursor(
   current: number,
@@ -138,54 +137,67 @@ export function advanceLeftScrollCursor(
   if (!Number.isFinite(dtMs) || dtMs <= 0) return current;
   const clampedDt = Math.min(dtMs, 50);
   const backlog = target - current;
-  const charsPerSec = Math.min(26, 13 + backlog * 0.12);
-  const step = Math.min(1.0, (charsPerSec * clampedDt) / 1000);
-  return Math.min(target, current + step);
+  const charsPerSec = Math.min(26, Math.max(6.5, backlog / 1.35));
+  return Math.min(target, current + (charsPerSec * clampedDt) / 1000);
 }
 
-/** Base glide speed (px/s) shared by Web CSS and iOS/Android native marquee. */
-export const SMOOTH_MARQUEE_BASE_PX_PER_SEC = 145;
-/** Upper speed cap (px/s) under burst backlog so scrolling stays calm & legible. */
-export const SMOOTH_MARQUEE_MAX_PX_PER_SEC = 300;
-/** Extra px/s per pixel of unread backlog. */
-export const SMOOTH_MARQUEE_BACKLOG_GAIN = 0.35;
+/** Gentle drift floor (px/s, ~6.5 Chinese chars/sec) so inter-paragraph tails keep moving smoothly. */
+export const SMOOTH_MARQUEE_MIN_PX_PER_SEC = 85;
+/**
+ * Mobile OLED & full-row `SweepNative` anti-strobe ceiling (px/s, ~26 Chinese chars/sec):
+ * - Keeps per-frame step <=2.8pt @120Hz / <=5.6pt @60Hz so full-row 3-beam shimmer +
+ *   leftward marquee stay cleanly fused without multi-layer stroboscopic trails.
+ * - Tracks normal/paragraph generation 1:1 via `backlogPx / 1.35` inside [85, 340] px/s.
+ */
+export const SMOOTH_MARQUEE_MAX_PX_PER_SEC = 340;
+/**
+ * Cushion horizon (seconds) bridging sentence/paragraph thinking chunks (`0.8–1.8s` apart):
+ * - Paragraph chunks spread smoothly across ~1.35s so the bar never stops dead waiting.
+ * - Continuous fast streams still converge to exact 1:1 generation speed (`v* = backlog* / 1.35 = V_gen`).
+ */
+export const SMOOTH_MARQUEE_HORIZON_SEC = 1.35;
 
 /**
  * Continuous sub-pixel advancement (in CSS pixels) for 60/120fps GPU-composited
- * leftward marquee scrolling on Web/Safari.
- *
- * - Base glide velocity: ~145 px/sec (~11 Chinese chars/sec, calm & readable).
- * - Gentle catch-up under backlog: caps smoothly at ~300 px/sec so text glides
- *   like silk without ever snapping by whole characters or turning into a blur.
+ * leftward marquee scrolling on Web/Safari, with optional velocity smoothing so
+ * paragraph arrivals accelerate silkily without jolting or stalling between chunks.
  */
 export function advanceSmoothPixelOffset(
   currentPx: number,
   targetPx: number,
   dtMs: number,
+  prevVelocityPxPerSec?: number,
 ): number {
   if (!Number.isFinite(targetPx) || targetPx <= 0) return 0;
   if (!Number.isFinite(currentPx) || currentPx < 0) return 0;
   if (targetPx <= currentPx) return targetPx;
   if (!Number.isFinite(dtMs) || dtMs <= 0) return currentPx;
-  const clampedDt = Math.min(dtMs, 40);
+  const clampedDt = Math.min(dtMs, 50);
   const backlogPx = targetPx - currentPx;
-  const pxPerSec = Math.min(
+  const desiredPxPerSec = Math.min(
     SMOOTH_MARQUEE_MAX_PX_PER_SEC,
-    SMOOTH_MARQUEE_BASE_PX_PER_SEC + backlogPx * SMOOTH_MARQUEE_BACKLOG_GAIN,
+    Math.max(SMOOTH_MARQUEE_MIN_PX_PER_SEC, backlogPx / SMOOTH_MARQUEE_HORIZON_SEC),
   );
+  const pxPerSec =
+    prevVelocityPxPerSec !== undefined &&
+    Number.isFinite(prevVelocityPxPerSec) &&
+    prevVelocityPxPerSec > 1
+      ? prevVelocityPxPerSec +
+        (desiredPxPerSec - prevVelocityPxPerSec) * (1 - Math.exp(-clampedDt / 90))
+      : desiredPxPerSec;
   return Math.min(targetPx, currentPx + (pxPerSec * clampedDt) / 1000);
 }
 
 /**
  * Computes the `Animated.timing` duration (ms) for iOS/Android native-driver
- * smooth leftward marquee scrolling using the exact same velocity curve as
- * {@link advanceSmoothPixelOffset}.
+ * smooth leftward marquee scrolling using the exact same 1:1 generation-rate
+ * tracking horizon as {@link advanceSmoothPixelOffset}.
  */
 export function computeSmoothMarqueeDurationMs(distancePx: number): number {
   if (!Number.isFinite(distancePx) || distancePx <= 0) return 0;
   const pxPerSec = Math.min(
     SMOOTH_MARQUEE_MAX_PX_PER_SEC,
-    SMOOTH_MARQUEE_BASE_PX_PER_SEC + distancePx * SMOOTH_MARQUEE_BACKLOG_GAIN,
+    Math.max(SMOOTH_MARQUEE_MIN_PX_PER_SEC, distancePx / SMOOTH_MARQUEE_HORIZON_SEC),
   );
   return Math.max(16, Math.round((distancePx / pxPerSec) * 1000));
 }
@@ -496,6 +508,34 @@ export const ASSISTANT_INK_ALPHA_STEPS = 15;
  * while CJK characters, spaces, and newlines never pre-expand vertical height.
  */
 export const ASSISTANT_WORD_LOOKAHEAD_MAX = 16;
+/** Pre-tokenized code-point cushion below which buffered raw streaming text flushes immediately. */
+export const ASSISTANT_BUFFER_LOW_WATER_CP = 72;
+/** Maximum interval (ms) between buffered Markdown re-tokenizations during sustained fast bursts. */
+export const ASSISTANT_BUFFER_MAX_HOLD_MS = 140;
+
+/**
+ * Decides whether a newly arrived streaming `nextText` prop must re-run
+ * `splitStableMarkdownBlocks` + `parseAssistantBloomBlock` immediately versus
+ * stay buffered in a ref until the cursor approaches the low-water mark (`72` cp)
+ * or `140ms` elapses — eliminating ~85% of redundant main-thread Markdown splits
+ * during 60–100 Hz WebSocket token bursts.
+ */
+export function shouldTokenizeBufferedAssistantText(input: {
+  readonly committedText: string;
+  readonly nextText: string;
+  readonly phase: "streaming" | "complete";
+  readonly cursorCp: number;
+  readonly committedTotalCp: number;
+  readonly elapsedSinceCommitMs: number;
+}): boolean {
+  if (input.nextText === input.committedText) return false;
+  if (input.phase === "complete") return true;
+  if (input.committedText === "" && input.nextText !== "") return true;
+  if (!input.nextText.startsWith(input.committedText)) return true;
+  if (input.committedTotalCp - input.cursorCp < ASSISTANT_BUFFER_LOW_WATER_CP) return true;
+  if (input.elapsedSinceCommitMs >= ASSISTANT_BUFFER_MAX_HOLD_MS) return true;
+  return false;
+}
 
 export interface StableMarkdownSplit {
   /** Already-closed leading blocks whose Markdown source is frozen at stable indices. */

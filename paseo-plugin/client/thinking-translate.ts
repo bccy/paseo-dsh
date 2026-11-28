@@ -305,6 +305,13 @@ export function prefetchThinkingTranslation(text: string): void {
 export interface StreamingThinkingTranslation {
   /** Assembled Chinese translation when at least one segment is ready; `""` otherwise. */
   translated: string;
+  /**
+   * Strictly append-only Chinese stream for collapsed horizontal marquee scrolling:
+   * commits only immutable closed segments (plus a single-shot safety lock for
+   * >=200-char unpunctuated opening walls of text) so English-to-Chinese clause
+   * reordering never shifts already-scrolled words rightward to repeat on screen.
+   */
+  marqueeTranslated: string;
   /** Latest non-empty translated sentence/line for collapsed live previews. */
   latestTranslatedLine: string;
   /**
@@ -354,6 +361,10 @@ export function useStreamingTranslatedThinking(
   const wasStreamingRef = useRef<boolean>(phase === "streaming");
   const prevTextRef = useRef<string>(text);
   const segFallbackRef = useRef<Map<number, { sourcePrefix: string; translated: string }>>(new Map());
+  const lockedFirstMarqueeTailRef = useRef<{ epoch: number; translated: string }>({
+    epoch: -1,
+    translated: "",
+  });
   const tailLastRunRef = useRef<number>(0);
   const tailInflightRef = useRef<boolean>(false);
   const tailTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -371,6 +382,7 @@ export function useStreamingTranslatedThinking(
     rowEpochRef.current += 1;
     wasStreamingRef.current = phase === "streaming";
     segFallbackRef.current.clear();
+    lockedFirstMarqueeTailRef.current = { epoch: -1, translated: "" };
     tailLastRunRef.current = 0;
     tailInflightRef.current = false;
     prevTailIndexRef.current = -1;
@@ -710,6 +722,7 @@ export function useStreamingTranslatedThinking(
       return {
         output: {
           translated: "",
+          marqueeTranslated: "",
           latestTranslatedLine: "",
           pending: startingEnglish && !placeholderTimedOut,
         },
@@ -722,6 +735,7 @@ export function useStreamingTranslatedThinking(
       return {
         output: {
           translated: fullCacheHit,
+          marqueeTranslated: fullCacheHit,
           latestTranslatedLine: (lines[lines.length - 1] ?? fullCacheHit).replaceAll("**", ""),
           pending: false,
         },
@@ -734,6 +748,7 @@ export function useStreamingTranslatedThinking(
       return {
         output: {
           translated: "",
+          marqueeTranslated: "",
           latestTranslatedLine: "",
           pending: !inCooldown && !placeholderTimedOut,
         },
@@ -746,12 +761,15 @@ export function useStreamingTranslatedThinking(
     let allTranslatableResolved = phase === "complete";
     let hasUnresolvedTail = false;
     let assembled = "";
+    let marqueeAssembled = "";
+    let marqueeStopped = false;
     let latestTranslatedLine = "";
 
     for (let i = 0; i < segments.length; i += 1) {
       const seg = segments[i]!;
       if (!seg.text) {
         assembled += seg.sep;
+        if (!marqueeStopped) marqueeAssembled += seg.sep;
         continue;
       }
       if (seg.isCode || !needsChineseTranslation(seg.text)) {
@@ -760,9 +778,18 @@ export function useStreamingTranslatedThinking(
         if (!seg.isCode && !seg.closed && phase === "streaming" && isLikelyStartingEnglish(seg.text)) {
           hasUnresolvedTail = true;
           hasActiveTranslatable = true;
+          marqueeStopped = true;
           continue;
         }
         assembled += seg.text + seg.sep;
+        if (
+          !marqueeStopped &&
+          (seg.closed || seg.isCode || /[\u4e00-\u9fff]/.test(seg.text))
+        ) {
+          marqueeAssembled += seg.text + seg.sep;
+        } else if (!seg.closed) {
+          marqueeStopped = true;
+        }
         continue;
       }
       const leadingSpace = seg.text.slice(0, seg.text.length - seg.text.trimStart().length);
@@ -772,6 +799,9 @@ export function useStreamingTranslatedThinking(
           hasAnyTranslation = true;
           segFallbackRef.current.set(i, { sourcePrefix: seg.text.trim(), translated: hit });
           assembled += leadingSpace + hit + seg.sep;
+          if (!marqueeStopped) {
+            marqueeAssembled += leadingSpace + hit + seg.sep;
+          }
           const clean = hit.replaceAll("**", "").trim();
           if (clean) latestTranslatedLine = clean;
         } else {
@@ -781,7 +811,11 @@ export function useStreamingTranslatedThinking(
             // Segment failed/echoed into cooldown or settled grace window expired:
             // fall back verbatim to source text so completed thoughts never drop or hang.
             assembled += seg.text + seg.sep;
+            if (!marqueeStopped) {
+              marqueeAssembled += seg.text + seg.sep;
+            }
           } else {
+            marqueeStopped = true;
             if (!inCooldown) hasActiveTranslatable = true;
             // Seamless handoff while the full closed sentence is still translating:
             // carry prior liveTail prefix briefly instead of flashing back to English.
@@ -808,8 +842,10 @@ export function useStreamingTranslatedThinking(
         continue;
       }
 
-      // Active unclosed streaming tail: show latest translated Chinese tail if
-      // available; otherwise hold off showing raw English until translation arrives.
+      // Active unclosed streaming tail: show latest translated Chinese tail in the
+      // expanded body if available, while keeping `marqueeAssembled` strictly locked
+      // to closed segments so Chinese word-order inversions never repeat words on the marquee.
+      marqueeStopped = true;
       const trimmedTail = seg.text.trim();
       const prev = segFallbackRef.current.get(i);
       const fromLiveTail =
@@ -830,6 +866,18 @@ export function useStreamingTranslatedThinking(
         hasAnyTranslation = true;
         assembled += leadingSpace + usableLiveTail + seg.sep;
         latestTranslatedLine = usableLiveTail.replaceAll("**", "").trim();
+        if (i === 0 && marqueeAssembled.trim() === "" && trimmedTail.length >= 200) {
+          if (
+            lockedFirstMarqueeTailRef.current.epoch !== rowEpoch ||
+            lockedFirstMarqueeTailRef.current.translated === ""
+          ) {
+            lockedFirstMarqueeTailRef.current = {
+              epoch: rowEpoch,
+              translated: leadingSpace + usableLiveTail,
+            };
+          }
+          marqueeAssembled = lockedFirstMarqueeTailRef.current.translated;
+        }
       } else {
         hasUnresolvedTail = true;
         if (!isInFailureCooldown(trimmedTail)) hasActiveTranslatable = true;
@@ -840,6 +888,7 @@ export function useStreamingTranslatedThinking(
       return {
         output: {
           translated: "",
+          marqueeTranslated: "",
           latestTranslatedLine: "",
           pending: hasActiveTranslatable && !placeholderTimedOut && !settledTimedOut,
         },
@@ -851,8 +900,15 @@ export function useStreamingTranslatedThinking(
       assembled = assembled.trimEnd() + "…";
     }
 
+    const finalMarquee = marqueeAssembled.trim() !== "" ? marqueeAssembled : "";
+
     return {
-      output: { translated: assembled, latestTranslatedLine, pending: false },
+      output: {
+        translated: assembled,
+        marqueeTranslated: finalMarquee,
+        latestTranslatedLine,
+        pending: false,
+      },
       allTranslatableResolved,
     };
   };

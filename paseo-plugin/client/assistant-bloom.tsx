@@ -1,31 +1,25 @@
 /**
  * Tool-call-aligned left-to-right `rgba` ink-trail bloom renderer for live
- * streaming assistant replies (`InlineToolCall` visual signature, zero jank).
+ * streaming assistant replies — single-layer zero-ghosting & leaf-isolated 60fps.
  *
  * Architecture:
- * 1. **1:1 ink-trail bloom with `InlineToolCall`**:
- *    - Uses the exact same left-to-right character ink-fade curve (`10` code
- *      points, Hermite smoothstep `0.04 -> 1.0` `rgba(...)` text alpha + subtle
- *      leading edge sheen) as `renderInkTrailText` on tool rows — replacing the
- *      old bottom-rectangle fog overlay and `64ms` chunk-throttled `<Markdown>`.
- *    - Works identically on iOS `NSAttributedString`, Android, Desktop, and Web
- *      using pure React Native `<Text>` / `<View>` primitives (zero DOM globals).
- * 2. **Zero word-skipping & zero fast-output stutter (`O(1)` per frame)**:
- *    - `advanceAssistantInkCursor` smooths velocity exponentially (`~45ms` tau)
- *      over a `~180ms` proportional catch-up horizon so bursty/fast network
- *      chunks (`50–600+ chars/sec`) glide continuously frame-by-frame without
- *      skipping words or stalling between chunks.
- *    - Zero `<Markdown>` AST / syntax-highlight parses run during active
- *      streaming: blocks are tokenized incrementally once per block change with
- *      pre-computed UTF-16 code-point offsets, settled blocks freeze behind
- *      `React.memo` with `0.0px` mid-stream layout shift, and each active frame
- *      slices at most `10` trail glyphs.
- * 3. **Zero-flash double-buffered `<Markdown>` handoff on completion**:
+ * 1. **1:1 ink-trail bloom with `InlineToolCall` (`15` code points)**:
+ *    - Uses a rock-steady `15`-char Hermite `rgba(...)` ink-fade curve (`0.04 -> 1.0`)
+ *      across pure React Native `<Text>` / `<View>` primitives with strictly one
+ *      visible layer during streaming (zero stacked overlays, zero per-frame
+ *      height oscillation against Paseo's `LegendList` scroll).
+ * 2. **Input-Buffer Decoupling + Leaf-Isolated 60fps Stage**:
+ *    - High-frequency WebSocket token arrivals (`50–100/sec`) buffer into a ref
+ *      and only re-tokenize Markdown when the cursor approaches within `72` code
+ *      points of the tokenized frontier, every `140ms`, or on `phase === "complete"`.
+ *    - `requestAnimationFrame` state lives strictly inside `<ActiveBloomStage>`,
+ *      while all completed blocks freeze inside `memo(SettledBlocksList)` (`0`
+ *      React renders and `0` Fiber diffs on 60fps frames).
+ * 3. **Zero-flash, zero-ghosting off-screen `<Markdown>` handoff on completion**:
  *    - Once `phase === "complete"` and the ink-trail cursor finishes settling,
- *      a single unified `<Markdown>{text}</Markdown>` pre-warms off-flow at
- *      `opacity: 0` inside the same `dsh-assistant-bloom` row and swaps in only
- *      after `onLayout(height > 0)` (or `120ms` fallback), preserving Paseo's
- *      native Copy / Fork / Turn Timing footer with zero `LegendList` ID swap.
+ *      unified `<Markdown>{text}</Markdown>` pre-warms off-screen (`left: -99999`,
+ *      `width: "100%"`, `opacity: 0`, `collapsable={false}`), waits `onLayout` +
+ *      1 `rAF`, and switches style in-place without unmounting.
  *
  * @module dsh-paseo/client/assistant-bloom
  */
@@ -38,6 +32,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type MutableRefObject,
   type ReactNode,
 } from "react";
 import {
@@ -64,6 +59,7 @@ import {
 } from "./row-cascade";
 import { STREAM_FRAME_INTERVAL_MS, buildInkTrailSegments } from "./stream-reveal";
 import {
+  ASSISTANT_BUFFER_MAX_HOLD_MS,
   ASSISTANT_INK_TRAIL_WIDTH,
   type AssistantBloomBlockPlan,
   type AssistantBloomListItem,
@@ -75,6 +71,7 @@ import {
   parseAssistantBloomBlock,
   shouldMergeToUnifiedMarkdown,
   shouldStartAssistantBloomFromZero,
+  shouldTokenizeBufferedAssistantText,
   splitStableMarkdownBlocks,
 } from "./thinking-text";
 import { withAlpha } from "./tokens";
@@ -95,11 +92,18 @@ const INK_EMIT_INTERVAL_MS = 14;
 const CODE_CHUNK_LINES = 16;
 
 const ROOT_STYLE = { position: "relative" as const, paddingTop: 4, paddingBottom: 4 };
+/**
+ * Off-screen pre-warm box (`left: -99999`, `width: "100%"`, `opacity: 0`) so
+ * `<Markdown>` lays out at exact 100% container width while physically impossible
+ * to overlap or ghost over the visible text on any native or web compositor.
+ */
 const UNIFIED_PREWARM_STYLE = {
   position: "absolute" as const,
-  top: 4,
-  left: 0,
-  right: 0,
+  top: 0,
+  left: -99999,
+  width: "100%" as const,
+  paddingTop: 4,
+  paddingBottom: 4,
   opacity: 0,
 };
 
@@ -469,7 +473,10 @@ function renderBloomBlockContent({
   switch (plan.kind) {
     case "hr": {
       const hrAlpha = Number.isFinite(localProgress)
-        ? Math.max(0.08, Math.min(1, localProgress / Math.max(1, ASSISTANT_INK_TRAIL_WIDTH * 0.5)))
+        ? Math.max(
+            0.08,
+            Math.min(1, localProgress / Math.max(1, ASSISTANT_INK_TRAIL_WIDTH * 0.5)),
+          )
         : 1;
       const borderTint = tintInkColor(palette.border, hrAlpha);
       return (
@@ -766,11 +773,6 @@ interface StaticAssistantBlockProps {
   readonly baseLineHeight: number;
 }
 
-/**
- * Memoized settled block during streaming: shares the exact layout & typography
- * of `renderBloomBlockContent` (`0.0px` mid-stream shift) and never re-renders
- * on 60fps cursor frames as subsequent blocks stream below it.
- */
 const StaticAssistantBlock = memo(function StaticAssistantBlock({
   plan,
   palette,
@@ -798,6 +800,314 @@ interface IndexedBlockPlan {
   readonly cpCount: number;
 }
 
+interface SettledBlocksListProps {
+  readonly indexedPlans: readonly IndexedBlockPlan[];
+  readonly count: number;
+  readonly epoch: number;
+  readonly palette: BloomPalette;
+  readonly baseFontSize: number;
+  readonly baseLineHeight: number;
+  readonly blockGap: number;
+}
+
+/**
+ * Freezes all fully settled leading blocks behind a single `React.memo` boundary:
+ * while `<ActiveBloomStage>` ticks at 60fps on the trailing block, React skips
+ * rendering and diffing the entire settled list (`O(0)` Fiber work per frame).
+ */
+const SettledBlocksList = memo(
+  function SettledBlocksList({
+    indexedPlans,
+    count,
+    epoch,
+    palette,
+    baseFontSize,
+    baseLineHeight,
+    blockGap,
+  }: SettledBlocksListProps) {
+    if (count <= 0) return null;
+    const nodes: ReactNode[] = [];
+    const end = Math.min(count, indexedPlans.length);
+    for (let i = 0; i < end; i += 1) {
+      nodes.push(
+        <StaticAssistantBlock
+          key={`${epoch}:${i}`}
+          plan={indexedPlans[i]!.plan}
+          palette={palette}
+          baseFontSize={baseFontSize}
+          baseLineHeight={baseLineHeight}
+        />,
+      );
+    }
+    return <View style={{ gap: blockGap }}>{nodes}</View>;
+  },
+  (prev, next) => {
+    if (
+      prev.count !== next.count ||
+      prev.epoch !== next.epoch ||
+      prev.palette !== next.palette ||
+      prev.baseFontSize !== next.baseFontSize ||
+      prev.baseLineHeight !== next.baseLineHeight ||
+      prev.blockGap !== next.blockGap
+    ) {
+      return false;
+    }
+    for (let i = 0; i < next.count; i += 1) {
+      if (prev.indexedPlans[i]?.plan !== next.indexedPlans[i]?.plan) return false;
+    }
+    return true;
+  },
+);
+
+interface ActiveBloomStageProps {
+  readonly indexedPlans: readonly IndexedBlockPlan[];
+  readonly closedCount: number;
+  readonly committedTotalCp: number;
+  readonly cursorRef: MutableRefObject<number>;
+  readonly settledFloorRef: MutableRefObject<number>;
+  readonly velocityRef: MutableRefObject<number>;
+  readonly revealedBlocksRef: MutableRefObject<Set<number>>;
+  readonly phase: "streaming" | "complete";
+  readonly epoch: number;
+  readonly rowIdentity: string;
+  readonly agentId: string | undefined;
+  readonly palette: BloomPalette;
+  readonly baseFontSize: number;
+  readonly baseLineHeight: number;
+  readonly blockGap: number;
+  readonly onPullBufferedText: () => boolean;
+  readonly onSyncState: () => void;
+  readonly onBloomSettledChange: (settled: boolean) => void;
+}
+
+/**
+ * Leaf-isolated 60fps stage: owns `requestAnimationFrame` on the single active
+ * trailing block so parent `AssistantMessageBloom` and settled blocks above
+ * never re-render on animation frames.
+ */
+const ActiveBloomStage = memo(function ActiveBloomStage({
+  indexedPlans,
+  closedCount,
+  committedTotalCp,
+  cursorRef,
+  settledFloorRef,
+  velocityRef,
+  revealedBlocksRef,
+  phase,
+  epoch,
+  rowIdentity,
+  agentId,
+  palette,
+  baseFontSize,
+  baseLineHeight,
+  blockGap,
+  onPullBufferedText,
+  onSyncState,
+  onBloomSettledChange,
+}: ActiveBloomStageProps) {
+  const [, setTick] = useState<number>(0);
+
+  const rafRef = useRef<number | null>(null);
+  const lastFrameRef = useRef<number>(0);
+  const handoffBoostRef = useRef<boolean>(false);
+  const lastCascadeReportAtRef = useRef<number>(0);
+  const lastLiveActivityAtRef = useRef<number>(0);
+
+  const prevRowIdentityRef = useRef<string>(rowIdentity);
+  if (prevRowIdentityRef.current !== rowIdentity) {
+    prevRowIdentityRef.current = rowIdentity;
+    handoffBoostRef.current = false;
+  }
+
+  const cursorNeedsAnim =
+    committedTotalCp > 0 &&
+    cursorRef.current < committedTotalCp + ASSISTANT_INK_TRAIL_WIDTH - 0.02;
+
+  const phaseRef = useRef<"streaming" | "complete">(phase);
+  phaseRef.current = phase;
+  const agentIdRef = useRef<string | undefined>(agentId);
+  agentIdRef.current = agentId;
+  const committedTotalCpRef = useRef<number>(committedTotalCp);
+  committedTotalCpRef.current = committedTotalCp;
+  const pullRef = useRef(onPullBufferedText);
+  pullRef.current = onPullBufferedText;
+  const syncRef = useRef(onSyncState);
+  syncRef.current = onSyncState;
+  const settledCbRef = useRef(onBloomSettledChange);
+  settledCbRef.current = onBloomSettledChange;
+
+  const cursorNeedsAnimRef = useRef<boolean>(cursorNeedsAnim);
+  cursorNeedsAnimRef.current = cursorNeedsAnim;
+
+  useEffect(() => {
+    settledCbRef.current(!cursorNeedsAnim);
+  }, [cursorNeedsAnim]);
+
+  useEffect(() => {
+    if (!cursorNeedsAnim) {
+      if (rafRef.current !== null && typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      lastFrameRef.current = 0;
+      handoffBoostRef.current = false;
+      if (phaseRef.current !== "streaming") {
+        clearActiveBloom(agentIdRef.current);
+      }
+      syncRef.current();
+      return;
+    }
+
+    const onSuccessorWaiting = () => {
+      handoffBoostRef.current = true;
+    };
+
+    const publishCascade = (wallNow: number) => {
+      if (wallNow - lastCascadeReportAtRef.current >= CASCADE_REPORT_THROTTLE_MS) {
+        lastCascadeReportAtRef.current = wallNow;
+        const remCp = Math.max(
+          0,
+          committedTotalCpRef.current + ASSISTANT_INK_TRAIL_WIDTH - cursorRef.current,
+        );
+        const speed = Math.max(55, velocityRef.current);
+        const estMs = Math.min(400, Math.max(80, (remCp / speed) * 1000));
+        reportActiveBloom(agentIdRef.current, estMs, onSuccessorWaiting, wallNow);
+      }
+      if (wallNow - lastLiveActivityAtRef.current >= LIVE_ACTIVITY_HEARTBEAT_MS) {
+        lastLiveActivityAtRef.current = wallNow;
+        markAgentLiveActivity(agentIdRef.current, wallNow);
+      }
+    };
+
+    publishCascade(Date.now());
+    if (rafRef.current !== null) return;
+
+    let lastEmitAt = 0;
+    const tick = (frameNow: number) => {
+      rafRef.current = null;
+      if (!cursorNeedsAnimRef.current) {
+        lastFrameRef.current = 0;
+        return;
+      }
+      const now = frameNow > 0 ? frameNow : nowMs();
+      const rawDt =
+        lastFrameRef.current === 0
+          ? STREAM_FRAME_INTERVAL_MS
+          : Math.max(1, now - lastFrameRef.current);
+      lastFrameRef.current = now;
+
+      // Replenish tokenized Markdown buffer before cursor approaches low-water mark
+      if (committedTotalCpRef.current - cursorRef.current < 72) {
+        pullRef.current();
+      }
+
+      const step = advanceAssistantInkCursor({
+        current: cursorRef.current,
+        target: committedTotalCpRef.current,
+        velocity: velocityRef.current,
+        dtMs: rawDt,
+        phase: phaseRef.current,
+        speedBoost: handoffBoostRef.current ? BLOOM_HANDOFF_SPEED_BOOST : 1,
+        trailWidth: ASSISTANT_INK_TRAIL_WIDTH,
+      });
+      cursorRef.current = step.cursor;
+      velocityRef.current = step.velocity;
+
+      if (step.settled) {
+        // Check once more if raw buffered tokens arrived right as we reached `committedTotalCp`
+        if (pullRef.current()) {
+          rafRef.current = globalThis.requestAnimationFrame(tick);
+          return;
+        }
+        settledFloorRef.current = committedTotalCpRef.current;
+        lastFrameRef.current = 0;
+        handoffBoostRef.current = false;
+        if (phaseRef.current !== "streaming") {
+          clearActiveBloom(agentIdRef.current);
+        }
+        syncRef.current();
+        settledCbRef.current(true);
+        setTick((v) => (v + 1) & 0x7fffffff);
+        return;
+      }
+
+      publishCascade(Date.now());
+      syncRef.current();
+      if (lastEmitAt === 0 || now - lastEmitAt >= INK_EMIT_INTERVAL_MS) {
+        lastEmitAt = now;
+        setTick((v) => (v + 1) & 0x7fffffff);
+      }
+      rafRef.current = globalThis.requestAnimationFrame(tick);
+    };
+
+    lastFrameRef.current = 0;
+    rafRef.current = globalThis.requestAnimationFrame(tick);
+  }, [cursorNeedsAnim, rowIdentity]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null && typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      clearActiveBloom(agentIdRef.current);
+      syncRef.current();
+    };
+  }, []);
+
+  const cursor = cursorRef.current;
+  const settledFloor = settledFloorRef.current;
+
+  let frozenCount = 0;
+  while (frozenCount < closedCount && frozenCount < indexedPlans.length) {
+    const entry = indexedPlans[frozenCount]!;
+    const blockEnd = entry.startCp + entry.cpCount;
+    if (cursor >= blockEnd + ASSISTANT_INK_TRAIL_WIDTH || settledFloor >= blockEnd) {
+      revealedBlocksRef.current.add(frozenCount);
+      frozenCount += 1;
+    } else {
+      break;
+    }
+  }
+
+  const activeNodes: ReactNode[] = [];
+  for (let i = frozenCount; i < indexedPlans.length; i += 1) {
+    const entry = indexedPlans[i]!;
+    if (entry.startCp > cursor && i > 0) break;
+
+    const localProgress = Math.max(0, cursor - entry.startCp);
+    const localSettledFloor = Math.max(0, settledFloor - entry.startCp);
+    const content = renderBloomBlockContent({
+      plan: entry.plan,
+      localProgress,
+      localSettledFloor,
+      palette,
+      baseFontSize,
+      baseLineHeight,
+    });
+    if (content !== null) {
+      activeNodes.push(<View key={`${epoch}:${i}`}>{content}</View>);
+    }
+  }
+
+  return (
+    <View style={ROOT_STYLE}>
+      <View key={`${epoch}:blocks`} style={{ gap: blockGap }}>
+        <SettledBlocksList
+          indexedPlans={indexedPlans}
+          count={frozenCount}
+          epoch={epoch}
+          palette={palette}
+          baseFontSize={baseFontSize}
+          baseLineHeight={baseLineHeight}
+          blockGap={blockGap}
+        />
+        {activeNodes}
+      </View>
+    </View>
+  );
+});
+
 export function AssistantMessageBloom({
   theme,
   layout,
@@ -820,42 +1130,7 @@ export function AssistantMessageBloom({
   const rowAt = normalizeRowTimestamp(timestamp);
   const rowIdentity = bloomKey ? `${agentId ?? ""}\0${bloomKey}` : `${agentId ?? ""}\0${rowAt}`;
 
-  // Incremental per-index block plan cache so already-closed leading blocks
-  // are never re-tokenized when new tokens append at the tail.
-  const blockCacheRef = useRef<Map<number, { raw: string; plan: AssistantBloomBlockPlan }>>(
-    new Map(),
-  );
-
-  const rawSplit = useMemo(() => splitStableMarkdownBlocks(text), [text]);
-  const { indexedPlans, totalCp } = useMemo(() => {
-    const cache = blockCacheRef.current;
-    const allRaws =
-      rawSplit.activeBlock !== ""
-        ? [...rawSplit.settledBlocks, rawSplit.activeBlock]
-        : [...rawSplit.settledBlocks];
-    const out: IndexedBlockPlan[] = [];
-    let cpOffset = 0;
-    for (let i = 0; i < allRaws.length; i += 1) {
-      const raw = allRaws[i]!;
-      const hit = cache.get(i);
-      let plan: AssistantBloomBlockPlan;
-      if (hit !== undefined && hit.raw === raw) {
-        plan = hit.plan;
-      } else {
-        plan = parseAssistantBloomBlock(raw);
-        cache.set(i, { raw, plan });
-      }
-      out.push({ raw, plan, startCp: cpOffset, cpCount: plan.cpCount });
-      cpOffset += plan.cpCount;
-    }
-    if (cache.size > allRaws.length + 4) {
-      for (const k of cache.keys()) {
-        if (k >= allRaws.length) cache.delete(k);
-      }
-    }
-    return { indexedPlans: out, totalCp: cpOffset };
-  }, [rawSplit]);
-
+  const rawTotalCp = useMemo(() => (text.length <= 256 ? countCodePoints(text) : 256), [text]);
   const persisted = readLiveBloomState(bloomKey);
   const initialCanBloom =
     hasRaf &&
@@ -864,7 +1139,7 @@ export function AssistantMessageBloom({
       ? persisted.everStreamed
       : shouldStartAssistantBloomFromZero({
           phase,
-          totalCp: totalCp > 0 ? totalCp : countCodePoints(text),
+          totalCp: rawTotalCp,
           agentStatus,
         }));
 
@@ -872,16 +1147,15 @@ export function AssistantMessageBloom({
   const instanceEpochRef = useRef<number>(0);
   const prevTextRef = useRef<string>(text);
   const everStreamedRef = useRef<boolean>(initialCanBloom);
-  const totalCpRef = useRef<number>(totalCp);
   const cursorRef = useRef<number>(
     persisted !== undefined
       ? persisted.cursor
       : initialCanBloom
         ? 0
-        : totalCp + ASSISTANT_INK_TRAIL_WIDTH,
+        : Number.POSITIVE_INFINITY,
   );
   const settledFloorRef = useRef<number>(
-    persisted !== undefined ? persisted.settledFloor : initialCanBloom ? 0 : totalCp,
+    persisted !== undefined ? persisted.settledFloor : initialCanBloom ? 0 : Number.POSITIVE_INFINITY,
   );
   const velocityRef = useRef<number>(persisted !== undefined ? persisted.velocity : 0);
   const revealedBlocksRef = useRef<Set<number>>(
@@ -890,16 +1164,25 @@ export function AssistantMessageBloom({
   const unifiedSettledRef = useRef<boolean>(
     persisted !== undefined ? persisted.unifiedSettled : false,
   );
+
+  // Buffered Markdown feed: decouples 50–100 Hz WebSocket token pushes from
+  // `splitStableMarkdownBlocks` + `parseAssistantBloomBlock` on the main thread.
+  const latestRawTextRef = useRef<string>(text);
+  latestRawTextRef.current = text;
+  const [committedText, setCommittedText] = useState<string>(text);
+  const committedTextRef = useRef<string>(committedText);
+  committedTextRef.current = committedText;
+  const committedTotalCpRef = useRef<number>(0);
+  const lastCommitAtRef = useRef<number>(Date.now());
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [bloomSettled, setBloomSettled] = useState<boolean>(!initialCanBloom);
   const [unifiedReady, setUnifiedReady] = useState<boolean>(unifiedSettledRef.current);
+  const mountedAlreadyUnifiedRef = useRef<boolean>(
+    !initialCanBloom || (persisted?.unifiedSettled === true && phase === "complete"),
+  );
+  const unifiedSwapRafRef = useRef<number | null>(null);
 
-  const rafRef = useRef<number | null>(null);
-  const lastFrameRef = useRef<number>(0);
-  const handoffBoostRef = useRef<boolean>(false);
-  const lastCascadeReportAtRef = useRef<number>(0);
-  const lastLiveActivityAtRef = useRef<number>(0);
-  const [, setTick] = useState<number>(0);
-
-  // Gentle native-driver container fade-in on fresh live mount (matching `RowEntrance`).
   const nativeAnim = canUseNativeAnimated();
   const mountFadeRef = useRef<InstanceType<typeof Animated.Value> | null>(null);
   const shouldFadeContainerRef = useRef<boolean>(
@@ -925,18 +1208,9 @@ export function AssistantMessageBloom({
     };
   }, [nativeAnim]);
 
-  const syncState = useCallback(() => {
-    if (!bloomKey) return;
-    const state: LiveBloomState = {
-      everStreamed: everStreamedRef.current,
-      cursor: cursorRef.current,
-      settledFloor: settledFloorRef.current,
-      velocity: velocityRef.current,
-      unifiedSettled: unifiedSettledRef.current,
-      revealedBlocks: revealedBlocksRef.current,
-    };
-    writeLiveBloomState(bloomKey, state);
-  }, [bloomKey]);
+  const blockCacheRef = useRef<Map<number, { raw: string; plan: AssistantBloomBlockPlan }>>(
+    new Map(),
+  );
 
   if (prevIdentityRef.current !== rowIdentity) {
     const isContinuation =
@@ -947,7 +1221,6 @@ export function AssistantMessageBloom({
     if (!isContinuation) {
       instanceEpochRef.current += 1;
       blockCacheRef.current.clear();
-      handoffBoostRef.current = false;
       const nextPersisted = readLiveBloomState(bloomKey);
       if (nextPersisted !== undefined) {
         everStreamedRef.current = nextPersisted.everStreamed && hasRaf && !reducedMotion;
@@ -956,39 +1229,39 @@ export function AssistantMessageBloom({
         velocityRef.current = nextPersisted.velocity;
         revealedBlocksRef.current = nextPersisted.revealedBlocks;
         unifiedSettledRef.current = nextPersisted.unifiedSettled;
+        mountedAlreadyUnifiedRef.current =
+          !everStreamedRef.current || (nextPersisted.unifiedSettled && phase === "complete");
       } else {
         const fresh =
           hasRaf &&
           !reducedMotion &&
           shouldStartAssistantBloomFromZero({
             phase,
-            totalCp: totalCp > 0 ? totalCp : countCodePoints(text),
+            totalCp: rawTotalCp,
             agentStatus,
           });
         everStreamedRef.current = fresh;
-        cursorRef.current = fresh ? 0 : totalCp + ASSISTANT_INK_TRAIL_WIDTH;
-        settledFloorRef.current = fresh ? 0 : totalCp;
+        cursorRef.current = fresh ? 0 : Number.POSITIVE_INFINITY;
+        settledFloorRef.current = fresh ? 0 : Number.POSITIVE_INFINITY;
         velocityRef.current = 0;
         revealedBlocksRef.current = new Set<number>();
         unifiedSettledRef.current = false;
+        mountedAlreadyUnifiedRef.current = !fresh;
       }
     }
   } else if (text !== prevTextRef.current) {
     const prevText = prevTextRef.current;
-    const prevTotal = totalCpRef.current;
+    const prevVisibleTotal = committedTotalCpRef.current;
     if (hasRaf && !reducedMotion && (phase === "streaming" || text.length > prevText.length)) {
       if (!everStreamedRef.current) {
         everStreamedRef.current = true;
-        settledFloorRef.current = prevTotal;
-        cursorRef.current = prevTotal;
+        settledFloorRef.current = prevVisibleTotal;
+        cursorRef.current = prevVisibleTotal;
         velocityRef.current = 0;
       } else if (text.startsWith(prevText)) {
-        // Pull cursor back to `prevTotal` if it had glided into the settle tail
-        // during a network pause so newly arrived characters always bloom from
-        // alpha 0.04 without skipping, while locking already-visible chars at 1.
-        if (cursorRef.current > prevTotal) {
-          settledFloorRef.current = Math.max(settledFloorRef.current, prevTotal);
-          cursorRef.current = prevTotal;
+        if (cursorRef.current > prevVisibleTotal) {
+          settledFloorRef.current = Math.max(settledFloorRef.current, prevVisibleTotal);
+          cursorRef.current = prevVisibleTotal;
         }
       } else {
         const commonUtf16 = commonUtf16PrefixLength(prevText, text);
@@ -999,162 +1272,157 @@ export function AssistantMessageBloom({
           cursorRef.current = commonCp;
         }
       }
-      if (unifiedSettledRef.current) {
-        unifiedSettledRef.current = false;
-      }
+      unifiedSettledRef.current = false;
+      mountedAlreadyUnifiedRef.current = false;
     } else if (!everStreamedRef.current) {
-      cursorRef.current = totalCp + ASSISTANT_INK_TRAIL_WIDTH;
-      settledFloorRef.current = totalCp;
+      cursorRef.current = Number.POSITIVE_INFINITY;
+      settledFloorRef.current = Number.POSITIVE_INFINITY;
     }
   }
   prevTextRef.current = text;
-  totalCpRef.current = totalCp;
 
   const everStreamed = everStreamedRef.current;
-  const settledTarget = totalCp + ASSISTANT_INK_TRAIL_WIDTH;
-  const needsAnim =
-    hasRaf &&
-    !reducedMotion &&
-    everStreamed &&
-    totalCp > 0 &&
-    cursorRef.current < settledTarget - 0.02;
 
-  const needsAnimRef = useRef<boolean>(needsAnim);
-  needsAnimRef.current = needsAnim;
-  const phaseRef = useRef<"streaming" | "complete">(phase);
-  phaseRef.current = phase;
-  const agentIdRef = useRef<string | undefined>(agentId);
-  agentIdRef.current = agentId;
+  const mustSyncImmediate =
+    !everStreamed ||
+    phase === "complete" ||
+    committedText === "" ||
+    !text.startsWith(committedText);
+  const effectiveTokenizedText = mustSyncImmediate ? text : committedText;
 
-  const yieldedPulseRowRef = useRef<string | null>(null);
+  const rawSplit = useMemo(
+    () => splitStableMarkdownBlocks(effectiveTokenizedText),
+    [effectiveTokenizedText],
+  );
+  const { indexedPlans, committedTotalCp } = useMemo(() => {
+    const cache = blockCacheRef.current;
+    const allRaws =
+      rawSplit.activeBlock !== ""
+        ? [...rawSplit.settledBlocks, rawSplit.activeBlock]
+        : [...rawSplit.settledBlocks];
+    const out: IndexedBlockPlan[] = [];
+    let cpOffset = 0;
+    for (let i = 0; i < allRaws.length; i += 1) {
+      const raw = allRaws[i]!;
+      const hit = cache.get(i);
+      let plan: AssistantBloomBlockPlan;
+      if (hit !== undefined && hit.raw === raw) {
+        plan = hit.plan;
+      } else {
+        plan = parseAssistantBloomBlock(raw);
+        cache.set(i, { raw, plan });
+      }
+      out.push({ raw, plan, startCp: cpOffset, cpCount: plan.cpCount });
+      cpOffset += plan.cpCount;
+    }
+    if (cache.size > allRaws.length + 4) {
+      for (const k of cache.keys()) {
+        if (k >= allRaws.length) cache.delete(k);
+      }
+    }
+    return { indexedPlans: out, committedTotalCp: cpOffset };
+  }, [rawSplit]);
+  committedTotalCpRef.current = committedTotalCp;
 
   useEffect(() => {
-    if (phase === "streaming" && everStreamed) {
-      const now = Date.now();
-      lastLiveActivityAtRef.current = now;
-      markAgentLiveActivity(agentId, now);
-      if (yieldedPulseRowRef.current !== rowIdentity) {
-        yieldedPulseRowRef.current = rowIdentity;
-        yieldRowPulse(agentId);
+    const now = Date.now();
+    if (
+      !everStreamed ||
+      shouldTokenizeBufferedAssistantText({
+        committedText: committedTextRef.current,
+        nextText: text,
+        phase,
+        cursorCp: cursorRef.current,
+        committedTotalCp: committedTotalCpRef.current,
+        elapsedSinceCommitMs: now - lastCommitAtRef.current,
+      })
+    ) {
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
       }
-      if (unifiedReady) {
-        unifiedSettledRef.current = false;
-        setUnifiedReady(false);
+      if (committedTextRef.current !== text) {
+        lastCommitAtRef.current = now;
+        committedTextRef.current = text;
+        setCommittedText(text);
       }
       return;
     }
-    if (!needsAnim) {
-      clearActiveBloom(agentId);
-    }
-  }, [agentId, phase, rowIdentity, everStreamed, needsAnim, unifiedReady]);
 
-  // Continuous 60/120Hz `requestAnimationFrame` ink-trail loop.
-  useEffect(() => {
-    if (!needsAnim) {
-      if (rafRef.current !== null && typeof globalThis.cancelAnimationFrame === "function") {
-        globalThis.cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-      lastFrameRef.current = 0;
-      handoffBoostRef.current = false;
-      if (phaseRef.current !== "streaming") {
-        clearActiveBloom(agentIdRef.current);
-      }
-      syncState();
-      return;
-    }
-
-    const onSuccessorWaiting = () => {
-      handoffBoostRef.current = true;
-    };
-
-    const publishCascade = (wallNow: number) => {
-      if (wallNow - lastCascadeReportAtRef.current >= CASCADE_REPORT_THROTTLE_MS) {
-        lastCascadeReportAtRef.current = wallNow;
-        const remCp = Math.max(
-          0,
-          totalCpRef.current + ASSISTANT_INK_TRAIL_WIDTH - cursorRef.current,
-        );
-        const speed = Math.max(55, velocityRef.current);
-        const estMs = Math.min(400, Math.max(80, (remCp / speed) * 1000));
-        reportActiveBloom(agentIdRef.current, estMs, onSuccessorWaiting, wallNow);
-      }
-      if (wallNow - lastLiveActivityAtRef.current >= LIVE_ACTIVITY_HEARTBEAT_MS) {
-        lastLiveActivityAtRef.current = wallNow;
-        markAgentLiveActivity(agentIdRef.current, wallNow);
-      }
-    };
-
-    publishCascade(Date.now());
-    if (rafRef.current !== null) return;
-
-    let lastEmitAt = 0;
-    const tick = (frameNow: number) => {
-      rafRef.current = null;
-      if (!needsAnimRef.current) {
-        lastFrameRef.current = 0;
-        return;
-      }
-      const now = frameNow > 0 ? frameNow : nowMs();
-      const rawDt =
-        lastFrameRef.current === 0
-          ? STREAM_FRAME_INTERVAL_MS
-          : Math.max(1, now - lastFrameRef.current);
-      lastFrameRef.current = now;
-
-      const step = advanceAssistantInkCursor({
-        current: cursorRef.current,
-        target: totalCpRef.current,
-        velocity: velocityRef.current,
-        dtMs: rawDt,
-        phase: phaseRef.current,
-        speedBoost: handoffBoostRef.current ? BLOOM_HANDOFF_SPEED_BOOST : 1,
-        trailWidth: ASSISTANT_INK_TRAIL_WIDTH,
-      });
-      cursorRef.current = step.cursor;
-      velocityRef.current = step.velocity;
-
-      if (step.settled) {
-        settledFloorRef.current = totalCpRef.current;
-        lastFrameRef.current = 0;
-        handoffBoostRef.current = false;
-        if (phaseRef.current !== "streaming") {
-          clearActiveBloom(agentIdRef.current);
+    if (flushTimerRef.current === null) {
+      const waitMs = Math.max(16, ASSISTANT_BUFFER_MAX_HOLD_MS - (now - lastCommitAtRef.current));
+      flushTimerRef.current = setTimeout(() => {
+        flushTimerRef.current = null;
+        const latest = latestRawTextRef.current;
+        if (committedTextRef.current !== latest) {
+          lastCommitAtRef.current = Date.now();
+          committedTextRef.current = latest;
+          setCommittedText(latest);
         }
-        syncState();
-        setTick((v) => (v + 1) & 0x7fffffff);
-        return;
-      }
-
-      publishCascade(Date.now());
-      syncState();
-      if (lastEmitAt === 0 || now - lastEmitAt >= INK_EMIT_INTERVAL_MS) {
-        lastEmitAt = now;
-        setTick((v) => (v + 1) & 0x7fffffff);
-      }
-      rafRef.current = globalThis.requestAnimationFrame(tick);
-    };
-
-    lastFrameRef.current = 0;
-    rafRef.current = globalThis.requestAnimationFrame(tick);
-  }, [needsAnim, syncState, rowIdentity]);
-
-  useEffect(() => {
-    syncState();
-  }, [syncState, phase, text]);
+      }, waitMs);
+    }
+  }, [text, phase, everStreamed, rowIdentity]);
 
   useEffect(() => {
     return () => {
-      if (rafRef.current !== null && typeof globalThis.cancelAnimationFrame === "function") {
-        globalThis.cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
+      if (flushTimerRef.current !== null) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
       }
-      clearActiveBloom(agentIdRef.current);
-      syncState();
     };
-  }, [syncState]);
+  }, []);
 
-  const tailSettling = phase === "streaming" || needsAnim;
+  const pullBufferedText = useCallback((): boolean => {
+    const latest = latestRawTextRef.current;
+    if (committedTextRef.current === latest) return false;
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    lastCommitAtRef.current = Date.now();
+    committedTextRef.current = latest;
+    setCommittedText(latest);
+    return true;
+  }, []);
+
+  const syncState = useCallback(() => {
+    if (!bloomKey) return;
+    const state: LiveBloomState = {
+      everStreamed: everStreamedRef.current,
+      cursor: cursorRef.current,
+      settledFloor: settledFloorRef.current,
+      velocity: velocityRef.current,
+      unifiedSettled: unifiedSettledRef.current,
+      pulseYielded: yieldedPulseRowRef.current === rowIdentity,
+      revealedBlocks: revealedBlocksRef.current,
+    };
+    writeLiveBloomState(bloomKey, state);
+  }, [bloomKey, rowIdentity]);
+
+  const handleBloomSettledChange = useCallback((settled: boolean) => {
+    setBloomSettled((prev) => (prev === settled ? prev : settled));
+  }, []);
+
+  const yieldedPulseRowRef = useRef<string | null>(
+    persisted?.pulseYielded ? rowIdentity : null,
+  );
+
+  useEffect(() => {
+    if (phase === "streaming" && everStreamed) {
+      markAgentLiveActivity(agentId, Date.now());
+      if (yieldedPulseRowRef.current !== rowIdentity) {
+        yieldedPulseRowRef.current = rowIdentity;
+        syncState();
+        yieldRowPulse(agentId, rowAt);
+      }
+      setBloomSettled(false);
+    }
+  }, [agentId, phase, rowIdentity, everStreamed, rowAt, syncState]);
+
+  const tailSettling =
+    phase === "streaming" ||
+    !bloomSettled ||
+    cursorRef.current < committedTotalCp + ASSISTANT_INK_TRAIL_WIDTH - 0.02;
   const needsUnifiedMerge =
     everStreamed &&
     shouldMergeToUnifiedMarkdown({
@@ -1168,8 +1436,27 @@ export function AssistantMessageBloom({
   }, [rowIdentity]);
 
   useEffect(() => {
+    return () => {
+      if (
+        unifiedSwapRafRef.current !== null &&
+        typeof globalThis.cancelAnimationFrame === "function"
+      ) {
+        globalThis.cancelAnimationFrame(unifiedSwapRafRef.current);
+        unifiedSwapRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!needsUnifiedMerge) {
-      if (unifiedReady && phase === "streaming") {
+      if (
+        unifiedSwapRafRef.current !== null &&
+        typeof globalThis.cancelAnimationFrame === "function"
+      ) {
+        globalThis.cancelAnimationFrame(unifiedSwapRafRef.current);
+        unifiedSwapRafRef.current = null;
+      }
+      if (unifiedReady) {
         unifiedSettledRef.current = false;
         setUnifiedReady(false);
       }
@@ -1182,12 +1469,21 @@ export function AssistantMessageBloom({
       setUnifiedReady(true);
     }, UNIFIED_MERGE_FALLBACK_MS);
     return () => clearTimeout(fallback);
-  }, [needsUnifiedMerge, unifiedReady, phase, rowIdentity, text, syncState]);
+  }, [needsUnifiedMerge, unifiedReady, rowIdentity, text, syncState]);
 
   const handleUnifiedLayout = useCallback(
     (event: LayoutChangeEvent) => {
       const height = event?.nativeEvent?.layout?.height ?? 0;
-      if (height > 0) {
+      if (height <= 0) return;
+      if (typeof globalThis.requestAnimationFrame === "function") {
+        if (unifiedSwapRafRef.current !== null) return;
+        unifiedSwapRafRef.current = globalThis.requestAnimationFrame(() => {
+          unifiedSwapRafRef.current = null;
+          unifiedSettledRef.current = true;
+          syncState();
+          setUnifiedReady(true);
+        });
+      } else {
         unifiedSettledRef.current = true;
         syncState();
         setUnifiedReady(true);
@@ -1215,9 +1511,9 @@ export function AssistantMessageBloom({
     ],
   );
 
-  // Idle / reopened / reduced-motion / already-unified row: render a single
-  // native `<Markdown>` on frame 0 with zero animation wrappers or timers.
-  if (!everStreamed || (unifiedReady && phase === "complete" && !needsAnim)) {
+  // Idle / reopened / reduced-motion / virtualized-remounted unified row:
+  // render a single native `<Markdown>` on frame 0 with zero animation wrappers.
+  if (!everStreamed || (mountedAlreadyUnifiedRef.current && unifiedReady && phase === "complete")) {
     return (
       <View style={ROOT_STYLE}>
         <Markdown>{text}</Markdown>
@@ -1229,61 +1525,40 @@ export function AssistantMessageBloom({
     return <View style={ROOT_STYLE} />;
   }
 
-  const cursor = cursorRef.current;
-  const settledFloor = settledFloorRef.current;
   const epoch = instanceEpochRef.current;
-  const closedCount = rawSplit.settledBlocks.length;
+  const showUnifiedInPlace = needsUnifiedMerge && unifiedReady && !unifiedSettledRef.current ? false : needsUnifiedMerge && unifiedReady;
 
-  const renderedBlocks: ReactNode[] = [];
-  for (let i = 0; i < indexedPlans.length; i += 1) {
-    const entry = indexedPlans[i]!;
-    if (entry.startCp > cursor && i > 0) break;
-
-    const blockEnd = entry.startCp + entry.cpCount;
-    const blockFullySettled =
-      i < closedCount &&
-      (cursor >= blockEnd + ASSISTANT_INK_TRAIL_WIDTH || settledFloor >= blockEnd);
-
-    if (blockFullySettled) {
-      revealedBlocksRef.current.add(i);
-      renderedBlocks.push(
-        <StaticAssistantBlock
-          key={`${epoch}:${i}`}
-          plan={entry.plan}
+  const stage = (
+    <View style={{ position: "relative" }}>
+      {!showUnifiedInPlace ? (
+        <ActiveBloomStage
+          indexedPlans={indexedPlans}
+          closedCount={rawSplit.settledBlocks.length}
+          committedTotalCp={committedTotalCp}
+          cursorRef={cursorRef}
+          settledFloorRef={settledFloorRef}
+          velocityRef={velocityRef}
+          revealedBlocksRef={revealedBlocksRef}
+          phase={phase}
+          epoch={epoch}
+          rowIdentity={rowIdentity}
+          agentId={agentId}
           palette={palette}
           baseFontSize={baseFontSize}
           baseLineHeight={baseLineHeight}
-        />,
-      );
-      continue;
-    }
-
-    const localProgress = Math.max(0, cursor - entry.startCp);
-    const localSettledFloor = Math.max(0, settledFloor - entry.startCp);
-    const content = renderBloomBlockContent({
-      plan: entry.plan,
-      localProgress,
-      localSettledFloor,
-      palette,
-      baseFontSize,
-      baseLineHeight,
-    });
-    if (content !== null) {
-      renderedBlocks.push(<View key={`${epoch}:${i}`}>{content}</View>);
-    }
-  }
-
-  const body = (
-    <View style={ROOT_STYLE}>
-      <View key={`${epoch}:blocks`} style={{ gap: blockGap }}>
-        {renderedBlocks}
-      </View>
+          blockGap={blockGap}
+          onPullBufferedText={pullBufferedText}
+          onSyncState={syncState}
+          onBloomSettledChange={handleBloomSettledChange}
+        />
+      ) : null}
       {needsUnifiedMerge ? (
         <View
           key={`${epoch}:unified`}
-          onLayout={handleUnifiedLayout}
-          pointerEvents="none"
-          style={UNIFIED_PREWARM_STYLE}
+          collapsable={false}
+          onLayout={showUnifiedInPlace ? undefined : handleUnifiedLayout}
+          pointerEvents={showUnifiedInPlace ? "auto" : "none"}
+          style={showUnifiedInPlace ? ROOT_STYLE : UNIFIED_PREWARM_STYLE}
         >
           <Markdown>{text}</Markdown>
         </View>
@@ -1293,8 +1568,8 @@ export function AssistantMessageBloom({
 
   if (nativeAnim && shouldFadeContainerRef.current && mountFadeRef.current) {
     const AnimatedView = Animated.View;
-    return <AnimatedView style={{ opacity: mountFadeRef.current }}>{body}</AnimatedView>;
+    return <AnimatedView style={{ opacity: mountFadeRef.current }}>{stage}</AnimatedView>;
   }
 
-  return body;
+  return stage;
 }

@@ -62,6 +62,7 @@ import {
   EXPANDED_BLOOM_WAVE_WIDTH,
   MARQUEE_LEFT_FADE_PX,
   MARQUEE_RIGHT_FADE_PX,
+  SMOOTH_MARQUEE_MIN_PX_PER_SEC,
   advanceExpandedInkCursor,
   advanceLeftScrollCursor,
   advanceSmoothPixelOffset,
@@ -326,7 +327,7 @@ const useCommitLayoutEffect =
 
 /** Maximum trailing characters kept in Native fallback / Web marquee text node. */
 const LEFT_SCROLL_DOM_WINDOW_CHARS = 180;
-const WEB_MARQUEE_MAX_CHARS = 4000;
+const WEB_MARQUEE_MAX_CHARS = 24000;
 const NATIVE_LEFT_FADE_ALPHAS = buildHermiteEdgeFadeAlphas(16, "left");
 const NATIVE_RIGHT_FADE_ALPHAS = buildHermiteEdgeFadeAlphas(14, "right");
 
@@ -386,6 +387,7 @@ function useSmoothWebMarquee(
 
   const slotsRef = useRef<Set<WebMarqueeSlot>>(new Set());
   const revealedPxRef = useRef<number>(0);
+  const velocityPxRef = useRef<number>(0);
   const lastFrameRef = useRef<number>(0);
   const rafRef = useRef<number | null>(null);
   const lineWidthRef = useRef<number>(lineWidth);
@@ -398,6 +400,7 @@ function useSmoothWebMarquee(
     prevResetKeyRef.current = resetKey;
     prevKeepAliveRef.current = keepAlive;
     revealedPxRef.current = 0;
+    velocityPxRef.current = 0;
     lastFrameRef.current = 0;
   } else {
     prevKeepAliveRef.current = keepAlive;
@@ -411,8 +414,8 @@ function useSmoothWebMarquee(
     const clip = slot.clip;
     const inner = slot.inner;
     if (!outer || !clip || !inner || !clip.style || !inner.style || !outer.style) return;
-    const containerW =
-      lineWidthRef.current > 0 ? lineWidthRef.current : (outer.clientWidth ?? 0);
+    const measuredOuterW = outer.clientWidth ?? 0;
+    const containerW = measuredOuterW > 0 ? measuredOuterW : lineWidthRef.current;
     const contentW = inner.scrollWidth ?? 0;
     if (containerW <= 0 || contentW <= 0) return;
 
@@ -445,9 +448,7 @@ function useSmoothWebMarquee(
     return maxW;
   };
 
-  const startLoopRef = useRef<() => void>(() => undefined);
-  startLoopRef.current = () => {
-    if (!activeRef.current || rafRef.current !== null) return;
+  const syncAllSlots = (): number => {
     const targetW = measureMaxContentW();
     if (targetW > 0 && revealedPxRef.current > targetW) {
       revealedPxRef.current = targetW;
@@ -455,9 +456,23 @@ function useSmoothWebMarquee(
     for (const slot of slotsRef.current) {
       applyToSlot(slot, revealedPxRef.current);
     }
+    return targetW;
+  };
+
+  const startLoopRef = useRef<() => void>(() => undefined);
+  startLoopRef.current = () => {
+    if (!activeRef.current) return;
+    // Always synchronize every registered TextShimmer slot (`SHIMMER_CONTENT` +
+    // `SHIMMER_HIGHLIGHT`) before paint, even when `rafRef` is already running,
+    // so newly mounted highlight overlays or `lineWidth` updates never paint out of alignment.
+    const targetW = syncAllSlots();
+    if (rafRef.current !== null) return;
     if (targetW <= 0 || revealedPxRef.current >= targetW) {
       lastFrameRef.current = 0;
       return;
+    }
+    if (velocityPxRef.current <= 0) {
+      velocityPxRef.current = SMOOTH_MARQUEE_MIN_PX_PER_SEC;
     }
     const tick = (now: number) => {
       rafRef.current = null;
@@ -475,7 +490,11 @@ function useSmoothWebMarquee(
       }
       const dt = lastFrameRef.current === 0 ? 16 : Math.max(1, now - lastFrameRef.current);
       lastFrameRef.current = now;
-      revealedPxRef.current = advanceSmoothPixelOffset(revealedPxRef.current, curTargetW, dt);
+      const prevPx = revealedPxRef.current;
+      const nextPx = advanceSmoothPixelOffset(prevPx, curTargetW, dt, velocityPxRef.current);
+      const clampedDt = Math.min(dt, 50);
+      velocityPxRef.current = clampedDt > 0 ? ((nextPx - prevPx) / clampedDt) * 1000 : 0;
+      revealedPxRef.current = nextPx;
       for (const slot of slotsRef.current) {
         applyToSlot(slot, revealedPxRef.current);
       }
@@ -483,6 +502,7 @@ function useSmoothWebMarquee(
         rafRef.current = globalThis.requestAnimationFrame(tick);
       } else {
         revealedPxRef.current = curTargetW;
+        velocityPxRef.current = 0;
         for (const slot of slotsRef.current) {
           applyToSlot(slot, curTargetW);
         }
@@ -514,6 +534,7 @@ function useSmoothWebMarquee(
       lastFrameRef.current = 0;
       if (!keepAlive) {
         revealedPxRef.current = 0;
+        velocityPxRef.current = 0;
       }
       return;
     }
@@ -524,6 +545,7 @@ function useSmoothWebMarquee(
     () => (slot: WebMarqueeSlot) => {
       slotsRef.current.add(slot);
       if (activeRef.current) {
+        applyToSlot(slot, revealedPxRef.current);
         startLoopRef.current();
       }
       return () => {
@@ -555,9 +577,9 @@ function SmoothMarqueeLine({
         slotRef.current.outer = node as unknown as WebMarqueeDomNode | null;
       }}
       style={{
-        ...(controller.lineWidth > 0
-          ? { width: controller.lineWidth, flexShrink: 0 }
-          : { flex: 1, minWidth: 0 }),
+        ...(controller.lineWidth > 0 ? { width: controller.lineWidth } : { flex: 1 }),
+        flexShrink: 1,
+        minWidth: 0,
         overflow: "hidden",
         flexDirection: "row",
         alignItems: "center",
@@ -581,8 +603,9 @@ function SmoothMarqueeLine({
           style={[
             style,
             {
-              flex: 0,
+              flexGrow: 0,
               flexShrink: 0,
+              flexBasis: "auto",
               paddingRight: MARQUEE_RIGHT_FADE_PX,
               whiteSpace: "nowrap",
               willChange: "transform",
@@ -597,7 +620,7 @@ function SmoothMarqueeLine({
 }
 
 const NATIVE_MARQUEE_CHUNK_CHARS = 24;
-/** 4 chunks (~96 chars ≈ 1200pt) is >4x an iPhone width while cutting shimmer overlay nodes in half. */
+/** 4 chunks (~96 chars ≈ 1248pt = ~3.7s runway at 340pt/s) keeps full-row SweepNative overlays light and sync-locked. */
 const NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS = 4;
 const NATIVE_MARQUEE_RETIRE_MARGIN_PX = 48;
 
@@ -688,6 +711,8 @@ function useNativeSmoothMarquee(
   }
 
   const chunkWidthsRef = useRef<number[]>([]);
+  const maxTargetWRef = useRef<number>(0);
+  const prevNormalizedRef = useRef<string>("");
   const animStateRef = useRef({
     fromPx: 0,
     toPx: 0,
@@ -720,10 +745,16 @@ function useNativeSmoothMarquee(
     prevResetKeyRef.current = resetKey;
     prevKeepAliveRef.current = keepAlive;
     chunkWidthsRef.current = [];
+    maxTargetWRef.current = 0;
+    prevNormalizedRef.current = normalized;
     retireStateRef.current = { retiredCount: 0, retiredWidth: 0 };
     animStateRef.current = { fromPx: 0, toPx: 0, startedAt: 0, durationMs: 0, running: false };
   } else {
     prevKeepAliveRef.current = keepAlive;
+    if (prevNormalizedRef.current !== "" && !normalized.startsWith(prevNormalizedRef.current)) {
+      maxTargetWRef.current = 0;
+    }
+    prevNormalizedRef.current = normalized;
     if (chunkWidthsRef.current.length > allChunks.length) {
       chunkWidthsRef.current.length = allChunks.length;
     }
@@ -772,7 +803,10 @@ function useNativeSmoothMarquee(
     if (measuredCount > 0 && endIdx >= allChunksLenRef.current) {
       sum += MARQUEE_RIGHT_FADE_PX;
     }
-    return sum;
+    if (sum > maxTargetWRef.current) {
+      maxTargetWRef.current = sum;
+    }
+    return maxTargetWRef.current;
   };
 
   const tryRetireRef = useRef<() => void>(() => undefined);
@@ -816,7 +850,7 @@ function useNativeSmoothMarquee(
     const { retiredCount: rCount, retiredWidth: rWidth } = retireStateRef.current;
     const totalChunks = allChunksLenRef.current;
     // Only schedule periodic retirement when mounted window is filling up or has queued tail chunks.
-    if (totalChunks - rCount <= 4) return;
+    if (totalChunks - rCount <= NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS) return;
     const maxRetirable = Math.max(0, totalChunks - 2);
     if (rCount >= maxRetirable) return;
     const oldestW = chunkWidthsRef.current[rCount];
@@ -831,8 +865,8 @@ function useNativeSmoothMarquee(
     const st = animStateRef.current;
     if (!st.running || st.toPx < thresholdPx) return;
     const speedPxPerMs =
-      st.durationMs > 0 ? Math.max(0.05, (st.toPx - st.fromPx) / st.durationMs) : 0.145;
-    const etaMs = Math.min(2000, Math.max(120, Math.ceil((thresholdPx - currentPx) / speedPxPerMs)));
+      st.durationMs > 0 ? Math.max(0.05, (st.toPx - st.fromPx) / st.durationMs) : 0.3;
+    const etaMs = Math.min(2000, Math.max(32, Math.ceil((thresholdPx - currentPx) / speedPxPerMs)));
     retireTimerRef.current = setTimeout(() => {
       retireTimerRef.current = null;
       tryRetireRef.current();
@@ -862,9 +896,28 @@ function useNativeSmoothMarquee(
 
     const remainingPx = targetW - currentPx;
     if (remainingPx < 0.5) return;
-    if (animStateRef.current.running && Math.abs(animStateRef.current.toPx - targetW) < 0.5) {
-      scheduleRetireRef.current();
-      return;
+    if (animStateRef.current.running) {
+      if (Math.abs(animStateRef.current.toPx - targetW) < 0.5) {
+        scheduleRetireRef.current();
+        return;
+      }
+      // Keep an active CoreAnimation CABasicAnimation running uninterrupted when
+      // ample measured runway remains at nearly the same speed, avoiding mid-frame
+      // native-driver restart jitter on 80/120Hz mobile ProMotion displays.
+      const prevRunwayPx = animStateRef.current.toPx - currentPx;
+      if (prevRunwayPx > Math.max(96, lineWidthRef.current * 0.55)) {
+        const curSpeed =
+          animStateRef.current.durationMs > 0
+            ? (animStateRef.current.toPx - animStateRef.current.fromPx) /
+              animStateRef.current.durationMs
+            : 0;
+        const nextDur = computeSmoothMarqueeDurationMs(remainingPx);
+        const nextSpeed = nextDur > 0 ? remainingPx / nextDur : 0;
+        if (curSpeed > 0 && Math.abs(nextSpeed - curSpeed) / curSpeed < 0.16) {
+          scheduleRetireRef.current();
+          return;
+        }
+      }
     }
 
     const durationMs = computeSmoothMarqueeDurationMs(remainingPx);
@@ -914,6 +967,7 @@ function useNativeSmoothMarquee(
       revealed?.stopAnimation();
       revealed?.setValue(0);
       chunkWidthsRef.current = [];
+      maxTargetWRef.current = 0;
       animStateRef.current = { fromPx: 0, toPx: 0, startedAt: 0, durationMs: 0, running: false };
       setRetireState((prev) =>
         prev.epoch === resetKey && prev.retiredCount === 0 && prev.retiredWidth === 0
@@ -2230,6 +2284,7 @@ export function InlineThinking({
       eagerFullEligible);
   const {
     translated: liveTranslatedFull,
+    marqueeTranslated,
     latestTranslatedLine,
     pending: translationPending,
   } = useStreamingTranslatedThinking(
@@ -2302,10 +2357,24 @@ export function InlineThinking({
   const isLiveCollapsedStream =
     growing && (hasLiveMarquee ? true : phase === "streaming") && !open && lineWidth > 0;
   const rowLineHeight = Math.min(ROW_LINE_HEIGHT, style.toolRowMinHeight);
+  // Hold the collapsed marquee on the calm placeholder until the first closed
+  // Chinese segment commits (`marqueeTranslated !== ""`), preventing mid-sentence
+  // English->Chinese clause inversions from pushing the same words right repeatedly.
+  const collapsedAwaitingStableZh =
+    !open &&
+    growing &&
+    !showOriginal &&
+    (translationPending || (liveTranslatedFull !== "" && marqueeTranslated === ""));
+  const collapsedPlaceholder =
+    collapsedAwaitingStableZh
+      ? effectivePhase === "streaming"
+        ? "推理中…"
+        : "正在加载译文…"
+      : pendingPlaceholder;
   const scrollSource =
-    liveTranslatedFull !== "" && !showOriginal
-      ? liveTranslatedFull
-      : pendingPlaceholder !== ""
+    !showOriginal && marqueeTranslated !== ""
+      ? marqueeTranslated
+      : collapsedPlaceholder !== ""
         ? ""
         : text;
   const webMarquee = useSmoothWebMarquee(
@@ -2339,7 +2408,11 @@ export function InlineThinking({
       ? streamingTail(pacedStream.text, lineWidth, ROW_FONT_SIZE)
       : "";
   const streamingTranslatedFallback =
-    growing && phase === "streaming" && !showOriginal && latestTranslatedLine !== ""
+    growing &&
+    phase === "streaming" &&
+    !showOriginal &&
+    !collapsedAwaitingStableZh &&
+    latestTranslatedLine !== ""
       ? latestTranslatedLine
       : "";
   const line =
@@ -2349,8 +2422,8 @@ export function InlineThinking({
         ? streamingTranslatedFallback
         : !(growing && phase === "streaming") && translatedPreview !== "" && !showOriginal
           ? translatedPreview
-          : pendingPlaceholder !== ""
-            ? pendingPlaceholder
+          : collapsedPlaceholder !== ""
+            ? collapsedPlaceholder
             : rawLine;
   const tailSliding =
     growing &&
@@ -2368,6 +2441,12 @@ export function InlineThinking({
     summary: !open && !tailSliding ? line : "",
     streamSummary: !open && !tailSliding,
   });
+  const unrevealedLabelTail = useMemo(() => {
+    if (!Number.isFinite(stream.labelProgress)) return "";
+    const labelChars = Array.from(copy.thinking);
+    const shownCount = Math.min(labelChars.length, Math.max(0, Math.ceil(stream.labelProgress)));
+    return shownCount < labelChars.length ? labelChars.slice(shownCount).join("") : "";
+  }, [copy.thinking, stream.labelProgress]);
 
   const styles = useMemo(() => {
     return {
@@ -2448,7 +2527,7 @@ export function InlineThinking({
     [bodyInk.active, bodyInk.frozenText, styles.full],
   );
 
-  const thinkingPulseOwner = useIsPulseOwner(agentId, growing && !open);
+  const thinkingPulseOwner = useIsPulseOwner(agentId, growing && !open, rowAt);
   const thinkingIconStatus = resolveThinkingIconStatus(growing);
   const thinkingStatusLabel =
     thinkingIconStatus === "idle" ? "" : copy.rowStatus[thinkingIconStatus];
@@ -2513,7 +2592,11 @@ export function InlineThinking({
                       summary, not to this row. */}
                   <Text
                     style={[styles.label, color === null ? null : { color }]}
-                    onLayout={(event) => setLabelWidth(event.nativeEvent.layout.width)}
+                    onLayout={
+                      color === null
+                        ? (event) => setLabelWidth(event.nativeEvent.layout.width)
+                        : undefined
+                    }
                   >
                     {renderInkTrailText(
                       copy.thinking,
@@ -2523,6 +2606,9 @@ export function InlineThinking({
                       0,
                       theme.colors.foregroundMuted,
                     )}
+                    {unrevealedLabelTail !== "" ? (
+                      <Text style={{ color: "transparent" }}>{unrevealedLabelTail}</Text>
+                    ) : null}
                   </Text>
                   {!open ? (
                     webMarquee.active ? (

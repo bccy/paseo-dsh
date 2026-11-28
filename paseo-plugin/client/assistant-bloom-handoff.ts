@@ -63,6 +63,8 @@ export interface LiveBloomState {
   velocity: number;
   /** Once true, the completed reply has finished blooming and swapped to `<Markdown>`. */
   unifiedSettled: boolean;
+  /** Whether `yieldRowPulse` has already fired for this reply (prevents remount steals). */
+  pulseYielded?: boolean;
   /** Block indices that have already completed reveal. */
   readonly revealedBlocks: Set<number>;
 }

@@ -42,6 +42,10 @@ import {
 
 /** Maximum number of simultaneous `liveHint: true` rows allowed as a parallel live burst. */
 const MAX_LIVE_PARALLEL_BURST = 12;
+/** Allowed provider/projection timestamp skew (ms) when a live tool follows streaming reasoning. */
+const LIVE_CLOCK_SKEW_MS = 300;
+/** Allowed start-timestamp lag (ms) for an actively running tool behind a fast sibling's completion time. */
+const RUNNING_CLOCK_SKEW_MS = 5000;
 
 /** How long the newest row keeps pulsing after it commits. */
 export const PULSE_MS = 6000;
@@ -68,6 +72,10 @@ interface AgentRows {
    * live activity (set by the first-pass rule in `flush`).
    */
   replayUntil: number;
+  /** Identity of the row currently owning `seq`, used across `liveHead -> history` remounts. */
+  lastIdentity?: unknown;
+  /** Commit record for `lastIdentity` so an in-place list remount preserves its pulse seamlessly. */
+  lastCommit?: Commit;
 }
 
 /** One render pass's running maximum, plus the rows it painted for the first time. */
@@ -203,11 +211,18 @@ function flush(): void {
     const freshRows = passFreshCount(pass);
     if (freshRows === 0) continue;
     // Any single render pass that paints two or more fresh rows at once is a
-    // batch (initial history load, session switch, or bulk replay) — even on an
-    // agent that has already settled its first pass, and even when replayed
-    // rows share the exact same millisecond timestamp. A single row is left
-    // alone so live activity can still pulse and enter smoothly.
-    if (freshRows >= 2) {
+    // batch (initial history load, session switch, or bulk replay) — EXCEPT when
+    // the session is actively streaming a live turn (`isLiveBurst` or bounded
+    // `hasRecentLiveActivity` <= `MAX_LIVE_PARALLEL_BURST`), so parallel tool
+    // calls and fast tool + stats pairs keep their live pulse.
+    const batch = mountBatches.get(agentId);
+    const liveActivePass =
+      batch?.isLiveBurst === true ||
+      (hasRecentLiveActivity(agentId, now) &&
+        now >= state.replayUntil &&
+        freshRows <= MAX_LIVE_PARALLEL_BURST &&
+        (batch === undefined || (!batch.isBatch && batch.keys.size <= MAX_LIVE_PARALLEL_BURST)));
+    if (freshRows >= 2 && !liveActivePass) {
       state.replayUntil = Math.max(state.replayUntil, now + BULK_WINDOW_MS);
     }
   }
@@ -221,8 +236,13 @@ function flush(): void {
       mountBatches.delete(agentId);
       continue;
     }
-    if (batch.keys.size >= 2 && !batch.allLiveHint) {
-      const state = stateOf(agentId);
+    const state = stateOf(agentId);
+    const liveUnsealed =
+      batch.allLiveHint ||
+      (hasRecentLiveActivity(agentId, now) &&
+        now >= state.replayUntil &&
+        batch.keys.size <= MAX_LIVE_PARALLEL_BURST);
+    if (batch.keys.size >= 2 && !liveUnsealed) {
       state.replayUntil = Math.max(state.replayUntil, now + BULK_WINDOW_MS);
     }
   }
@@ -314,12 +334,17 @@ function subscribePulseHandover(agentId: string, listener: () => void): () => vo
  * streaming assistant reply or turn stats footer) starts below the last
  * tool/thinking row, so the row above immediately stops shimmering.
  */
-export function yieldRowPulse(agentId: string | undefined): void {
+export function yieldRowPulse(agentId: string | undefined, at?: number): void {
   if (agentId === undefined || agentId === "") return;
   const state = rows.get(agentId);
   if (state === undefined) return;
+  // Never let an older reply remount (`at < state.at`) steal pulse ownership
+  // from a newer tool call or thinking row below it.
+  if (at !== undefined && at > 0 && state.at > 0 && at < state.at) return;
   seqCounter += 1;
   state.seq = seqCounter;
+  state.lastIdentity = undefined;
+  state.lastCommit = undefined;
   notifyPulseListeners(agentId);
 }
 
@@ -329,7 +354,11 @@ export function yieldRowPulse(agentId: string | undefined): void {
  * holds the latest `seq` for `agentId`, and flips to false the instant any
  * newer tool row, thinking row, or assistant reply commits below it.
  */
-export function useIsPulseOwner(agentId: string | undefined, active: boolean): boolean {
+export function useIsPulseOwner(
+  agentId: string | undefined,
+  active: boolean,
+  at?: number,
+): boolean {
   const claimedSeqRef = useRef<number | null>(null);
   const [, setTick] = useState(0);
 
@@ -339,9 +368,16 @@ export function useIsPulseOwner(agentId: string | undefined, active: boolean): b
       return;
     }
     const state = stateOf(agentId);
+    // An older thought above a newer committed tool row must never steal `seq` back.
+    if (at !== undefined && at > 0 && state.at > 0 && state.at - at > LIVE_CLOCK_SKEW_MS) {
+      claimedSeqRef.current = -1;
+      return;
+    }
     seqCounter += 1;
     const mySeq = seqCounter;
     state.seq = mySeq;
+    state.lastIdentity = undefined;
+    state.lastCommit = undefined;
     claimedSeqRef.current = mySeq;
     notifyPulseListeners(agentId);
     const unsub = subscribePulseHandover(agentId, () => {
@@ -352,28 +388,48 @@ export function useIsPulseOwner(agentId: string | undefined, active: boolean): b
     return () => {
       unsub();
     };
-  }, [agentId, active]);
+  }, [agentId, active, at]);
 
   if (!active) return false;
   if (agentId === undefined || agentId === "") return true;
   const mySeq = claimedSeqRef.current;
-  if (mySeq === null) return true;
+  if (mySeq === -1) return false;
+  if (mySeq === null) {
+    const state = rows.get(agentId);
+    if (
+      state !== undefined &&
+      at !== undefined &&
+      at > 0 &&
+      state.at > 0 &&
+      state.at - at > LIVE_CLOCK_SKEW_MS
+    ) {
+      return false;
+    }
+    return true;
+  }
   const currentSeq = rows.get(agentId)?.seq;
   return currentSeq === undefined || currentSeq === mySeq;
 }
 
 /** Commit-time half: this row is now the last one to have committed. */
-export function noteCommit(agentId: string, now: number): Commit {
+export function noteCommit(agentId: string, now: number, identity?: unknown): Commit {
   const state = stateOf(agentId);
   state.recent = state.recent.filter((at) => now - at < BULK_WINDOW_MS);
   state.recent.push(now);
-  const bulk = state.recent.length >= BULK_MIN_ROWS;
   const replay = now < state.replayUntil;
+  const bulkThreshold =
+    !replay && hasRecentLiveActivity(agentId, now)
+      ? MAX_LIVE_PARALLEL_BURST + 1
+      : BULK_MIN_ROWS;
+  const bulk = state.recent.length >= bulkThreshold;
   seqCounter += 1;
   state.seq = seqCounter;
   state.seenAt = now;
+  const committed: Commit = { seq: state.seq, seenAt: now, bulk, replay };
+  state.lastIdentity = identity;
+  state.lastCommit = committed;
   notifyPulseListeners(agentId);
-  return { seq: state.seq, seenAt: now, bulk, replay };
+  return committed;
 }
 
 /** Whether a committed row should still be pulsing, given the agent's state. */
@@ -551,7 +607,12 @@ export function commitMountEntrance(
   } else if (batch.isLiveBurst) {
     const alreadyAnimated = animatedKeys.get(agentId)?.has(key) === true;
     const existingState = rows.get(agentId);
-    const staleTimestamp = existingState !== undefined && at < existingState.at;
+    const maxSkew = liveHint ? RUNNING_CLOCK_SKEW_MS : LIVE_CLOCK_SKEW_MS;
+    const staleTimestamp =
+      existingState !== undefined &&
+      at > 0 &&
+      existingState.at > 0 &&
+      existingState.at - at > maxSkew;
     decision = !alreadyAnimated && !staleTimestamp;
   } else {
     decision = shouldEnterLive(agentId, at, liveHint, rowKey, now);
@@ -647,56 +708,110 @@ export function useRowPulse(
   agentId: string,
   timestamp: Date | string | number,
   rowKey?: string,
+  isRunning = false,
 ): RowPulse {
   const at = normalizeRowTimestamp(timestamp);
   const instanceTokenRef = useRef<object | null>(null);
   if (instanceTokenRef.current === null) instanceTokenRef.current = {};
   const identity = rowKey !== undefined && rowKey !== "" ? rowKey : instanceTokenRef.current;
+  const animKey = rowAnimationKey(at, rowKey);
 
-  // Freeze this row's birth timestamp per `(agentId, identity)` so when Paseo
-  // updates an older slow tool's `timestamp` upon completion, the older row
-  // never bumps `state.at` or re-commits `noteCommit` to steal shimmer away
-  // from the genuinely newest row at the bottom of the timeline.
-  const birthRef = useRef<{ agentId: string; identity: unknown; at: number } | null>(null);
+  // Freeze this row's birth metadata per `(agentId, identity)` BEFORE `noteRender`
+  // or `RowEntrance` layout effects mutate `rows` / `animatedKeys`:
+  // - `knownAtMount` prevents microtask `flush()` from folding a sibling row's
+  //   slightly newer timestamp ahead of `useEffect` and blocking this row's commit.
+  // - `alreadyAnimatedAtMount` detects virtual-list scroll-back remounts of older rows.
+  // - `rehydratedCommit` preserves an active pulse seamlessly across Paseo's
+  //   `liveHead -> history` list transition for the same newest `identity`.
+  const birthRef = useRef<{
+    agentId: string;
+    identity: unknown;
+    at: number;
+    knownAtMount: number | undefined;
+    alreadyAnimatedAtMount: boolean;
+    rehydratedCommit: Commit | null;
+  } | null>(null);
   if (
     birthRef.current === null ||
     birthRef.current.agentId !== agentId ||
     birthRef.current.identity !== identity
   ) {
-    birthRef.current = { agentId, identity, at };
+    const existingState = rows.get(agentId);
+    const rehydrated =
+      existingState !== undefined &&
+      existingState.lastIdentity === identity &&
+      existingState.lastCommit !== undefined &&
+      existingState.seq === existingState.lastCommit.seq
+        ? existingState.lastCommit
+        : null;
+    birthRef.current = {
+      agentId,
+      identity,
+      at,
+      knownAtMount: existingState?.at,
+      alreadyAnimatedAtMount: animatedKeys.get(agentId)?.has(animKey) === true,
+      rehydratedCommit: rehydrated,
+    };
   }
-  const birthAt = birthRef.current.at;
+  const {
+    at: birthAt,
+    knownAtMount,
+    alreadyAnimatedAtMount,
+    rehydratedCommit,
+  } = birthRef.current;
 
-  const [commit, setCommit] = useState<Commit | null>(null);
-  const rawNewest = noteRender(agentId, birthAt, commit === null, identity);
+  const [commit, setCommit] = useState<Commit | null>(() => rehydratedCommit);
+  const activeCommit = commit ?? rehydratedCommit;
+  const rawNewest = noteRender(agentId, birthAt, activeCommit === null, identity);
   const [, setTick] = useState(0);
   useEffect(() => {
-    const currentAt = rows.get(agentId)?.at;
-    // A scroll-back remount of an older historical row (`birthAt < currentAt`)
-    // must never claim `seq` or steal the active shimmer from the newest row.
-    if (currentAt !== undefined && birthAt < currentAt) return;
-    setCommit(noteCommit(agentId, Date.now()));
+    if (agentId === "") return;
+    const existingState = rows.get(agentId);
+    if (
+      existingState !== undefined &&
+      existingState.lastIdentity === identity &&
+      existingState.lastCommit !== undefined &&
+      existingState.seq === existingState.lastCommit.seq
+    ) {
+      setCommit(existingState.lastCommit);
+      return;
+    }
+    // Virtual-list scroll-back remount of an older row that already mounted earlier:
+    // keep silent and never steal `seq` from the active newest row.
+    if (alreadyAnimatedAtMount) return;
+
+    const now = Date.now();
+    if (knownAtMount !== undefined && birthAt < knownAtMount) {
+      const lagMs = knownAtMount - birthAt;
+      const liveSkewAllowed =
+        (birthAt === 0 && (isRunning || hasRecentLiveActivity(agentId, now))) ||
+        (isRunning && lagMs <= RUNNING_CLOCK_SKEW_MS) ||
+        (hasRecentLiveActivity(agentId, now) && lagMs <= LIVE_CLOCK_SKEW_MS);
+      if (!liveSkewAllowed) return;
+    }
+    setCommit(noteCommit(agentId, now, identity));
   }, [agentId, identity]);
   const currentSeq = rows.get(agentId)?.seq;
-  const superseded = commit !== null && currentSeq !== undefined && currentSeq !== commit.seq;
-  const newest = rawNewest && !superseded;
-  const fresh = commit !== null && isPulsing(agentId, commit, Date.now());
+  const superseded =
+    activeCommit !== null && currentSeq !== undefined && currentSeq !== activeCommit.seq;
+  const newest = activeCommit !== null ? !superseded : rawNewest;
+  const fresh = activeCommit !== null && isPulsing(agentId, activeCommit, Date.now());
   useEffect(() => {
     if (!newest && !fresh) return;
-    const mySeq = commit?.seq;
+    const mySeq = activeCommit?.seq;
     return subscribePulseHandover(agentId, () => {
       if (mySeq === undefined || rows.get(agentId)?.seq !== mySeq) {
         setTick((n) => (n + 1) & 0x7fffffff);
       }
     });
-  }, [agentId, newest, fresh, commit?.seq]);
+  }, [agentId, newest, fresh, activeCommit?.seq]);
   useEffect(() => {
-    if (commit === null || !fresh) return;
-    const remaining = pulseRemainingMs(commit, Date.now());
+    if (activeCommit === null || !fresh) return;
+    const remaining = pulseRemainingMs(activeCommit, Date.now());
     if (remaining <= 0) return;
     // One frame past the window, so the re-render reads an expired window.
     const timer = setTimeout(() => setTick((n) => (n + 1) & 0x7fffffff), remaining + 16);
     return () => clearTimeout(timer);
-  }, [commit, fresh]);
+  }, [activeCommit, fresh]);
   return { newest, fresh };
 }

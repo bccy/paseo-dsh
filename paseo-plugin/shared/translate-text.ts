@@ -144,13 +144,18 @@ function splitLineSentencesWithSeps(
 ): StreamingThinkingSegment[] {
   if (!line) return [];
   const out: StreamingThinkingSegment[] = [];
-  const boundaryRe = /[.!?。！？](\s+)/g;
+  const boundaryRe = /[.!?。！？;；:：](\s+)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = boundaryRe.exec(line)) !== null) {
+    const punct = line[match.index]!;
     const endOfSentence = match.index + 1;
     const whitespace = match[1] ?? " ";
     const piece = line.slice(lastIndex, endOfSentence);
+    const isClausePunct = punct === ";" || punct === "；" || punct === ":" || punct === "：";
+    if (isClausePunct && piece.trim().length < 28) {
+      continue;
+    }
     if (piece) {
       out.push({ text: piece, sep: whitespace, closed: true });
     } else if (out.length > 0) {

@@ -2161,6 +2161,136 @@ async function main() {
             listenersAfterUnmount,
           }),
         );
+
+        // Step 6: Real-world live turn regressions:
+        // (a) Thinking advances `state.at` to `base + 3000` with live activity, then a
+        //     fast-completed tool (`birthAt = base + 2950`, slight skew) + sibling row
+        //     mount in the same pass -> tool still pulses (`shouldPulse === true`).
+        // (b) 8 parallel tools (`> BULK_MIN_ROWS`) in a live turn -> newest tool pulses
+        //     without `replay` or `bulk` suppression even after fast completion.
+        // (c) Paseo `liveHead -> history` remount of the same newest `rowKey` -> keeps
+        //     active pulse on Frame 0 without losing `seq`.
+        const liveTurnAgent = "hook-live-turn-tool-shimmer";
+        const liveTurnHarness = createMiniReactHarness({ includeLayoutEffect: true });
+        for (const key of Object.keys(require.cache)) {
+          if (key.endsWith("newest.js") || key.endsWith("row-cascade.js")) delete require.cache[key];
+        }
+        let liveNewestMod;
+        let liveCascadeMod;
+        Module._load = function load(request, parent, isMain) {
+          if (request === "react") return liveTurnHarness.hooks;
+          return originalLoadPulse.call(this, request, parent, isMain);
+        };
+        try {
+          liveCascadeMod = require(join(__dirname, "client", "row-cascade.js"));
+          liveNewestMod = require(join(__dirname, "client", "newest.js"));
+        } finally {
+          Module._load = originalLoadPulse;
+        }
+        liveNewestMod.resetNewestForTests(liveTurnAgent);
+        liveCascadeMod.markAgentLiveActivity(liveTurnAgent, Date.now());
+        // Simulate InlineThinking advancing `state.at` up to `base + 3000`.
+        liveNewestMod.noteRender(liveTurnAgent, base + 1000, true, "thinking:1");
+        await settle();
+        liveNewestMod.noteRender(liveTurnAgent, base + 3000, false, "thinking:1");
+        await settle();
+
+        let skewedFastToolPulse = null;
+        function SkewedToolWithStatsScene({ remountGen }) {
+          return {
+            type: "Root",
+            props: {
+              children: [
+                {
+                  type: function FastTool() {
+                    liveNewestMod.noteMountCandidate(liveTurnAgent, base + 2950, "tool:fast-cmd", Date.now(), true);
+                    skewedFastToolPulse = liveNewestMod.useRowPulse(
+                      liveTurnAgent,
+                      base + 2950,
+                      "tool:fast-cmd",
+                      false,
+                    );
+                    return { type: "FastTool", props: skewedFastToolPulse };
+                  },
+                  key: `tool-mount-${remountGen}`,
+                  props: {},
+                },
+                {
+                  type: function StatsSibling() {
+                    liveNewestMod.noteMountCandidate(liveTurnAgent, base + 3010, "stream-stats:1", Date.now(), true);
+                    liveNewestMod.noteRender(liveTurnAgent, base + 3010, true, "stream-stats:1");
+                    return { type: "Stats", props: {} };
+                  },
+                  key: "stats",
+                  props: {},
+                },
+              ],
+            },
+          };
+        }
+        liveTurnHarness.render(SkewedToolWithStatsScene, { remountGen: 0 });
+        await settle();
+        const fastToolPulsedAfterThinking =
+          skewedFastToolPulse !== null &&
+          liveNewestMod.shouldPulse("completed", skewedFastToolPulse) === true;
+
+        // Simulate Paseo `liveHead -> history` remount (`key` change, same `rowKey = "tool:fast-cmd"`).
+        liveTurnHarness.render(SkewedToolWithStatsScene, { remountGen: 1 });
+        const preservedOnRemountFrame0 =
+          skewedFastToolPulse !== null &&
+          liveNewestMod.shouldPulse("completed", skewedFastToolPulse) === true;
+        await settle();
+        const preservedAfterRemountEffect =
+          skewedFastToolPulse !== null &&
+          liveNewestMod.shouldPulse("completed", skewedFastToolPulse) === true;
+
+        // Simulate 8 parallel fast-completed tools in the same live turn (`8 >= BULK_MIN_ROWS`).
+        const eightToolPulses = new Array(8).fill(null);
+        function EightToolsScene() {
+          return {
+            type: "Batch8",
+            props: {
+              children: Array.from({ length: 8 }, (_, idx) => ({
+                type: function ParallelTool() {
+                  const rk = `tool:par-${idx}`;
+                  liveNewestMod.noteMountCandidate(liveTurnAgent, base + 4000 + idx, rk, Date.now(), true);
+                  eightToolPulses[idx] = liveNewestMod.useRowPulse(
+                    liveTurnAgent,
+                    base + 4000 + idx,
+                    rk,
+                    false,
+                  );
+                  return { type: "PT", props: eightToolPulses[idx] };
+                },
+                key: `p-${idx}`,
+                props: {},
+              })),
+            },
+          };
+        }
+        liveTurnHarness.render(EightToolsScene, {});
+        await settle();
+        const eighthToolPulses =
+          eightToolPulses[7] !== null &&
+          liveNewestMod.shouldPulse("completed", eightToolPulses[7]) === true &&
+          eightToolPulses.slice(0, 7).every((p) => p !== null && liveNewestMod.shouldPulse("completed", p) === false);
+
+        liveTurnHarness.unmountAll();
+        liveNewestMod.resetNewestForTests(liveTurnAgent);
+        check(
+          "live turn tool shimmer survives thinking timestamp skew, stats sibling, liveHead->history remount, and 8-tool parallel bursts",
+          fastToolPulsedAfterThinking === true &&
+            preservedOnRemountFrame0 === true &&
+            preservedAfterRemountEffect === true &&
+            eighthToolPulses === true,
+          JSON.stringify({
+            fastToolPulsedAfterThinking,
+            preservedOnRemountFrame0,
+            preservedAfterRemountEffect,
+            eighthToolPulses,
+            lastPulse: eightToolPulses[7],
+          }),
+        );
       } finally {
         global.document = prevDoc;
         global.window = prevWin;

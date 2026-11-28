@@ -51,6 +51,7 @@ import { HighlightedCode, HighlightedLine } from "./highlighted-code";
 import { ringColorFor } from "./jobs-popover-layout";
 import { shouldPulse, useRowPulse } from "./newest";
 import { PASEO_MARK_ICON } from "./paseo-mark";
+import { hasRecentLiveActivity } from "./row-cascade";
 import {
   RowEntrance,
   SCROLL_BOX_TEST_ID,
@@ -1499,7 +1500,9 @@ export function InlineToolCall({
   const showSummary = headSummary !== "" && !(expanded && !effectiveTitled && data.headline !== "");
   const compact = layout.compact;
   const iconSize = compact ? 14 : 16;
-  const running = shouldPulse(data.status, useRowPulse(agentId, timestamp, rowKey));
+  const isRunning = data.status === "running" || data.subagent?.status === "running";
+  const liveArrivalHint = isRunning || (agentId !== "" && hasRecentLiveActivity(agentId));
+  const running = shouldPulse(data.status, useRowPulse(agentId, timestamp, rowKey, isRunning));
   const iconStatus = resolveRowIconStatus(data.status, running);
   const stat = diffStat(data);
   const terminal = data.kind === "terminal";
@@ -1531,7 +1534,7 @@ export function InlineToolCall({
     agentId,
     timestamp,
     rowKey,
-    liveHint: data.status === "running",
+    liveHint: liveArrivalHint,
     label: displayLabel,
     summary: showSummary ? headSummary : "",
     // Let fast completed tools finish their gentle rgba bloom instead of
@@ -1582,7 +1585,7 @@ export function InlineToolCall({
       agentId={agentId}
       timestamp={timestamp}
       rowKey={rowKey}
-      liveHint={data.status === "running" || data.subagent?.status === "running"}
+      liveHint={liveArrivalHint}
     >
       {data.subagent !== null ? (
         <View style={styles.root}>

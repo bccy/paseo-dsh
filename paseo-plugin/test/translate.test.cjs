@@ -592,9 +592,74 @@ test("client/thinking-translate.ts useStreamingTranslatedThinking preserves fail
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(hD.current().pending, false);
   assert.equal(hD.current().translated, "第一句较长译文。\n第二句快译文。…");
+  assert.equal(
+    hD.current().marqueeTranslated,
+    "第一句较长译文。\n第二句快译文。\n",
+    "marqueeTranslated includes only immutable closed segments without trailing ellipsis",
+  );
 
   hD.unmount();
   unregisterD();
+
+  // Scenario E: Word-order-inverting English->Chinese liveTail updates must NEVER
+  // push repeated words into `marqueeTranslated`, which grows strictly monotonically
+  // only when closed sentences/clauses resolve.
+  const reorderMap = new Map([
+    ["Let's check why text repeats", "让我们检查为什么文字会重复"],
+    [
+      "Let's check why text repeats when scrolling fast",
+      "让我们检查在快速滚动时为什么文字会重复",
+    ],
+    [
+      "Let's check why text repeats when scrolling fast.",
+      "让我们仔细检查在刚开始快速滚动时为什么文字会重复。",
+    ],
+    ["Next inspect shimmer sync.", "接着排查高光层同步。"],
+  ]);
+  const unregisterE = mod.registerThinkingTranslator(async (src) => reorderMap.get(src) ?? src);
+  t.after(() => unregisterE());
+
+  let textE = "Let's check why text repeats";
+  let phaseE = "streaming";
+  const hE = mount(() => mod.useStreamingTranslatedThinking(textE, phaseE, true, "row-no-repeat"), {
+    autoRerender: true,
+  });
+  t.after(() => hE.unmount());
+
+  await new Promise((r) => setTimeout(r, 65));
+  assert.equal(hE.current().translated, "让我们检查为什么文字会重复");
+  assert.equal(
+    hE.current().marqueeTranslated,
+    "",
+    "unclosed opening fragment must not enter marqueeTranslated before closing",
+  );
+
+  textE = "Let's check why text repeats when scrolling fast";
+  hE.render();
+  await new Promise((r) => setTimeout(r, 220));
+  assert.equal(hE.current().translated, "让我们检查在快速滚动时为什么文字会重复");
+  assert.equal(
+    hE.current().marqueeTranslated,
+    "",
+    "reordered mid-sentence liveTail must still stay out of marqueeTranslated",
+  );
+
+  textE = "Let's check why text repeats when scrolling fast. Next inspect shimmer sync.";
+  hE.render();
+  await new Promise((r) => setTimeout(r, 25));
+  const marqueeAfterClose1 = hE.current().marqueeTranslated;
+  assert.equal(
+    marqueeAfterClose1,
+    "让我们仔细检查在刚开始快速滚动时为什么文字会重复。 接着排查高光层同步。",
+  );
+  assert.equal(
+    (marqueeAfterClose1.match(/为什么文字会重复/g) ?? []).length,
+    1,
+    "predicate phrase appears exactly once in marquee stream",
+  );
+
+  hE.unmount();
+  unregisterE();
 });
 
 test("ThinkingTranslator translates long DSH texts in parallel chunks and retries transient HTTP 502 once", async (t) => {
@@ -751,18 +816,18 @@ test("client/thinking-text.ts left-scroll stream normalizer and adaptive cursor 
     "先检查第一段。 再检查第二段",
   );
 
-  // Small backlog advances at calm readable pace (~14 chars/sec -> ~0.7 char per 50ms)
+  // Fallback char cursor spreads paragraph chunks smoothly (~1.35s cushion) while scaling with fast streams
   const step1 = advanceLeftScrollCursor(0, 10, 50);
-  assert.ok(step1 > 0.5 && step1 < 1.0, `expected calm pace ~0.7 char per 50ms, got ${step1}`);
+  assert.ok(step1 > 0.3 && step1 < 0.6, `expected gentle ~0.37 char per 50ms for 10-char backlog, got ${step1}`);
 
-  // Large backlog accelerates gently, strictly capped at <=1 char/frame
-  const burstStep = advanceLeftScrollCursor(0, 100, 32);
-  assert.ok(burstStep > 0.5 && burstStep <= 1.0, `expected gentle <=1 char step, got ${burstStep}`);
+  const burstStep = advanceLeftScrollCursor(0, 150, 32);
+  assert.ok(burstStep > 0.75 && burstStep <= 0.9, `expected ghost-free capped ~0.83 char per 32ms, got ${burstStep}`);
 
-  // Clamps huge dtMs (background tab resume) and never skips more than 1 char in a single frame
-  assert.ok(advanceLeftScrollCursor(0, 200, 5000) <= 1.0, "single frame step must stay <=1 char so text stays readable");
+  // Clamps huge dtMs (background tab resume) to <= 50ms worth of travel
+  assert.equal(advanceLeftScrollCursor(0, 200, 5000), advanceLeftScrollCursor(0, 200, 50));
 
-  // Sub-pixel GPU marquee velocity advances smoothly by a few pixels per 60fps frame
+  // Sub-pixel GPU marquee spreads paragraph bursts across ~1.35s (never stalling between 1.2s chunks)
+  // while capping burst velocity at 340px/s (<=2.8pt/frame @120Hz) so full-row SweepNative never strobes
   const {
     MARQUEE_LEFT_FADE_PX,
     MARQUEE_RIGHT_FADE_PX,
@@ -773,20 +838,48 @@ test("client/thinking-text.ts left-scroll stream normalizer and adaptive cursor 
     splitNativeMarqueeChunks,
   } = require("../client/thinking-text.ts");
   const { isLikelyStartingEnglish } = require("../shared/translate-text.ts");
-  const px1 = advanceSmoothPixelOffset(0, 100, 16);
-  assert.ok(px1 > 2.0 && px1 < 4.5, `expected ~2.5-3.5px per 60fps frame, got ${px1}`);
-  const pxBurst = advanceSmoothPixelOffset(0, 2000, 16);
-  assert.ok(pxBurst > px1 && pxBurst <= 5.0, `expected capped <=5px per 60fps frame, got ${pxBurst}`);
+  const pxSlow = advanceSmoothPixelOffset(0, 40, 16);
+  const pxFast = advanceSmoothPixelOffset(0, 2000, 16);
+  assert.ok(pxSlow > 1.2 && pxSlow < 1.8, `small tail drifts gently (~85px/s), got ${pxSlow}`);
+  assert.ok(pxFast > 5.2 && pxFast < 5.7, `fast burst caps cleanly at 340px/s (~5.44px/frame @60Hz, zero full-row shimmer ghosting), got ${pxFast}`);
   assert.equal(advanceSmoothPixelOffset(200, 150, 16), 150);
   assert.equal(advanceLeftScrollCursor(10, 10, 50), 10);
   assert.equal(advanceLeftScrollCursor(25, 10, 50), 10);
 
-  // Native iOS/Android marquee duration matches the exact same calm velocity curve
+  // Paragraph-chunked thinking (420px sentence arriving once every 1.2s = 75 frames @ 16ms):
+  // marquee NEVER stalls to 0 on any frame between paragraphs!
+  let paraPx = 0;
+  let paraVel = 0;
+  let paraTarget = 0;
+  for (let frame = 0; frame < 225; frame += 1) {
+    if (frame % 75 === 0) paraTarget += 420;
+    const prev = paraPx;
+    paraPx = advanceSmoothPixelOffset(paraPx, paraTarget, 16, paraVel);
+    paraVel = ((paraPx - prev) / 16) * 1000;
+    assert.ok(paraPx > prev, `frame ${frame} must keep gliding smoothly between 1.2s paragraph chunks`);
+  }
+
+  // Native iOS/Android marquee duration spans the same ~1.35s inter-paragraph cushion
   assert.equal(computeSmoothMarqueeDurationMs(0), 0);
-  const shortDur = computeSmoothMarqueeDurationMs(145);
-  assert.ok(shortDur > 600 && shortDur <= 1050, `expected ~740ms for 145px, got ${shortDur}`);
-  const longDur = computeSmoothMarqueeDurationMs(3000);
-  assert.equal(longDur, 10000, "large backlog caps cleanly at 300px/sec (3000px -> 10s)");
+  const paraDur = computeSmoothMarqueeDurationMs(420);
+  assert.equal(paraDur, 1350, "420px paragraph glides continuously across 1.35s until next paragraph arrives");
+  const hugeBurstDur = computeSmoothMarqueeDurationMs(1700);
+  assert.equal(hugeBurstDur, 5000, "1700px burst glides at anti-strobe 340px/s ceiling with full-row shimmer intact");
+
+  // Long prose clauses (>=28 chars) ending with `: ` or `; ` close cleanly into immutable
+  // marquee segments while short prefixes (`Step 1: ...`) and URLs (`https://...`) stay intact
+  const { splitStreamingThinkingSegments } = require("../shared/translate-text.ts");
+  const clauseSegs = splitStreamingThinkingSegments(
+    "Let's carefully review the context summary and user rules: Step 1: check https://example.com/a path; still open",
+    "streaming",
+  );
+  assert.equal(clauseSegs.length, 3);
+  assert.equal(clauseSegs[0].closed, true);
+  assert.equal(clauseSegs[0].text, "Let's carefully review the context summary and user rules:");
+  assert.equal(clauseSegs[1].closed, true);
+  assert.equal(clauseSegs[1].text, "Step 1: check https://example.com/a path;");
+  assert.equal(clauseSegs[2].closed, false);
+  assert.equal(clauseSegs[2].text, "still open");
 
   // Code-point-safe chunk splitting never splits surrogate-pair emoji
   const emojiStream = "🚀".repeat(25) + "测试";
@@ -912,6 +1005,7 @@ test("client/thinking-text.ts left-scroll stream normalizer and adaptive cursor 
     parseInlineMarkdownRuns,
     shouldMergeToUnifiedMarkdown,
     shouldStartAssistantBloomFromZero,
+    shouldTokenizeBufferedAssistantText,
     splitAssistantMarkdownBlocks,
     splitStableMarkdownBlocks,
   } = require("../client/thinking-text.ts");
@@ -1113,6 +1207,44 @@ test("client/thinking-text.ts left-scroll stream normalizer and adaptive cursor 
       "ink-trail alpha never increases toward the leading edge",
     );
   }
+
+  // Input buffer skips intermediate WebSocket token pushes when >= 72 chars remain ahead of cursor
+  assert.equal(
+    shouldTokenizeBufferedAssistantText({
+      committedText: "a".repeat(200),
+      nextText: "a".repeat(205),
+      phase: "streaming",
+      cursorCp: 50,
+      committedTotalCp: 200,
+      elapsedSinceCommitMs: 20,
+    }),
+    false,
+    "skips redundant Markdown re-split when 150 pre-tokenized chars remain ahead of cursor",
+  );
+  assert.equal(
+    shouldTokenizeBufferedAssistantText({
+      committedText: "a".repeat(200),
+      nextText: "a".repeat(205),
+      phase: "streaming",
+      cursorCp: 150,
+      committedTotalCp: 200,
+      elapsedSinceCommitMs: 20,
+    }),
+    true,
+    "flushes immediately when cursor enters the 72-char low-water cushion",
+  );
+  assert.equal(
+    shouldTokenizeBufferedAssistantText({
+      committedText: "a".repeat(200),
+      nextText: "a".repeat(205),
+      phase: "complete",
+      cursorCp: 20,
+      committedTotalCp: 200,
+      elapsedSinceCommitMs: 5,
+    }),
+    true,
+    "always flushes immediately on phase=complete",
+  );
 
   // Idle/reload guard keeps reopened conversations animation-free while allowing live bursts
   assert.equal(
