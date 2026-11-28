@@ -17,6 +17,7 @@
  */
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, Easing, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
+import { useAppActive } from "./app-active";
 import {
   SWEEP_ACTIVE_BASE_OPACITY,
   SWEEP_BEAMS,
@@ -82,6 +83,8 @@ export function SweepNative({
   const [box, setBox] = useState<Box | null>(null);
   const progress = useRef(new Animated.Value(0)).current;
   const loopStartedRef = useRef(false);
+  const appActive = useAppActive(active);
+  const effectiveActive = active && appActive;
   const conveyorLayers = useMemo(() => buildConveyorLayers(peakOpacity), [peakOpacity]);
 
   const width = box?.width ?? 0;
@@ -101,7 +104,10 @@ export function SweepNative({
       progress.setValue(0);
       return;
     }
-    if (periodPx <= 0) return;
+    if (!appActive || periodPx <= 0) {
+      progress.setValue(0);
+      return;
+    }
     // Start the native-driver loop strictly AFTER `box` is measured and the
     // `Animated.View` conveyor layers are mounted, keeping `sweepX`/`counterX`
     // memoized across 60fps ink-trail renders and re-binding immediately (0ms)
@@ -135,7 +141,12 @@ export function SweepNative({
       clearTimeout(start);
       loop.stop();
     };
-  }, [active, periodPx, progress]);
+  }, [active, appActive, periodPx, progress]);
+
+  const showOverlay = effectiveActive && box !== null && width > 0;
+  // Build the highlight subtree once per render and share it across all 24
+  // conveyor slices instead of invoking `children(highlightColor)` 24 times.
+  const highlightContent = showOverlay ? children(highlightColor) : null;
 
   return (
     <View
@@ -152,7 +163,7 @@ export function SweepNative({
       <View style={[contentStyle, active ? { opacity: SWEEP_ACTIVE_BASE_OPACITY } : null]}>
         {children(null)}
       </View>
-      {active && box !== null && width > 0 ? (
+      {showOverlay ? (
         // `overflow: "hidden"` clips the entering beam in [-periodPx, 0] and exiting beam past width.
         <View style={[StyleSheet.absoluteFill, { overflow: "hidden" }]} pointerEvents="none" aria-hidden>
           {conveyorLayers.map((layer) => {
@@ -182,7 +193,7 @@ export function SweepNative({
                   }}
                 >
                   <View style={[contentStyle, { width, height }]}>
-                    {children(highlightColor)}
+                    {highlightContent}
                   </View>
                 </Animated.View>
               </Animated.View>

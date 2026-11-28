@@ -45,6 +45,7 @@ import {
   type LayoutChangeEvent,
   type TextStyle,
 } from "react-native";
+import { useAppActive } from "./app-active";
 import {
   readLiveBloomState,
   writeLiveBloomState,
@@ -922,6 +923,7 @@ const ActiveBloomStage = memo(function ActiveBloomStage({
   const cursorNeedsAnim =
     committedTotalCp > 0 &&
     cursorRef.current < committedTotalCp + ASSISTANT_INK_TRAIL_WIDTH - 0.02;
+  const appActive = useAppActive(cursorNeedsAnim);
 
   const phaseRef = useRef<"streaming" | "complete">(phase);
   phaseRef.current = phase;
@@ -938,6 +940,8 @@ const ActiveBloomStage = memo(function ActiveBloomStage({
 
   const cursorNeedsAnimRef = useRef<boolean>(cursorNeedsAnim);
   cursorNeedsAnimRef.current = cursorNeedsAnim;
+  const appActiveRef = useRef<boolean>(appActive);
+  appActiveRef.current = appActive;
 
   useEffect(() => {
     settledCbRef.current(!cursorNeedsAnim);
@@ -954,6 +958,16 @@ const ActiveBloomStage = memo(function ActiveBloomStage({
       if (phaseRef.current !== "streaming") {
         clearActiveBloom(agentIdRef.current);
       }
+      syncRef.current();
+      return;
+    }
+
+    if (!appActive) {
+      if (rafRef.current !== null && typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      lastFrameRef.current = 0;
       syncRef.current();
       return;
     }
@@ -985,11 +999,18 @@ const ActiveBloomStage = memo(function ActiveBloomStage({
     let lastEmitAt = 0;
     const tick = (frameNow: number) => {
       rafRef.current = null;
-      if (!cursorNeedsAnimRef.current) {
+      if (!cursorNeedsAnimRef.current || !appActiveRef.current) {
         lastFrameRef.current = 0;
         return;
       }
       const now = frameNow > 0 ? frameNow : nowMs();
+      // Skip non-emit VSync frames (e.g. odd frames on 120Hz ProMotion displays)
+      // before advancing cursor or allocating state snapshots, preserving full dt
+      // for the next emitted frame.
+      if (lastEmitAt !== 0 && now - lastEmitAt < INK_EMIT_INTERVAL_MS) {
+        rafRef.current = globalThis.requestAnimationFrame(tick);
+        return;
+      }
       const rawDt =
         lastFrameRef.current === 0
           ? STREAM_FRAME_INTERVAL_MS
@@ -1033,16 +1054,14 @@ const ActiveBloomStage = memo(function ActiveBloomStage({
 
       publishCascade(Date.now());
       syncRef.current();
-      if (lastEmitAt === 0 || now - lastEmitAt >= INK_EMIT_INTERVAL_MS) {
-        lastEmitAt = now;
-        setTick((v) => (v + 1) & 0x7fffffff);
-      }
+      lastEmitAt = now;
+      setTick((v) => (v + 1) & 0x7fffffff);
       rafRef.current = globalThis.requestAnimationFrame(tick);
     };
 
     lastFrameRef.current = 0;
     rafRef.current = globalThis.requestAnimationFrame(tick);
-  }, [cursorNeedsAnim, rowIdentity]);
+  }, [cursorNeedsAnim, appActive, rowIdentity]);
 
   useEffect(() => {
     return () => {

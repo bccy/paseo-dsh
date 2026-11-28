@@ -24,6 +24,7 @@
  */
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { Animated, Easing, Platform, View } from "react-native";
+import { useAppActive } from "./app-active";
 
 /** `STATUS_RING_SIZE`: the ring's outer diameter. Fixed, see the module note. */
 export const STATUS_RING_SIZE = 12;
@@ -108,6 +109,7 @@ function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STRO
   if (canNative && progressRef.current === null) {
     progressRef.current = new Animated.Value(0);
   }
+  const appActive = useAppActive(canNative);
 
   useLayoutEffect(() => {
     if (!isWeb) return;
@@ -123,7 +125,7 @@ function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STRO
   }, [isWeb]);
 
   useEffect(() => {
-    if (!canNative || progressRef.current === null) return;
+    if (!canNative || !appActive || progressRef.current === null) return;
     const progress = progressRef.current;
     const loop = Animated.loop(
       Animated.timing(progress, {
@@ -140,7 +142,7 @@ function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STRO
       loop.stop();
       progress.setValue(0);
     };
-  }, [canNative]);
+  }, [canNative, appActive]);
 
   if (isWeb) {
     return (

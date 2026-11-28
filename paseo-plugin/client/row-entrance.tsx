@@ -26,6 +26,7 @@ import {
   useState,
 } from "react";
 import { Animated, Easing, Platform, Text, View } from "react-native";
+import { useAppActive } from "./app-active";
 import {
   commitMountEntrance,
   markRowAnimated,
@@ -906,13 +907,20 @@ export function useInkStreamReveal({
     }
   }, [live, snapOnSettle, snapNow]);
 
+  const appActive = useAppActive(animate);
+
   useEffect(() => {
-    if (!animate) return;
+    if (!animate || !appActive) return;
     let cancelled = false;
     let rafId: number | null = null;
     let timerId: ReturnType<typeof setTimeout> | null = null;
     const startAt = nowMs() + delayMs + targetRef.current.leadDelayMs;
     let lastEmitAt = 0;
+    let cachedLabel = "";
+    let cachedSummary = "";
+    let cachedStreamSummary = false;
+    let cachedTotalChars = -1;
+    let cachedStreamMs = 0;
 
     const raf = (globalThis as {
       requestAnimationFrame?: (cb: (t: number) => void) => number;
@@ -946,45 +954,72 @@ export function useInkStreamReveal({
       const now = nowMs();
       const elapsed = now - startAt;
       if (elapsed < 0) {
+        // Sleep via one timer instead of spinning 60/120fps rAF callbacks during
+        // multi-row cascade delay windows (`delayMs > 0`).
+        const waitMs = -elapsed;
+        if (delayMs > 0 && waitMs > 16) {
+          timerId = setTimeout(tick, Math.ceil(waitMs));
+        } else {
+          scheduleNext(tick);
+        }
+        return;
+      }
+
+      if (lastEmitAt !== 0 && now - lastEmitAt < STREAM_FRAME_INTERVAL_MS) {
         scheduleNext(tick);
         return;
       }
 
       const current = targetRef.current;
-      const labelChars = Array.from(current.label);
-      const summaryChars = current.streamSummary
-        ? Array.from(current.summary).slice(0, STREAM_MAX_VISIBLE_CHARS)
-        : [];
-      const totalChars = labelChars.length + summaryChars.length;
-      if (totalChars === 0) {
+      if (
+        cachedTotalChars < 0 ||
+        current.label !== cachedLabel ||
+        current.summary !== cachedSummary ||
+        current.streamSummary !== cachedStreamSummary
+      ) {
+        cachedLabel = current.label;
+        cachedSummary = current.summary;
+        cachedStreamSummary = current.streamSummary;
+        const labelChars = Array.from(current.label);
+        const summaryChars = current.streamSummary
+          ? Array.from(current.summary).slice(0, STREAM_MAX_VISIBLE_CHARS)
+          : [];
+        cachedTotalChars = labelChars.length + summaryChars.length;
+        cachedStreamMs =
+          cachedTotalChars > 0
+            ? calcStreamDurationMs(labelChars.join("") + summaryChars.join(""))
+            : 0;
+      }
+
+      if (cachedTotalChars === 0) {
         setCursor(Number.POSITIVE_INFINITY);
         return;
       }
 
-      const streamMs = calcStreamDurationMs(
-        labelChars.join("") + summaryChars.join(""),
+      if (elapsed >= cachedStreamMs + STREAM_TAIL_SETTLE_MS) {
+        setCursor(Number.POSITIVE_INFINITY);
+        return;
+      }
+
+      lastEmitAt = now;
+      setCursor(
+        streamCursorAt(
+          elapsed,
+          cachedStreamMs,
+          cachedTotalChars,
+          STREAM_TAIL_SETTLE_MS,
+          current.trailWidth,
+        ),
       );
-      if (elapsed >= streamMs + STREAM_TAIL_SETTLE_MS) {
-        setCursor(Number.POSITIVE_INFINITY);
-        return;
-      }
-
-      if (lastEmitAt === 0 || now - lastEmitAt >= STREAM_FRAME_INTERVAL_MS) {
-        lastEmitAt = now;
-        setCursor(
-          streamCursorAt(
-            elapsed,
-            streamMs,
-            totalChars,
-            STREAM_TAIL_SETTLE_MS,
-            current.trailWidth,
-          ),
-        );
-      }
       scheduleNext(tick);
     };
 
-    scheduleNext(tick);
+    const initialWait = startAt - nowMs();
+    if (delayMs > 0 && initialWait > 16) {
+      timerId = setTimeout(tick, Math.ceil(initialWait));
+    } else {
+      scheduleNext(tick);
+    }
 
     return () => {
       cancelScheduled();
@@ -992,7 +1027,7 @@ export function useInkStreamReveal({
         cancelPendingRef.current = null;
       }
     };
-  }, [animate, delayMs]);
+  }, [animate, delayMs, appActive]);
 
   const snapped =
     (snapOnSettle && prevLiveHintRef.current && !live) || (!prevSnapNowRef.current && snapNow);

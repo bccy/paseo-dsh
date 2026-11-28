@@ -40,6 +40,7 @@ import {
   TIMELINE_STYLE_DEFAULTS,
   timelineStyleSettings,
 } from "../shared/settings";
+import { useAppActive } from "./app-active";
 import { normalizeRowTimestamp, noteRender, useIsPulseOwner } from "./newest";
 import {
   RowEntrance,
@@ -355,6 +356,15 @@ interface SmoothMarqueeController {
   readonly register: (slot: WebMarqueeSlot) => () => void;
 }
 
+interface WebMarqueeSlotMetrics {
+  outerW: number;
+  contentW: number;
+  clipWidth: string;
+  transform: string;
+  outerMask: string;
+  clipMask: string;
+}
+
 function setDomMask(node: WebMarqueeDomNode, mask: string): void {
   if (!node.style) return;
   if ((node.style.maskImage ?? "") !== mask) {
@@ -385,14 +395,17 @@ function useSmoothWebMarquee(
       ? normalized.slice(normalized.length - WEB_MARQUEE_MAX_CHARS)
       : normalized;
 
-  const slotsRef = useRef<Set<WebMarqueeSlot>>(new Set());
+  const slotsRef = useRef<Map<WebMarqueeSlot, WebMarqueeSlotMetrics>>(new Map());
+  const maxContentWRef = useRef<number>(0);
   const revealedPxRef = useRef<number>(0);
   const velocityPxRef = useRef<number>(0);
   const lastFrameRef = useRef<number>(0);
   const rafRef = useRef<number | null>(null);
   const lineWidthRef = useRef<number>(lineWidth);
   lineWidthRef.current = lineWidth;
-  const activeRef = useRef<boolean>(isWeb && active && text !== "");
+  const effectiveActive = isWeb && active && text !== "";
+  const appActive = useAppActive(effectiveActive);
+  const activeRef = useRef<boolean>(effectiveActive && appActive);
   const prevResetKeyRef = useRef<string | number>(resetKey);
   const prevKeepAliveRef = useRef<boolean>(keepAlive);
 
@@ -402,21 +415,42 @@ function useSmoothWebMarquee(
     revealedPxRef.current = 0;
     velocityPxRef.current = 0;
     lastFrameRef.current = 0;
+    maxContentWRef.current = 0;
   } else {
     prevKeepAliveRef.current = keepAlive;
   }
 
-  const effectiveActive = isWeb && active && text !== "";
-  activeRef.current = effectiveActive;
+  activeRef.current = effectiveActive && appActive;
 
-  const applyToSlot = (slot: WebMarqueeSlot, revealedPx: number) => {
+  const measureSlot = (slot: WebMarqueeSlot, metrics: WebMarqueeSlotMetrics): void => {
+    metrics.outerW = slot.outer?.clientWidth ?? 0;
+    metrics.contentW = slot.inner?.scrollWidth ?? 0;
+  };
+
+  const measureAllSlots = (): number => {
+    let maxW = 0;
+    for (const [slot, metrics] of slotsRef.current) {
+      measureSlot(slot, metrics);
+      if (metrics.contentW > maxW) maxW = metrics.contentW;
+    }
+    maxContentWRef.current = maxW;
+    return maxW;
+  };
+
+  const applyToSlot = (
+    slot: WebMarqueeSlot,
+    metrics: WebMarqueeSlotMetrics,
+    revealedPx: number,
+  ) => {
     const outer = slot.outer;
     const clip = slot.clip;
     const inner = slot.inner;
     if (!outer || !clip || !inner || !clip.style || !inner.style || !outer.style) return;
-    const measuredOuterW = outer.clientWidth ?? 0;
-    const containerW = measuredOuterW > 0 ? measuredOuterW : lineWidthRef.current;
-    const contentW = inner.scrollWidth ?? 0;
+    if (metrics.outerW <= 0 || metrics.contentW <= 0) {
+      measureSlot(slot, metrics);
+    }
+    const containerW = metrics.outerW > 0 ? metrics.outerW : lineWidthRef.current;
+    const contentW = metrics.contentW;
     if (containerW <= 0 || contentW <= 0) return;
 
     const maxLeft = Math.min(MARQUEE_LEFT_FADE_PX, Math.max(12, Math.floor(containerW * 0.28)));
@@ -424,37 +458,56 @@ function useSmoothWebMarquee(
     const clampedRevealed = Math.min(contentW, Math.max(0, revealedPx));
 
     if (clampedRevealed <= containerW) {
-      clip.style.width = `${clampedRevealed.toFixed(2)}px`;
-      inner.style.transform = "translate3d(0px, 0, 0)";
-      setDomMask(outer, "");
+      const nextWidth = `${clampedRevealed.toFixed(2)}px`;
+      if (metrics.clipWidth !== nextWidth) {
+        metrics.clipWidth = nextWidth;
+        clip.style.width = nextWidth;
+      }
+      if (metrics.transform !== "translate3d(0px, 0, 0)") {
+        metrics.transform = "translate3d(0px, 0, 0)";
+        inner.style.transform = metrics.transform;
+      }
+      if (metrics.outerMask !== "") {
+        metrics.outerMask = "";
+        setDomMask(outer, "");
+      }
       const revealRightFade = Math.min(maxRight, clampedRevealed * 0.72);
-      setDomMask(clip, buildSmoothMarqueeMask(0, revealRightFade));
+      const nextClipMask = buildSmoothMarqueeMask(0, revealRightFade);
+      if (metrics.clipMask !== nextClipMask) {
+        metrics.clipMask = nextClipMask;
+        setDomMask(clip, nextClipMask);
+      }
     } else {
       const offsetPx = clampedRevealed - containerW;
-      clip.style.width = "100%";
-      inner.style.transform = `translate3d(${(-offsetPx).toFixed(2)}px, 0, 0)`;
-      setDomMask(clip, "");
+      if (metrics.clipWidth !== "100%") {
+        metrics.clipWidth = "100%";
+        clip.style.width = "100%";
+      }
+      const nextTransform = `translate3d(${(-offsetPx).toFixed(2)}px, 0, 0)`;
+      if (metrics.transform !== nextTransform) {
+        metrics.transform = nextTransform;
+        inner.style.transform = nextTransform;
+      }
+      if (metrics.clipMask !== "") {
+        metrics.clipMask = "";
+        setDomMask(clip, "");
+      }
       const leftFade = Math.min(maxLeft, offsetPx);
-      setDomMask(outer, buildSmoothMarqueeMask(leftFade, maxRight));
+      const nextOuterMask = buildSmoothMarqueeMask(leftFade, maxRight);
+      if (metrics.outerMask !== nextOuterMask) {
+        metrics.outerMask = nextOuterMask;
+        setDomMask(outer, nextOuterMask);
+      }
     }
-  };
-
-  const measureMaxContentW = (): number => {
-    let maxW = 0;
-    for (const slot of slotsRef.current) {
-      const w = slot.inner?.scrollWidth ?? 0;
-      if (w > maxW) maxW = w;
-    }
-    return maxW;
   };
 
   const syncAllSlots = (): number => {
-    const targetW = measureMaxContentW();
+    const targetW = measureAllSlots();
     if (targetW > 0 && revealedPxRef.current > targetW) {
       revealedPxRef.current = targetW;
     }
-    for (const slot of slotsRef.current) {
-      applyToSlot(slot, revealedPxRef.current);
+    for (const [slot, metrics] of slotsRef.current) {
+      applyToSlot(slot, metrics, revealedPxRef.current);
     }
     return targetW;
   };
@@ -480,7 +533,7 @@ function useSmoothWebMarquee(
         lastFrameRef.current = 0;
         return;
       }
-      const curTargetW = measureMaxContentW();
+      const curTargetW = maxContentWRef.current > 0 ? maxContentWRef.current : measureAllSlots();
       if (curTargetW <= 0) {
         lastFrameRef.current = 0;
         return;
@@ -495,16 +548,16 @@ function useSmoothWebMarquee(
       const clampedDt = Math.min(dt, 50);
       velocityPxRef.current = clampedDt > 0 ? ((nextPx - prevPx) / clampedDt) * 1000 : 0;
       revealedPxRef.current = nextPx;
-      for (const slot of slotsRef.current) {
-        applyToSlot(slot, revealedPxRef.current);
+      for (const [slot, metrics] of slotsRef.current) {
+        applyToSlot(slot, metrics, revealedPxRef.current);
       }
       if (revealedPxRef.current < curTargetW - 0.25) {
         rafRef.current = globalThis.requestAnimationFrame(tick);
       } else {
         revealedPxRef.current = curTargetW;
         velocityPxRef.current = 0;
-        for (const slot of slotsRef.current) {
-          applyToSlot(slot, curTargetW);
+        for (const [slot, metrics] of slotsRef.current) {
+          applyToSlot(slot, metrics, curTargetW);
         }
         lastFrameRef.current = 0;
       }
@@ -526,7 +579,7 @@ function useSmoothWebMarquee(
 
   // Synchronously sync newly measured text width before paint and wake rAF if needed.
   useCommitLayoutEffect(() => {
-    if (!effectiveActive) {
+    if (!effectiveActive || !appActive) {
       if (rafRef.current !== null && typeof globalThis.cancelAnimationFrame === "function") {
         globalThis.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -535,17 +588,30 @@ function useSmoothWebMarquee(
       if (!keepAlive) {
         revealedPxRef.current = 0;
         velocityPxRef.current = 0;
+        maxContentWRef.current = 0;
       }
       return;
     }
     startLoopRef.current();
-  }, [effectiveActive, keepAlive, text, lineWidth, resetKey]);
+  }, [effectiveActive, appActive, keepAlive, text, lineWidth, resetKey]);
 
   const register = useMemo(
     () => (slot: WebMarqueeSlot) => {
-      slotsRef.current.add(slot);
+      const metrics: WebMarqueeSlotMetrics = {
+        outerW: 0,
+        contentW: 0,
+        clipWidth: "",
+        transform: "",
+        outerMask: "",
+        clipMask: "",
+      };
+      slotsRef.current.set(slot, metrics);
       if (activeRef.current) {
-        applyToSlot(slot, revealedPxRef.current);
+        measureSlot(slot, metrics);
+        if (metrics.contentW > maxContentWRef.current) {
+          maxContentWRef.current = metrics.contentW;
+        }
+        applyToSlot(slot, metrics, revealedPxRef.current);
         startLoopRef.current();
       }
       return () => {
@@ -555,7 +621,10 @@ function useSmoothWebMarquee(
     [],
   );
 
-  return { text, active: effectiveActive, lineWidth, register };
+  return useMemo(
+    () => ({ text, active: effectiveActive, lineWidth, register }),
+    [text, effectiveActive, lineWidth, register],
+  );
 }
 
 function SmoothMarqueeLine({
@@ -704,6 +773,7 @@ function useNativeSmoothMarquee(
     return fresh;
   }, [normalized]);
   const effectiveActive = canUseNative && active && lineWidth > 0 && allChunks.length > 0;
+  const appActive = useAppActive(effectiveActive);
 
   const revealedRef = useRef<Animated.Value | null>(null);
   if (canUseNative && revealedRef.current === null) {
@@ -736,8 +806,8 @@ function useNativeSmoothMarquee(
   lineWidthRef.current = lineWidth;
   const allChunksLenRef = useRef<number>(allChunks.length);
   allChunksLenRef.current = allChunks.length;
-  const effectiveActiveRef = useRef<boolean>(effectiveActive);
-  effectiveActiveRef.current = effectiveActive;
+  const effectiveActiveRef = useRef<boolean>(effectiveActive && appActive);
+  effectiveActiveRef.current = effectiveActive && appActive;
 
   const needsReset =
     prevResetKeyRef.current !== resetKey || (!keepAlive && prevKeepAliveRef.current);
@@ -976,7 +1046,7 @@ function useNativeSmoothMarquee(
       );
       return;
     }
-    if (!effectiveActive) {
+    if (!effectiveActive || !appActive) {
       clearRetireTimer();
       if (animStateRef.current.running) {
         const pausedPx = estimateRevealedPx();
@@ -995,7 +1065,7 @@ function useNativeSmoothMarquee(
       setRetireState({ epoch: resetKey, retiredCount: 0, retiredWidth: 0 });
     }
     kickAnimationRef.current();
-  }, [canUseNative, effectiveActive, keepAlive, allChunks.length, lineWidth, resetKey]);
+  }, [canUseNative, effectiveActive, appActive, keepAlive, allChunks.length, lineWidth, resetKey]);
 
   const onChunkLayout = useMemo(
     () => (chunkIndex: number, width: number) => {
@@ -1070,21 +1140,35 @@ function useNativeSmoothMarquee(
       200,
   );
 
-  return {
-    active: effectiveActive && interpolations.clipX !== null && interpolations.innerX !== null,
-    lineWidth,
-    rowLineHeight,
-    retiredCount: effectiveRetiredCount,
-    retiredWidth: effectiveRetiredWidth,
-    mountedChunks,
-    hasTailPad,
-    trackWidth,
-    clipX: interpolations.clipX,
-    innerX: interpolations.innerX,
-    leftFadeOpacity: interpolations.leftFadeOpacity,
-    rightFadeOpacity: interpolations.rightFadeOpacity,
-    onChunkLayout,
-  };
+  return useMemo(
+    () => ({
+      active: effectiveActive && interpolations.clipX !== null && interpolations.innerX !== null,
+      lineWidth,
+      rowLineHeight,
+      retiredCount: effectiveRetiredCount,
+      retiredWidth: effectiveRetiredWidth,
+      mountedChunks,
+      hasTailPad,
+      trackWidth,
+      clipX: interpolations.clipX,
+      innerX: interpolations.innerX,
+      leftFadeOpacity: interpolations.leftFadeOpacity,
+      rightFadeOpacity: interpolations.rightFadeOpacity,
+      onChunkLayout,
+    }),
+    [
+      effectiveActive,
+      interpolations,
+      lineWidth,
+      rowLineHeight,
+      effectiveRetiredCount,
+      effectiveRetiredWidth,
+      mountedChunks,
+      hasTailPad,
+      trackWidth,
+      onChunkLayout,
+    ],
+  );
 }
 
 /**
@@ -1427,8 +1511,9 @@ function useExpandedBodyInkReveal(
     };
   }
 
-  const needsAnimRef = useRef<boolean>(needsAnim);
-  needsAnimRef.current = needsAnim;
+  const appActive = useAppActive(needsAnim);
+  const needsAnimRef = useRef<boolean>(needsAnim && appActive);
+  needsAnimRef.current = needsAnim && appActive;
 
   useEffect(() => {
     return () => {
@@ -1441,7 +1526,7 @@ function useExpandedBodyInkReveal(
   }, [resetKey]);
 
   useEffect(() => {
-    if (!needsAnim) {
+    if (!needsAnim || !appActive) {
       if (rafRef.current !== null && typeof globalThis.cancelAnimationFrame === "function") {
         globalThis.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -1456,6 +1541,13 @@ function useExpandedBodyInkReveal(
       rafRef.current = null;
       if (!needsAnimRef.current) {
         lastFrameRef.current = 0;
+        return;
+      }
+      // Thinking text streams slowly (14–42 chars/sec), so skip intermediate
+      // 60/120Hz VSync frames before running cursor math; next emitted frame
+      // advances by the full accumulated `dt` at ~30fps (~33ms).
+      if (lastEmitAt !== 0 && now - lastEmitAt < EXPANDED_INK_FRAME_INTERVAL_MS) {
+        rafRef.current = globalThis.requestAnimationFrame(tick);
         return;
       }
       const dt = lastFrameRef.current === 0 ? STREAM_FRAME_INTERVAL_MS : Math.max(1, now - lastFrameRef.current);
@@ -1478,18 +1570,14 @@ function useExpandedBodyInkReveal(
         setTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
-      // Thinking text streams slowly (14–42 chars/sec), so 30fps (~33ms) stays
-      // visually smooth while halving JS/CoreText layout wakeups on mobile.
-      if (lastEmitAt === 0 || now - lastEmitAt >= EXPANDED_INK_FRAME_INTERVAL_MS) {
-        lastEmitAt = now;
-        setTick((v) => (v + 1) & 0x7fffffff);
-      }
+      lastEmitAt = now;
+      setTick((v) => (v + 1) & 0x7fffffff);
       rafRef.current = globalThis.requestAnimationFrame(tick);
     };
 
     lastFrameRef.current = 0;
     rafRef.current = globalThis.requestAnimationFrame(tick);
-  }, [needsAnim, text, resetKey]);
+  }, [needsAnim, appActive, text, resetKey]);
 
   if (!needsAnim) {
     return {
@@ -1737,6 +1825,21 @@ function useThinkingDuration(
     key: cacheKey,
     elapsedMs: cached?.elapsedMs ?? 0,
   }));
+  const appActive = useAppActive(growing && phase === "streaming");
+  const appActiveRef = useRef<boolean>(appActive);
+  appActiveRef.current = appActive;
+  const growingRef = useRef<boolean>(growing);
+  growingRef.current = growing;
+  const phaseRef = useRef<"streaming" | "complete">(phase);
+  phaseRef.current = phase;
+  const unmountedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (cacheKey === undefined) return;
@@ -1754,7 +1857,9 @@ function useThinkingDuration(
 
     const commit = (nextElapsed: number) => {
       setState((prev) =>
-        prev.key === cacheKey && prev.elapsedMs === nextElapsed
+        prev.key === cacheKey &&
+        (prev.elapsedMs === nextElapsed ||
+          formatThinkingDuration(prev.elapsedMs) === formatThinkingDuration(nextElapsed))
           ? prev
           : { key: cacheKey, elapsedMs: nextElapsed },
       );
@@ -1842,12 +1947,44 @@ function useThinkingDuration(
         if (segmentStartedAtRef.current === null) {
           segmentStartedAtRef.current = Date.now();
         }
+        if (!appActive) {
+          // Pause the UI tick interval while backgrounded, keeping
+          // `segmentStartedAtRef` intact so real server thinking time is
+          // preserved seamlessly upon returning to the foreground.
+          return () => {
+            if (
+              unmountedRef.current &&
+              segmentStartedAtRef.current !== null
+            ) {
+              const flushed = flushSegmentAt(Date.now());
+              if (cacheKey !== undefined) {
+                const existing = durationRecords.get(cacheKey);
+                if (existing === undefined || !existing.settled) {
+                  rememberDuration(
+                    cacheKey,
+                    {
+                      elapsedMs: flushed,
+                      settled: false,
+                      text: mergeAnchorText(existing?.text, boundTextRef.current),
+                    },
+                    baseKey,
+                  );
+                }
+              }
+            }
+          };
+        }
         const tick = () => recordSample(Date.now());
         tick();
         const id = setInterval(tick, DURATION_TICK_MS);
         return () => {
           clearInterval(id);
-          if (segmentStartedAtRef.current !== null) {
+          const pausingForBackground =
+            !unmountedRef.current &&
+            !appActiveRef.current &&
+            growingRef.current &&
+            phaseRef.current === "streaming";
+          if (!pausingForBackground && segmentStartedAtRef.current !== null) {
             const flushed = flushSegmentAt(Date.now());
             if (cacheKey !== undefined) {
               const existing = durationRecords.get(cacheKey);
@@ -1928,7 +2065,7 @@ function useThinkingDuration(
       commit(currentCached.elapsedMs);
     }
     return undefined;
-  }, [growing, phase, cacheKey, baseKey, lastActivityAt, continuedKeyShift]);
+  }, [growing, phase, appActive, cacheKey, baseKey, lastActivityAt, continuedKeyShift]);
 
   if (state.key === cacheKey || continuedKeyShift) return state.elapsedMs;
   return cached?.elapsedMs ?? 0;
@@ -2532,6 +2669,56 @@ export function InlineThinking({
   const thinkingStatusLabel =
     thinkingIconStatus === "idle" ? "" : copy.rowStatus[thinkingIconStatus];
 
+  // Memoize the shimmer + marquee main slot so 10Hz thinking-duration ticks
+  // only update the right-aligned timer badge instead of reconciling TextShimmer
+  // and SweepNative's 24 highlight slices 10 times per second.
+  const shimmerMainNode = useMemo(
+    () =>
+      renderThinkingShimmerMain({
+        mainStyle: styles.main,
+        textRowStyle: styles.textRow,
+        label: styles.label,
+        lineStyle: styles.line,
+        growing,
+        open,
+        thinkingPulseOwner,
+        foregroundColor: theme.colors.foreground,
+        foregroundMutedColor: theme.colors.foregroundMuted,
+        surfaceColor: theme.colors.surface0,
+        thinkingLabel: copy.thinking,
+        labelProgress: stream.labelProgress,
+        summaryProgress: stream.summaryProgress,
+        unrevealedLabelTail,
+        webMarquee,
+        nativeMarquee,
+        line,
+        labelWidth,
+        toolRowGap: style.toolRowGap,
+        setLabelWidth,
+      }),
+    [
+      styles.main,
+      styles.textRow,
+      styles.label,
+      styles.line,
+      growing,
+      open,
+      thinkingPulseOwner,
+      theme.colors.foreground,
+      theme.colors.foregroundMuted,
+      theme.colors.surface0,
+      copy.thinking,
+      stream.labelProgress,
+      stream.summaryProgress,
+      unrevealedLabelTail,
+      webMarquee,
+      nativeMarquee,
+      line,
+      labelWidth,
+      style.toolRowGap,
+    ],
+  );
+
   return (
     <RowEntrance
       agentId={agentId}
@@ -2562,7 +2749,10 @@ export function InlineThinking({
             }
           }}
           style={styles.row}
-          onLayout={(event) => setRowWidth(event.nativeEvent.layout.width)}
+          onLayout={(event) => {
+            const w = event.nativeEvent.layout.width;
+            setRowWidth((prev) => (prev === w ? prev : w));
+          }}
         >
           <RowStatusIcon
             status={resolveThinkingIconStatus(growing)}
@@ -2577,78 +2767,7 @@ export function InlineThinking({
               tintColor={theme.colors.foregroundMuted}
             />
           </RowStatusIcon>
-          <View style={styles.main}>
-            <TextShimmer
-              active={growing && !open && thinkingPulseOwner}
-              contentStyle={styles.textRow}
-              highlightColor={theme.colors.foreground}
-              surfaceColor={theme.colors.surface0}
-            >
-              {(color) => (
-                <>
-                  {/* DSH titles every reasoning row "思考" (its English table says
-                      "Thinking") and never swaps it for a finished form; the
-                      "已思考" string it ships belongs to its collapsed whole-turn
-                      summary, not to this row. */}
-                  <Text
-                    style={[styles.label, color === null ? null : { color }]}
-                    onLayout={
-                      color === null
-                        ? (event) => setLabelWidth(event.nativeEvent.layout.width)
-                        : undefined
-                    }
-                  >
-                    {renderInkTrailText(
-                      copy.thinking,
-                      stream.labelProgress,
-                      theme.colors.foreground,
-                      color,
-                      0,
-                      theme.colors.foregroundMuted,
-                    )}
-                    {unrevealedLabelTail !== "" ? (
-                      <Text style={{ color: "transparent" }}>{unrevealedLabelTail}</Text>
-                    ) : null}
-                  </Text>
-                  {!open ? (
-                    webMarquee.active ? (
-                      <SmoothMarqueeLine
-                        controller={webMarquee}
-                        style={[styles.line, color === null ? null : { color }]}
-                      />
-                    ) : nativeMarquee.active ? (
-                      <NativeSmoothMarqueeLine
-                        controller={nativeMarquee}
-                        style={[styles.line, color === null ? null : { color }]}
-                        measure={color === null}
-                      />
-                    ) : (
-                      <Text
-                        style={[styles.line, color === null ? null : { color }]}
-                        numberOfLines={1}
-                      >
-                        {renderInkTrailText(
-                          line,
-                          stream.summaryProgress,
-                          theme.colors.foreground,
-                          color,
-                          0,
-                          theme.colors.foregroundMuted,
-                        )}
-                      </Text>
-                    )
-                  ) : null}
-                </>
-              )}
-            </TextShimmer>
-            {!open && nativeMarquee.active ? (
-              <NativeMarqueeEdgeVeil
-                controller={nativeMarquee}
-                surfaceColor={theme.colors.surface0}
-                offsetLeft={labelWidth + style.toolRowGap}
-              />
-            ) : null}
-          </View>
+          {shimmerMainNode}
           {open && (effectiveFullTranslation !== "" || translationPending) ? (
             <Pressable
               accessibilityRole="button"
@@ -2666,7 +2785,10 @@ export function InlineThinking({
           {durationText !== "" ? (
             <View
               style={styles.durationBox}
-              onLayout={(event) => setDurationWidth(event.nativeEvent.layout.width)}
+              onLayout={(event) => {
+                const w = event.nativeEvent.layout.width;
+                setDurationWidth((prev) => (prev === w ? prev : w));
+              }}
             >
               <Text style={styles.duration} numberOfLines={1} testID={THINKING_DURATION_TEST_ID}>
                 {durationText}
@@ -2727,6 +2849,140 @@ export function InlineThinking({
         ) : null}
       </View>
     </RowEntrance>
+  );
+}
+
+function renderThinkingShimmerMain({
+  mainStyle,
+  textRowStyle,
+  label,
+  lineStyle,
+  growing,
+  open,
+  thinkingPulseOwner,
+  foregroundColor,
+  foregroundMutedColor,
+  surfaceColor,
+  thinkingLabel,
+  labelProgress,
+  summaryProgress,
+  unrevealedLabelTail,
+  webMarquee,
+  nativeMarquee,
+  line,
+  labelWidth,
+  toolRowGap,
+  setLabelWidth,
+}: {
+  mainStyle: {
+    position: "relative";
+    flex: number;
+    minWidth: number;
+    flexDirection: "row";
+    alignItems: "center";
+  };
+  textRowStyle: {
+    flex: number;
+    minWidth: number;
+    flexDirection: "row";
+    alignItems: "center";
+    gap: number;
+  };
+  label: StyleProp<TextStyle>;
+  lineStyle: StyleProp<TextStyle>;
+  growing: boolean;
+  open: boolean;
+  thinkingPulseOwner: boolean;
+  foregroundColor: string;
+  foregroundMutedColor: string;
+  surfaceColor: string;
+  thinkingLabel: string;
+  labelProgress: number;
+  summaryProgress: number;
+  unrevealedLabelTail: string;
+  webMarquee: SmoothMarqueeController;
+  nativeMarquee: NativeMarqueeController;
+  line: string;
+  labelWidth: number;
+  toolRowGap: number;
+  setLabelWidth: (updater: (prev: number) => number) => void;
+}) {
+  return (
+    <View style={mainStyle}>
+      <TextShimmer
+        active={growing && !open && thinkingPulseOwner}
+        contentStyle={textRowStyle}
+        highlightColor={foregroundColor}
+        surfaceColor={surfaceColor}
+      >
+        {(color) => (
+          <>
+            {/* DSH titles every reasoning row "思考" (its English table says
+                "Thinking") and never swaps it for a finished form; the
+                "已思考" string it ships belongs to its collapsed whole-turn
+                summary, not to this row. */}
+            <Text
+              style={[label, color === null ? null : { color }]}
+              onLayout={
+                color === null
+                  ? (event) => {
+                      const w = event.nativeEvent.layout.width;
+                      setLabelWidth((prev) => (prev === w ? prev : w));
+                    }
+                  : undefined
+              }
+            >
+              {renderInkTrailText(
+                thinkingLabel,
+                labelProgress,
+                foregroundColor,
+                color,
+                0,
+                foregroundMutedColor,
+              )}
+              {unrevealedLabelTail !== "" ? (
+                <Text style={{ color: "transparent" }}>{unrevealedLabelTail}</Text>
+              ) : null}
+            </Text>
+            {!open ? (
+              webMarquee.active ? (
+                <SmoothMarqueeLine
+                  controller={webMarquee}
+                  style={[lineStyle, color === null ? null : { color }]}
+                />
+              ) : nativeMarquee.active ? (
+                <NativeSmoothMarqueeLine
+                  controller={nativeMarquee}
+                  style={[lineStyle, color === null ? null : { color }]}
+                  measure={color === null}
+                />
+              ) : (
+                <Text
+                  style={[lineStyle, color === null ? null : { color }]}
+                  numberOfLines={1}
+                >
+                  {renderInkTrailText(
+                    line,
+                    summaryProgress,
+                    foregroundColor,
+                    color,
+                    0,
+                    foregroundMutedColor,
+                  )}
+                </Text>
+              )
+            ) : null}
+          </>
+        )}
+      </TextShimmer>
+      {!open && nativeMarquee.active ? (
+        <NativeMarqueeEdgeVeil
+          controller={nativeMarquee}
+          surfaceColor={surfaceColor}
+          offsetLeft={labelWidth + toolRowGap}
+        />
+      ) : null}
+    </View>
   );
 }
 

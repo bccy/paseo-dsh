@@ -25,6 +25,7 @@
  */
 import { type ReactElement, type ReactNode, useEffect, useRef, useState } from "react";
 import { Animated, Easing, Image, Platform, View } from "react-native";
+import { useAppActive } from "./app-active";
 import { ringColorFor } from "./jobs-popover-layout";
 import {
   CHECK_BADGE_ICON,
@@ -185,13 +186,14 @@ function RunningBase({
   if (canNative && progressRef.current === null) {
     progressRef.current = new Animated.Value(0);
   }
+  const appActive = useAppActive(!web && canNative);
 
   useEffect(() => {
     if (web) {
       ensureRowStatusIconStyles();
       return;
     }
-    if (!canNative || progressRef.current === null) return;
+    if (!canNative || !appActive || progressRef.current === null) return;
     const progress = progressRef.current;
     progress.setValue(0);
 
@@ -233,7 +235,7 @@ function RunningBase({
       loop?.stop();
       progress.setValue(0);
     };
-  }, [web, canNative, spin]);
+  }, [web, canNative, spin, appActive]);
 
   const baseStyle = {
     width: size,
