@@ -116,7 +116,6 @@ function StreamStatsRow({ agentId, timestamp, item, theme, layout }: PluginTimel
       rowKey={rowKey}
       liveHint={liveAtMountRef.current}
       durationMs={380}
-      maxHandoffDelayMs={900}
     >
       <Pressable
         accessibilityRole="button"

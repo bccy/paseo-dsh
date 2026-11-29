@@ -810,19 +810,25 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
     assert.equal(dshResult.items[0].kind, "dsh-tool");
     assert.equal(dshResult.items[0].data.name, "bash");
 
-    // Assistant bloom only intercepts streaming replies so completed turns keep Paseo's native Copy/Fork footer
-    const bloomTx = transformers.get("dsh-assistant-bloom");
-    assert.ok(bloomTx, "dsh-assistant-bloom transformer registered");
-    const streamingBloom = bloomTx.transform({
-      phase: "streaming",
-      item: { type: "assistant_message", text: "Hello streaming" },
-    });
-    assert.equal(streamingBloom?.items[0]?.kind, "dsh-assistant-bloom");
-    const completedBloom = bloomTx.transform({
-      phase: "complete",
-      item: { type: "assistant_message", text: "Hello completed" },
-    });
-    assert.equal(completedBloom, undefined);
+    // Assistant replies always pass through untouched so Paseo's native `<AssistantMessage>`
+    // renders streaming tables/Markdown/links/footer directly without a custom replacement.
+    assert.equal(transformers.has("dsh-assistant-bloom"), false, "dsh-assistant-bloom removed");
+    const activityTx = transformers.get("dsh-assistant-activity");
+    assert.ok(activityTx, "dsh-assistant-activity observer registered");
+    assert.equal(
+      activityTx.transform({
+        phase: "streaming",
+        item: { type: "assistant_message", text: "Hello streaming" },
+      }),
+      undefined,
+    );
+    assert.equal(
+      activityTx.transform({
+        phase: "complete",
+        item: { type: "assistant_message", text: "Hello completed" },
+      }),
+      undefined,
+    );
   } finally {
     cleanup?.();
     Module._load = originalLoad;

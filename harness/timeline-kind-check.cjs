@@ -32,6 +32,7 @@ function readKinds(source) {
     addWorkspaceRowBadgeItem() { return noop; },
     addCommandCenterItem() { return noop; },
     addComposerItem() { return noop; },
+    addAttachmentSource() { return noop; },
     addAgentPanel() { return noop; },
     rpc() { return Promise.resolve({ status: 'ready', values: {} }); },
     i18n: { locale: 'en', t: (_m, key) => key },
@@ -45,6 +46,8 @@ function readKinds(source) {
         if (name === '@getpaseo/plugin/client/ui') return { WorkspaceRowBadge: () => null };
         if (name === 'react-native') return {};
         if (name === './AntigravityTab') return { AntigravityTabContent: () => null };
+        if (name === './artifacts') return { ARTIFACTS_PANEL_ID: 'artifacts', artifactsAttachmentSource: {}, createArtifactsView: () => ({ ArtifactsPanel: () => null }) };
+        if (name === './compactTool') return { CompactToolRow: () => null };
         if (name === './agents') return { observeAgents: () => ({ stop: noop, useNotifications: noop, subscribe: () => noop, workspaceRunningSubagents: () => new Map(), notify: noop }) };
         if (name === './composer') return { ComposerAccount: () => null };
         if (name === './messages') return { errorMessage: String, messages: { message: (k) => ({ key: k }) } };
@@ -123,8 +126,9 @@ function readKinds(source) {
       // These register composer/side-bar surfaces, not timeline kinds.
       return new Proxy({}, { get: () => () => noop });
     }
+    if (id === './client/newest') return { yieldRowPulse: noop };
     if (id === './client/row-entrance') return { retainRowEntranceObservers: () => noop, disposeRowEntranceObservers: noop };
-    if (/^\.\/client\/(assistant-bloom|inline-thinking|rewind-notice|tool-call)$/.test(id)) return {};
+    if (/^\.\/client\/(inline-thinking|rewind-notice|tool-call)$/.test(id)) return {};
     return fromBuild(id);
   };
   const cleanup = evaluate(source, path.join(build, 'index.client.js'), requireClient).default(client);
@@ -134,7 +138,6 @@ function readKinds(source) {
 assert.deepEqual(
   readKinds(entrySource).sort(),
   [
-    'dsh-assistant-bloom',
     'dsh-thinking',
     'dsh-tool',
     'dsh-rewind-notice',
@@ -144,6 +147,7 @@ assert.deepEqual(
     'antigravity-subagents-check',
     'antigravity-ask-question',
     'antigravity-steps',
+    'antigravity-compact-tool',
   ].sort(),
 );
 assert(entrySource.includes('dsh-thinking'), 'mutation must reach the actual renderer registration');

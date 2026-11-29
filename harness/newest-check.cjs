@@ -1761,40 +1761,28 @@ async function main() {
     }
 
     // 7. Row cascade continuity, live parallel tool bursts, fast-tool smooth glide, and iOS rgba trail.
-    console.log("row-cascade: handoff, parallel live burst stagger, fast-tool glide, and iOS rgba");
+    console.log("row-cascade: parallel live burst stagger, fast-tool glide, and iOS rgba");
     {
       const {
-        BLOOM_HANDOFF_MAX_DELAY_MS,
         ROW_CASCADE_MAX_DELAY_MS,
         ROW_CASCADE_STAGGER_MS,
         claimCascadeDelay,
-        clearActiveBloom,
         markAgentLiveActivity,
-        reportActiveBloom,
         resetRowCascadeForTests,
       } = require("./client/row-cascade.js");
 
-      const cascadeAgent = "cascade-handoff-agent";
+      const cascadeAgent = "cascade-stagger-agent";
       resetRowCascadeForTests(cascadeAgent);
-      let boosted = false;
       const t0 = 10_000;
-      reportActiveBloom(cascadeAgent, 400, () => {
-        boosted = true;
-      }, t0);
       const d1 = claimCascadeDelay(cascadeAgent, "tool:1", t0);
-      const d1Again = claimCascadeDelay(cascadeAgent, "tool:1", t0 + 2);
-      const d2 = claimCascadeDelay(cascadeAgent, "tool:2", t0 + 2);
+      const d2 = claimCascadeDelay(cascadeAgent, "tool:2", t0);
+      const d2Again = claimCascadeDelay(cascadeAgent, "tool:2", t0 + 2);
       const d3 = claimCascadeDelay(cascadeAgent, "tool:3", t0 + 2);
       const dHuge = claimCascadeDelay(cascadeAgent, "tool:8", t0 + 2);
       check(
-        "arriving tool nudges upstream bloom and claims capped handoff delay",
-        boosted === true && d1 > 0 && d1 <= BLOOM_HANDOFF_MAX_DELAY_MS,
-        JSON.stringify({ boosted, d1, max: BLOOM_HANDOFF_MAX_DELAY_MS }),
-      );
-      check(
-        "paired RowEntrance + useInkStreamReveal on same rowKey receive identical phase-locked delay",
-        Math.abs(d1Again - (d1 - 2)) <= 1,
-        JSON.stringify({ d1, d1Again }),
+        "first row enters immediately while paired RowEntrance + useInkStreamReveal receive identical phase-locked delay",
+        d1 === 0 && Math.abs(d2Again - (d2 - 2)) <= 1,
+        JSON.stringify({ d1, d2, d2Again }),
       );
       check(
         "parallel tool rows stagger sequentially and clamp to ROW_CASCADE_MAX_DELAY_MS",
@@ -1803,20 +1791,6 @@ async function main() {
           dHuge <= ROW_CASCADE_MAX_DELAY_MS,
         JSON.stringify({ d1, d2, d3, dHuge }),
       );
-      // End-of-turn stats footer can pass a larger maxHandoffDelayMs so it waits
-      // for a longer upstream reply bloom to finish instead of popping early.
-      const footerAgent = "cascade-footer-agent";
-      resetRowCascadeForTests(footerAgent);
-      reportActiveBloom(footerAgent, 1200, undefined, t0);
-      const footerDelay = claimCascadeDelay(footerAgent, "stream-stats:1", t0, 900);
-      check(
-        "footer row with larger maxHandoffDelayMs waits past default tool cap for upstream reply bloom",
-        footerDelay > BLOOM_HANDOFF_MAX_DELAY_MS && footerDelay <= 900,
-        JSON.stringify({ footerDelay }),
-      );
-      clearActiveBloom(footerAgent);
-      resetRowCascadeForTests(footerAgent);
-      clearActiveBloom(cascadeAgent);
       resetRowCascadeForTests(cascadeAgent);
 
       // Live parallel burst of 3 running tools on an active session all animate with stagger,

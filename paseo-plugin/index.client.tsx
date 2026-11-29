@@ -38,10 +38,9 @@ import {
 import { DEEPSEEK_MARK_SVG } from "./client/deepseek-mark-svg";
 import { guardCleanup, installFatalGuard, report } from "./client/dsh-plugins-guard";
 import { contributeGoalPill } from "./client/goal-pill";
-import { AssistantMessageBloom } from "./client/assistant-bloom";
-import { createLiveBloomTracker } from "./client/assistant-bloom-handoff";
 import { InlineThinking } from "./client/inline-thinking";
-import { isStandaloneMarkdownImage } from "./client/thinking-text";
+import { yieldRowPulse } from "./client/newest";
+import { markAgentLiveActivity } from "./client/row-cascade";
 import { registerAntigravityToolSummariesReader } from "./client/antigravity/tool-summaries";
 import { registerThinkingTranslator } from "./client/thinking-translate";
 import { toolSummariesRpc } from "./shared/antigravity/contracts";
@@ -278,56 +277,27 @@ function buildContributions(client: PluginClientContext): () => void {
     Component: InlineThinking,
   });
 
-  // Global 0-flash GPU mist-veil emergence for live streaming assistant replies:
-  // - Historical / already-complete replies return `undefined` on frame 0 so
-  //   Paseo renders its native `<AssistantMessage>` + full native footer.
-  // - Replies first seen with `phase === "streaming"` stay on this single
-  //   `dsh-assistant-bloom` row for the lifetime of the session — registered
-  //   once and never re-registered — avoiding full-page `projectionCache`
-  //   invalidation and `LegendList` ID-swap flicker.
-  const liveBloomTracker = createLiveBloomTracker();
-  const unregisterBloomTransformer = client.addTimelineTransformer({
-    id: "dsh-assistant-bloom",
+  // Observe streaming assistant replies without altering rendering so Paseo's
+  // native `<AssistantMessage>` owns Markdown/tables/links while any pulsing
+  // thinking/tool row above yields immediately and live activity stays warm.
+  const unregisterReplyActivity = client.addTimelineTransformer({
+    id: "dsh-assistant-activity",
     query: { itemType: "assistant_message" },
     transform: (ctx) => {
-      const { item, phase } = ctx;
-      if (isStandaloneMarkdownImage(item.text)) return undefined;
-      const rawCtxAgent = (ctx as { agentId?: unknown }).agentId;
-      const rawItemAgent = (item as { agentId?: unknown }).agentId;
-      const ctxAgentId =
-        typeof rawCtxAgent === "string"
-          ? rawCtxAgent
-          : typeof rawItemAgent === "string"
-            ? rawItemAgent
-            : undefined;
-      const decision = liveBloomTracker.resolve(item, phase, ctxAgentId);
-      if (!decision.transform) return undefined;
-      return {
-        items: [
-          {
-            type: "plugin",
-            kind: "dsh-assistant-bloom",
-            version: 1,
-            data: {
-              text: item.text,
-              phase,
-              ...(decision.bloomKey ? { bloomKey: decision.bloomKey } : {}),
-            },
-          },
-        ],
-      };
+      if (ctx.phase === "streaming") {
+        const rawCtxAgent = (ctx as { agentId?: unknown }).agentId;
+        const rawItemAgent = (ctx.item as { agentId?: unknown }).agentId;
+        const ctxAgentId =
+          typeof rawCtxAgent === "string"
+            ? rawCtxAgent
+            : typeof rawItemAgent === "string"
+              ? rawItemAgent
+              : undefined;
+        markAgentLiveActivity(ctxAgentId);
+        yieldRowPulse(ctxAgentId);
+      }
+      return undefined;
     },
-  });
-
-  client.addTimelineRenderer({
-    kind: "dsh-assistant-bloom",
-    version: 1,
-    schema: z.object({
-      text: z.string(),
-      phase: z.enum(["streaming", "complete"]),
-      bloomKey: z.string().optional(),
-    }),
-    Component: AssistantMessageBloom,
   });
 
   client.addTimelineTransformer({
@@ -702,10 +672,7 @@ function buildContributions(client: PluginClientContext): () => void {
   });
 
   const cleanups = [
-    () => {
-      liveBloomTracker.dispose();
-      unregisterBloomTransformer();
-    },
+    unregisterReplyActivity,
     unregisterThinkingTranslator,
     () => {
       disposed = true;

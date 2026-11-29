@@ -601,8 +601,6 @@ export interface RowEntranceProps {
   liveHint?: boolean;
   /** Optional fade-in duration override (ms). Defaults to `300`. */
   durationMs?: number;
-  /** Optional handoff wait ceiling (ms) when waiting on an upstream reply bloom. */
-  maxHandoffDelayMs?: number;
   children: ReactNode;
 }
 
@@ -616,7 +614,6 @@ export function RowEntrance({
   rowKey,
   liveHint,
   durationMs = ENTRANCE_DURATION_MS,
-  maxHandoffDelayMs,
   children,
 }: RowEntranceProps): ReactElement {
   const at = normalizeRowTimestamp(timestamp);
@@ -641,7 +638,7 @@ export function RowEntrance({
     committedRef.current = true;
     if (agentId === undefined || agentId === "") return;
     if (commitMountEntrance(agentId, at, live, rowKey, undefined, live) && !prefersReducedMotion()) {
-      const slotDelay = claimCascadeDelay(agentId, cascadeKey, undefined, maxHandoffDelayMs);
+      const slotDelay = claimCascadeDelay(agentId, cascadeKey);
       setDelayMs(slotDelay);
       setAnimate(true);
     }
