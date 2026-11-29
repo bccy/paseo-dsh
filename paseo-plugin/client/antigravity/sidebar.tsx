@@ -3,7 +3,7 @@ import {
   type PluginPopoverProps,
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
@@ -361,7 +361,9 @@ function makeQuotaPopover(consoleScreenId: string, onOpenAntigravity: () => void
         {accounts.length === 0 ? (
           <Muted colors={colors}>{t("loading")}</Muted>
         ) : (
-          <ScrollView style={{ maxHeight: layout.compact ? 420 : 340 }} contentContainerStyle={{ gap: space.sm }}>
+          // PluginPopoverSurface already wraps popover content in a host ScrollView
+          // (BottomSheetScrollView on compact, FloatingScrollView on wide).
+          <View style={{ gap: space.sm }}>
             {accounts.map((account) => (
               <PopoverAccountRow
                 key={account.id}
@@ -375,7 +377,7 @@ function makeQuotaPopover(consoleScreenId: string, onOpenAntigravity: () => void
                 onSelectDefault={() => void chooseDefault(account.id as DefaultAccountId)}
               />
             ))}
-          </ScrollView>
+          </View>
         )}
       </View>
     );
