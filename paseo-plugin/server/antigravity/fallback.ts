@@ -300,7 +300,8 @@ export class FallbackController {
   private readonly cooldowns = new Map<string, AccountCooldownState>();
   /** Per-agent pending retry timer, canceled when a new turn starts or completes. */
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
-  private readonly redirectTimers = new Set<NodeJS.Timeout>();
+  private readonly redirectTimers = new Map<string, NodeJS.Timeout>();
+  private readonly redirectInflight = new Set<string>();
   private readonly handling = new Set<string>();
   private noteSeq = 0;
 
@@ -845,25 +846,31 @@ export class FallbackController {
     const from = this.service.labelOf(accountId);
     const to = this.service.labelOf(next);
     // The open waits for this hook; touching the agent before it returns could deadlock.
-    this.laterRedirect(1500, async () => {
-      const handle = paseo.agents.ref(agentId);
-      const snapshot = await handle.refresh().catch(() => null);
-      if (!snapshot || snapshot.agent.archivedAt) return;
-      // Only commit the redirect if the user did not manually switch the agent meanwhile.
-      if (accountIdFromMetadata(snapshot.agent.metadata) !== accountId) return;
-      await handle.setMetadata({
-        [ACCOUNT_METADATA_KEY]: next,
-        [PENDING_ACCOUNT_METADATA_KEY]: null,
-      });
-      await this.note(paseo, agentId, {
-        event: "switch",
-        reason,
-        from,
-        to,
-        attempt: 0,
-        retries: this.service.fallbackSettings().retries,
-        message: "",
-      });
+    this.laterRedirect(agentId, 1500, async () => {
+      if (this.redirectInflight.has(agentId)) return;
+      this.redirectInflight.add(agentId);
+      try {
+        const handle = paseo.agents.ref(agentId);
+        const snapshot = await handle.refresh().catch(() => null);
+        if (!snapshot || snapshot.agent.archivedAt) return;
+        // Only commit the redirect if the user did not manually switch the agent meanwhile.
+        if (accountIdFromMetadata(snapshot.agent.metadata) !== accountId) return;
+        await handle.setMetadata({
+          [ACCOUNT_METADATA_KEY]: next,
+          [PENDING_ACCOUNT_METADATA_KEY]: null,
+        });
+        await this.note(paseo, agentId, {
+          event: "switch",
+          reason,
+          from,
+          to,
+          attempt: 0,
+          retries: this.service.fallbackSettings().retries,
+          message: "",
+        });
+      } finally {
+        this.redirectInflight.delete(agentId);
+      }
     });
     return next;
   }
@@ -920,19 +927,24 @@ export class FallbackController {
     this.retryTimers.set(agentId, timer);
   }
 
-  private laterRedirect(ms: number, task: () => Promise<void>): void {
+  private laterRedirect(agentId: string, ms: number, task: () => Promise<void>): void {
+    const existing = this.redirectTimers.get(agentId);
+    if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
-      this.redirectTimers.delete(timer);
+      if (this.redirectTimers.get(agentId) === timer) {
+        this.redirectTimers.delete(agentId);
+      }
       void task().catch((error: unknown) => console.error("dsh-paseo/antigravity: redirect record failed", error));
     }, ms);
-    this.redirectTimers.add(timer);
+    this.redirectTimers.set(agentId, timer);
   }
 
   dispose(): void {
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
-    for (const timer of this.redirectTimers) clearTimeout(timer);
+    for (const timer of this.redirectTimers.values()) clearTimeout(timer);
     this.redirectTimers.clear();
+    this.redirectInflight.clear();
     this.chains.clear();
   }
 }

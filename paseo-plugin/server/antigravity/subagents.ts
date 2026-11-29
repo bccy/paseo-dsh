@@ -143,23 +143,52 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+/** Matches agy-cli's compact-transcript truncation trailer (`\n<truncated 2591 bytes>`). */
+const TRUNCATED_BYTES_MARKER_RE = /\r?\n?<truncated\s+\d+\s+bytes>\s*$/i;
+
+/** Removes a dangling incomplete JSON escape (`\`, `\u00`, `\x0`) left when agy cuts a string mid-escape. */
+function trimDanglingJsonEscape(body: string): string {
+  // Trim incomplete `\uXXXX` / `\xXX` only when preceded by an even number of backslashes.
+  let out = body.replace(/(^|[^\\])((?:\\\\)*)\\(?:u[0-9a-fA-F]{0,3}|x[0-9a-fA-F]{0,1})$/, "$1$2");
+  // Trim a lone trailing backslash (odd count of trailing backslashes).
+  let trailingSlashes = 0;
+  for (let i = out.length - 1; i >= 0 && out[i] === "\\"; i -= 1) trailingSlashes += 1;
+  if (trailingSlashes % 2 === 1) out = out.slice(0, -1);
+  return out;
+}
+
 /**
  * Tool arguments are JSON-encoded strings in the log (`"Role": "\"Auditor\""`). Long values are
- * cut short by agy, which leaves an unterminated JSON string; those are decoded leniently.
+ * cut short by agy (`\n<truncated N bytes>`), leaving an unterminated JSON string; those are
+ * decoded leniently.
  */
 function argValue(value: unknown): unknown {
   if (typeof value !== "string") return value;
-  const text = value.trim();
-  if (!text || !/^["[{]|^(true|false|null|-?\d)/.test(text)) return value;
+  const trimmed = value.trim();
+  const hasMarker = TRUNCATED_BYTES_MARKER_RE.test(trimmed);
+  const text = hasMarker ? trimmed.replace(TRUNCATED_BYTES_MARKER_RE, "") : trimmed;
+  if (!text || !/^["[{]|^(true|false|null|-?\d)/.test(text)) return text;
   try {
-    return JSON.parse(text);
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "string"
+      ? parsed.replace(TRUNCATED_BYTES_MARKER_RE, "")
+      : parsed;
   } catch {
-    if (!text.startsWith('"')) return value;
-    const body = text.slice(1).replace(/\\$/, "");
+    if (!text.startsWith('"')) return text;
+    let body = text.slice(1);
+    if (!hasMarker && body.endsWith('"') && !body.endsWith('\\"')) body = body.slice(0, -1);
+    body = trimDanglingJsonEscape(body);
     try {
-      return JSON.parse(`"${body}"`);
+      const decoded = JSON.parse(`"${body}"`) as string;
+      const last = decoded.length > 0 ? decoded.charCodeAt(decoded.length - 1) : 0;
+      return last >= 0xd800 && last <= 0xdbff ? decoded.slice(0, -1) : decoded;
     } catch {
-      return body.replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+      return body
+        .replace(/\\r\\n/g, "\n")
+        .replace(/\\n/g, "\n")
+        .replace(/\\t/g, "\t")
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, "\\");
     }
   }
 }
@@ -1332,10 +1361,11 @@ export class SubagentReader {
         const rawCmd = argText(call, "CommandLine");
         if (!summary || !rawCmd) continue;
         const rawArg = call.args?.CommandLine;
+        const trimmedRawArg = typeof rawArg === "string" ? rawArg.trim() : "";
         const truncated =
           typeof rawArg === "string" &&
-          rawArg.trim().startsWith('"') &&
-          !rawArg.trim().endsWith('"');
+          (TRUNCATED_BYTES_MARKER_RE.test(trimmedRawArg) ||
+            (trimmedRawArg.startsWith('"') && !trimmedRawArg.endsWith('"')));
         const cleaned = normalizeCommandKey(rawCmd);
         if (!cleaned) continue;
         if (truncated) {
@@ -1349,7 +1379,7 @@ export class SubagentReader {
         }
       }
     }
-    const entries = [...prefixMap.entries()].slice(-200).map(([prefix, summary]) => ({ prefix, summary }));
+    const entries = [...prefixMap.entries()].slice(-500).map(([prefix, summary]) => ({ prefix, summary }));
     return { byCommand, prefixes: entries };
   }
 

@@ -2331,6 +2331,25 @@ test("SubagentReader.toolSummaries maps exact and truncated run_command CommandL
             toolSummary: JSON.stringify("运行长脚本检查"),
           },
         },
+        {
+          name: "run_command",
+          args: {
+            // Simulate agy-cli's real compact-transcript truncation format (`\n<truncated N bytes>`)
+            // plus a dangling backslash escape right before the cut
+            CommandLine:
+              '"python3 - <<\'PY\'\\nimport os, pty, select, time\\ndef ssh_run(host, user, password, cmd, timeout=30):\\n    pid, fd = pty.fork()\\n    task = \\"check-openwrt-link-1000m\\"\\\\\\n<truncated 2591 bytes>',
+            toolSummary: JSON.stringify("检查 OpenWrt 网口速率"),
+          },
+        },
+        {
+          name: "run_command",
+          args: {
+            // Second long command sharing the exact same first 96 chars as the previous one
+            CommandLine:
+              '"python3 - <<\'PY\'\\nimport os, pty, select, time\\ndef ssh_run(host, user, password, cmd, timeout=30):\\n    pid, fd = pty.fork()\\n    task = \\"enable-macos-autologin\\"\n<truncated 1840 bytes>',
+            toolSummary: JSON.stringify("写入 macOS 自动登录配置"),
+          },
+        },
       ],
     },
   ];
@@ -2352,6 +2371,20 @@ test("SubagentReader.toolSummaries maps exact and truncated run_command CommandL
       "node -e 'const longCommand = true; console.log(longCommand);' && echo done",
     ),
     "运行长脚本检查",
+  );
+  assert.equal(
+    agContracts.matchAntigravityCommandSummary(
+      summaries,
+      'python3 - <<\'PY\'\nimport os, pty, select, time\ndef ssh_run(host, user, password, cmd, timeout=30):\n    pid, fd = pty.fork()\n    task = "check-openwrt-link-1000m"\\\n    print(task)\nPY',
+    ),
+    "检查 OpenWrt 网口速率",
+  );
+  assert.equal(
+    agContracts.matchAntigravityCommandSummary(
+      summaries,
+      'python3 - <<\'PY\'\nimport os, pty, select, time\ndef ssh_run(host, user, password, cmd, timeout=30):\n    pid, fd = pty.fork()\n    task = "enable-macos-autologin"\n    print(task)\nPY',
+    ),
+    "写入 macOS 自动登录配置",
   );
   assert.equal(agContracts.matchAntigravityCommandSummary(summaries, "echo unknown"), "");
 
@@ -5105,5 +5138,59 @@ test("file.image RPC enforces agentId ownership, workspace/tmpdir boundary, and 
     if (typeof cleanup === "function") await cleanup();
     else await cleanup?.dispose?.();
     await fs.promises.rm(tmpWork, { recursive: true, force: true });
+  }
+});
+
+test("FallbackController.redirectForOpen deduplicates repeated opens for the same agent into a single timeline note", async () => {
+  const { FallbackController } = require("../server/antigravity/fallback.ts");
+  const { PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const { ACCOUNT_METADATA_KEY } = require("../shared/antigravity/contracts.ts");
+
+  const service = {
+    setCooldownProvider: () => {},
+    labelOf: (id) => (id === "acc-mm" ? "mm" : "mon"),
+    fallbackSettings: () => ({ enabled: true, retries: 2, strategy: "order", preemptiveThreshold: 0.1 }),
+    knownQuota: () => null,
+    summaryOf: () => null,
+  };
+  const controller = new FallbackController(service, new PendingSwitches());
+  let currentAccount = "acc-mm";
+  let setMetaCalls = 0;
+  const appendedNotes = [];
+  const paseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => {
+          await new Promise((r) => setTimeout(r, 40));
+          return { agent: { archivedAt: null, metadata: { [ACCOUNT_METADATA_KEY]: currentAccount } } };
+        },
+        setMetadata: async (patch) => {
+          setMetaCalls += 1;
+          currentAccount = patch[ACCOUNT_METADATA_KEY];
+        },
+        timeline: {
+          append: async (entry) => {
+            appendedNotes.push(entry);
+          },
+        },
+      }),
+    },
+  };
+
+  try {
+    const first = await controller.redirectForOpen(paseo, "ag-dup", "acc-mm", "low-quota", true, "gemini-4-neon", "acc-mon");
+    await new Promise((r) => setTimeout(r, 30));
+    const second = await controller.redirectForOpen(paseo, "ag-dup", "acc-mm", "low-quota", true, "gemini-4-neon", "acc-mon");
+    assert.equal(first, "acc-mon");
+    assert.equal(second, "acc-mon");
+
+    await new Promise((r) => setTimeout(r, 1750));
+    assert.equal(setMetaCalls, 1, "metadata must be updated only once");
+    assert.equal(appendedNotes.length, 1, "only one fallback timeline card must be appended");
+    assert.equal(appendedNotes[0].data.from, "mm");
+    assert.equal(appendedNotes[0].data.to, "mon");
+    assert.equal(appendedNotes[0].data.reason, "low-quota");
+  } finally {
+    controller.dispose();
   }
 });

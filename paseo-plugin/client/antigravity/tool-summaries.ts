@@ -21,6 +21,7 @@ interface AgentCacheEntry {
   data: AntigravityToolSummaries | null;
   fetchedAt: number;
   inflight: Promise<void> | null;
+  pendingForce: boolean;
   listeners: Set<() => void>;
   runningWatchers: number;
   pollTimer: ReturnType<typeof setInterval> | null;
@@ -74,6 +75,7 @@ function getEntry(agentId: string): AgentCacheEntry {
     data: null,
     fetchedAt: 0,
     inflight: null,
+    pendingForce: false,
     listeners: new Set(),
     runningWatchers: 0,
     pollTimer: null,
@@ -123,9 +125,13 @@ function fetchSummaries(agentId: string, force = false): void {
   const reader = activeReader;
   if (!reader) return;
   const entry = getEntry(agentId);
-  if (entry.inflight) return;
+  if (entry.inflight) {
+    if (force) entry.pendingForce = true;
+    return;
+  }
   if (!force && entry.fetchedAt > 0 && Date.now() - entry.fetchedAt < STALE_MS) return;
 
+  entry.pendingForce = false;
   entry.inflight = reader(agentId)
     .then((data) => {
       if (activeReader !== reader) return;
@@ -140,6 +146,10 @@ function fetchSummaries(agentId: string, force = false): void {
     })
     .finally(() => {
       entry.inflight = null;
+      if (entry.pendingForce && activeReader === reader) {
+        entry.pendingForce = false;
+        fetchSummaries(agentId, true);
+      }
     });
 }
 
@@ -249,7 +259,7 @@ export function useAntigravityCommandSummary(
     }
     if (retriedPhaseRef.current !== phaseKey) {
       retriedPhaseRef.current = phaseKey;
-      const timer = setTimeout(() => fetchSummaries(agentId, false), SETTLED_RETRY_MS);
+      const timer = setTimeout(() => fetchSummaries(agentId, true), SETTLED_RETRY_MS);
       return () => clearTimeout(timer);
     }
     return undefined;
