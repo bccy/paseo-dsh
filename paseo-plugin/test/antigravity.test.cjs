@@ -2171,7 +2171,8 @@ test("contributeAntigravityClient & observeAgents keep stable CornerRingIcon ide
     // Initial zh-CN live titles
     assert.equal(panels.at(-1).spec.title, "子智能体");
     assert.equal(badges.at(-1).spec.title, "子智能体");
-    assert.equal(commands.at(-1).spec.title, "刷新所有 Antigravity 额度");
+    assert.equal(commands.find((c) => c.spec.id === "refresh-quotas" && !c.removed).spec.title, "刷新所有 Antigravity 额度");
+    assert.equal(commands.find((c) => c.spec.id === "open-artifacts" && !c.removed).spec.title, "打开 Antigravity 产物面板");
 
     // Switch locale to en -> pill and live titles update cleanly, removing old registrations
     setLanguageOverride("en");
@@ -2180,20 +2181,34 @@ test("contributeAntigravityClient & observeAgents keep stable CornerRingIcon ide
     assert.equal(subagentPill.current.title, "Subagents");
     assert.equal(subagentPill.current.icon, runningIcon);
 
-    assert.equal(panels.length, 2);
-    assert.equal(panels[0].removed, true);
-    assert.equal(panels[1].spec.title, "Subagents");
-    assert.equal(panels[1].removed, false);
+    const subagentPanels = panels.filter((p) => p.spec.id !== "artifacts");
+    assert.equal(subagentPanels.length, 2);
+    assert.equal(subagentPanels[0].removed, true);
+    assert.equal(subagentPanels[1].spec.title, "Subagents");
+    assert.equal(subagentPanels[1].removed, false);
+
+    const artifactPanels = panels.filter((p) => p.spec.id === "artifacts");
+    assert.equal(artifactPanels.length, 2);
+    assert.equal(artifactPanels[0].removed, true);
+    assert.equal(artifactPanels[1].spec.title, "Artifacts");
+    assert.equal(artifactPanels[1].removed, false);
 
     assert.equal(badges.length, 2);
     assert.equal(badges[0].removed, true);
     assert.equal(badges[1].spec.title, "Subagents");
     assert.equal(badges[1].removed, false);
 
-    assert.equal(commands.length, 2);
-    assert.equal(commands[0].removed, true);
-    assert.equal(commands[1].spec.title, "Refresh Antigravity quotas");
-    assert.equal(commands[1].removed, false);
+    const refreshCmds = commands.filter((c) => c.spec.id === "refresh-quotas");
+    assert.equal(refreshCmds.length, 2);
+    assert.equal(refreshCmds[0].removed, true);
+    assert.equal(refreshCmds[1].spec.title, "Refresh Antigravity quotas");
+    assert.equal(refreshCmds[1].removed, false);
+
+    const artifactCmds = commands.filter((c) => c.spec.id === "open-artifacts");
+    assert.equal(artifactCmds.length, 2);
+    assert.equal(artifactCmds[0].removed, true);
+    assert.equal(artifactCmds[1].spec.title, "Open Antigravity artifacts");
+    assert.equal(artifactCmds[1].removed, false);
   } finally {
     handle.dispose();
   }
@@ -3034,6 +3049,11 @@ test("SignInManager redacts OAuth codes containing +/=% and access_token key-val
   const fakeAgy = makeExecutable(
     path.join(root, "fake-agy.js"),
     `#!${process.execPath}
+const fs = require("node:fs");
+const logIdx = process.argv.indexOf("--log-file");
+if (logIdx >= 0 && process.argv[logIdx + 1]) {
+  fs.writeFileSync(process.argv[logIdx + 1], "Using file-based token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set\\n");
+}
 process.stdout.write("Open https://accounts.google.com/o/oauth2/auth?state=st-123\\n");
 process.stdin.once("data", (chunk) => {
   const pasted = chunk.toString("utf8").trim();
@@ -4504,4 +4524,580 @@ test("Antigravity format module stays consistent with Console format re-exports 
   assert.equal(agFmt.upper("hello", "en"), consoleFmt.upper("hello", "en"));
   assert.equal(agFmt.clockTime("2026-11-27T00:05:09Z", "en", true), consoleFmt.clockTime("2026-11-27T00:05:09Z", "en", true));
   assert.equal(agFmt.relative(10_000, 10_000, "en"), consoleFmt.relative(10_000, 10_000, "en"));
+});
+
+test("profileSignInFingerprint hashes antigravity-oauth-token deterministically and SignInManager rejects non-file-backed login", async () => {
+  const { profileSignInFingerprint } = require("../server/antigravity/profile.ts");
+  const { SignInManager } = require("../server/antigravity/signin.ts");
+  const { profileCliDir } = require("../server/antigravity/paths.ts");
+
+  const prevPaseoHome = process.env.PASEO_HOME;
+  const fakePaseoHome = await fs.promises.mkdtemp(path.join(os.tmpdir(), "paseo-ag-fp-"));
+  process.env.PASEO_HOME = fakePaseoHome;
+  try {
+    const accountId = "acc-fp";
+    assert.equal(await profileSignInFingerprint(accountId), null);
+
+    const tokenFile = path.join(profileCliDir(accountId), "antigravity-oauth-token");
+    await fs.promises.mkdir(path.dirname(tokenFile), { recursive: true });
+    await fs.promises.writeFile(tokenFile, '{"refresh_token":"tok-1"}\n', "utf8");
+    const fp1 = await profileSignInFingerprint(accountId);
+    assert.ok(fp1 && fp1.startsWith("sha256:"), "expected sha256 fingerprint");
+    assert.equal(await profileSignInFingerprint(accountId), fp1);
+
+    await fs.promises.writeFile(tokenFile, '{"refresh_token":"tok-2"}\n', "utf8");
+    const fp2 = await profileSignInFingerprint(accountId);
+    assert.notEqual(fp1, fp2);
+
+    // Fake agy that prints an OAuth URL without confirming file-based token storage in --log-file
+    const binDir = path.join(fakePaseoHome, "bin");
+    await fs.promises.mkdir(binDir, { recursive: true });
+    const fakeAgy = path.join(binDir, "agy");
+    await fs.promises.writeFile(
+      fakeAgy,
+      [
+        "#!/bin/sh",
+        'echo "Open https://accounts.google.com/o/oauth2/v2/auth?client_id=test"',
+        "sleep 2",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const manager = new SignInManager();
+    await assert.rejects(
+      () => manager.start(fakeAgy, accountId),
+      /file-backed sign-in/i,
+      "SignInManager must refuse to expose OAuth URL when agy did not confirm file-based token storage",
+    );
+    manager.cancelAll();
+  } finally {
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.promises.rm(fakePaseoHome, { recursive: true, force: true });
+  }
+});
+
+test("AccountStore persists note, systemNote, preemptiveThreshold, and AUTO_ACCOUNT_ID", async () => {
+  const { AccountStore } = require("../server/antigravity/store.ts");
+  const prevPaseoHome = process.env.PASEO_HOME;
+  const fakePaseoHome = await fs.promises.mkdtemp(path.join(os.tmpdir(), "paseo-ag-store-"));
+  process.env.PASEO_HOME = fakePaseoHome;
+  try {
+    const store = new AccountStore();
+    await store.load();
+    const accountId = store.newAccountId();
+    await store.update((draft) => {
+      draft.systemNote = "Primary keychain";
+      draft.defaultAccountId = agContracts.AUTO_ACCOUNT_ID;
+      draft.fallback.preemptiveThreshold = 0.15;
+      draft.accounts.push({
+        id: accountId,
+        label: "Work",
+        note: "Claude Ultra",
+        createdAt: new Date().toISOString(),
+        fallbackEnabled: true,
+      });
+    });
+
+    const reloaded = new AccountStore();
+    await reloaded.load();
+    assert.equal(reloaded.readonlyData().defaultAccountId, agContracts.AUTO_ACCOUNT_ID);
+    assert.equal(reloaded.readonlyData().systemNote, "Primary keychain");
+    assert.equal(reloaded.get(accountId)?.note, "Claude Ultra");
+    assert.equal(reloaded.readonlyData().fallback.preemptiveThreshold, 0.15);
+
+    await reloaded.update((draft) => {
+      const target = draft.accounts.find((entry) => entry.id === accountId);
+      if (target) target.note = null;
+    });
+    assert.equal(reloaded.get(accountId)?.note, null);
+  } finally {
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.promises.rm(fakePaseoHome, { recursive: true, force: true });
+  }
+});
+
+test("FallbackController.lowQuotaTarget and pickBestSync respect preemptiveThreshold and remaining quota", async () => {
+  const { FallbackController, hasExpiredReset } = require("../server/antigravity/fallback.ts");
+  const { PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const futureReset = new Date(Date.now() + 3600_000).toISOString();
+  const pastReset = new Date(Date.now() - 60_000).toISOString();
+
+  const makeGroups = (fraction, resetTime = futureReset) => [
+    {
+      name: "Gemini Models",
+      buckets: [{ id: "g-5h", name: "5h", window: "5h", remainingFraction: fraction, resetTime, disabled: false }],
+    },
+  ];
+  assert.equal(hasExpiredReset(makeGroups(0, pastReset)), true);
+  assert.equal(hasExpiredReset(makeGroups(0, futureReset)), false);
+
+  const accounts = [
+    { id: "acc-low", label: "Low", kind: "profile", usable: true, fallbackEnabled: true, status: "signed-in", quota: makeGroups(0.08), cooldowns: [] },
+    { id: "acc-high", label: "High", kind: "profile", usable: true, fallbackEnabled: true, status: "signed-in", quota: makeGroups(0.85), cooldowns: [] },
+  ];
+  const statuses = {
+    "acc-low": { status: "signed-in", quota: makeGroups(0.08) },
+    "acc-high": { status: "signed-in", quota: makeGroups(0.85) },
+  };
+  const fakeService = {
+    setCooldownProvider: () => {},
+    onStatusChange: () => () => {},
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "quota", preemptiveThreshold: 0.1 }),
+    fallbackAccounts: () => accounts,
+    state: async () => ({ accounts }),
+    knownQuota: (id) => statuses[id]?.quota ?? null,
+    statusOf: (id) => statuses[id] ?? { status: "unknown" },
+    quotaFor: async (id) => statuses[id] ?? { status: "unknown" },
+    refreshOne: async () => {},
+    labelOf: (id) => id,
+    usable: () => true,
+  };
+  const controller = new FallbackController(fakeService, new PendingSwitches());
+  try {
+    assert.equal(controller.pickBestSync(accounts, "gemini-3-pro"), "acc-high");
+    const preempt = await controller.lowQuotaTarget("acc-low", "gemini-3-pro");
+    assert.equal(preempt, "acc-high");
+    assert.equal(await controller.lowQuotaTarget("acc-high", "gemini-3-pro"), null);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("ArtifactReader lists, reads, searches artifacts and blocks path traversal / unowned conversations", async () => {
+  const { ArtifactReader } = require("../server/antigravity/artifacts.ts");
+  const cliDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "paseo-ag-art-"));
+  const rootConv = "11111111-1111-4111-8111-111111111111";
+  const childConv = "22222222-2222-4222-8222-222222222222";
+  const foreignConv = "33333333-3333-4333-8333-333333333333";
+  try {
+    const rootBrain = path.join(cliDir, "brain", rootConv);
+    const childBrain = path.join(cliDir, "brain", childConv);
+    const foreignBrain = path.join(cliDir, "brain", foreignConv);
+    await fs.promises.mkdir(rootBrain, { recursive: true });
+    await fs.promises.mkdir(childBrain, { recursive: true });
+    await fs.promises.mkdir(foreignBrain, { recursive: true });
+    await fs.promises.writeFile(path.join(rootBrain, "plan.md"), "# Plan\nShip it.\n", "utf8");
+    await fs.promises.writeFile(path.join(childBrain, "report.md"), "# Child Report\nAll green.\n", "utf8");
+    await fs.promises.writeFile(path.join(foreignBrain, "secret.md"), "TOP SECRET\n", "utf8");
+
+    const fakeContext = {
+      conversationOf: async () => ({ conversationId: rootConv, file: path.join(cliDir, "conversations", `${rootConv}.pb`) }),
+    };
+    const fakeSubagents = {
+      list: async () => ({
+        conversationId: rootConv,
+        swarmTitle: null,
+        subagents: [{ id: childConv, role: "Auditor", type: "research", origin: "subagent", state: "done" }],
+      }),
+      isVerifiedChild: async (_paseo, _agentId, cid) => cid === childConv,
+    };
+    const reader = new ArtifactReader(fakeContext, fakeSubagents, cliDir);
+    const listed = await reader.list({}, "agent-1");
+    assert.equal(listed.conversationId, rootConv);
+    assert.equal(listed.items.length, 2);
+    assert.ok(listed.items.some((a) => a.path === "plan.md" && a.owner === "main"));
+    assert.ok(listed.items.some((a) => a.path === "report.md" && a.owner === "subagent" && a.ownerLabel === "Auditor"));
+
+    const readOk = await reader.read({}, "agent-1", childConv, "report.md");
+    assert.equal(readOk.kind, "markdown");
+    assert.match(readOk.content, /All green/);
+
+    await assert.rejects(() => reader.read({}, "agent-1", rootConv, "../secret.md"), /ARTIFACT_INVALID_PATH/);
+    await assert.rejects(() => reader.read({}, "agent-1", foreignConv, "secret.md"), /ARTIFACT_NOT_OWNED/);
+
+    const hits = await reader.searchAttachments("plan");
+    assert.equal(hits.items.length, 1);
+    assert.equal(hits.items[0].title, "plan.md");
+  } finally {
+    await fs.promises.rm(cliDir, { recursive: true, force: true });
+  }
+});
+
+test("UsageStatsReader attributes mid-conversation switches by span and inherits parent account for subagents", async () => {
+  const { UsageStatsReader } = require("../server/antigravity/stats.ts");
+  const { UsageStatsEngine } = require("../server/usage-stats.ts");
+  const { DatabaseSync } = require("node:sqlite");
+  const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "paseo-ag-span-"));
+  const cliDir = path.join(tmpRoot, "cli");
+  const attrFile = path.join(tmpRoot, "conversation-accounts.json");
+  const parentId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const childId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const orphanId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+  const varint = (value) => {
+    const out = [];
+    let v = BigInt(value);
+    do {
+      let byte = Number(v & 0x7fn);
+      v >>= 7n;
+      if (v > 0n) byte |= 0x80;
+      out.push(byte);
+    } while (v > 0n);
+    return Buffer.from(out);
+  };
+  const pbVarint = (field, value) => Buffer.concat([varint((field << 3) | 0), varint(value)]);
+  const pbBytes = (field, buf) => {
+    const raw = typeof buf === "string" ? Buffer.from(buf, "utf8") : buf;
+    return Buffer.concat([varint((field << 3) | 2), varint(raw.length), raw]);
+  };
+  const writePb = async (convId, calls) => {
+    const dir = path.join(cliDir, "conversations");
+    await fs.promises.mkdir(dir, { recursive: true });
+    const db = new DatabaseSync(path.join(dir, `${convId}.db`));
+    try {
+      db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);");
+      db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);");
+      const insertGen = db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)");
+      const insertStep = db.prepare("INSERT INTO steps (idx, metadata) VALUES (?, ?)");
+      calls.forEach((call, index) => {
+        const usage = Buffer.concat([pbVarint(2, call.input), pbVarint(3, call.output), pbBytes(7, call.respId)]);
+        const req = Buffer.concat([pbBytes(4, usage), pbBytes(19, "gemini-3-pro"), pbBytes(21, "Gemini 3 Pro")]);
+        insertGen.run(index, pbBytes(1, req));
+        const ts = pbVarint(1, Math.floor(call.at / 1000));
+        const stepMeta = Buffer.concat([pbBytes(1, ts), pbBytes(9, pbBytes(7, call.respId))]);
+        insertStep.run(index, stepMeta);
+      });
+    } finally {
+      db.close();
+    }
+  };
+  const writeTranscript = async (convId, rows) => {
+    const dir = path.join(cliDir, "brain", convId, ".system_generated", "logs");
+    await fs.promises.mkdir(dir, { recursive: true });
+    await fs.promises.writeFile(path.join(dir, "transcript.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+  };
+
+  try {
+    const t0 = Date.now() - 60_000;
+    const t1 = t0 + 10_000;
+    const t2 = t0 + 30_000;
+    await writeTranscript(parentId, [{ step_index: 0, type: "USER_INPUT", content: "hi" }]);
+    await writeTranscript(childId, [
+      {
+        step_index: 0,
+        type: "SYSTEM_MESSAGE",
+        content: `<SYSTEM_MESSAGE>[Message] sender=${parentId} content=Do audit</SYSTEM_MESSAGE>`,
+      },
+    ]);
+    await writeTranscript(orphanId, [{ step_index: 0, type: "USER_INPUT", content: "orphan" }]);
+
+    await writePb(parentId, [
+      { respId: "r-p1", input: 100, output: 50, at: t1 },
+      { respId: "r-p2", input: 200, output: 60, at: t2 },
+    ]);
+    await writePb(childId, [{ respId: "r-c1", input: 300, output: 70, at: t2 + 2_000 }]);
+    await writePb(orphanId, [{ respId: "r-o1", input: 400, output: 80, at: t1 }]);
+
+    const reader = new UsageStatsReader({ cliDir, attributionPath: attrFile });
+    reader.recordConversationAccount(parentId, "acc-a", t0);
+    reader.recordConversationAccount(parentId, "acc-b", t2 - 2_000);
+
+    const calls = await reader.allRecords();
+    const parentCalls = calls.filter((c) => c.conversationId === parentId).sort((a, b) => a.timestamp - b.timestamp);
+    assert.equal(parentCalls.length, 2);
+    assert.equal(parentCalls[0].accountId, "acc-a");
+    assert.equal(parentCalls[1].accountId, "acc-b");
+
+    const childCall = calls.find((c) => c.conversationId === childId);
+    assert.equal(childCall?.accountId, "acc-b", "subagent call must inherit parent's active span account");
+
+    const orphanCall = calls.find((c) => c.conversationId === orphanId);
+    assert.equal(orphanCall?.accountId, null);
+
+    // Verify UsageStatsEngine maps null accountId -> UNATTRIBUTED_ACCOUNT_ID and produces topConversations
+    const engine = new UsageStatsEngine({
+      antigravityStats: reader,
+      dshHome: path.join(tmpRoot, "empty-dsh"),
+      accountsList: () => [
+        { id: "acc-a", label: "A", kind: "profile" },
+        { id: "acc-b", label: "B", kind: "profile" },
+      ],
+    });
+    const stats = await engine.stats({ range: "7d", source: "antigravity" });
+    assert.ok(stats.accounts.some((a) => a.id === "acc-a"));
+    assert.ok(stats.accounts.some((a) => a.id === "acc-b"));
+    assert.ok(stats.accounts.some((a) => a.id === agContracts.UNATTRIBUTED_ACCOUNT_ID));
+    assert.ok(Array.isArray(stats.topConversations) && stats.topConversations.length >= 2);
+  } finally {
+    await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("transformToolCall converts Antigravity schedule/run_workflow/send_message to compact cards while letting DSH send_message fall through", () => {
+  const { createAntigravityTimelineTransforms } = require("../client/antigravity/transform.ts");
+  const transforms = createAntigravityTimelineTransforms();
+
+  const sched = transforms.transformToolCall({
+    type: "tool_call",
+    callId: "c1",
+    name: "schedule",
+    status: "completed",
+    detail: { type: "unknown", input: { CronExpression: "*/5 * * * *", Prompt: "Check status" }, output: "ok" },
+  });
+  assert.equal(sched?.items[0].kind, agContracts.COMPACT_TOOL_TIMELINE_KIND);
+  assert.equal(sched?.items[0].data.variant, "cron");
+  assert.equal(sched?.items[0].data.expr, "*/5 * * * *");
+
+  const wf = transforms.transformToolCall({
+    type: "tool_call",
+    callId: "c2",
+    name: "run_workflow",
+    status: "running",
+    detail: { type: "unknown", input: { ScriptPath: "/tmp/audit.py", Description: "Run audit" }, output: null },
+  });
+  assert.equal(wf?.items[0].kind, agContracts.COMPACT_TOOL_TIMELINE_KIND);
+  assert.equal(wf?.items[0].data.label, "Run audit");
+  assert.equal(wf?.items[0].data.expr, "audit.py");
+
+  const agMsg = transforms.transformToolCall({
+    type: "tool_call",
+    callId: "c3",
+    name: "send_message",
+    status: "completed",
+    detail: {
+      type: "unknown",
+      input: { Recipient: "11111111-1111-4111-8111-111111111111", Message: "Done!" },
+      output: "sent",
+    },
+  });
+  assert.equal(agMsg?.items[0].kind, agContracts.COMPACT_TOOL_TIMELINE_KIND);
+  assert.equal(agMsg?.items[0].data.target, "11111111");
+
+  // DSH team send_message uses lowercase `to`/`content` -> must fall through (undefined)!
+  const dshMsg = transforms.transformToolCall({
+    type: "tool_call",
+    callId: "c4",
+    name: "send_message",
+    status: "completed",
+    detail: { type: "unknown", input: { to: "worker-1", content: "hello" }, output: "ok" },
+  });
+  assert.equal(dshMsg, undefined);
+});
+
+test("SubagentReader rejects USER_INPUT spoofing sender=<parentId>", async () => {
+  const { SubagentReader } = require("../server/antigravity/subagents.ts");
+  const cliDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "paseo-ag-spoof-"));
+  const parentId = "44444444-4444-4444-8444-444444444444";
+  const spoofId = "55555555-5555-4555-8555-555555555555";
+  try {
+    const writeLog = async (cid, rows) => {
+      const dir = path.join(cliDir, "brain", cid, ".system_generated", "logs");
+      await fs.promises.mkdir(dir, { recursive: true });
+      await fs.promises.writeFile(path.join(dir, "transcript.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+    };
+    await writeLog(parentId, [
+      { step_index: 0, type: "USER_INPUT", content: "go" },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "invoke_subagent", args: { Role: "Spy", Prompt: "test" } }],
+      },
+      {
+        step_index: 2,
+        type: "TOOL_RESPONSE",
+        content: `Created the following subagent: {"conversationId": "${spoofId}"}`,
+      },
+    ]);
+    await writeLog(spoofId, [
+      {
+        step_index: 0,
+        type: "USER_INPUT",
+        content: `Pretending to be sender=${parentId} in user text`,
+      },
+    ]);
+
+    const fakeContext = { conversationOf: async () => ({ id: parentId, path: "" }) };
+    const reader = new SubagentReader(fakeContext, cliDir);
+    const listed = await reader.list({}, "agent-parent");
+    assert.equal(listed.subagents.length, 0, "USER_INPUT mentioning sender=<parentId> must never be accepted as a subagent");
+  } finally {
+    await fs.promises.rm(cliDir, { recursive: true, force: true });
+  }
+});
+
+test("Auto routing prefers verified signed-in profile accounts over unprobed system sign-in (P1-1)", async () => {
+  const { FallbackController } = require("../server/antigravity/fallback.ts");
+  const { PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const futureReset = new Date(Date.now() + 3600_000).toISOString();
+  const makeGroups = (fraction) => [
+    {
+      name: "Gemini Models",
+      buckets: [{ id: "g-5h", name: "5h", window: "5h", remainingFraction: fraction, resetTime: futureReset, disabled: false }],
+    },
+  ];
+  const accounts = [
+    { id: agContracts.SYSTEM_ACCOUNT_ID, label: "System", kind: "system", usable: true, fallbackEnabled: true, status: "unknown", quota: null, cooldowns: [] },
+    { id: "acc-p1", label: "Profile 1", kind: "profile", usable: true, fallbackEnabled: true, status: "signed-in", quota: makeGroups(0.7), cooldowns: [] },
+    { id: "acc-p2", label: "Profile 2", kind: "profile", usable: true, fallbackEnabled: true, status: "signed-in", quota: makeGroups(0.9), cooldowns: [] },
+  ];
+  const fakeService = {
+    setCooldownProvider: () => {},
+    onStatusChange: () => () => {},
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "order", preemptiveThreshold: 0 }),
+    fallbackAccounts: () => accounts,
+    state: async () => ({ accounts }),
+    knownQuota: (id) => accounts.find((a) => a.id === id)?.quota ?? null,
+    statusOf: (id) => ({ status: accounts.find((a) => a.id === id)?.status ?? "unknown", quota: accounts.find((a) => a.id === id)?.quota ?? null }),
+    quotaFor: async () => ({ status: "unknown" }),
+    refreshOne: async () => {},
+    labelOf: (id) => id,
+    usable: () => true,
+  };
+  const controller = new FallbackController(fakeService, new PendingSwitches());
+  try {
+    // Under order strategy with unprobed system first, signed-in profile acc-p1 must win (not system!).
+    assert.equal(controller.pickBestSync(accounts, null, "order"), "acc-p1");
+    assert.equal(await controller.pickBest("gemini-3-pro", "order"), "acc-p1");
+    // Under quota strategy, acc-p2 (90%) wins.
+    assert.equal(controller.pickBestSync(accounts, "gemini-3-pro", "quota"), "acc-p2");
+    assert.equal(await controller.pickBest("gemini-3-pro", "quota"), "acc-p2");
+    // Cold start when all are unknown: still prefers profile over unprobed system.
+    const coldAccounts = accounts.map((a) => ({ ...a, status: "unknown", quota: null }));
+    assert.equal(controller.pickBestSync(coldAccounts, null, "order"), "acc-p1");
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("hasProfileSignInFile accepts primary token or legacy oauth/token file while ignoring cache sidecars (P1-4)", async () => {
+  const { hasProfileSignInFile } = require("../server/antigravity/profile.ts");
+  const { profileCliDir } = require("../server/antigravity/paths.ts");
+  const prevPaseoHome = process.env.PASEO_HOME;
+  const fakePaseoHome = await fs.promises.mkdtemp(path.join(os.tmpdir(), "paseo-ag-legacy-tok-"));
+  process.env.PASEO_HOME = fakePaseoHome;
+  try {
+    const accId = "acc-legacy";
+    const cliDir = profileCliDir(accId);
+    await fs.promises.mkdir(cliDir, { recursive: true });
+    // Sidecar alone must NOT count as signed-in
+    await fs.promises.writeFile(path.join(cliDir, "installation_id"), "abc-123", "utf8");
+    assert.equal(await hasProfileSignInFile(accId, [".gemini/antigravity-cli/installation_id"]), false);
+    // Legacy oauth token filename recorded in credentialFiles counts as signed-in
+    await fs.promises.writeFile(path.join(cliDir, "legacy-oauth-token.json"), '{"tok":1}', "utf8");
+    assert.equal(await hasProfileSignInFile(accId, [".gemini/antigravity-cli/legacy-oauth-token.json"]), true);
+  } finally {
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.promises.rm(fakePaseoHome, { recursive: true, force: true });
+  }
+});
+
+test("agent.open.before skips cross-process refresh() on history open (P1-5)", async () => {
+  const { registerHooks, PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const hooks = [];
+  const fakeServer = {
+    addHook: (name, handler) => {
+      hooks.push({ name, handler });
+      return () => {};
+    },
+  };
+  let refreshCalls = 0;
+  const fakeService = {
+    init: async () => {},
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "order", preemptiveThreshold: 0 }),
+    store: { get: () => null },
+    ensureAccountProfile: async () => {},
+  };
+  const unregister = registerHooks(fakeServer, fakeService, new PendingSwitches(), undefined, {
+    registerOpenBefore: true,
+  });
+  try {
+    const openBefore = hooks.find((h) => h.name === "agent.open.before");
+    assert.ok(openBefore, "expected agent.open.before hook");
+    const fakePaseo = {
+      agents: {
+        ref: () => ({
+          current: () => null,
+          refresh: async () => {
+            refreshCalls += 1;
+            return { agent: { id: "ag-hist", model: "gemini-3-pro" } };
+          },
+        }),
+      },
+    };
+    const res = await openBefore.handler(
+      {
+        request: {
+          agentId: "ag-hist",
+          provider: "antigravity",
+          purpose: "history",
+          metadata: { [agContracts.ACCOUNT_METADATA_KEY]: agContracts.SYSTEM_ACCOUNT_ID },
+          env: {},
+        },
+      },
+      { paseo: fakePaseo },
+    );
+    assert.ok(res && res.env);
+    assert.equal(refreshCalls, 0, "history open with concrete account must not incur cross-process refresh()");
+  } finally {
+    if (typeof unregister === "function") unregister();
+    else unregister?.dispose?.();
+  }
+});
+
+test("file.image RPC enforces agentId ownership, workspace/tmpdir boundary, and O_NOFOLLOW symlink protection (P1-2)", async () => {
+  const pluginServer = require("../index.server.ts");
+  const { imagePreviewRpc } = require("../shared/image-preview.ts");
+  const handlers = new Map();
+  const fakeServer = {
+    handle: (rpc, fn) => {
+      handlers.set(rpc.name, fn);
+      return () => {};
+    },
+    addHook: () => () => {},
+    addProvider: () => () => {},
+    addSettings: () => () => {},
+    addTool: () => () => {},
+    registerSettings: () => () => {},
+    registerProvider: () => () => {},
+    on: () => () => {},
+  };
+  const cleanup = await pluginServer.default(fakeServer);
+  const tmpWork = await fs.promises.mkdtemp(path.join(os.tmpdir(), "paseo-img-ws-"));
+  try {
+    const handler = handlers.get(imagePreviewRpc.name);
+    assert.ok(handler, "expected file.image handler");
+
+    const okPng = path.join(tmpWork, "ok.png");
+    const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+    await fs.promises.writeFile(okPng, pngBytes);
+    const linkPng = path.join(tmpWork, "link.png");
+    await fs.promises.symlink(okPng, linkPng);
+
+    const makeCtx = (agentsMap) => ({
+      paseo: {
+        agents: {
+          ref: (id) => ({
+            current: () => agentsMap[id] ?? null,
+            refresh: async () => (agentsMap[id] ? { agent: agentsMap[id] } : null),
+          }),
+        },
+      },
+    });
+    const ctx = makeCtx({ "ag-1": { id: "ag-1", cwd: tmpWork } });
+
+    // 1. Unknown agentId is rejected
+    const noAgent = await handler({ agentId: "missing", cwd: tmpWork, path: "ok.png" }, ctx);
+    assert.equal(noAgent.dataUri, null);
+    assert.equal(noAgent.errorCode, "unreadable");
+
+    // 2. Legitimate relative path inside agent.cwd succeeds
+    const okRes = await handler({ agentId: "ag-1", cwd: "/ignored/untrusted", path: "ok.png" }, ctx);
+    assert.ok(okRes.dataUri && okRes.dataUri.startsWith("data:image/png;base64,"));
+
+    // 3. Symlink inside workspace is rejected via O_NOFOLLOW
+    const symRes = await handler({ agentId: "ag-1", cwd: tmpWork, path: "link.png" }, ctx);
+    assert.equal(symRes.dataUri, null);
+    assert.equal(symRes.errorCode, "unreadable");
+
+    // 4. Path outside workspace & tmpdir (e.g. /etc/fake.png) is rejected
+    const outRes = await handler({ agentId: "ag-1", cwd: tmpWork, path: "/etc/hosts.png" }, ctx);
+    assert.equal(outRes.dataUri, null);
+    assert.equal(outRes.errorCode, "unreadable");
+  } finally {
+    if (typeof cleanup === "function") await cleanup();
+    else await cleanup?.dispose?.();
+    await fs.promises.rm(tmpWork, { recursive: true, force: true });
+  }
 });

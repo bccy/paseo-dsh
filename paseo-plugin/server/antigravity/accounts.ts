@@ -1,30 +1,40 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
+  AUTO_ACCOUNT_ID,
   SYSTEM_ACCOUNT_ID,
   type AccountCooldown,
   type AccountSummary,
   type AccountsState,
+  type DefaultAccountId,
   type FallbackSettings,
+  type FallbackStrategy,
   type OrchestratorChoice,
   type QuotaGroup,
   type SavedFiles,
 } from "../../shared/antigravity/contracts";
 import { agyVersion, probeAccount, readAccountEmail, readPlan, type AccountPlan } from "./agy";
-import { dataDir, displayPath, migrateLegacyDataDir, profileHome, resolveAgy } from "./paths";
+import { dataDir, displayPath, migrateLegacyDataDir, resolveAgy } from "./paths";
 import {
   deleteSignIn,
   ensureProfile,
+  hasProfileSignInFile,
+  profileSignInFingerprint,
   recoverSavedFiles,
   recoveryFolder,
   removeProfile,
   savedFiles,
   scanAfterSignIn,
 } from "./profile";
-import { SignInManager } from "./signin";
+import { RETRYABLE_INPUT_PREFIX, SignInManager } from "./signin";
 import { AccountStore, orderedAccountIds, type StoredAccount } from "./store";
 
 const statusFile = () => path.join(dataDir(), "status.json");
+
+export interface QuotaProbeOptions {
+  skipPlan?: boolean;
+  timeoutMs?: number;
+}
 
 interface RuntimeStatus {
   status: AccountSummary["status"];
@@ -48,12 +58,26 @@ const UNKNOWN: RuntimeStatus = {
 /** Plans rarely change: ask again after this long, or sooner while none is known. */
 const PLAN_MAX_AGE_MS = 6 * 60 * 60_000;
 const PLAN_RETRY_MS = 30 * 60_000;
+const REFRESH_CONCURRENCY = 3;
+
+async function runPool<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      await fn(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+}
 
 export interface StatusUpdateEvent {
   accountId: string;
   status: AccountSummary["status"];
   quota: QuotaGroup[] | null;
   signedInChanged: boolean;
+  identityChanged?: boolean;
   /** True when the user explicitly signed out rather than an unexpected session expiry. */
   manual?: boolean;
 }
@@ -65,10 +89,13 @@ export class AccountService {
   private readonly runtime = new Map<string, RuntimeStatus>();
   private readonly probing = new Map<string, { epoch: number; task: Promise<void> }>();
   private readonly epochs = new Map<string, number>();
+  private readonly authOperations = new Map<string, Promise<unknown>>();
   private readonly removing = new Set<string>();
   private readonly listeners = new Set<(revision: number) => void>();
   private readonly statusListeners = new Set<(event: StatusUpdateEvent) => void>();
   private cooldownProvider: (accountId: string) => AccountCooldown[] = () => [];
+  private modelProvider: (accountId: string) => string[] | null = () => null;
+  private defaultResolver: (accounts: readonly AccountSummary[], strategy: FallbackStrategy) => string | null = () => null;
   /** Starts from the clock so it keeps increasing across daemon and plugin restarts. */
   private revision = Date.now();
   private agyPath: string | null = null;
@@ -77,6 +104,7 @@ export class AccountService {
 
   private initialized: Promise<void> | null = null;
   private saveTimer: NodeJS.Timeout | null = null;
+  private statusDirty = false;
   private statusWriting: Promise<void> = Promise.resolve();
   private statusWriteSeq = 0;
 
@@ -115,29 +143,71 @@ export class AccountService {
     return accountId === SYSTEM_ACCOUNT_ID || Boolean(this.store.get(accountId));
   }
 
+  /** Serialize authorization and removal against in-flight quota probes that can refresh tokens on disk. */
+  private changeProfileAuth<T>(accountId: string, change: () => Promise<T>): Promise<T> {
+    const previous = this.authOperations.get(accountId) ?? Promise.resolve();
+    const operation = previous.catch(() => undefined).then(async () => {
+      await this.probing.get(accountId)?.task;
+      return change();
+    });
+    this.authOperations.set(accountId, operation);
+    return operation.finally(() => {
+      if (this.authOperations.get(accountId) === operation) this.authOperations.delete(accountId);
+    });
+  }
+
+  private setRuntime(accountId: string, status: RuntimeStatus): void {
+    this.runtime.set(accountId, status);
+    this.statusDirty = true;
+  }
+
+  private deleteRuntime(accountId: string): void {
+    if (this.runtime.delete(accountId)) {
+      this.statusDirty = true;
+    }
+  }
+
   private saveStatuses(): void {
-    if (this.saveTimer) return;
+    if (!this.statusDirty || this.store.readOnlyReason() || this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
-      this.saveTimer = null;
-      const body = JSON.stringify(Object.fromEntries(this.runtime), null, 1);
-      const file = statusFile();
-      const seq = ++this.statusWriteSeq;
-      const temp = `${file}.${process.pid}.${Date.now()}.${seq}.tmp`;
-      this.statusWriting = this.statusWriting
-        .then(async () => {
-          await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-          await fs.writeFile(temp, body, { mode: 0o600 });
-          await fs.rename(temp, file);
-        })
-        .catch(async (error: unknown) => {
-          await fs.rm(temp, { force: true }).catch(() => undefined);
-          console.error("dsh-paseo/antigravity: could not save statuses", error);
-        });
+      this.flushStatuses();
     }, 1000);
+    this.saveTimer.unref?.();
+  }
+
+  private flushStatuses(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (!this.statusDirty || this.store.readOnlyReason()) return;
+    this.statusDirty = false;
+    const body = JSON.stringify(Object.fromEntries(this.runtime), null, 1);
+    const file = statusFile();
+    const seq = ++this.statusWriteSeq;
+    const temp = `${file}.${process.pid}.${Date.now()}.${seq}.tmp`;
+    this.statusWriting = this.statusWriting
+      .then(async () => {
+        await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+        await fs.writeFile(temp, body, { mode: 0o600 });
+        await fs.rename(temp, file);
+      })
+      .catch(async (error: unknown) => {
+        await fs.rm(temp, { force: true }).catch(() => undefined);
+        console.error("dsh-paseo/antigravity: could not save statuses", error);
+      });
   }
 
   setCooldownProvider(provider: (accountId: string) => AccountCooldown[]): void {
     this.cooldownProvider = provider;
+  }
+
+  setModelProvider(provider: (accountId: string) => string[] | null): void {
+    this.modelProvider = provider;
+  }
+
+  setDefaultResolver(resolver: (accounts: readonly AccountSummary[], strategy: FallbackStrategy) => string | null): void {
+    this.defaultResolver = resolver;
   }
 
   onChange(listener: (revision: number) => void): () => void {
@@ -256,7 +326,7 @@ export class AccountService {
   }
 
   /** Re-checks sign-in and quota for one account. Concurrent calls of the same epoch share one probe. */
-  refreshOne(accountId: string, options?: { forcePlan?: boolean }): Promise<void> {
+  refreshOne(accountId: string, options?: { forcePlan?: boolean; skipPlan?: boolean; timeoutMs?: number }): Promise<void> {
     if (!this.exists(accountId)) return Promise.resolve();
     const currentEpoch = this.epochOf(accountId);
     const running = this.probing.get(accountId);
@@ -270,7 +340,7 @@ export class AccountService {
       const previous = this.runtime.get(accountId) ?? UNKNOWN;
       if (!agy) {
         if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
-        this.runtime.set(accountId, {
+        this.setRuntime(accountId, {
           ...previous,
           status: "error",
           statusDetail: "agy was not found on this host",
@@ -282,19 +352,35 @@ export class AccountService {
       if (accountId !== SYSTEM_ACCOUNT_ID) {
         if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
         await this.ensureAccountProfile(accountId);
+        // Never probe an unauthenticated profile into touching the OS keyring.
+        if (!(await this.hasSignInFile(accountId))) {
+          if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
+          this.setRuntime(accountId, {
+            ...UNKNOWN,
+            status: "signed-out",
+            statusDetail: "Not signed in",
+            checkedAt,
+          });
+          this.emitStatus({
+            accountId,
+            status: "signed-out",
+            quota: null,
+            signedInChanged: previous.status !== "signed-out",
+          });
+          return;
+        }
       }
-      const result = await probeAccount(agy, accountId);
+      const result = await probeAccount(agy, accountId, options?.timeoutMs);
       if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
       const email = result.kind === "signed-in" ? await readAccountEmail(accountId) : null;
       const knownEmail =
-        accountId === SYSTEM_ACCOUNT_ID ? this.store.snapshot().systemEmail : (this.store.get(accountId)?.email ?? null);
+        accountId === SYSTEM_ACCOUNT_ID ? this.store.readonlyData().systemEmail : (this.store.get(accountId)?.email ?? null);
+      const otherAccount = result.kind === "signed-in" && email !== null && knownEmail !== null && email !== knownEmail;
       let { plan, planCheckedAt } = previous;
       if (result.kind === "signed-out") {
         plan = null;
         planCheckedAt = null;
-      } else if (result.kind === "signed-in") {
-        // Another Google account signed in here: the old plan no longer applies.
-        const otherAccount = email !== null && knownEmail !== null && email !== knownEmail;
+      } else if (result.kind === "signed-in" && !options?.skipPlan) {
         const age = planCheckedAt ? Date.now() - Date.parse(planCheckedAt) : Infinity;
         const shouldCheckPlan =
           otherAccount ||
@@ -308,7 +394,6 @@ export class AccountService {
             planCheckedAt = new Date().toISOString();
           } else {
             plan = otherAccount ? null : plan;
-            // When the user explicitly refreshed and plan is still missing, do not lock out another manual retry.
             planCheckedAt = options?.forcePlan && !plan ? null : new Date().toISOString();
           }
         }
@@ -322,8 +407,8 @@ export class AccountService {
         plan,
         planCheckedAt,
       };
-      this.runtime.set(accountId, nextStatus);
-      if (result.kind === "signed-in" && email && email !== knownEmail) {
+      this.setRuntime(accountId, nextStatus);
+      if (result.kind === "signed-in" && email && email !== knownEmail && !this.store.readOnlyReason()) {
         await this.store.update((data) => {
           if (accountId === SYSTEM_ACCOUNT_ID) data.systemEmail = email;
           else {
@@ -331,7 +416,7 @@ export class AccountService {
             if (account) account.email = email;
           }
         });
-      } else if (result.kind === "signed-out" && accountId !== SYSTEM_ACCOUNT_ID && knownEmail !== null) {
+      } else if (result.kind === "signed-out" && accountId !== SYSTEM_ACCOUNT_ID && knownEmail !== null && !this.store.readOnlyReason()) {
         await this.store.update((data) => {
           const account = data.accounts.find((entry) => entry.id === accountId);
           if (account) account.email = null;
@@ -342,11 +427,12 @@ export class AccountService {
         status: result.kind,
         quota: nextStatus.quota,
         signedInChanged: previous.status !== result.kind,
+        identityChanged: otherAccount,
       });
     })()
       .catch((error: unknown) => {
         if (!this.exists(accountId) || this.epochOf(accountId) !== epoch) return;
-        this.runtime.set(accountId, {
+        this.setRuntime(accountId, {
           ...(this.runtime.get(accountId) ?? UNKNOWN),
           status: "error",
           statusDetail: error instanceof Error ? error.message : String(error),
@@ -364,8 +450,8 @@ export class AccountService {
 
   async refreshAll(options?: { forcePlan?: boolean }): Promise<void> {
     await this.agy(true);
-    const ids = orderedAccountIds(this.store.snapshot());
-    await Promise.all(ids.map((id) => this.refreshOne(id, options)));
+    const ids = orderedAccountIds(this.store.readonlyData());
+    await runPool(ids, REFRESH_CONCURRENCY, (id) => this.refreshOne(id, options));
   }
 
   /** Last known status without probing. */
@@ -374,22 +460,33 @@ export class AccountService {
   }
 
   /** Last known quota, probing first when nothing is known yet. */
-  async quotaFor(accountId: string, maxAgeMs: number): Promise<RuntimeStatus> {
+  async quotaFor(accountId: string, maxAgeMs: number, options?: QuotaProbeOptions): Promise<RuntimeStatus> {
     const current = this.runtime.get(accountId);
     const age = current?.checkedAt ? Date.now() - Date.parse(current.checkedAt) : Infinity;
-    if (!current || age > maxAgeMs) await this.refreshOne(accountId);
+    if (!current || age > maxAgeMs) await this.refreshOne(accountId, options);
     return this.runtime.get(accountId) ?? UNKNOWN;
   }
 
+  assertAccountOpenable(accountId: string): void {
+    const account = this.requireAccount(accountId);
+    if (account?.unsafeDetail) throw new Error(account.unsafeDetail);
+  }
+
   async state(): Promise<AccountsState> {
+    await this.init();
     const agy = await this.agy();
-    const data = this.store.snapshot();
+    const data = this.store.readonlyData();
     const problems: string[] = [];
+    const readOnly = this.store.readOnlyReason();
+    if (readOnly) problems.push(readOnly);
     if (!agy) problems.push("agy was not found on this host. Install the Antigravity CLI, then refresh.");
     const defaultExists =
+      data.defaultAccountId === AUTO_ACCOUNT_ID ||
       data.defaultAccountId === SYSTEM_ACCOUNT_ID ||
       data.accounts.some((account) => account.id === data.defaultAccountId);
-    const defaultAccountId = defaultExists ? data.defaultAccountId : SYSTEM_ACCOUNT_ID;
+    const defaultAccountId: DefaultAccountId = defaultExists
+      ? (data.defaultAccountId as DefaultAccountId)
+      : SYSTEM_ACCOUNT_ID;
     const byId = new Map<string, AccountSummary>();
 
     const system = this.runtime.get(SYSTEM_ACCOUNT_ID) ?? UNKNOWN;
@@ -409,6 +506,8 @@ export class AccountService {
       fallbackEnabled: data.systemFallbackEnabled,
       cooldowns: this.cooldownProvider(SYSTEM_ACCOUNT_ID),
       orchestratorOverride: null,
+      note: data.systemNote,
+      supportedModels: this.modelProvider(SYSTEM_ACCOUNT_ID),
     });
 
     for (const account of data.accounts) {
@@ -429,6 +528,8 @@ export class AccountService {
         fallbackEnabled: account.fallbackEnabled,
         cooldowns: this.cooldownProvider(account.id),
         orchestratorOverride: account.orchestrator,
+        note: account.note,
+        supportedModels: this.modelProvider(account.id),
       });
     }
 
@@ -436,37 +537,39 @@ export class AccountService {
       .map((id) => byId.get(id))
       .filter((entry): entry is AccountSummary => Boolean(entry));
 
+    const resolvedDefaultAccountId =
+      defaultAccountId === AUTO_ACCOUNT_ID
+        ? this.defaultResolver(accounts, data.fallback.strategy)
+        : defaultAccountId;
+
     return {
       accounts,
       defaultAccountId,
+      resolvedDefaultAccountId,
       agyPath: agy,
       agyVersion: this.agyVersionValue,
       problems,
-      fallback: data.fallback,
+      fallback: { ...data.fallback },
       revision: this.revision,
     };
   }
 
   fallbackSettings(): FallbackSettings {
-    return this.store.snapshot().fallback;
+    return { ...this.store.readonlyData().fallback };
   }
 
   async setFallback(patch: Partial<FallbackSettings>): Promise<void> {
+    await this.store.load();
+    this.store.assertWritable();
     await this.store.update((data) => {
       data.fallback = { ...data.fallback, ...patch };
     });
     this.changed();
   }
 
-  /** Whether the sign-in file agy wrote for a profile account is still there (true when none was recorded). */
+  /** A profile must have its own real OAuth credential file before it can be used. */
   async hasSignInFile(accountId: string): Promise<boolean> {
-    const account = this.store.get(accountId);
-    const recorded = account?.credentialFiles.find((file) => /oauth-token|token\.json|auth/i.test(file));
-    if (!recorded) return true;
-    return fs
-      .stat(path.join(profileHome(accountId), recorded))
-      .then(() => true)
-      .catch(() => false);
+    return hasProfileSignInFile(accountId, this.store.get(accountId)?.credentialFiles);
   }
 
   /** Last known quota groups, without probing. */
@@ -475,6 +578,8 @@ export class AccountService {
   }
 
   async create(label: string): Promise<AccountSummary> {
+    await this.store.load();
+    this.store.assertWritable();
     const id = this.store.newAccountId();
     await this.store.update((data) => {
       data.accounts.push({
@@ -486,13 +591,14 @@ export class AccountService {
         unsafeDetail: null,
         fallbackEnabled: true,
         orchestrator: null,
+        note: null,
       });
       const order = orderedAccountIds(data);
       if (!order.includes(id)) order.push(id);
       data.order = order;
     });
     await this.ensureAccountProfile(id);
-    this.runtime.set(id, { ...UNKNOWN, status: "signed-out", statusDetail: "Not signed in yet" });
+    this.setRuntime(id, { ...UNKNOWN, status: "signed-out", statusDetail: "Not signed in yet" });
     this.changed();
     const created = (await this.state()).accounts.find((account) => account.id === id);
     if (!created) throw new Error("The new account could not be read back.");
@@ -500,6 +606,8 @@ export class AccountService {
   }
 
   async rename(accountId: string, label: string): Promise<void> {
+    await this.store.load();
+    this.store.assertWritable();
     this.requireAccount(accountId);
     await this.store.update((data) => {
       if (accountId === SYSTEM_ACCOUNT_ID) data.systemLabel = label;
@@ -512,6 +620,8 @@ export class AccountService {
   }
 
   async move(accountId: string, direction: "up" | "down"): Promise<void> {
+    await this.store.load();
+    this.store.assertWritable();
     this.requireAccount(accountId);
     await this.store.update((data) => {
       const order = orderedAccountIds(data);
@@ -529,20 +639,26 @@ export class AccountService {
 
   async setAccountOptions(
     accountId: string,
-    patch: { fallbackEnabled?: boolean; orchestratorOverride?: OrchestratorChoice | null },
+    patch: { fallbackEnabled?: boolean; note?: string | null; orchestratorOverride?: OrchestratorChoice | null },
   ): Promise<void> {
+    await this.store.load();
+    this.store.assertWritable();
     this.requireAccount(accountId);
     if (accountId === SYSTEM_ACCOUNT_ID && patch.orchestratorOverride !== undefined) {
       throw new Error("The system account uses the global Orchestrator setting.");
     }
+    const normalizedNote =
+      patch.note === undefined ? undefined : patch.note && patch.note.trim().length > 0 ? patch.note.trim() : null;
     await this.store.update((data) => {
       if (accountId === SYSTEM_ACCOUNT_ID) {
         if (patch.fallbackEnabled !== undefined) data.systemFallbackEnabled = patch.fallbackEnabled;
+        if (normalizedNote !== undefined) data.systemNote = normalizedNote;
         return;
       }
       const entry = data.accounts.find((candidate) => candidate.id === accountId);
       if (!entry) return;
       if (patch.fallbackEnabled !== undefined) entry.fallbackEnabled = patch.fallbackEnabled;
+      if (normalizedNote !== undefined) entry.note = normalizedNote;
       if (patch.orchestratorOverride !== undefined) entry.orchestrator = patch.orchestratorOverride;
     });
     if (accountId !== SYSTEM_ACCOUNT_ID && patch.orchestratorOverride !== undefined) {
@@ -551,9 +667,13 @@ export class AccountService {
     this.changed();
   }
 
-  async setDefault(accountId: string): Promise<void> {
-    const account = this.requireAccount(accountId);
-    if (account?.unsafeDetail) throw new Error(account.unsafeDetail);
+  async setDefault(accountId: DefaultAccountId): Promise<void> {
+    await this.store.load();
+    this.store.assertWritable();
+    if (accountId !== AUTO_ACCOUNT_ID) {
+      const account = this.requireAccount(accountId);
+      if (account?.unsafeDetail) throw new Error(account.unsafeDetail);
+    }
     await this.store.update((data) => {
       data.defaultAccountId = accountId;
     });
@@ -571,6 +691,8 @@ export class AccountService {
 
   /** Recovers files agents saved in a profile HOME into ~/Antigravity Console without deleting the account. */
   async recoverSavedFiles(accountId: string): Promise<SavedFiles | null> {
+    await this.store.load();
+    this.store.assertWritable();
     const account = this.requireProfileAccount(accountId);
     const preserved = await recoverSavedFiles(accountId, account.label);
     return preserved
@@ -583,106 +705,145 @@ export class AccountService {
   }
 
   /** Removes a profile account. Returns where its saved files went, or null when it had none. */
-  async remove(accountId: string): Promise<SavedFiles | null> {
-    const account = this.requireProfileAccount(accountId);
-    this.removing.add(accountId);
-    try {
+  remove(accountId: string): Promise<SavedFiles | null> {
+    return this.changeProfileAuth(accountId, async () => {
+      await this.store.load();
+      this.store.assertWritable();
+      const account = this.requireProfileAccount(accountId);
+      this.removing.add(accountId);
+      try {
+        this.bumpEpoch(accountId);
+        this.probing.delete(accountId);
+        this.signIns.cancelForAccount(accountId);
+        const preserved = await removeProfile(accountId, account.label);
+        await this.store.update((data) => {
+          data.accounts = data.accounts.filter((entry) => entry.id !== accountId);
+          data.order = data.order.filter((id) => id !== accountId);
+          if (data.defaultAccountId === accountId) data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+        });
+        this.deleteRuntime(accountId);
+        this.changed();
+        return preserved ? { items: preserved.items, folder: displayPath(preserved.folder) } : null;
+      } finally {
+        this.removing.delete(accountId);
+      }
+    });
+  }
+
+  signOut(accountId: string): Promise<void> {
+    return this.changeProfileAuth(accountId, async () => {
+      await this.store.load();
+      this.store.assertWritable();
+      const account = this.requireProfileAccount(accountId);
       this.bumpEpoch(accountId);
       this.probing.delete(accountId);
       this.signIns.cancelForAccount(accountId);
-      const preserved = await removeProfile(accountId, account.label);
+      await deleteSignIn(accountId, account.credentialFiles);
       await this.store.update((data) => {
-        data.accounts = data.accounts.filter((entry) => entry.id !== accountId);
-        data.order = data.order.filter((id) => id !== accountId);
-        if (data.defaultAccountId === accountId) data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+        const entry = data.accounts.find((candidate) => candidate.id === accountId);
+        if (entry) {
+          entry.credentialFiles = [];
+          entry.email = null;
+          entry.unsafeDetail = null;
+        }
       });
-      this.runtime.delete(accountId);
+      this.setRuntime(accountId, { ...UNKNOWN, status: "signed-out", statusDetail: "Signed out" });
+      this.emitStatus({ accountId, status: "signed-out", quota: null, signedInChanged: true, manual: true });
       this.changed();
-      return preserved ? { items: preserved.items, folder: displayPath(preserved.folder) } : null;
-    } finally {
-      this.removing.delete(accountId);
-    }
-  }
-
-  async signOut(accountId: string): Promise<void> {
-    const account = this.requireProfileAccount(accountId);
-    this.bumpEpoch(accountId);
-    this.probing.delete(accountId);
-    await deleteSignIn(accountId, account.credentialFiles);
-    await this.store.update((data) => {
-      const entry = data.accounts.find((candidate) => candidate.id === accountId);
-      if (entry) {
-        entry.credentialFiles = [];
-        entry.email = null;
-        entry.unsafeDetail = null;
-      }
     });
-    this.runtime.set(accountId, { ...UNKNOWN, status: "signed-out", statusDetail: "Signed out" });
-    this.emitStatus({ accountId, status: "signed-out", quota: null, signedInChanged: true, manual: true });
-    this.changed();
-    await this.refreshOne(accountId);
   }
 
-  async startSignIn(accountId: string): Promise<{ loginId: string; url: string; expiresAt: string }> {
-    this.requireProfileAccount(accountId);
-    const agy = await this.requireAgy();
-    await this.ensureAccountProfile(accountId);
-    return this.signIns.start(agy, accountId);
+  startSignIn(accountId: string): Promise<{ loginId: string; url: string; expiresAt: string }> {
+    return this.changeProfileAuth(accountId, async () => {
+      await this.store.load();
+      this.store.assertWritable();
+      this.requireProfileAccount(accountId);
+      const agy = await this.requireAgy();
+      await this.ensureAccountProfile(accountId);
+      return this.signIns.start(agy, accountId);
+    });
   }
 
-  /** Completes a sign-in, verifies it, and checks that it stayed inside the profile. */
+  /** Completes a sign-in only after agy has written a new independent file-backed credential. */
   async submitSignIn(loginId: string, code: string): Promise<void> {
+    await this.store.load();
+    this.store.assertWritable();
     const accountId = this.signIns.accountOf(loginId);
     if (!accountId) throw new Error("This sign-in expired or was cancelled. Start again.");
-    const systemEmailBefore = this.store.snapshot().systemEmail;
-    const outcome = await this.signIns.submit(loginId, code);
-    const scan = await scanAfterSignIn(accountId, outcome.submittedAt);
-    this.bumpEpoch(accountId);
-    this.probing.delete(accountId);
-    await this.refreshOne(accountId, { forcePlan: true });
-    const status = this.runtime.get(accountId);
-    let unsafeDetail: string | null = null;
-    if (scan.leaked.length > 0) {
-      unsafeDetail =
-        `agy stored this sign-in outside the account's profile (${scan.leaked.join(", ")}). ` +
-        "The plugin will not launch this account so it cannot overwrite the system sign-in.";
-      console.error(`dsh-paseo/antigravity: sign-in for ${accountId} wrote ${scan.leaked.join(", ")}`);
-    }
-    await this.store.update((data) => {
-      const entry = data.accounts.find((candidate) => candidate.id === accountId);
-      if (!entry) return;
-      if (scan.own.length > 0) entry.credentialFiles = scan.own;
-      entry.unsafeDetail = unsafeDetail;
-    });
-    // A sign-in that changed the system account's identity means the keyring was written.
-    if (status?.status === "signed-in" && systemEmailBefore) {
-      await this.refreshOne(SYSTEM_ACCOUNT_ID);
-      const systemEmailAfter = this.store.snapshot().systemEmail;
-      const accountEmail = this.store.get(accountId)?.email ?? null;
-      if (
-        accountEmail &&
-        systemEmailAfter &&
-        systemEmailAfter !== systemEmailBefore &&
-        systemEmailAfter === accountEmail
-      ) {
-        await this.store.update((data) => {
-          const entry = data.accounts.find((candidate) => candidate.id === accountId);
-          if (entry) {
-            entry.unsafeDetail =
-              "This sign-in replaced the system sign-in as well. Sign in to the system account again with agy, then remove this account.";
+    return this.changeProfileAuth(accountId, async () => {
+      await this.store.load();
+      this.store.assertWritable();
+      this.requireProfileAccount(accountId);
+      const systemEmailBefore = this.store.readonlyData().systemEmail;
+      const tokenBefore = await profileSignInFingerprint(accountId);
+      let outcome: Awaited<ReturnType<SignInManager["submit"]>>;
+      try {
+        outcome = await this.signIns.submit(loginId, code);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!message.includes(RETRYABLE_INPUT_PREFIX) && systemEmailBefore) {
+          await this.refreshOne(SYSTEM_ACCOUNT_ID).catch(() => undefined);
+          const systemEmailAfter = this.store.readonlyData().systemEmail;
+          if (systemEmailAfter && systemEmailAfter !== systemEmailBefore) {
+            const unsafeDetail =
+              "The system sign-in changed while this account was signing in. Check the system sign-in before trying again.";
+            await this.store.update((data) => {
+              const entry = data.accounts.find((candidate) => candidate.id === accountId);
+              if (entry) entry.unsafeDetail = unsafeDetail;
+              if (data.defaultAccountId === accountId) data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+            });
+            this.changed();
+            throw new Error(unsafeDetail);
           }
-        });
+        }
+        throw error;
       }
-    }
-    this.changed();
-    if (status?.status !== "signed-in") {
-      const detail = status?.statusDetail ?? "agy did not confirm the sign-in";
-      throw new Error(
-        outcome.exitedCleanly
-          ? `agy accepted the code but the account still is not signed in: ${detail}`
-          : `agy did not finish the sign-in: ${detail}`,
-      );
-    }
+      const tokenAfter = await profileSignInFingerprint(accountId);
+      const scan = await scanAfterSignIn(accountId, outcome.submittedAt);
+      this.bumpEpoch(accountId);
+      this.probing.delete(accountId);
+
+      let unsafeDetail: string | null = null;
+      if (scan.leaked.length > 0) {
+        unsafeDetail =
+          `agy stored this sign-in outside the account's profile (${scan.leaked.join(", ")}). ` +
+          "The plugin will not launch this account so it cannot overwrite the system sign-in.";
+        console.error(`dsh-paseo/antigravity: sign-in for ${accountId} wrote ${scan.leaked.join(", ")}`);
+      } else if (!tokenAfter || tokenAfter === tokenBefore) {
+        unsafeDetail = "agy did not write a new independent credential. The account cannot be used.";
+      } else {
+        await this.refreshOne(accountId, { forcePlan: true });
+      }
+
+      const status = this.runtime.get(accountId);
+      if (systemEmailBefore) {
+        await this.refreshOne(SYSTEM_ACCOUNT_ID).catch(() => undefined);
+        const systemEmailAfter = this.store.readonlyData().systemEmail;
+        if (systemEmailAfter && systemEmailAfter !== systemEmailBefore) {
+          unsafeDetail =
+            "The system sign-in changed while this account was signing in. Check the system sign-in before trying again.";
+        }
+      }
+      await this.store.update((data) => {
+        const entry = data.accounts.find((candidate) => candidate.id === accountId);
+        if (!entry) return;
+        if (scan.own.length > 0) entry.credentialFiles = scan.own;
+        entry.unsafeDetail = unsafeDetail;
+        if (unsafeDetail && data.defaultAccountId === accountId) {
+          data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+        }
+      });
+      this.changed();
+      if (unsafeDetail) throw new Error(unsafeDetail);
+      if (status?.status !== "signed-in") {
+        const detail = status?.statusDetail ?? "agy did not confirm the sign-in";
+        throw new Error(
+          outcome.exitedCleanly
+            ? `agy accepted the code but the account still is not signed in: ${detail}`
+            : `agy did not finish the sign-in: ${detail}`,
+        );
+      }
+    });
   }
 
   cancelSignIn(loginId: string): void {
@@ -690,7 +851,7 @@ export class AccountService {
   }
 
   dispose(): void {
-    if (this.saveTimer) clearTimeout(this.saveTimer);
+    if (this.saveTimer || this.statusDirty) this.flushStatuses();
     this.signIns.cancelAll();
     this.listeners.clear();
     this.statusListeners.clear();

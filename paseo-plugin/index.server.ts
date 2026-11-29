@@ -1,9 +1,11 @@
 import { accessSync, constants, statSync } from "node:fs";
-import { readdir } from "node:fs/promises";
-import { delimiter, extname, join, resolve } from "node:path";
+import { open, readdir, realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { buildCapabilitiesSnapshot, capabilitiesGetRpc } from "./shared/capabilities";
 import { goalControl, goalSnapshot, isTerminalGoalErrorCode, type GoalAnswer } from "./shared/goal";
+import { imagePreviewRpc } from "./shared/image-preview";
 import { isTerminalJobsErrorCode, jobsSnapshot, jobsStop, type JobsAnswer } from "./shared/jobs";
 import { isTerminalTeamErrorCode, teamSnapshot, type TeamAnswer } from "./shared/team";
 import { subagentLiveSnapshot } from "./shared/subagent-live";
@@ -394,6 +396,117 @@ export default function contribute(server: PluginServerContext) {
   server.handle(translateThinkingRpc, async ({ text, target }, context) => {
     capture(context);
     return thinkingTranslator.translate(text, target);
+  });
+
+  const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+  const HARD_MAX_IMAGE_BYTES = 24 * 1024 * 1024;
+  const IMAGE_MIME: Readonly<Record<string, string>> = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".bmp": "image/bmp",
+    ".ico": "image/x-icon",
+    ".svg": "image/svg+xml",
+  };
+
+  function isWithinRoot(target: string, root: string): boolean {
+    const normRoot = root.endsWith(sep) ? root : `${root}${sep}`;
+    return target === root || target.startsWith(normRoot);
+  }
+
+  server.handle(imagePreviewRpc, async (input, context) => {
+    capture(context);
+    const empty = {
+      dataUri: null,
+      mime: null,
+      errorCode: null,
+      errorDetail: null,
+      bytes: null,
+      limit: MAX_IMAGE_BYTES,
+      tooLarge: false,
+    } as const;
+    const ref = context.paseo.agents.ref(input.agentId);
+    const agentSnapshot = ref.current() ?? (await ref.refresh().catch(() => null))?.agent ?? null;
+    if (!agentSnapshot) {
+      return { ...empty, errorCode: "unreadable" as const, errorDetail: "Agent not found." };
+    }
+    const baseCwd = agentSnapshot.cwd || input.cwd || process.cwd();
+    const absolute = isAbsolute(input.path) ? resolve(input.path) : resolve(baseCwd, input.path);
+    const mime = IMAGE_MIME[extname(absolute).toLowerCase()];
+    if (mime === undefined) {
+      return { ...empty, errorCode: "unsupported-format" as const };
+    }
+    try {
+      const parentReal = await realpath(dirname(absolute));
+      const candidatePath = join(parentReal, basename(absolute));
+      const allowedRoots = (
+        await Promise.all([
+          realpath(baseCwd).catch(() => null),
+          realpath(tmpdir()).catch(() => null),
+        ])
+      ).filter((root): root is string => Boolean(root));
+      if (!allowedRoots.some((root) => isWithinRoot(candidatePath, root))) {
+        return {
+          ...empty,
+          mime,
+          errorCode: "unreadable" as const,
+          errorDetail: "Path is outside the agent workspace.",
+        };
+      }
+      const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+      const fh = await open(candidatePath, constants.O_RDONLY | noFollow);
+      try {
+        const entry = await fh.stat();
+        if (!entry.isFile()) return { ...empty, mime, errorCode: "not-file" as const };
+        if (entry.size > HARD_MAX_IMAGE_BYTES) {
+          return { ...empty, mime, bytes: entry.size, errorCode: "too-large-hard" as const };
+        }
+        if (entry.size > MAX_IMAGE_BYTES && input.allowLarge !== true) {
+          return {
+            ...empty,
+            mime,
+            bytes: entry.size,
+            tooLarge: true,
+            errorCode: "too-large" as const,
+          };
+        }
+        const readCap = input.allowLarge === true ? HARD_MAX_IMAGE_BYTES : MAX_IMAGE_BYTES;
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const buf = Buffer.allocUnsafe(Math.min(64 * 1024, readCap + 1));
+        for (;;) {
+          const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, readCap + 1 - total), null);
+          if (bytesRead <= 0) break;
+          total += bytesRead;
+          if (total > readCap) {
+            if (readCap === HARD_MAX_IMAGE_BYTES) {
+              return { ...empty, mime, bytes: total, errorCode: "too-large-hard" as const };
+            }
+            return { ...empty, mime, bytes: total, tooLarge: true, errorCode: "too-large" as const };
+          }
+          chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+        }
+        const bytes = Buffer.concat(chunks, total);
+        return {
+          ...empty,
+          dataUri: `data:${mime};base64,${bytes.toString("base64")}`,
+          mime,
+          bytes: bytes.byteLength,
+        };
+      } finally {
+        await fh.close().catch(() => undefined);
+      }
+    } catch (error) {
+      return {
+        ...empty,
+        mime,
+        errorCode: "unreadable" as const,
+        errorDetail: error instanceof Error ? error.message : String(error),
+      };
+    }
   });
 
   server.handle(rewindNoticeArm, (_input, context) => {

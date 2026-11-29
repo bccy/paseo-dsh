@@ -1,13 +1,18 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { commandEnv } from "./agy";
-import { profileHome } from "./paths";
+import { profileCliDir, profileHome } from "./paths";
 
 const URL_PATTERN = /https:\/\/accounts\.google\.com\/[^\s"'<>]+/;
 const CALLBACK_ORIGIN = "https://antigravity.google";
+const FILE_STORAGE_LOG = /file[- ]based token storage/i;
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const URL_WAIT_MS = 45_000;
 const SUBMIT_WAIT_MS = 90_000;
+const FILE_STORAGE_LOG_WAIT_MS = 5_000;
+const FILE_STORAGE_LOG_POLL_MS = 50;
 
 /** Prefix used when pasted input is rejected locally so the client knows the sign-in session is still alive. */
 export const RETRYABLE_INPUT_PREFIX = "Invalid input: ";
@@ -114,6 +119,17 @@ export function normalizeSignInResponse(pending: { state: string | null }, raw: 
   return value;
 }
 
+async function confirmFileStorageLog(logFile: string, inlineOutput: () => string): Promise<boolean> {
+  const deadline = Date.now() + FILE_STORAGE_LOG_WAIT_MS;
+  while (true) {
+    if (FILE_STORAGE_LOG.test(inlineOutput())) return true;
+    const startupLog = await fs.readFile(logFile, "utf8").catch(() => "");
+    if (FILE_STORAGE_LOG.test(startupLog)) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, FILE_STORAGE_LOG_POLL_MS));
+  }
+}
+
 /** Runs `agy acp --login` per profile and relays the code the user pastes. */
 export class SignInManager {
   private readonly pending = new Map<string, PendingSignIn>();
@@ -123,14 +139,17 @@ export class SignInManager {
   async start(agyPath: string, accountId: string): Promise<{ loginId: string; url: string; expiresAt: string }> {
     if (this.disposed) throw new Error("Sign-in manager has been disposed.");
     this.cancelForAccount(accountId);
-    const child = spawn(agyPath, ["acp", "--disable-telemetry", "--login"], {
+    const loginId = randomUUID();
+    const logDir = path.join(profileCliDir(accountId), "log");
+    await fs.mkdir(logDir, { recursive: true, mode: 0o700 });
+    const logFile = path.join(logDir, `acp-login-${loginId}.log`);
+    const child = spawn(agyPath, ["acp", "--disable-telemetry", "--login", "--log-file", logFile], {
       cwd: profileHome(accountId),
       env: commandEnv(accountId),
       stdio: ["pipe", "pipe", "pipe"],
     });
     // Prevent unhandled 'error' events (e.g. EPIPE / ERR_STREAM_DESTROYED) from crashing plugin-process.
     child.stdin.on("error", () => undefined);
-    const loginId = randomUUID();
     let output = "";
     const exited = new Promise<number | null>((resolve) => {
       child.on("close", (code) => resolve(code));
@@ -195,6 +214,12 @@ export class SignInManager {
     if (startingEntry.cancelled || this.disposed) {
       terminateChild(child, exited);
       throw new Error("Sign-in was cancelled.");
+    }
+    // agy logs its token-storage choice before requesting the code. Never expose an OAuth flow
+    // that could write into the OS keyring instead of the profile file.
+    if (!(await confirmFileStorageLog(logFile, () => output))) {
+      terminateChild(child, exited);
+      throw new Error("agy did not confirm file-backed sign-in. The authorization was stopped before accepting a code.");
     }
     let state: string | null = null;
     try {

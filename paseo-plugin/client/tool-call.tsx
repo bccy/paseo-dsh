@@ -23,7 +23,7 @@
  *
  * @module dsh-paseo/client/tool-call
  */
-import { useSettings, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { useAgent, useRpc, useSettings, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, copyText } from "@getpaseo/plugin/client/react-native";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -38,6 +38,7 @@ import {
   type TextStyle,
   type ViewStyle,
 } from "react-native";
+import { imagePreviewRpc, type ImageErrorCode } from "../shared/image-preview";
 import {
   EXPANDED_MAX_HEIGHT_DEFAULT,
   TIMELINE_STYLE_DEFAULTS,
@@ -527,6 +528,139 @@ function ReadBlockView({
           </Pressable>
         </CodeScroller>
       </ScrollView>
+    </View>
+  );
+}
+
+const PREVIEW_IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
+
+function formatImageSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function ImagePreviewBlock({
+  agentId,
+  path,
+  colors,
+  styles,
+  isZh,
+}: {
+  agentId: string;
+  path: string;
+  colors: PluginTimelineItemProps<unknown>["theme"]["colors"];
+  styles: BlockStyles;
+  isZh: boolean;
+}) {
+  const cwd = useAgent(agentId, (agent) => agent.cwd) ?? "";
+  const readImage = useRpc(imagePreviewRpc);
+  const [state, setState] = useState<
+    | { status: "loading" }
+    | { status: "ready"; uri: string }
+    | { status: "tooLarge"; bytes: number; limit: number }
+    | { status: "error"; code: ImageErrorCode; detail: string | null }
+  >({ status: "loading" });
+
+  const load = useCallback(
+    (allowLarge: boolean) => {
+      setState({ status: "loading" });
+      const failed = (error: unknown) => {
+        setState({
+          status: "error",
+          code: "unreadable",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      };
+      try {
+        void readImage({ agentId, cwd, path, allowLarge })
+          .then((result) => {
+            if (result.dataUri !== null) {
+              setState({ status: "ready", uri: result.dataUri });
+            } else if (result.tooLarge) {
+              setState({ status: "tooLarge", bytes: result.bytes ?? 0, limit: result.limit ?? 0 });
+            } else {
+              setState({
+                status: "error",
+                code: result.errorCode ?? "unreadable",
+                detail: result.errorDetail,
+              });
+            }
+          })
+          .catch(failed);
+      } catch (error) {
+        failed(error);
+      }
+    },
+    [agentId, cwd, path, readImage],
+  );
+
+  useEffect(() => {
+    load(false);
+  }, [load]);
+
+  if (state.status === "loading") {
+    return (
+      <View style={styles.block}>
+        <Text style={{ fontSize: 12, color: colors.foregroundMuted, paddingVertical: 6 }}>
+          {isZh ? "正在加载图片预览…" : "Loading image preview…"}
+        </Text>
+      </View>
+    );
+  }
+
+  if (state.status === "tooLarge") {
+    return (
+      <View style={[styles.block, { gap: 8, paddingVertical: 8 }]}>
+        <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+          {isZh
+            ? `图片较大（${formatImageSize(state.bytes)}，超过默认上限 ${formatImageSize(state.limit)}），点击下方按钮按需加载。`
+            : `Image is large (${formatImageSize(state.bytes)}, over ${formatImageSize(state.limit)} soft limit). Load anyway?`}
+        </Text>
+        <Pressable
+          onPress={() => load(true)}
+          style={{
+            alignSelf: "flex-start",
+            paddingHorizontal: 10,
+            paddingVertical: 5,
+            borderRadius: 6,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: colors.border,
+            backgroundColor: colors.surface1,
+          }}
+        >
+          <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foreground }}>
+            {isZh ? "加载图片" : "Load image"}
+          </Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  if (state.status === "error") {
+    const reason =
+      state.code === "too-large-hard"
+        ? isZh ? "图片超过最大预览限制（64 MB）" : "Image exceeds hard preview limit (64 MB)"
+        : state.code === "unsupported-format"
+          ? isZh ? "不支持的图片格式" : "Unsupported image format"
+          : state.code === "not-file"
+            ? isZh ? "目标路径不是普通文件" : "Path is not a file"
+            : state.detail || (isZh ? "无法读取图片" : "Could not read image");
+    return (
+      <View style={styles.block}>
+        <Text style={{ fontSize: 12, color: colors.foregroundMuted, paddingVertical: 4 }}>{reason}</Text>
+      </View>
+    );
+  }
+
+  return (
+    <View style={[styles.block, { paddingVertical: 6 }]}>
+      <Image
+        source={{ uri: state.uri }}
+        resizeMode="contain"
+        accessibilityLabel={isZh ? "图片预览" : "Image preview"}
+        style={{ width: "100%", height: 260, borderRadius: 6, backgroundColor: colors.surface1 }}
+      />
     </View>
   );
 }
@@ -1468,15 +1602,25 @@ export function InlineToolCall({
   }, [agentId, data.callId, data.status, tsMs, sigKey]);
 
   const hasBody = data.body !== "";
+  const normalizedName = data.name.trim().toLowerCase();
+  const candidateImagePath =
+    !data.failed && data.status !== "running"
+      ? (data.read?.path && PREVIEW_IMAGE_EXT.test(data.read.path.trim())
+          ? data.read.path.trim()
+          : (normalizedName === "read_image" || normalizedName === "read_file" || normalizedName === "read" || data.kind === "read") &&
+              data.headline.trim() !== "" &&
+              PREVIEW_IMAGE_EXT.test(data.headline.trim())
+            ? data.headline.trim()
+            : null)
+      : null;
   // Expanding is only worth offering when the block below actually has
   // something in it — `hasDetail` is computed in the data layer.
-  const canExpand = data.hasDetail;
+  const canExpand = data.hasDetail || candidateImagePath !== null;
   // A failure's reason, in the head's second half: DSH shows it there
   // (`.errorSummary`) instead of the normal summary, because the block below
   // may carry what was *requested* rather than what went wrong.
   const errorLine = data.error === "" ? "" : data.error.split("\n")[0];
   const errorHeadline = data.failed && errorLine !== "";
-  const normalizedName = data.name.trim().toLowerCase();
   const needsAgSummary =
     normalizedName === "run_command" &&
     !data.titled &&
@@ -1757,6 +1901,15 @@ export function InlineToolCall({
                     colors={colors}
                     resultCaption={text.bodyLabels.result}
                     onCollapse={collapseBody}
+                  />
+                ) : null}
+                {candidateImagePath !== null && agentId !== "" ? (
+                  <ImagePreviewBlock
+                    agentId={agentId}
+                    path={candidateImagePath}
+                    colors={colors}
+                    styles={styles}
+                    isZh={text.bodyLabels.result === "结果"}
                   />
                 ) : null}
                 {terminal ? (

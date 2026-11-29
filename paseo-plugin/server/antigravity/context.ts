@@ -31,9 +31,9 @@ export function conversationIdFrom(persistence: unknown): string | null {
 export class ContextReader {
   private readonly agents = new Map<string, AgentInfo>();
 
-  private async info(paseo: PaseoApi, agentId: string): Promise<AgentInfo | null> {
+  private async info(paseo: PaseoApi, agentId: string, fresh = false): Promise<AgentInfo | null> {
     const cached = this.agents.get(agentId);
-    if (cached && Date.now() - cached.fetchedAt < 20_000) return cached;
+    if (!fresh && cached && Date.now() - cached.fetchedAt < 20_000) return cached;
     const refreshed = await paseo.agents
       .ref(agentId)
       .refresh()
@@ -65,8 +65,9 @@ export class ContextReader {
   async conversationOf(
     paseo: PaseoApi,
     agentId: string,
+    options?: { fresh?: boolean },
   ): Promise<{ conversationId: string | null; closed: boolean; model: string | null } | null> {
-    const info = await this.info(paseo, agentId);
+    const info = await this.info(paseo, agentId, options?.fresh === true);
     if (!info?.antigravity) return null;
     return { conversationId: info.conversationId, closed: info.closed, model: info.model };
   }

@@ -7,11 +7,13 @@ import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { createElement, useSyncExternalStore, type ComponentType } from "react";
 import {
   ASK_QUESTION_TIMELINE_KIND,
+  COMPACT_TOOL_TIMELINE_KIND,
   FALLBACK_TIMELINE_KIND,
   STEPS_TIMELINE_KIND,
   SUBAGENT_LIST_TIMELINE_KIND,
   SUBAGENT_TIMELINE_KIND,
   askQuestionCardSchema,
+  compactToolCardSchema,
   fallbackEventSchema,
   refreshAccountsRpc,
   stepsCardSchema,
@@ -22,6 +24,8 @@ import { SUBAGENTS_ARCHIVED_METADATA_KEY } from "../../shared/pill-metadata";
 import { subscribeLocale } from "../locale";
 import { AntigravityTabContent, type AntigravityTabProps } from "./AntigravityTab";
 import { observeAgents, type AgentObservation } from "./agents";
+import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource, createArtifactsView } from "./artifacts";
+import { CompactToolRow } from "./compactTool";
 import { ComposerAccount } from "./composer";
 import { errorMessage, translateAntigravity, useAntigravityTranslation } from "./messages";
 import { AskQuestionRow } from "./questions";
@@ -44,6 +48,7 @@ export type {
   ToolCallTimelineItem,
 } from "./transform";
 export { AntigravityTabContent } from "./AntigravityTab";
+export { ARTIFACTS_PANEL_ID } from "./artifacts";
 export { antigravityLogo, antigravityLogoSvg, antigravityMark } from "./logo";
 export { QuotaSidebarItem, type QuotaSidebarItemOptions, type QuotaSidebarItemProps } from "./sidebar";
 export { SUBAGENT_PANEL_ID, SUBAGENT_SCREEN_ID } from "./subagents";
@@ -151,6 +156,7 @@ export function contributeAntigravityClient(
     },
   });
   const subagents = createSubagentViews(client, subagentsArchive);
+  const artifacts = createArtifactsView(client);
   const stepsStore = createStepsStore();
   const stepsViews = createStepsViews(stepsStore);
   const observation = observeAgents(
@@ -275,7 +281,43 @@ export function contributeAntigravityClient(
       schema: stepsCardSchema,
       Component: stepsViews.StepsTimelineRow,
     }),
+    client.addTimelineRenderer({
+      kind: COMPACT_TOOL_TIMELINE_KIND,
+      version: 1,
+      schema: compactToolCardSchema,
+      Component: CompactToolRow,
+    }),
     transforms.registerEchoTransform(client),
+    registerLiveTitle(
+      "antigravity open artifacts command title refresh",
+      () => translate("artifacts.commandOpen"),
+      (title) =>
+        client.addCommandCenterItem({
+          id: "open-artifacts",
+          title,
+          icon: "FileStack",
+          context: "agent",
+          onSelect: ({ openPanel }) => openPanel(ARTIFACTS_PANEL_ID),
+        }),
+    ),
+    ...(typeof client.addAttachmentSource === "function"
+      ? [client.addAttachmentSource(artifactsAttachmentSource)]
+      : []),
+    ...(typeof client.addAgentPanel === "function"
+      ? [
+          registerLiveTitle(
+            "antigravity artifacts panel title refresh",
+            () => translate("artifacts.title"),
+            (title) =>
+              client.addAgentPanel({
+                id: ARTIFACTS_PANEL_ID,
+                title,
+                icon: "FileStack",
+                Component: artifacts.ArtifactsPanel,
+              }),
+          ),
+        ]
+      : []),
     registerLiveTitle(
       "antigravity subagents screen title refresh",
       () => translate("subagents.title"),

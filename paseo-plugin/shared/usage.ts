@@ -138,6 +138,18 @@ export const usageModelRowSchema = usageTotalsSchema.extend({
 });
 export type UsageModelRow = z.infer<typeof usageModelRowSchema>;
 
+/** High-consumption conversation/session entry in the Top Conversations table. */
+export const usageTopConversationSchema = usageTotalsSchema.extend({
+  id: z.string(),
+  source: z.enum(["dsh", "antigravity"]),
+  title: z.string(),
+  workspaceName: z.string().nullable(),
+  accountId: z.string().nullable(),
+  accountLabel: z.string().nullable(),
+  lastAt: z.string(),
+});
+export type UsageTopConversation = z.infer<typeof usageTopConversationSchema>;
+
 /**
  * Accept legacy `"24h"` on RPC input during live plugin reload transitions and
  * normalize it to `"today"`, while keeping `UsageRange` strictly `"today" | "7d" | "30d"`.
@@ -187,6 +199,8 @@ export const usageStatsSchema = z.object({
   accounts: z.array(usageAccountRowSchema).optional(),
   /** Per-(provider, model) rows within the selected range, provider, and scope (before model filter). */
   models: z.array(usageModelRowSchema),
+  /** Highest-consumption conversations matching the active filters (up to 10). */
+  topConversations: z.array(usageTopConversationSchema).optional(),
   /** Distinct session count matching the active filters. */
   sessions: z.number().int().nonnegative(),
   displayCurrency: usageCurrencySchema,

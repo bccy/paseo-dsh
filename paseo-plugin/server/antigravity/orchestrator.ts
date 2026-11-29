@@ -30,6 +30,19 @@ const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/;
 const MODEL_EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/;
 const LABEL_EFFORT = /^(.*?)\s*\(([^()]+)\)\s*$/;
 const CATALOG_TTL_MS = 10 * 60_000;
+const CATALOG_CONCURRENCY = 3;
+
+async function runPool<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      await fn(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+}
 
 interface CatalogModel {
   id: string;
@@ -156,6 +169,19 @@ export class OrchestratorSettings {
     this.failures.delete(accountId);
   }
 
+  private currentIdentity(accountId: string): string {
+    const data = this.service.store.readonlyData();
+    if (accountId === SYSTEM_ACCOUNT_ID) return data.systemEmail ?? "";
+    return data.accounts.find((entry) => entry.id === accountId)?.email ?? "";
+  }
+
+  /** Returns cached model ids for `accountId` when valid for its current identity, else null. */
+  supportedModelIds(accountId: string): string[] | null {
+    const cached = this.catalogs.get(accountId);
+    if (!cached || cached.identity !== this.currentIdentity(accountId)) return null;
+    return cached.models.map((entry) => entry.id);
+  }
+
   /**
    * Whether `accountId` is known to support `model`. Returns `null` when the account's model
    * catalog has not been fetched yet so callers do not falsely block an unchecked account.
@@ -164,6 +190,9 @@ export class OrchestratorSettings {
     if (!model) return null;
     const cached = this.catalogs.get(accountId);
     if (!cached) return null;
+    if (typeof this.service?.store?.readonlyData === "function" && cached.identity !== this.currentIdentity(accountId)) {
+      return null;
+    }
     const normalized = model.trim().toLowerCase().replace(/^antigravity\//, "");
     const stripped = normalized.replace(MODEL_EFFORT_SUFFIX, "");
     return cached.models.some((entry) => {
@@ -177,6 +206,17 @@ export class OrchestratorSettings {
     });
   }
 
+  async ensureModelSupport(accountId: string, model: string | null | undefined): Promise<boolean | null> {
+    if (!model) return null;
+    const identity = this.currentIdentity(accountId);
+    const cached = this.catalogs.get(accountId);
+    const fresh = cached && cached.identity === identity && Date.now() - cached.fetchedAt < CATALOG_TTL_MS;
+    if (!fresh) {
+      await this.catalog(accountId, identity, false).catch(() => null);
+    }
+    return this.supportsModel(accountId, model);
+  }
+
   private catalog(accountId: string, identity: string, refresh: boolean): Promise<CatalogModel[] | null> {
     const cached = this.catalogs.get(accountId);
     const usable = cached && cached.identity === identity ? cached : undefined;
@@ -187,7 +227,10 @@ export class OrchestratorSettings {
     const inflight = this.fetching.get(accountId);
     if (inflight) return inflight;
     const task = (async () => {
-      const agy = await resolveAgy();
+      if (accountId !== SYSTEM_ACCOUNT_ID && !(await this.service.hasSignInFile(accountId))) {
+        return null;
+      }
+      const agy = await this.service.agy();
       if (!agy) throw new Error("Antigravity CLI (agy) was not found.");
       if (accountId !== SYSTEM_ACCOUNT_ID) await this.service.ensureAccountProfile(accountId);
       const result = await runAgy(agy, ["models"], {
@@ -202,7 +245,10 @@ export class OrchestratorSettings {
         return usable?.models ?? null;
       }
       this.failures.delete(accountId);
+      const prevIds = usable?.models.map((entry) => entry.id).join("\n") ?? "";
+      const nextIds = models.map((entry) => entry.id).join("\n");
       this.catalogs.set(accountId, { models, fetchedAt: Date.now(), identity });
+      if (prevIds !== nextIds) this.service.notifyChange();
       return models;
     })().finally(() => {
       if (this.fetching.get(accountId) === task) this.fetching.delete(accountId);
@@ -217,16 +263,14 @@ export class OrchestratorSettings {
     const accounts = accountState.accounts.filter((account) => account.usable && account.status !== "signed-out");
     const catalogs = new Map<string, CatalogModel[]>();
     let error: string | null = null;
-    await Promise.all(
-      accounts.map(async (account) => {
-        try {
-          const models = await this.catalog(account.id, account.email ?? "", refresh);
-          if (models) catalogs.set(account.id, models);
-        } catch (failure) {
-          error = failure instanceof Error ? failure.message : String(failure);
-        }
-      }),
-    );
+    await runPool(accounts, CATALOG_CONCURRENCY, async (account) => {
+      try {
+        const models = await this.catalog(account.id, account.email ?? "", refresh);
+        if (models) catalogs.set(account.id, models);
+      } catch (failure) {
+        error = failure instanceof Error ? failure.message : String(failure);
+      }
+    });
     // Keep configured account order, with the system sign-in first when present.
     const ordered = new Map(
       [...catalogs].sort(
@@ -269,6 +313,8 @@ export class OrchestratorSettings {
     accountId?: string;
     inheritGlobal?: boolean;
   }): Promise<OrchestratorState> {
+    await this.service.store.load();
+    this.service.store.assertWritable();
     const state = await this.state();
     const known = (families: readonly ModelFamily[], label: string) =>
       families.some((family) => family.variants.some((variant) => variant.label === label));
@@ -278,7 +324,10 @@ export class OrchestratorSettings {
     if (update.executor && !known(state.executors, update.executor)) {
       throw new Error(`${update.executor} is not an executor model your accounts can use.`);
     }
-    if (update.accountId && update.accountId !== SYSTEM_ACCOUNT_ID) {
+    if (update.accountId === SYSTEM_ACCOUNT_ID) {
+      throw new Error("The system account uses the global Orchestrator setting.");
+    }
+    if (update.accountId) {
       if (update.inheritGlobal) {
         await this.service.setAccountOptions(update.accountId, { orchestratorOverride: null });
         return this.state();
@@ -348,8 +397,8 @@ export class OrchestratorSettings {
     options?: { onContext?: (ctx: PluginHandlerContext) => void },
   ): Array<() => void> {
     return [
-      this.service.onStatusUpdated(({ accountId, signedInChanged }) => {
-        if (signedInChanged) this.invalidateAccount(accountId);
+      this.service.onStatusUpdated(({ accountId, signedInChanged, identityChanged }) => {
+        if (signedInChanged || identityChanged) this.invalidateAccount(accountId);
       }),
       server.addHook("agent.turn.after", async ({ agent }, ctx) => {
         options?.onContext?.(ctx);

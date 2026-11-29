@@ -11,15 +11,16 @@ export const FAKE_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
 
 /**
  * Environment added to an agent session on a profile account. HOME moves agy's data directory and
- * hides the keyring sign-in; SSH_CONNECTION makes agy store its own sign-in in a file inside HOME.
- * ANTIGRAVITY_HOME is ignored by agy, but Paseo's built-in usage source reads it to show the quota
- * of the account the agent runs on.
+ * hides the keyring sign-in; AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 explicitly selects file-backed
+ * sign-in (with SSH_CONNECTION kept for older agy builds). ANTIGRAVITY_HOME is ignored by agy,
+ * but Paseo's built-in usage source reads it to show the quota of the account the agent runs on.
  */
 export function sessionEnv(accountId: string, current: Readonly<Record<string, string>>): Record<string, string> {
   if (accountId === SYSTEM_ACCOUNT_ID) return {};
   return {
     HOME: profileHome(accountId),
     SSH_CONNECTION: current.SSH_CONNECTION || FAKE_SSH_CONNECTION,
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
     ANTIGRAVITY_HOME: profileCliDir(accountId),
   };
 }
@@ -66,13 +67,20 @@ export function runAgy(
     let stderr = "";
     let timedOut = false;
     let stopped = false;
+    let killTimer: NodeJS.Timeout | undefined;
     const cap = 4 * 1024 * 1024;
+    const terminate = () => {
+      child.kill("SIGTERM");
+      if (!killTimer) {
+        killTimer = setTimeout(() => child.kill("SIGKILL"), 2000);
+        killTimer.unref();
+      }
+    };
     const check = () => {
       if (stopped || !options.stopWhen) return;
       if (options.stopWhen.test(stdout) || options.stopWhen.test(stderr)) {
         stopped = true;
-        child.kill("SIGTERM");
-        setTimeout(() => child.kill("SIGKILL"), 2000).unref();
+        terminate();
       }
     };
     child.stdout.on("data", (chunk: Buffer) => {
@@ -85,15 +93,16 @@ export function runAgy(
     });
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 2000).unref();
+      terminate();
     }, options.timeoutMs);
     child.on("error", (error) => {
       clearTimeout(timer);
+      clearTimeout(killTimer);
       resolve({ code: null, stdout, stderr: `${stderr}${error.message}`, timedOut, stopped });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      clearTimeout(killTimer);
       resolve({ code, stdout, stderr, timedOut, stopped });
     });
   });
@@ -154,11 +163,11 @@ function firstMeaningfulLine(text: string): string {
 }
 
 /** Reads an account's quota with `agy -p /usage`, which also tells whether it is signed in. */
-export async function probeAccount(agyPath: string, accountId: string): Promise<ProbeResult> {
+export async function probeAccount(agyPath: string, accountId: string, timeoutMs = 25_000): Promise<ProbeResult> {
   const result = await runAgy(agyPath, ["-p", "/usage", "--output-format", "json"], {
     env: commandEnv(accountId),
     cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
-    timeoutMs: 25_000,
+    timeoutMs,
     stopWhen: NEEDS_SIGN_IN,
   });
   if (result.stopped) return { kind: "signed-out", detail: "Not signed in" };
@@ -242,16 +251,23 @@ export function readPlan(agyPath: string, accountId: string): Promise<AccountPla
       detached: false,
     });
     let settled = false;
+    let exited = false;
     let stdout = "";
     let stderr = "";
+    let killTimer: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => finish(null), PLAN_TIMEOUT_MS);
     function finish(plan: AccountPlan | null) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       child.stdin.destroy();
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 2000).unref();
+      if (!exited) {
+        child.kill("SIGTERM");
+        if (!killTimer) {
+          killTimer = setTimeout(() => child.kill("SIGKILL"), 2000);
+          killTimer.unref();
+        }
+      }
       resolve(plan);
     }
     function send(id: number, method: string, params: unknown) {
@@ -270,8 +286,16 @@ export function readPlan(agyPath: string, accountId: string): Promise<AccountPla
         finish(auth.success ? auth.data._meta.antigravity.tier : null);
       }
     }
-    child.on("error", () => finish(null));
-    child.on("close", () => finish(null));
+    child.on("error", () => {
+      exited = true;
+      clearTimeout(killTimer);
+      finish(null);
+    });
+    child.on("close", () => {
+      exited = true;
+      clearTimeout(killTimer);
+      finish(null);
+    });
     child.stdin.on("error", () => finish(null));
     child.stderr.on("data", (chunk: Buffer) => {
       if (stderr.length < 64 * 1024) stderr += chunk.toString("utf8");

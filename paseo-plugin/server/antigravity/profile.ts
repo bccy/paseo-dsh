@@ -1,4 +1,5 @@
-import type { Dirent, Stats } from "node:fs";
+import { createHash } from "node:crypto";
+import { constants as fsConstants, type Dirent, type Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { OrchestratorChoice } from "../../shared/antigravity/contracts";
@@ -27,6 +28,7 @@ import {
 export const CREDENTIAL_NAME = /(auth|token|cred|oauth|keyring|secret|account)/i;
 
 const locks = new Map<string, Promise<unknown>>();
+const lastSettingsBody = new Map<string, string>();
 let settingsSeq = 0;
 
 function withLock<T>(key: string, task: () => Promise<T>): Promise<T> {
@@ -205,13 +207,25 @@ async function syncSettings(cli: string, orchestratorOverride?: OrchestratorChoi
   }
   if (body === null) {
     // No settings of its own: a stale copy must not keep an old choice alive.
+    lastSettingsBody.delete(target);
     await fs.rm(target, { force: true });
     return;
+  }
+  if (lastSettingsBody.get(target) === body) {
+    const stat = await fs.lstat(target).catch(() => null);
+    if (stat?.isFile()) return;
+  } else {
+    const existing = await fs.readFile(target, "utf8").catch(() => null);
+    if (existing === body) {
+      lastSettingsBody.set(target, body);
+      return;
+    }
   }
   const temp = `${target}.paseo-${process.pid}-${Date.now()}-${++settingsSeq}.tmp`;
   try {
     await fs.writeFile(temp, body, { mode: 0o600 });
     await fs.rename(temp, target);
+    lastSettingsBody.set(target, body);
   } catch (error) {
     await fs.rm(temp, { force: true }).catch(() => undefined);
     throw error;
@@ -251,6 +265,71 @@ async function profileEntry(accountId: string, target: string): Promise<Stats | 
     stat = await fs.lstat(current).catch(() => null);
   }
   return stat;
+}
+
+const OAUTH_TOKEN_FILE = "antigravity-oauth-token";
+const LEGACY_TOKEN_BASENAME = /(?:oauth|token|cred)/i;
+const MAX_TOKEN_FILE_BYTES = 1024 * 1024;
+
+async function hashRealTokenFile(tokenPath: string): Promise<string | null> {
+  const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  let fh: fs.FileHandle | null = null;
+  try {
+    fh = await fs.open(tokenPath, fsConstants.O_RDONLY | noFollow);
+    const liveStat = await fh.stat();
+    if (!liveStat.isFile() || liveStat.size === 0 || liveStat.size > MAX_TOKEN_FILE_BYTES) return null;
+    const raw = Buffer.allocUnsafe(liveStat.size);
+    let offset = 0;
+    while (offset < liveStat.size) {
+      const { bytesRead } = await fh.read(raw, offset, liveStat.size - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    if (offset === 0) return null;
+    const digest = createHash("sha256").update(raw.subarray(0, offset)).digest("hex");
+    return `sha256:${digest}`;
+  } catch {
+    return null;
+  } finally {
+    await fh?.close().catch(() => undefined);
+  }
+}
+
+/** A fingerprint of agy's actual file-backed login, never exposing its contents or matching cache sidecars. */
+export async function profileSignInFingerprint(accountId: string): Promise<string | null> {
+  const tokenPath = path.join(profileCliDir(accountId), OAUTH_TOKEN_FILE);
+  const token = await profileEntry(accountId, tokenPath);
+  if (!token?.isFile() || token.size === 0 || token.size > MAX_TOKEN_FILE_BYTES) {
+    return null;
+  }
+  return hashRealTokenFile(tokenPath);
+}
+
+/**
+ * Lightweight stat-only check for whether a profile has its own file-backed OAuth credential.
+ * Checks `antigravity-oauth-token` first, and falls back to any legacy token/credential file
+ * previously recorded in `credentialFiles` (excluding cache sidecars like `installation_id`).
+ */
+export async function hasProfileSignInFile(
+  accountId: string,
+  legacyCredentialFiles?: readonly string[],
+): Promise<boolean> {
+  const tokenPath = path.join(profileCliDir(accountId), OAUTH_TOKEN_FILE);
+  const token = await profileEntry(accountId, tokenPath);
+  if (token?.isFile() && token.size > 0 && token.size <= MAX_TOKEN_FILE_BYTES) {
+    return true;
+  }
+  if (!legacyCredentialFiles || legacyCredentialFiles.length === 0) return false;
+  const home = profileHome(accountId);
+  for (const relative of legacyCredentialFiles) {
+    if (!LEGACY_TOKEN_BASENAME.test(path.basename(relative))) continue;
+    const candidate = path.resolve(home, relative);
+    const stat = await profileEntry(accountId, candidate);
+    if (stat?.isFile() && stat.size > 0 && stat.size <= MAX_TOKEN_FILE_BYTES) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Entries of a real folder in the profile. Never reads through a link, into the real home or elsewhere. */
@@ -494,6 +573,7 @@ export function removeProfile(accountId: string, label: string): Promise<Preserv
   return withLock(accountId, async () => {
     const home = profileHome(accountId);
     const cli = profileCliDir(accountId);
+    lastSettingsBody.delete(path.join(cli, "settings.json"));
     let folder: string | null = null;
     const moved: string[] = [];
     const movedSoFar = () => (folder ? ` Files moved so far are in ${displayPath(folder)}.` : "");
@@ -567,7 +647,8 @@ export async function scanAfterSignIn(accountId: string, since: number): Promise
   for (const entry of await readDirSafe(REAL_GEMINI)) {
     const full = path.join(REAL_GEMINI, entry.name);
     if (entry.name === "antigravity-cli") {
-      // The system sign-in's own folder: only its top-level files and the shared conversation dirs.
+      // The system sign-in's own folder: check top-level files and cache, never shared agent artifacts
+      // in brain/conversations/implicit (where running agents legitimately write files named e.g. auth.md).
       for (const file of await readDirSafe(full)) {
         const filePath = path.join(full, file.name);
         if (file.isFile() && CREDENTIAL_NAME.test(file.name)) {
@@ -575,13 +656,13 @@ export async function scanAfterSignIn(accountId: string, since: number): Promise
           if (stat && stat.mtimeMs >= since) leaked.push(filePath);
         }
       }
-      for (const shared of SHARED_CLI_DIRS) {
-        leaked.push(...(await scanCredentialFiles(path.join(full, shared), { since, maxDepth: 2 })));
-      }
+      leaked.push(...(await scanCredentialFiles(path.join(full, "cache"), { since, maxDepth: 2 })));
       continue;
     }
+    // Skip user skill/plugin configs and sandbox scratch dirs so unrelated edits never trip leak detection.
+    if (entry.name === "config" || entry.name === "sandbox") continue;
     if (entry.isDirectory()) {
-      leaked.push(...(await scanCredentialFiles(full, { since, maxDepth: 4 })));
+      leaked.push(...(await scanCredentialFiles(full, { since, maxDepth: 3 })));
     } else if (entry.isFile() && CREDENTIAL_NAME.test(entry.name)) {
       const stat = await fs.stat(full).catch(() => null);
       if (stat && stat.mtimeMs >= since) leaked.push(full);
@@ -613,6 +694,8 @@ export function deleteSignIn(accountId: string, recorded: readonly string[]): Pr
     } else if (cliIsRealDir) {
       for (const file of await scanCredentialFiles(cli, { since: 0, maxDepth: 4 })) targets.add(file);
     }
+    // Always include agy's canonical OAuth token file even if older records missed it.
+    targets.add(path.join(cli, OAUTH_TOKEN_FILE));
     const removed: string[] = [];
     for (const file of targets) {
       // lstat every path segment from profileRoot: a link or anything behind a linked dir is skipped.

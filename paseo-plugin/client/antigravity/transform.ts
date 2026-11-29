@@ -5,10 +5,12 @@ import type {
 } from "@getpaseo/plugin/client";
 import {
   ASK_QUESTION_TIMELINE_KIND,
+  COMPACT_TOOL_TIMELINE_KIND,
   STEPS_TIMELINE_KIND,
   SUBAGENT_LIST_TIMELINE_KIND,
   SUBAGENT_TIMELINE_KIND,
   type AskQuestionCard,
+  type CompactToolCard,
   type StepsCard,
   type SubagentCard,
   type SubagentCheck,
@@ -470,6 +472,14 @@ export function createAntigravityTimelineTransforms(): AntigravityTimelineTransf
       };
       return { items: [{ type: "plugin", kind: STEPS_TIMELINE_KIND, version: 1, data }] };
     }
+    if (
+      (item.name === "schedule" || item.name === "run_workflow" || item.name === "send_message") &&
+      item.detail.type === "unknown"
+    ) {
+      const data = buildCompactTool(item.name, item.detail.input, item.detail.output, status);
+      if (!data) return undefined;
+      return { items: [{ type: "plugin", kind: COMPACT_TOOL_TIMELINE_KIND, version: 1, data }] };
+    }
     return undefined;
   }
 
@@ -504,4 +514,88 @@ export function createAntigravityTimelineTransforms(): AntigravityTimelineTransf
     registerEchoTransform,
     clear,
   };
+}
+
+function compactOneLine(text: string, max: number): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  return collapsed.length > max ? `${collapsed.slice(0, max - 1)}…` : collapsed;
+}
+
+/**
+ * Strictly recognizes Antigravity's PascalCase `schedule`, `run_workflow`, and `send_message` inputs.
+ * Returns `null` for non-matching parameter shapes so DSH and other providers' tools remain unaltered.
+ */
+function buildCompactTool(
+  name: string,
+  input: unknown,
+  output: unknown,
+  status: CompactToolCard["status"],
+): CompactToolCard | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const record = input as Record<string, unknown>;
+  const rawOutput = extractToolOutput(output);
+  const clippedOutput = rawOutput ? (rawOutput.trim().length > 1200 ? `${rawOutput.trim().slice(0, 1199)}…` : rawOutput.trim()) : null;
+
+  if (name === "schedule") {
+    const prompt = typeof record.Prompt === "string" ? record.Prompt.trim() : "";
+    const cron = typeof record.CronExpression === "string" ? record.CronExpression.trim() : "";
+    const seconds =
+      typeof record.DurationSeconds === "number" && Number.isFinite(record.DurationSeconds) && record.DurationSeconds >= 0
+        ? record.DurationSeconds
+        : null;
+    if (!prompt || (!cron && seconds === null)) return null;
+    return {
+      tool: "schedule",
+      variant: cron ? "cron" : "timer",
+      expr: cron || `${seconds}s`,
+      target: null,
+      label: null,
+      subtitle: compactOneLine(prompt, 100),
+      detail: prompt.length > 1200 ? `${prompt.slice(0, 1199)}…` : prompt,
+      output: clippedOutput,
+      status,
+    };
+  }
+
+  if (name === "run_workflow") {
+    const scriptPath = typeof record.ScriptPath === "string" ? record.ScriptPath.trim() : "";
+    const script = typeof record.Script === "string" ? record.Script.trim() : "";
+    if (!scriptPath && !script) return null;
+    const desc = typeof record.Description === "string" ? record.Description.trim() : "";
+    const scriptName = scriptPath ? (scriptPath.split(/[/\\]/).pop() ?? scriptPath) : "";
+    return {
+      tool: "run_workflow",
+      variant: "default",
+      expr: scriptName || null,
+      target: null,
+      label: desc ? compactOneLine(desc, 80) : null,
+      subtitle: desc && scriptName ? scriptName : null,
+      detail:
+        scriptPath ||
+        (script ? (script.length > 1600 ? `${script.slice(0, 1599)}…` : script) : null) ||
+        (desc ? (desc.length > 1000 ? `${desc.slice(0, 999)}…` : desc) : null),
+      output: clippedOutput,
+      status,
+    };
+  }
+
+  if (name === "send_message") {
+    const recipient = typeof record.Recipient === "string" ? record.Recipient.trim() : "";
+    const message = typeof record.Message === "string" ? record.Message.trim() : "";
+    if (!recipient || !message) return null;
+    const shortTarget = UUID.test(recipient) ? recipient.slice(0, 8) : compactOneLine(recipient, 32);
+    return {
+      tool: "send_message",
+      variant: "default",
+      expr: null,
+      target: shortTarget,
+      label: null,
+      subtitle: compactOneLine(message, 100),
+      detail: message.length > 1600 ? `${message.slice(0, 1599)}…` : message,
+      output: clippedOutput,
+      status,
+    };
+  }
+
+  return null;
 }

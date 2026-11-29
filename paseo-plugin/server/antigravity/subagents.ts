@@ -15,6 +15,7 @@ import {
 } from "../../shared/antigravity/contracts";
 import type { ContextReader } from "./context";
 import { REAL_CLI_DIR } from "./paths";
+import { extractDelegationSender, isSwarmSystemMessage } from "./transcriptHead";
 import type { PaseoApi } from "./types";
 
 /**
@@ -234,22 +235,31 @@ function messageBody(content: string): string {
 }
 
 /**
- * Whether any of a conversation's initial messages came from `parentId` (agy names the sender).
- * Checks up to the first 5 `SYSTEM_MESSAGE`/`USER_INPUT` rows because swarm workers receive a
- * step-0 `sender=system` `[swarm]` notification before the step-1 `sender=<parentId>` brief.
+ * Whether any of a conversation's initial system messages came from `parentId`.
+ * Only trusts the `[Message]` header attributes on `SYSTEM_MESSAGE` rows (via
+ * `extractDelegationSender`) so a normal `USER_INPUT` mentioning `sender=<uuid>`
+ * can never spoof child ownership. Skips leading `sender=system` `[swarm]`
+ * notifications before the step-1 `sender=<parentId>` brief.
  */
 function sentBy(rows: readonly Row[], parentId: string): boolean | null {
   const initial = rows
     .filter((row) => row.type === "SYSTEM_MESSAGE" || row.type === "USER_INPUT")
     .slice(0, 5);
   if (initial.length === 0) return null;
-  let sawContent = false;
+  const expected = parentId.toLowerCase();
+  let sawDecisive = false;
   for (const row of initial) {
     if (!row.content) continue;
-    sawContent = true;
-    if (row.content.includes(`sender=${parentId}`)) return true;
+    if (row.type === "USER_INPUT") {
+      if (!sawDecisive) return false;
+      continue;
+    }
+    sawDecisive = true;
+    const sender = extractDelegationSender(row.type ?? null, row.content);
+    if (sender === expected) return true;
+    if (isSwarmSystemMessage(row.type ?? null, row.content)) continue;
   }
-  return sawContent ? false : null;
+  return sawDecisive ? false : null;
 }
 
 /** Roles and types `manage_subagents` listed, by conversation id. */
@@ -1341,6 +1351,19 @@ export class SubagentReader {
     }
     const entries = [...prefixMap.entries()].slice(-200).map(([prefix, summary]) => ({ prefix, summary }));
     return { byCommand, prefixes: entries };
+  }
+
+  /** Verifies that `childConversationId` belongs to `agentId`'s subagent / swarm tree. */
+  async isVerifiedChild(
+    paseo: PaseoApi,
+    agentId: string,
+    childConversationId: string,
+    expectedConversationId?: string,
+    prelisted?: SubagentList,
+  ): Promise<boolean> {
+    const listed = prelisted ?? (await this.list(paseo, agentId));
+    if (expectedConversationId && listed.conversationId !== expectedConversationId) return false;
+    return listed.subagents.some((entry) => entry.id === childConversationId);
   }
 
   forget(agentId: string): void {

@@ -3,6 +3,7 @@ import { Icon, SettingsCard, SettingsRow, SettingsSelect, SettingsSwitch, useToa
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
 import {
+  AUTO_ACCOUNT_ID,
   clearCooldownRpc,
   createAccountRpc,
   moveAccountRpc,
@@ -14,11 +15,12 @@ import {
   setFallbackRpc,
   signOutAccountRpc,
   type AccountSummary,
+  type DefaultAccountId,
   type FallbackStrategy,
 } from "../../shared/antigravity/contracts";
 import { AccountCard, type CardAction } from "./AccountCard";
 import type { AgentObservation } from "./agents";
-import { AccountAgentsDialog, ConfirmRemove, NameDialog, RecoverFilesDialog } from "./dialogs";
+import { AccountAgentsDialog, ConfirmRemove, NameDialog, NoteDialog, RecoverFilesDialog } from "./dialogs";
 import { displayLabel } from "./labels";
 import { errorMessage, useAntigravityTranslation } from "./messages";
 import { AccountOrchestratorDialog, OrchestratorRows } from "./orchestrator";
@@ -41,6 +43,7 @@ export interface AntigravityTabProps {
 type Dialog =
   | { kind: "add" }
   | { kind: "rename"; account: AccountSummary }
+  | { kind: "editNote"; account: AccountSummary }
   | { kind: "remove"; account: AccountSummary }
   | { kind: "signIn"; account: AccountSummary }
   | { kind: "recoverFiles"; account: AccountSummary }
@@ -203,6 +206,8 @@ export function AntigravityTabContent({
         });
       case "rename":
         return openDialog({ kind: "rename", account }, wasModalMenuOpen);
+      case "editNote":
+        return openDialog({ kind: "editNote", account }, wasModalMenuOpen);
       case "remove":
         return openDialog({ kind: "remove", account }, wasModalMenuOpen);
       case "signIn":
@@ -220,20 +225,36 @@ export function AntigravityTabContent({
   const columns = contentWidth >= 820 ? 2 : 1;
   const cardWidth = columns === 2 ? (contentWidth - gap) / 2 : contentWidth;
   const profiles = data?.accounts.filter((account) => account.kind === "profile") ?? [];
-  const fallback = data?.accounts.find((account) => account.id === data.defaultAccountId);
+  const isAutoDefault = data?.defaultAccountId === AUTO_ACCOUNT_ID;
+  const resolvedAutoAccount = data?.resolvedDefaultAccountId
+    ? data.accounts.find((account) => account.id === data.resolvedDefaultAccountId)
+    : undefined;
+  const fallback = isAutoDefault
+    ? resolvedAutoAccount
+    : data?.accounts.find((account) => account.id === data.defaultAccountId);
   const defaultUnavailable =
-    fallback && fallback.kind === "profile" && (!fallback.usable || fallback.status === "signed-out");
+    !isAutoDefault &&
+    fallback &&
+    fallback.kind === "profile" &&
+    (!fallback.usable || fallback.status === "signed-out");
   // An odd number of cards leaves room for the add tile beside the last one.
   const showAddTile = data !== undefined && (profiles.length === 0 || (columns === 2 && data.accounts.length % 2 === 1));
 
   return (
     <View
-      style={{ width: "100%", gap: compact ? space.xl : space.xxl }}
+      style={{
+        width: "100%",
+        gap: compact ? space.xl : space.xxl,
+        zIndex: openMenuId && !useModalMenu ? 2 : 0,
+      }}
       onLayout={(event) => {
         const nextWidth = event.nativeEvent.layout.width;
         setMeasuredWidth((prev) => (Math.abs(prev - nextWidth) < 1 ? prev : nextWidth));
       }}
     >
+      {/* React Native Web gives each View its own stacking context (z-index: 0). Layer
+          non-accessible dismiss Pressables at each ancestor so clicks outside the menu close
+          it while menu items stay on top. */}
       {openMenuId && !useModalMenu ? (
         <Pressable
           accessibilityRole="button"
@@ -271,7 +292,15 @@ export function AntigravityTabContent({
       ) : null}
 
       {data ? (
-        <View style={{ gap: space.md, zIndex: openMenuId ? 20 : 0 }}>
+        <View style={{ gap: space.md, zIndex: openMenuId && !useModalMenu ? 20 : 0 }}>
+          {openMenuId && !useModalMenu ? (
+            <Pressable
+              accessible={false}
+              focusable={false}
+              onPress={() => setOpenMenuId(null)}
+              style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 50 }}
+            />
+          ) : null}
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
             <SectionTitle colors={colors} title={t("accountsHeading")} count={data.accounts.length} />
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
@@ -306,7 +335,15 @@ export function AntigravityTabContent({
               />
             </View>
           </View>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap, zIndex: openMenuId && !useModalMenu ? 60 : 0 }}>
+            {openMenuId && !useModalMenu ? (
+              <Pressable
+                accessible={false}
+                focusable={false}
+                onPress={() => setOpenMenuId(null)}
+                style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 500 }}
+              />
+            ) : null}
             {data.accounts.map((account, index) => {
               const isOpen = openMenuId === account.id;
               return (
@@ -315,7 +352,7 @@ export function AntigravityTabContent({
                   style={{
                     width: cardWidth || "100%",
                     alignSelf: "stretch",
-                    zIndex: isOpen ? 100 : data.accounts.length - index,
+                    zIndex: isOpen ? 1000 : data.accounts.length - index,
                   }}
                 >
                   <AccountCard
@@ -349,12 +386,27 @@ export function AntigravityTabContent({
           <SettingsCard>
             <SettingsSelect
               label={t("overview.default")}
+              hint={
+                isAutoDefault
+                  ? resolvedAutoAccount
+                    ? t("autoRouting.currentBest", {
+                        account: displayLabel(resolvedAutoAccount.label, t, resolvedAutoAccount.kind),
+                      })
+                    : t("autoRouting.noEligible")
+                  : undefined
+              }
               value={data.defaultAccountId}
-              options={data.accounts
-                .filter((account) => account.usable)
-                .map((account) => ({ value: account.id, label: displayLabel(account.label, t, account.kind) }))}
+              options={[
+                { value: AUTO_ACCOUNT_ID, label: t("autoRouting.label") },
+                ...data.accounts
+                  .filter((account) => account.usable || account.id === data.defaultAccountId)
+                  .map((account) => {
+                    const base = displayLabel(account.label, t, account.kind);
+                    return { value: account.id, label: account.note ? `${base} · ${account.note}` : base };
+                  }),
+              ]}
               onValueChange={(accountId) => {
-                void setDefault({ accountId })
+                void setDefault({ accountId: accountId as DefaultAccountId })
                   .then(accept)
                   .catch((reason: unknown) => toast.error(errorMessage(reason)));
               }}
@@ -384,7 +436,7 @@ export function AntigravityTabContent({
             />
             <SettingsSelect
               label={t("settings.strategy")}
-              disabled={!data.fallback.enabled}
+              disabled={!data.fallback.enabled && !isAutoDefault}
               value={data.fallback.strategy}
               options={[
                 { value: "order", label: t("settings.strategyOrder") },
@@ -393,6 +445,24 @@ export function AntigravityTabContent({
               ]}
               onValueChange={(value) => {
                 void setFallback({ strategy: value as FallbackStrategy })
+                  .then(accept)
+                  .catch((reason: unknown) => toast.error(errorMessage(reason)));
+              }}
+            />
+            <SettingsSelect
+              label={t("preemptive.label")}
+              hint={t("preemptive.hint")}
+              disabled={!data.fallback.enabled}
+              value={String(data.fallback.preemptiveThreshold)}
+              options={[
+                { value: "0", label: t("preemptive.off") },
+                { value: "0.05", label: t("preemptive.threshold", { percent: 5 }) },
+                { value: "0.1", label: t("preemptive.threshold", { percent: 10 }) },
+                { value: "0.15", label: t("preemptive.threshold", { percent: 15 }) },
+                { value: "0.2", label: t("preemptive.threshold", { percent: 20 }) },
+              ]}
+              onValueChange={(value) => {
+                void setFallback({ preemptiveThreshold: Number(value) })
                   .then(accept)
                   .catch((reason: unknown) => toast.error(errorMessage(reason)));
               }}
@@ -444,6 +514,18 @@ export function AntigravityTabContent({
           onSubmit={async (label) => {
             accept(await rename({ accountId: dialog.account.id, label }));
             setDialog(null);
+          }}
+        />
+      ) : null}
+      {dialog?.kind === "editNote" ? (
+        <NoteDialog
+          colors={colors}
+          account={dialog.account}
+          onClose={() => setDialog(null)}
+          onSubmit={async (note) => {
+            accept(await setOptions({ accountId: dialog.account.id, note }));
+            setDialog(null);
+            toast.show(note ? t("note.saved") : t("note.cleared"), { variant: "success" });
           }}
         />
       ) : null}

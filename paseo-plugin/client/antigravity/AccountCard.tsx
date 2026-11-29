@@ -11,6 +11,7 @@ import { Avatar, Badge, Bar, Button, Callout, Card, Divider, hueFor, IconButton,
 export type CardAction =
   | "refresh"
   | "rename"
+  | "editNote"
   | "makeDefault"
   | "moveUp"
   | "moveDown"
@@ -88,7 +89,11 @@ function Meter({
       <Bar colors={colors} fraction={bucket.disabled ? 0 : (fraction ?? 0)} tone={tone} height={5} />
       {/* Always one line tall, so cards with and without reset times line up. */}
       <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
-        {bucket.resetTime && !bucket.disabled ? t("resets", { time: relative(bucket.resetTime, now, locale) }) : "\u00a0"}
+        {bucket.resetTime && !bucket.disabled
+          ? Date.parse(bucket.resetTime) <= now
+            ? t("resetting")
+            : t("resets", { time: relative(bucket.resetTime, now, locale) })
+          : "\u00a0"}
       </Text>
     </View>
   );
@@ -252,6 +257,7 @@ export function AccountCard({
 
   const menuItems: Array<{ id: CardAction; label: string; icon: string; danger?: boolean }> = [
     { id: "rename", label: t("action.rename"), icon: "PenLine" },
+    { id: "editNote", label: t("note.action"), icon: "StickyNote" },
   ];
   if (!account.isDefaultForNewAgents && account.usable) {
     menuItems.push({ id: "makeDefault", label: t("action.makeDefault"), icon: "Star" });
@@ -306,6 +312,11 @@ export function AccountCard({
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs + 2 }}>
           <Badge colors={colors} label={statusLabel} tone={tone} dot />
+          {account.note ? (
+            <Pressable accessibilityRole="button" onPress={() => onAction("editNote")}>
+              <Badge colors={colors} label={account.note} icon="StickyNote" />
+            </Pressable>
+          ) : null}
           {account.plan ? <Badge colors={colors} label={account.plan} icon="Sparkles" /> : null}
           <Badge colors={colors} label={t(`kind.${account.kind}`)} icon={isProfile ? "UserRound" : "KeyRound"} />
           {!account.fallbackEnabled ? <Badge colors={colors} label={t("badgeNoFallback")} icon="ShieldOff" /> : null}
@@ -413,6 +424,14 @@ export function AccountCard({
           />
         </View>
       </View>
+      {menuOpen && !useModalMenu ? (
+        <Pressable
+          accessible={false}
+          focusable={false}
+          onPress={onToggleMenu}
+          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 10 }}
+        />
+      ) : null}
       {menuOpen ? (
         <Menu
           colors={colors}

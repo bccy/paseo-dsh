@@ -59,12 +59,14 @@ export interface PluginNotificationsDispatcher {
 const REASON_LABELS: Record<NotificationLocale, Record<FailureReason, string>> = {
   "zh-CN": {
     quota: "额度用完",
+    "low-quota": "低额度预切",
     auth: "登录失效",
     transient: "连续出错",
     error: "连续出错",
   },
   en: {
     quota: "quota exhausted",
+    "low-quota": "low quota pre-switch",
     auth: "sign-in expired",
     transient: "repeated errors",
     error: "repeated errors",

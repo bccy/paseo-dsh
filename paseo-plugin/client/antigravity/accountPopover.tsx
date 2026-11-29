@@ -126,6 +126,7 @@ export function makeAccountPopover(
           const label = displayLabel(account.label, t, account.kind);
           const titleLine = [
             label,
+            account.note,
             account.kind === "profile" && account.status === "signed-out" ? null : account.email,
             account.plan,
           ]

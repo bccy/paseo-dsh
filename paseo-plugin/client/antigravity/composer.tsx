@@ -1,6 +1,10 @@
 import { useComposer, type PluginComposer } from "@getpaseo/plugin/client";
 import { Select } from "@getpaseo/plugin/client/ui";
-import { ACCOUNT_METADATA_KEY, isAntigravityProvider } from "../../shared/antigravity/contracts";
+import {
+  ACCOUNT_METADATA_KEY,
+  AUTO_ACCOUNT_ID,
+  isAntigravityProvider,
+} from "../../shared/antigravity/contracts";
 import { displayLabel } from "./labels";
 import { useAntigravityTranslation } from "./messages";
 import { useAccounts } from "./useAccounts";
@@ -16,17 +20,30 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
     (account) => account.usable && (account.status !== "signed-out" || account.id === activeValue),
   );
   const candidates = selectable.length > 0 ? selectable : data.accounts.filter((account) => account.usable);
-  const options = candidates.map((account) => {
-    const email = account.kind === "profile" && account.status === "signed-out" ? null : account.email;
-    return {
-      value: account.id,
-      label: displayLabel(account.label, t, account.kind),
-      description: t("composerDescription", {
-        detail: [email ?? t(`kind.${account.kind}`), account.plan].filter(Boolean).join(" · "),
-        status: t(`status.${account.status}`),
-      }),
-    };
-  });
+  const resolvedAuto = data.resolvedDefaultAccountId
+    ? data.accounts.find((account) => account.id === data.resolvedDefaultAccountId)
+    : undefined;
+  const options = [
+    {
+      value: AUTO_ACCOUNT_ID,
+      label: t("autoRouting.label"),
+      description: resolvedAuto
+        ? t("autoRouting.currentBest", { account: displayLabel(resolvedAuto.label, t, resolvedAuto.kind) })
+        : t("autoRouting.description"),
+    },
+    ...candidates.map((account) => {
+      const email = account.kind === "profile" && account.status === "signed-out" ? null : account.email;
+      const baseLabel = displayLabel(account.label, t, account.kind);
+      return {
+        value: account.id,
+        label: account.note ? `${baseLabel} · ${account.note}` : baseLabel,
+        description: t("composerDescription", {
+          detail: [email ?? t(`kind.${account.kind}`), account.plan].filter(Boolean).join(" · "),
+          status: t(`status.${account.status}`),
+        }),
+      };
+    }),
+  ];
   return (
     <Select
       title={t("account")}

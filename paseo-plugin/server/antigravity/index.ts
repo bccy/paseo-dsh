@@ -5,14 +5,17 @@ import {
   createAccountRpc,
   getOrchestratorRpc,
   listAccountsRpc,
+  listAgentArtifactsRpc,
   listSubagentsRpc,
   migrateAccountAgentsRpc,
   moveAccountRpc,
+  readAgentArtifactRpc,
   recoverSavedFilesRpc,
   refreshAccountsRpc,
   removeAccountRpc,
   renameAccountRpc,
   savedFilesRpc,
+  searchArtifactsAttachmentRpc,
   setAccountOptionsRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
@@ -28,6 +31,7 @@ import {
   watchAccountsSubscription,
 } from "../../shared/antigravity/contracts";
 import { AccountService } from "./accounts";
+import { ArtifactReader } from "./artifacts";
 import { ContextReader } from "./context";
 import { FallbackController } from "./fallback";
 import { PendingSwitches, migrateAccountAgents, registerHooks, switchAgentAccount } from "./hooks";
@@ -75,6 +79,7 @@ export function registerAntigravityServer(
     getAccountLabels: () => service.accountLabels(),
   });
   const subagents = new SubagentReader(context);
+  const artifacts = new ArtifactReader(context, subagents);
   const orchestrator = new OrchestratorSettings(service);
   const detectPresence = opts.detectPresence ?? (() => detectAntigravityPresence());
   const registerOpenBefore = opts.registerOpenBefore ?? shouldRegisterAntigravityOpenHookSync();
@@ -89,6 +94,8 @@ export function registerAntigravityServer(
   let sweepTimer: NodeJS.Timeout | null = null;
 
   const fallback = new FallbackController(service, pending, orchestrator, opts.notifications);
+  service.setModelProvider((accountId) => orchestrator.supportedModelIds(accountId));
+  service.setDefaultResolver((accounts, strategy) => fallback.pickBestSync(accounts, null, strategy));
   const removers: Array<() => void> = [];
   const lastAccountStatus = new Map<string, string>();
   removers.push(
@@ -124,7 +131,8 @@ export function registerAntigravityServer(
       ...registerHooks(server, service, pending, fallback, {
         registerOpenBefore,
         onContext,
-        onConversationAccount: (conversationId, accountId) => stats.recordConversationAccount(conversationId, accountId),
+        onConversationAccount: (conversationId, accountId, at) =>
+          stats.recordConversationAccount(conversationId, accountId, at),
         onAgentArchived: (agentId) => {
           context.forget(agentId);
           subagents.forget(agentId);
@@ -178,10 +186,10 @@ export function registerAntigravityServer(
       return service.state();
     });
 
-    server.handle(setAccountOptionsRpc, async ({ accountId, fallbackEnabled, orchestratorOverride }, ctx) => {
+    server.handle(setAccountOptionsRpc, async ({ accountId, fallbackEnabled, note, orchestratorOverride }, ctx) => {
       onContext?.(ctx);
       await ready;
-      await service.setAccountOptions(accountId, { fallbackEnabled, orchestratorOverride });
+      await service.setAccountOptions(accountId, { fallbackEnabled, note, orchestratorOverride });
       return service.state();
     });
 
@@ -301,6 +309,21 @@ export function registerAntigravityServer(
       return subagents.toolSummaries(ctx.paseo, agentId);
     });
 
+    server.handle(listAgentArtifactsRpc, async ({ agentId }, ctx) => {
+      onContext?.(ctx);
+      return artifacts.list(ctx.paseo, agentId);
+    });
+
+    server.handle(readAgentArtifactRpc, async ({ agentId, conversationId, path: artifactPath }, ctx) => {
+      onContext?.(ctx);
+      return artifacts.read(ctx.paseo, agentId, conversationId, artifactPath);
+    });
+
+    server.handle(searchArtifactsAttachmentRpc, async ({ query }, ctx) => {
+      onContext?.(ctx);
+      return artifacts.searchAttachments(query);
+    });
+
     server.handle(getOrchestratorRpc, async ({ refresh }, ctx) => {
       onContext?.(ctx);
       await ready;
@@ -349,7 +372,8 @@ export function registerAntigravityServer(
         void ready
           .then(async () => {
             const state = await service.state();
-            await service.refreshOne(state.defaultAccountId);
+            const target = state.resolvedDefaultAccountId ?? state.accounts[0]?.id;
+            if (target) await service.refreshOne(target);
           })
           .catch(() => undefined);
       }, 3 * 60_000);

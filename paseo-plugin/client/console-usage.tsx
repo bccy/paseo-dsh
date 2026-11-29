@@ -19,6 +19,7 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
+import { UNATTRIBUTED_ACCOUNT_ID } from "../shared/antigravity/contracts";
 import { pricingUpdateRpc } from "../shared/pricing";
 import type { CapabilitiesSnapshot } from "../shared/capabilities";
 import {
@@ -35,6 +36,7 @@ import {
   type UsageScope,
   type UsageSource,
   type UsageStats,
+  type UsageTopConversation,
   type UsageTotals,
 } from "../shared/usage";
 import {
@@ -1638,6 +1640,314 @@ export interface ConsoleUsageTabProps {
   onOpenPricing?: (focusModel?: string | null) => void;
 }
 
+type AccountSortKey = "tokens" | "cost" | "requests" | "sessions";
+
+function displayAccountName(id: string, label: string, isZh: boolean): string {
+  if (id === UNATTRIBUTED_ACCOUNT_ID || label === UNATTRIBUTED_ACCOUNT_ID) {
+    return isZh ? "未归因" : "Unattributed";
+  }
+  return label;
+}
+
+function AccountBreakdownTable({
+  colors,
+  accounts,
+  currency,
+  locale,
+  totalSessions,
+  selectedAccountId,
+  onSelectAccount,
+}: {
+  colors: Colors;
+  accounts: readonly UsageAccountRow[];
+  currency: Currency;
+  locale: string;
+  totalSessions?: number;
+  selectedAccountId: string | null;
+  onSelectAccount(accountId: string | null): void;
+}) {
+  const isZh = locale.startsWith("zh");
+  const [sortKey, setSortKey] = useState<AccountSortKey>("tokens");
+  const [desc, setDesc] = useState(true);
+
+  const sorted = useMemo(() => {
+    const list = [...accounts];
+    list.sort((a, b) => {
+      const val = (row: UsageAccountRow) =>
+        sortKey === "cost"
+          ? row.cost
+          : sortKey === "requests"
+            ? row.requests
+            : sortKey === "sessions"
+              ? (row.sessions ?? 0)
+              : row.totalTokens;
+      const diff = val(a) - val(b);
+      if (diff !== 0) return desc ? -diff : diff;
+      return a.label.localeCompare(b.label);
+    });
+    return list;
+  }, [accounts, sortKey, desc]);
+
+  const totals = useMemo(() => {
+    const sum = { sessions: 0, requests: 0, totalTokens: 0, cost: 0, pricedRequests: 0 };
+    for (const row of accounts) {
+      sum.sessions += row.sessions ?? 0;
+      sum.requests += row.requests;
+      sum.totalTokens += row.totalTokens;
+      sum.cost += row.cost;
+      sum.pricedRequests += row.pricedRequests;
+    }
+    if (typeof totalSessions === "number") sum.sessions = totalSessions;
+    return sum;
+  }, [accounts, totalSessions]);
+
+  const toggle = (nextKey: AccountSortKey) => {
+    if (sortKey === nextKey) setDesc((v) => !v);
+    else {
+      setSortKey(nextKey);
+      setDesc(true);
+    }
+  };
+
+  const sortMark = (col: AccountSortKey) => (sortKey === col ? (desc ? " ↓" : " ↑") : "");
+
+  return (
+    <Card colors={colors} style={{ padding: space.lg, gap: space.sm }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+        <Text style={{ ...font.heading, color: colors.foreground }}>
+          {isZh ? "按账号明细" : "By account"}
+        </Text>
+        <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+          {isZh ? "点击账号行筛选" : "Tap row to filter"}
+        </Text>
+      </View>
+
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          paddingVertical: space.xs,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.border,
+          gap: space.sm,
+        }}
+      >
+        <Text style={{ ...font.caption, color: colors.foregroundMuted, flex: 1 }}>
+          {isZh ? "账号" : "Account"}
+        </Text>
+        {(
+          [
+            ["sessions", isZh ? "对话" : "Chats", 52],
+            ["requests", isZh ? "请求" : "Reqs", 58],
+            ["tokens", "Tokens", 76],
+            ["cost", isZh ? "费用" : "Cost", 78],
+          ] as const
+        ).map(([col, title, colW]) => (
+          <Pressable
+            key={col}
+            accessibilityRole="button"
+            onPress={() => toggle(col)}
+            style={{ width: colW, alignItems: "flex-end" }}
+          >
+            <Text
+              numberOfLines={1}
+              style={{
+                ...font.caption,
+                fontWeight: sortKey === col ? "600" : "500",
+                color: sortKey === col ? colors.accent : colors.foregroundMuted,
+              }}
+            >
+              {`${title}${sortMark(col)}`}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+
+      {sorted.map((row) => {
+        const active = selectedAccountId === row.id;
+        const share = totals.totalTokens > 0 ? row.totalTokens / totals.totalTokens : 0;
+        const name = displayAccountName(row.id, row.label, isZh);
+        return (
+          <Pressable
+            key={row.id}
+            accessibilityRole="button"
+            accessibilityState={{ selected: active }}
+            onPress={() => onSelectAccount(active ? null : row.id)}
+            style={(state) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              paddingVertical: space.xs + 2,
+              paddingHorizontal: space.xs,
+              borderRadius: radius.sm,
+              gap: space.sm,
+              backgroundColor: active
+                ? tint(colors.accent, 0.12)
+                : (state as PressState).hovered || (state as PressState).pressed
+                  ? tint(colors.foreground, 0.04)
+                  : "transparent",
+            })}
+          >
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text
+                numberOfLines={1}
+                style={{
+                  ...font.small,
+                  fontWeight: active ? "600" : "500",
+                  color: active ? colors.accent : colors.foreground,
+                }}
+              >
+                {name}
+              </Text>
+              <Bar colors={colors} fraction={share} tone={row.id === UNATTRIBUTED_ACCOUNT_ID ? "neutral" : "accent"} height={3} />
+            </View>
+            <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, width: 52, textAlign: "right" }}>
+              {integer(row.sessions ?? 0, locale)}
+            </Text>
+            <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, width: 58, textAlign: "right" }}>
+              {integer(row.requests, locale)}
+            </Text>
+            <Text style={{ ...font.caption, ...tabular, color: colors.foreground, width: 76, textAlign: "right" }}>
+              {tokens(row.totalTokens)}
+            </Text>
+            <Text style={{ ...font.caption, ...tabular, color: colors.foreground, width: 78, textAlign: "right" }}>
+              {row.pricedRequests > 0 ? money(row.cost, currency, locale) : "—"}
+            </Text>
+          </Pressable>
+        );
+      })}
+
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          paddingTop: space.xs + 2,
+          paddingHorizontal: space.xs,
+          borderTopWidth: 1,
+          borderTopColor: colors.border,
+          gap: space.sm,
+        }}
+      >
+        <Text style={{ ...font.caption, fontWeight: "600", color: colors.foregroundMuted, flex: 1 }}>
+          {isZh ? "合计" : "Total"}
+        </Text>
+        <Text style={{ ...font.caption, ...tabular, fontWeight: "600", color: colors.foregroundMuted, width: 52, textAlign: "right" }}>
+          {integer(totals.sessions, locale)}
+        </Text>
+        <Text style={{ ...font.caption, ...tabular, fontWeight: "600", color: colors.foregroundMuted, width: 58, textAlign: "right" }}>
+          {integer(totals.requests, locale)}
+        </Text>
+        <Text style={{ ...font.caption, ...tabular, fontWeight: "600", color: colors.foreground, width: 76, textAlign: "right" }}>
+          {tokens(totals.totalTokens)}
+        </Text>
+        <Text style={{ ...font.caption, ...tabular, fontWeight: "600", color: colors.foreground, width: 78, textAlign: "right" }}>
+          {totals.pricedRequests > 0 ? money(totals.cost, currency, locale) : "—"}
+        </Text>
+      </View>
+    </Card>
+  );
+}
+
+function TopConversationsTable({
+  colors,
+  conversations,
+  currency,
+  locale,
+  activeAgentByConversation,
+  onOpenAgent,
+}: {
+  colors: Colors;
+  conversations: readonly UsageTopConversation[];
+  currency: Currency;
+  locale: string;
+  activeAgentByConversation: ReadonlyMap<string, string>;
+  onOpenAgent?: (agentId: string) => void;
+}) {
+  const isZh = locale.startsWith("zh");
+  const maxTokens = conversations.reduce((best, item) => Math.max(best, item.totalTokens), 0);
+
+  return (
+    <Card colors={colors} style={{ padding: space.lg, gap: space.sm }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+        <Text style={{ ...font.heading, color: colors.foreground }}>
+          {isZh ? "高消耗对话排行" : "Top conversations"}
+        </Text>
+        <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+          {isZh ? `前 ${conversations.length} 项` : `Top ${conversations.length}`}
+        </Text>
+      </View>
+
+      {conversations.map((conv, index) => {
+        const matchedAgentId = activeAgentByConversation.get(conv.id);
+        const clickable = Boolean(matchedAgentId && onOpenAgent);
+        const subtitleParts = [
+          conv.source === "antigravity" ? "Antigravity" : "DSH",
+          conv.workspaceName,
+          conv.accountLabel,
+        ].filter(Boolean);
+        return (
+          <Pressable
+            key={`${conv.source}:${conv.id}`}
+            accessibilityRole={clickable ? "button" : "text"}
+            disabled={!clickable}
+            onPress={() => {
+              if (matchedAgentId && onOpenAgent) onOpenAgent(matchedAgentId);
+            }}
+            style={(state) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              paddingVertical: space.xs + 2,
+              paddingHorizontal: space.xs,
+              borderRadius: radius.sm,
+              gap: space.sm,
+              borderTopWidth: index === 0 ? 0 : 1,
+              borderTopColor: tint(colors.border, 0.5),
+              backgroundColor:
+                clickable && ((state as PressState).hovered || (state as PressState).pressed)
+                  ? tint(colors.foreground, 0.04)
+                  : "transparent",
+            })}
+          >
+            <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, width: 18 }}>
+              {index + 1}
+            </Text>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    ...font.small,
+                    fontWeight: "500",
+                    color: clickable ? colors.accent : colors.foreground,
+                    flexShrink: 1,
+                  }}
+                >
+                  {conv.title}
+                </Text>
+                {clickable ? <Icon name="ArrowUpRight" size={12} color={colors.accent} /> : null}
+              </View>
+              {subtitleParts.length > 0 ? (
+                <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+                  {subtitleParts.join(" · ")}
+                </Text>
+              ) : null}
+              <Bar colors={colors} fraction={maxTokens > 0 ? conv.totalTokens / maxTokens : 0} tone="accent" height={3} />
+            </View>
+            <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, width: 52, textAlign: "right" }}>
+              {integer(conv.requests, locale)}
+            </Text>
+            <Text style={{ ...font.caption, ...tabular, color: colors.foreground, width: 74, textAlign: "right" }}>
+              {tokens(conv.totalTokens)}
+            </Text>
+            <Text style={{ ...font.caption, ...tabular, color: colors.foreground, width: 78, textAlign: "right" }}>
+              {conv.pricedRequests > 0 ? money(conv.cost, currency, locale) : "—"}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </Card>
+  );
+}
+
 export function ConsoleUsageTab({
   client,
   colors,
@@ -2228,10 +2538,44 @@ export function ConsoleUsageTab({
       </Pressable>
     ) : null;
 
+  const isZhLocale = locale.startsWith("zh");
+  const [activeAgentByConversation, setActiveAgentByConversation] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const listAgents = client.paseo?.agents?.list;
+    if (typeof listAgents !== "function") return undefined;
+    void listAgents({ page: { limit: 200 } })
+      .then((res) => {
+        if (cancelled) return;
+        const map = new Map<string, string>();
+        for (const entry of res.entries ?? []) {
+          const agent = entry.agent;
+          if (!agent || agent.archivedAt) continue;
+          const persistence = agent.persistence as { sessionId?: unknown; nativeHandle?: unknown } | null | undefined;
+          const raw = JSON.stringify(persistence ?? "");
+          const named = /"conversationId"\s*:\s*"([0-9a-f-]{36})"/i.exec(raw)?.[1];
+          const cid =
+            named ??
+            (typeof persistence?.nativeHandle === "string" ? persistence.nativeHandle : null) ??
+            (typeof persistence?.sessionId === "string" ? persistence.sessionId : null);
+          if (cid && !map.has(cid)) map.set(cid, agent.id);
+        }
+        setActiveAgentByConversation(map);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [client, refreshNonce]);
+
   const selectedAccountLabel = useMemo(() => {
     if (!selectedAccount) return null;
-    return accountRows.find((row) => row.id === selectedAccount)?.label ?? selectedAccount;
-  }, [accountRows, selectedAccount]);
+    const found = accountRows.find((row) => row.id === selectedAccount);
+    return displayAccountName(selectedAccount, found?.label ?? selectedAccount, isZhLocale);
+  }, [accountRows, selectedAccount, isZhLocale]);
 
   const accountScrollView = (
     <ScrollView
@@ -2315,7 +2659,7 @@ export function ConsoleUsageTab({
                 color: active ? colors.accent : colors.foregroundMuted,
               }}
             >
-              {`${row.label} · ${integer(row.requests, locale)}${costText}`}
+              {`${displayAccountName(row.id, row.label, isZhLocale)} · ${integer(row.requests, locale)}${costText}`}
             </Text>
           </Pressable>
         );
@@ -2752,6 +3096,40 @@ export function ConsoleUsageTab({
                 onToggleModel={handleToggleModel}
                 onOpenPricing={(pricingKey) => onOpenPricing?.(pricingKey)}
                 copy={copy}
+              />
+            ) : null}
+
+            {accountRows.length > 0 ? (
+              <AccountBreakdownTable
+                colors={colors}
+                accounts={accountRows}
+                currency={effectiveCurrency}
+                locale={locale}
+                totalSessions={effectiveSource === "antigravity" ? stats.sessions : undefined}
+                selectedAccountId={selectedAccount}
+                onSelectAccount={(acctId) => {
+                  if (acctId !== null && effectiveSource !== "antigravity") {
+                    setSelectedSource("antigravity");
+                  }
+                  setSelectedAccount(acctId);
+                  setSelectedModel(null);
+                }}
+              />
+            ) : null}
+
+            {stats.topConversations && stats.topConversations.length > 0 ? (
+              <TopConversationsTable
+                colors={colors}
+                conversations={stats.topConversations}
+                currency={effectiveCurrency}
+                locale={locale}
+                activeAgentByConversation={activeAgentByConversation}
+                onOpenAgent={(() => {
+                  const nav = client as unknown as { openAgent?: (id: string) => void; selectAgent?: (id: string) => void };
+                  if (typeof nav.openAgent === "function") return (agentId: string) => nav.openAgent!(agentId);
+                  if (typeof nav.selectAgent === "function") return (agentId: string) => nav.selectAgent!(agentId);
+                  return undefined;
+                })()}
               />
             ) : null}
           </>

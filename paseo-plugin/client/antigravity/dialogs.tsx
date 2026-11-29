@@ -89,6 +89,95 @@ export function NameDialog({
   );
 }
 
+export function NoteDialog({
+  colors,
+  account,
+  onSubmit,
+  onClose,
+}: {
+  colors: Colors;
+  account: AccountSummary;
+  onSubmit(note: string | null): Promise<void>;
+  onClose(): void;
+}) {
+  const { t } = useAntigravityTranslation();
+  const initial = account.note ?? "";
+  const [note, setNote] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const trimmed = note.trim();
+  const changed = trimmed !== initial.trim();
+  const accountName = displayLabel(account.label, t, account.kind);
+
+  async function save(nextValue: string | null) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onSubmit(nextValue);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal open title={t("note.title")} onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
+      <Modal.Content>
+        <Muted colors={colors}>{t("note.description", { name: accountName })}</Muted>
+        <TextInput
+          accessibilityLabel={t("note.title")}
+          autoFocus
+          maxLength={80}
+          value={note}
+          editable={!busy}
+          onChangeText={setNote}
+          onSubmitEditing={() => {
+            if (changed) void save(trimmed || null);
+          }}
+          placeholder={t("note.placeholder")}
+          placeholderTextColor={tint(colors.foregroundMuted, 0.7)}
+          style={{
+            ...font.body,
+            color: colors.foreground,
+            backgroundColor: colors.surface0,
+            borderColor: colors.border,
+            borderWidth: 1,
+            borderRadius: radius.md,
+            paddingHorizontal: space.md,
+            paddingVertical: space.sm + 2,
+          }}
+        />
+        {error ? <Callout colors={colors} tone="danger" icon="CircleAlert" title={error} /> : null}
+        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: space.sm }}>
+          <View>
+            {initial ? (
+              <Button
+                colors={colors}
+                variant="ghost"
+                label={t("note.clear")}
+                disabled={busy}
+                onPress={() => void save(null)}
+              />
+            ) : null}
+          </View>
+          <View style={{ flexDirection: "row", gap: space.sm }}>
+            <Button colors={colors} variant="ghost" label={t("dialog.cancel")} disabled={busy} onPress={onClose} />
+            <Button
+              colors={colors}
+              variant="primary"
+              label={t("dialog.save")}
+              loading={busy}
+              disabled={!changed}
+              onPress={() => void save(trimmed || null)}
+            />
+          </View>
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
 /** Names shown in the Remove / Recover dialog before "and N more". */
 const SHOWN_FILES = 6;
 

@@ -18,6 +18,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import { UNATTRIBUTED_ACCOUNT_ID } from "../shared/antigravity/contracts";
 import {
   DAILY_HISTORY_DAYS,
   DEFAULT_USD_TO_CNY_RATE,
@@ -49,6 +50,7 @@ import {
   type UsageSparklines,
   type UsageStats,
   type UsageStatsInput,
+  type UsageTopConversation,
   type UsageTotals,
 } from "../shared/usage";
 import { dshHome } from "./bootstrap";
@@ -121,6 +123,8 @@ export interface AntigravityUsageRecord {
   conversationId: string;
   isSubagent: boolean;
   accountId: string | null;
+  title?: string | null;
+  workspaceName?: string | null;
   modelId: string | null;
   label: string;
   pricingKey: string;
@@ -1284,13 +1288,57 @@ export class UsageStatsEngine {
       }
     >();
     const sessionSet = new Set<string>();
+    const conversationMap = new Map<
+      string,
+      {
+        id: string;
+        source: "dsh" | "antigravity";
+        title: string;
+        workspaceName: string | null;
+        accountId: string | null;
+        totals: UsageTotals;
+        lastAt: number;
+      }
+    >();
     let hasSubagents = false;
+
+    const recordConversationUsage = (
+      convKey: string,
+      meta: {
+        id: string;
+        source: "dsh" | "antigravity";
+        title: string;
+        workspaceName: string | null;
+        accountId: string | null;
+      },
+      call: CachedCallRecord,
+      callCost: number | null,
+    ) => {
+      let conv = conversationMap.get(convKey);
+      if (!conv) {
+        conv = {
+          id: meta.id,
+          source: meta.source,
+          title: meta.title,
+          workspaceName: meta.workspaceName,
+          accountId: meta.accountId,
+          totals: emptyUsageTotals(),
+          lastAt: call.at,
+        };
+        conversationMap.set(convKey, conv);
+      } else {
+        if (call.at > conv.lastAt) conv.lastAt = call.at;
+        if (!conv.accountId && meta.accountId) conv.accountId = meta.accountId;
+      }
+      accumulateCall(conv.totals, call, callCost);
+    };
 
     const inRange = (at: number): boolean =>
       range === "today" ? at >= firstStart && at < windowEnd : at >= firstStart && at <= lastEnd;
 
     if (includeDsh) {
       for (const [sessionKey, entry] of this.entries) {
+        const dshTitle = path.basename(sessionKey).replace(/\.v4\.jsonl\.zstd$|\.jsonl$/i, "");
         for (const call of entry.calls) {
           if (entry.isSubagent && call.at >= dailyStart && call.at <= lastEnd) {
             hasSubagents = true;
@@ -1351,6 +1399,12 @@ export class UsageStatsEngine {
 
           accumulateCall(totals, call, callCost);
           sessionSet.add(sessionKey);
+          recordConversationUsage(
+            `dsh:${sessionKey}`,
+            { id: dshTitle, source: "dsh", title: dshTitle, workspaceName: null, accountId: null },
+            call,
+            callCost,
+          );
         }
       }
     }
@@ -1374,24 +1428,24 @@ export class UsageStatsEngine {
         );
         const pricingKey = resolvedKey || record.pricingKey || normalizeUsagePricingKey(call.model);
         const sessionKey = `ag:${record.conversationId}`;
+        const effectiveAccountId = record.accountId ?? UNATTRIBUTED_ACCOUNT_ID;
 
-        // Account chips: scoped by range + scope, BEFORE account/model filters so users can switch freely.
+        // Account chips & breakdown: scoped by range + scope, BEFORE account/model filters so users can switch freely.
         if (
-          record.accountId &&
           (!filterProvider || filterProvider === ANTIGRAVITY_PROVIDER) &&
           (scope === "all" || (scope === "subagent") === record.isSubagent)
         ) {
-          let acct = accountMap.get(record.accountId);
+          let acct = accountMap.get(effectiveAccountId);
           if (!acct) {
             acct = { totals: emptyUsageTotals(), sessions: new Set() };
-            accountMap.set(record.accountId, acct);
+            accountMap.set(effectiveAccountId, acct);
           }
           accumulateCall(acct.totals, call, callCost);
           acct.sessions.add(sessionKey);
         }
 
         if (filterProvider && filterProvider !== ANTIGRAVITY_PROVIDER) continue;
-        if (filterAccount && record.accountId !== filterAccount) continue;
+        if (filterAccount && effectiveAccountId !== filterAccount) continue;
 
         accumulateCall(record.isSubagent ? breakdown.subagent : breakdown.main, call, callCost);
 
@@ -1432,6 +1486,18 @@ export class UsageStatsEngine {
 
         accumulateCall(totals, call, callCost);
         sessionSet.add(sessionKey);
+        recordConversationUsage(
+          sessionKey,
+          {
+            id: record.conversationId,
+            source: "antigravity",
+            title: record.title?.trim() || record.workspaceName?.trim() || record.conversationId.slice(0, 8),
+            workspaceName: record.workspaceName ?? null,
+            accountId: record.accountId,
+          },
+          call,
+          callCost,
+        );
       }
     }
 
@@ -1495,11 +1561,29 @@ export class UsageStatsEngine {
     const accounts: UsageAccountRow[] = [...accountMap.entries()]
       .map(([id, item]) => ({
         id,
-        label: accountLabels[id] ?? id,
+        label: id === UNATTRIBUTED_ACCOUNT_ID ? UNATTRIBUTED_ACCOUNT_ID : (accountLabels[id] ?? id),
         sessions: item.sessions.size,
         ...item.totals,
       }))
-      .sort((a, b) => b.requests - a.requests || b.totalTokens - a.totalTokens || a.label.localeCompare(b.label));
+      .sort((a, b) => {
+        if (a.id === UNATTRIBUTED_ACCOUNT_ID && b.id !== UNATTRIBUTED_ACCOUNT_ID) return 1;
+        if (b.id === UNATTRIBUTED_ACCOUNT_ID && a.id !== UNATTRIBUTED_ACCOUNT_ID) return -1;
+        return b.totalTokens - a.totalTokens || b.requests - a.requests || a.label.localeCompare(b.label);
+      });
+
+    const topConversations: UsageTopConversation[] = [...conversationMap.values()]
+      .map((conv) => ({
+        id: conv.id,
+        source: conv.source,
+        title: conv.title,
+        workspaceName: conv.workspaceName,
+        accountId: conv.accountId,
+        accountLabel: conv.accountId ? (accountLabels[conv.accountId] ?? conv.accountId) : null,
+        lastAt: new Date(conv.lastAt).toISOString(),
+        ...conv.totals,
+      }))
+      .sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0) || b.totalTokens - a.totalTokens || b.requests - a.requests)
+      .slice(0, 10);
 
     return {
       range,
@@ -1515,6 +1599,7 @@ export class UsageStatsEngine {
       providers,
       accounts,
       models,
+      topConversations,
       sessions: sessionSet.size,
       displayCurrency,
       usdToCnyRate,
@@ -1607,7 +1692,8 @@ export class UsageStatsEngine {
         if (!Number.isFinite(record.at) || record.at < firstStart || record.at > lastEnd) continue;
         if (record.isSubagent) hasSubagents = true;
         if (filterProvider && filterProvider !== ANTIGRAVITY_PROVIDER) continue;
-        if (filterAccount && record.accountId !== filterAccount) continue;
+        const effectiveAccountId = record.accountId ?? UNATTRIBUTED_ACCOUNT_ID;
+        if (filterAccount && effectiveAccountId !== filterAccount) continue;
         if (scope === "main" && record.isSubagent) continue;
         if (scope === "subagent" && !record.isSubagent) continue;
 

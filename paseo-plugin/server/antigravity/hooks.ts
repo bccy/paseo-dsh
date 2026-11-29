@@ -1,9 +1,16 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import { randomUUID } from "node:crypto";
 import {
   ACCOUNT_METADATA_KEY,
+  AUTO_ACCOUNT_ID,
+  CREATED_AUTO_METADATA_KEY,
+  CREATED_MODEL_METADATA_KEY,
+  PENDING_ACCOUNT_METADATA_KEY,
+  RUNTIME_ACCOUNT_METADATA_KEY,
   SYSTEM_ACCOUNT_ID,
   accountIdFromMetadata,
   isAntigravityProvider,
+  isUnsupportedBackgroundFilterError,
   type FallbackEvent,
 } from "../../shared/antigravity/contracts";
 import type { AccountService } from "./accounts";
@@ -180,17 +187,38 @@ export async function switchAgentAccount(
       }
       if (current === input.accountId) {
         pending.delete(input.agentId);
+        if (agent.metadata?.[PENDING_ACCOUNT_METADATA_KEY]) {
+          await handle.setMetadata({ [PENDING_ACCOUNT_METADATA_KEY]: null }).catch(() => undefined);
+        }
         return { result: "unchanged", accountLabel };
       }
       const running = agent.status === "running" || agent.status === "initializing";
       if (input.when === "after-turn" && running) {
-        // Do not overwrite metadata while the turn is still executing on `current`:
+        // Do not overwrite ACCOUNT_METADATA_KEY while the turn is still executing on `current`:
         // turn-after attribution and fallback must see the account that actually ran this turn.
+        // Persist a pending switch record so UI pills show the queued target immediately.
         pending.set(input.agentId, input.accountId);
+        await handle
+          .setMetadata({
+            [PENDING_ACCOUNT_METADATA_KEY]: {
+              accountId: input.accountId,
+              requestId: randomUUID(),
+              source: isUserManual ? "user" : "fallback",
+            },
+          })
+          .catch(() => undefined);
         return { result: "scheduled", accountLabel };
       }
       // An explicit "default" keeps the system choice even when another account is the default.
-      await handle.setMetadata({ [ACCOUNT_METADATA_KEY]: input.accountId });
+      await handle.setMetadata({
+        [ACCOUNT_METADATA_KEY]: input.accountId,
+        [PENDING_ACCOUNT_METADATA_KEY]: null,
+        [RUNTIME_ACCOUNT_METADATA_KEY]: {
+          accountId: input.accountId,
+          forAccount: input.accountId,
+          confirmedAt: Date.now(),
+        },
+      });
       pending.delete(input.agentId);
       // Protect both forward reload and failure rollback reload from re-entering `redirectForOpen`.
       pending.beginManual(input.agentId);
@@ -199,7 +227,17 @@ export async function switchAgentAccount(
       } catch (error) {
         // Put the agent back where it worked, then report why the new account failed.
         const reason = error instanceof Error ? error.message : String(error);
-        await handle.setMetadata({ [ACCOUNT_METADATA_KEY]: current }).catch(() => undefined);
+        await handle
+          .setMetadata({
+            [ACCOUNT_METADATA_KEY]: current,
+            [PENDING_ACCOUNT_METADATA_KEY]: null,
+            [RUNTIME_ACCOUNT_METADATA_KEY]: {
+              accountId: current,
+              forAccount: current,
+              confirmedAt: Date.now(),
+            },
+          })
+          .catch(() => undefined);
         const restored = await handle.reload().then(
           () => true,
           () => false,
@@ -252,7 +290,26 @@ export async function migrateAccountAgents(
       throw new Error(`Sign in to "${targetLabel}" before migrating agents to it.`);
     }
   }
-  const { entries } = await paseo.agents.list();
+  const entries: Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"] = [];
+  let cursor: string | undefined;
+  const seenCursors = new Set<string>();
+  let includeBackground = true;
+  for (;;) {
+    const page = cursor ? { limit: 200, cursor } : { limit: 200 };
+    let res;
+    try {
+      res = await paseo.agents.list({ page, ...(includeBackground ? { filter: { includeBackground: true } } : {}) });
+    } catch (error) {
+      if (!includeBackground || !isUnsupportedBackgroundFilterError(error)) throw error;
+      includeBackground = false;
+      continue;
+    }
+    entries.push(...res.entries);
+    if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) break;
+    cursor = res.pageInfo.nextCursor;
+    if (seenCursors.has(cursor)) break;
+    seenCursors.add(cursor);
+  }
   let switched = 0;
   let scheduled = 0;
   let skipped = 0;
@@ -297,12 +354,15 @@ export interface OpenFallback {
     reason: FallbackEvent["reason"],
     record: boolean,
     model?: string | null,
+    explicitTarget?: string | null,
   ): Promise<string | null>;
   pickNext(current: string, tried: ReadonlySet<string>, model?: string | null): Promise<string | null>;
+  pickBest?(model?: string | null): Promise<string | null>;
+  lowQuotaTarget?(accountId: string, model?: string | null): Promise<string | null>;
 }
 
 export interface HookObservers {
-  onConversationAccount?: (conversationId: string, accountId: string) => void;
+  onConversationAccount?: (conversationId: string, accountId: string, at?: number) => void;
   onAgentArchived?: (agentId: string) => void;
   /** Only register `agent.open.before` when true, preserving pure-DSH zero-invalidation guarantee. */
   registerOpenBefore: boolean;
@@ -319,37 +379,64 @@ export function registerHooks(
 ): Array<() => void> {
   const removers: Array<() => void> = [];
 
-  // New Antigravity agents get the default account (or best fallback when configured & default is unavailable).
+  // New Antigravity agents get the default account (or Auto smart routing / best fallback / preemptive low-quota switch).
   removers.push(
     server.addHook("agent.create.before", async ({ request }, ctx) => {
       observers?.onContext?.(ctx);
       if (!isAntigravityProvider(request.config.provider)) return undefined;
       await service.init();
-      const metadata = request.metadata ?? {};
-      if (typeof metadata[ACCOUNT_METADATA_KEY] === "string") return undefined;
+      const model = request.config.model?.trim() || null;
+      const baseMetadata = {
+        ...(request.metadata ?? {}),
+        ...(model ? { [CREATED_MODEL_METADATA_KEY]: model } : {}),
+      };
+      const selected = request.metadata?.[ACCOUNT_METADATA_KEY];
+      const explicit = typeof selected === "string" && selected.length > 0 ? selected : null;
+      if (explicit && explicit !== AUTO_ACCOUNT_ID) {
+        return model ? { ...request, metadata: baseMetadata } : undefined;
+      }
       const state = await service.state();
-      const model = request.config.model ?? null;
-      let chosen = state.defaultAccountId;
+      if (explicit === AUTO_ACCOUNT_ID || state.defaultAccountId === AUTO_ACCOUNT_ID) {
+        const picked = (await fallback?.pickBest?.(model)) ?? state.resolvedDefaultAccountId ?? SYSTEM_ACCOUNT_ID;
+        return {
+          ...request,
+          metadata: {
+            ...baseMetadata,
+            [ACCOUNT_METADATA_KEY]: picked,
+            [CREATED_AUTO_METADATA_KEY]: true,
+          },
+        };
+      }
+      let chosen: string = state.defaultAccountId;
       const fallbackSettings = service.fallbackSettings();
       if (fallbackSettings.enabled && fallback) {
         const problem = await fallback.healthOf(chosen, model);
         if (problem) {
           const better = await fallback.pickNext(chosen, new Set([chosen]), model);
           if (better) chosen = better;
+        } else if (model && fallback.lowQuotaTarget) {
+          const preemptive = await fallback.lowQuotaTarget(chosen, model);
+          if (preemptive) chosen = preemptive;
         }
       }
-      if (chosen === SYSTEM_ACCOUNT_ID) return undefined;
+      if (chosen === SYSTEM_ACCOUNT_ID) {
+        return model ? { ...request, metadata: baseMetadata } : undefined;
+      }
       const account = service.store.get(chosen);
-      if (!account || account.unsafeDetail || service.knownStatus(account.id) === "signed-out") {
-        // A default that cannot run would make every new agent fail; leave it on the system sign-in.
+      if (
+        !account ||
+        account.unsafeDetail ||
+        service.knownStatus(account.id) === "signed-out" ||
+        (typeof service.hasSignInFile === "function" && !(await service.hasSignInFile(account.id)))
+      ) {
         console.warn(
           `dsh-paseo/antigravity: default account ${chosen} cannot run; new agent stays on the system sign-in`,
         );
-        return undefined;
+        return model ? { ...request, metadata: baseMetadata } : undefined;
       }
       return {
         ...request,
-        metadata: { ...metadata, [ACCOUNT_METADATA_KEY]: chosen },
+        metadata: { ...baseMetadata, [ACCOUNT_METADATA_KEY]: chosen },
       };
     }),
   );
@@ -365,14 +452,44 @@ export function registerHooks(
         if (!isAntigravityProvider(request.provider)) return undefined;
         await service.init();
         let accountId = accountIdFromMetadata(request.metadata);
-        // Fallback: an account known to be unable to serve gives way to the next one that can,
-        // unless the user explicitly asked to switch this agent to that account right now.
-        if (service.fallbackSettings().enabled && fallback && !pending.isManual(request.agentId)) {
-          const snapshot = await paseo.agents
+        const createdModel =
+          typeof request.metadata?.[CREATED_MODEL_METADATA_KEY] === "string"
+            ? (request.metadata[CREATED_MODEL_METADATA_KEY] as string)
+            : null;
+        const needsAuto = accountId === AUTO_ACCOUNT_ID;
+        const needsFallback =
+          request.purpose !== "history" &&
+          service.fallbackSettings().enabled &&
+          Boolean(fallback) &&
+          !pending.isManual(request.agentId);
+        let model = createdModel;
+        if (needsAuto || needsFallback) {
+          const ref = paseo.agents.ref(request.agentId);
+          const currentModel = typeof ref.current === "function" ? ref.current()?.model : undefined;
+          if (currentModel) {
+            model = currentModel;
+          } else {
+            const snapshot = await ref.refresh().catch(() => null);
+            model = snapshot?.agent.model ?? createdModel;
+          }
+        }
+        if (needsAuto) {
+          const picked = (await fallback?.pickBest?.(model)) ?? SYSTEM_ACCOUNT_ID;
+          accountId = picked;
+          void paseo.agents
             .ref(request.agentId)
-            .refresh()
-            .catch(() => null);
-          const model = snapshot?.agent.model ?? null;
+            .setMetadata({
+              [RUNTIME_ACCOUNT_METADATA_KEY]: {
+                accountId: picked,
+                forAccount: AUTO_ACCOUNT_ID,
+                updatedAt: new Date().toISOString(),
+              },
+            })
+            .catch(() => undefined);
+        }
+        // Fallback / low-quota preemptive switch: an account known to be unable to serve or below
+        // the configured low-quota threshold gives way to a healthier account, unless manual switch.
+        if (needsFallback && fallback) {
           const reason = await fallback.healthOf(accountId, model);
           if (reason) {
             const next = await fallback.redirectForOpen(
@@ -384,15 +501,30 @@ export function registerHooks(
               model,
             );
             if (next) accountId = next;
+          } else if (request.purpose === "interactive" && model && fallback.lowQuotaTarget) {
+            const preemptive = await fallback.lowQuotaTarget(accountId, model);
+            if (preemptive) {
+              const next = await fallback.redirectForOpen(
+                paseo,
+                request.agentId,
+                accountId,
+                "low-quota",
+                true,
+                model,
+                preemptive,
+              );
+              if (next) accountId = next;
+            }
           }
         }
         const account = accountId === SYSTEM_ACCOUNT_ID ? null : service.store.get(accountId);
         if (accountId !== SYSTEM_ACCOUNT_ID) {
+          const hasToken =
+            typeof service.hasSignInFile === "function" ? await service.hasSignInFile(accountId) : true;
           const problem = !account
             ? "The Antigravity account this agent was using has been removed."
-            : account.unsafeDetail;
+            : account.unsafeDetail ?? (!hasToken ? "This Antigravity account has no independent sign-in." : null);
           if (problem) {
-            // Reading history is harmless on the system sign-in; running a turn is not.
             if (request.purpose === "history") accountId = SYSTEM_ACCOUNT_ID;
             else {
               throw new Error(
@@ -410,6 +542,26 @@ export function registerHooks(
     );
   }
 
+  // Record account attribution right as a turn starts so span-based attribution splits accurately by timestamp.
+  removers.push(
+    server.addHook("agent.turn.before", async ({ agent }, ctx) => {
+      observers?.onContext?.(ctx);
+      if (!isAntigravityProvider(agent.provider) || !observers?.onConversationAccount) return;
+      const at = Date.now();
+      await service.init();
+      const accountId = accountIdFromMetadata(agent.metadata);
+      if (accountId === AUTO_ACCOUNT_ID) return;
+      void ctx.paseo.agents
+        .ref(agent.id)
+        .refresh()
+        .then((snapshot) => {
+          const conversationId = conversationIdFrom(snapshot?.agent.persistence);
+          if (conversationId) observers.onConversationAccount?.(conversationId, accountId, at);
+        })
+        .catch(() => undefined);
+    }),
+  );
+
   // A finished turn used quota: re-read that account's quota shortly after and record attribution.
   const quotaRefresh = new Map<string, NodeJS.Timeout>();
   removers.push(
@@ -417,18 +569,20 @@ export function registerHooks(
       observers?.onContext?.(ctx);
       const { paseo } = ctx;
       if (!isAntigravityProvider(agent.provider)) return;
+      const at = Date.now();
       await service.init();
       const accountId = accountIdFromMetadata(agent.metadata);
-      if (observers?.onConversationAccount) {
+      if (observers?.onConversationAccount && accountId !== AUTO_ACCOUNT_ID) {
         void paseo.agents
           .ref(agent.id)
           .refresh()
           .then((snapshot) => {
             const conversationId = conversationIdFrom(snapshot?.agent.persistence);
-            if (conversationId) observers.onConversationAccount?.(conversationId, accountId);
+            if (conversationId) observers.onConversationAccount?.(conversationId, accountId, at);
           })
           .catch(() => undefined);
       }
+      if (accountId === AUTO_ACCOUNT_ID) return;
       clearTimeout(quotaRefresh.get(accountId));
       quotaRefresh.set(
         accountId,
@@ -465,14 +619,35 @@ export function registerHooks(
           const snapshot = await handle.refresh().catch(() => null);
           if (!snapshot || snapshot.agent.archivedAt) return;
           const previous = accountIdFromMetadata(snapshot.agent.metadata);
-          if (previous === target) return;
+          if (previous === target) {
+            await handle.setMetadata({ [PENDING_ACCOUNT_METADATA_KEY]: null }).catch(() => undefined);
+            return;
+          }
           pending.beginManual(agent.id);
           try {
-            await handle.setMetadata({ [ACCOUNT_METADATA_KEY]: target });
+            await handle.setMetadata({
+              [ACCOUNT_METADATA_KEY]: target,
+              [PENDING_ACCOUNT_METADATA_KEY]: null,
+              [RUNTIME_ACCOUNT_METADATA_KEY]: {
+                accountId: target,
+                forAccount: target,
+                confirmedAt: Date.now(),
+              },
+            });
             try {
               await handle.reload();
             } catch (reloadError) {
-              await handle.setMetadata({ [ACCOUNT_METADATA_KEY]: previous }).catch(() => undefined);
+              await handle
+                .setMetadata({
+                  [ACCOUNT_METADATA_KEY]: previous,
+                  [PENDING_ACCOUNT_METADATA_KEY]: null,
+                  [RUNTIME_ACCOUNT_METADATA_KEY]: {
+                    accountId: previous,
+                    forAccount: previous,
+                    confirmedAt: Date.now(),
+                  },
+                })
+                .catch(() => undefined);
               await handle.reload().catch(() => undefined);
               throw reloadError;
             }
@@ -483,8 +658,6 @@ export function registerHooks(
           }
         });
       } finally {
-        // Refresh timestamp on exit so a slow reload never expires the turnId-less fallback window
-        // before the next serial `agent.turn.after` handler runs.
         pending.markDeferredTurn(agent.id, turnId);
         pending.endDeferred(agent.id);
       }

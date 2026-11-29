@@ -18,13 +18,49 @@ import { z } from "zod";
 export const ANTIGRAVITY_PROVIDER_ID = "antigravity";
 
 /**
- * Agent metadata key that names the account an Antigravity agent runs on.
+ * Agent metadata key that names the account an Antigravity agent currently runs on.
  * Absent (or "default") means the system sign-in that `agy` uses on its own.
  */
 export const ACCOUNT_METADATA_KEY = "antigravity-accounts.account";
 
+/**
+ * Agent metadata key that holds a queued account switch to be consumed on the next session open.
+ * Stores `{ accountId, requestId, source }` (and reads legacy plain string values).
+ */
+export const PENDING_ACCOUNT_METADATA_KEY = "antigravity-accounts.pendingAccount";
+
+/**
+ * Agent metadata key that records the confirmed live session account for a given configured
+ * `ACCOUNT_METADATA_KEY` (`forAccount`).
+ */
+export const RUNTIME_ACCOUNT_METADATA_KEY = "antigravity-accounts.runtimeAccount";
+
+/** Agent metadata keys recorded at `agent.create.before` for initial open routing. */
+export const CREATED_MODEL_METADATA_KEY = "antigravity-accounts.createdModel";
+export const CREATED_AUTO_METADATA_KEY = "antigravity-accounts.createdAuto";
+export const CREATED_REDIRECT_METADATA_KEY = "antigravity-accounts.createdRedirect";
+
+export interface PendingSwitchRecord {
+  accountId: string;
+  requestId: string;
+  source: "user" | "fallback";
+}
+
+export interface RuntimeAccountRecord {
+  accountId: string;
+  forAccount: string;
+  consumedRequestId?: string | null;
+  confirmedAt: number;
+}
+
 /** Id of the system sign-in (the keychain login `agy` uses without this plugin). */
 export const SYSTEM_ACCOUNT_ID = "default";
+
+/** Synthetic account id used in usage analytics for requests without an observed account attribution. */
+export const UNATTRIBUTED_ACCOUNT_ID = "unattributed";
+
+/** Virtual default choice that lets the plugin pick the best eligible account per new agent. */
+export const AUTO_ACCOUNT_ID = "auto";
 
 /** True when a provider string (`antigravity` or `antigravity/<model>`) is Antigravity. */
 export function isAntigravityProvider(provider: string | null | undefined): boolean {
@@ -32,14 +68,80 @@ export function isAntigravityProvider(provider: string | null | undefined): bool
   return provider.split("/")[0] === ANTIGRAVITY_PROVIDER_ID;
 }
 
-/** Reads the account id stored on an agent; returns SYSTEM_ACCOUNT_ID when none is stored. */
-export function accountIdFromMetadata(metadata: Readonly<Record<string, unknown>> | null | undefined): string {
+/**
+ * True when an older Paseo host/SDK rejected `filter: { includeBackground: true }` due to missing
+ * background-workspaces / background-agents capability or unsupported filter parameters.
+ */
+export function isUnsupportedBackgroundFilterError(error: unknown): boolean {
+  const failure = error as { name?: string; code?: unknown; message?: unknown } | null;
+  const message = typeof failure?.message === "string" ? failure.message : String(error ?? "");
+  if (failure?.name === "AbortError" || /\babort(?:ed)?\b|\bcancell?ed\b/i.test(message)) return false;
+  if (failure?.code === -32602 || /^unsupported$/i.test(message)) return true;
+  if (/update the host to use background (?:workspaces|agents)/i.test(message)) return true;
+  return (
+    /includeBackground|\bfilter\b|background/i.test(message) &&
+    /unknown|unrecognized|unsupported|not supported|unexpected|invalid|not allowed|not implemented|not available|update the host/i.test(
+      message,
+    )
+  );
+}
+
+/** Reads the raw configured account id stored in `ACCOUNT_METADATA_KEY`; returns SYSTEM_ACCOUNT_ID when absent. */
+export function configuredAccountIdFromMetadata(metadata: Readonly<Record<string, unknown>> | null | undefined): string {
   const value = metadata?.[ACCOUNT_METADATA_KEY];
   return typeof value === "string" && value.length > 0 ? value : SYSTEM_ACCOUNT_ID;
 }
 
+/** Reads the confirmed runtime account record stored in `RUNTIME_ACCOUNT_METADATA_KEY`, if valid. */
+export function runtimeAccountFromMetadata(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): RuntimeAccountRecord | null {
+  const value = metadata?.[RUNTIME_ACCOUNT_METADATA_KEY];
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.accountId !== "string" || !record.accountId) return null;
+  if (typeof record.forAccount !== "string" || !record.forAccount) return null;
+  const confirmedAt = typeof record.confirmedAt === "number" && Number.isFinite(record.confirmedAt) ? record.confirmedAt : 0;
+  const consumedRequestId =
+    typeof record.consumedRequestId === "string" && record.consumedRequestId ? record.consumedRequestId : null;
+  return { accountId: record.accountId, forAccount: record.forAccount, consumedRequestId, confirmedAt };
+}
+
+/**
+ * Reads the effective account id for an agent from metadata.
+ * Uses the confirmed runtime account when it matches the current configured `ACCOUNT_METADATA_KEY`,
+ * falling back to the raw configured value otherwise.
+ */
+export function accountIdFromMetadata(metadata: Readonly<Record<string, unknown>> | null | undefined): string {
+  const configured = configuredAccountIdFromMetadata(metadata);
+  const runtime = runtimeAccountFromMetadata(metadata);
+  if (runtime && runtime.forAccount === configured) return runtime.accountId;
+  return configured;
+}
+
+/** Reads a queued switch record stored in `PENDING_ACCOUNT_METADATA_KEY`, or null when absent/invalid. */
+export function pendingSwitchFromMetadata(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): PendingSwitchRecord | null {
+  const value = metadata?.[PENDING_ACCOUNT_METADATA_KEY];
+  if (typeof value === "string" && value.length > 0) {
+    return { accountId: value, requestId: `legacy:${value}`, source: "user" };
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.accountId !== "string" || !record.accountId) return null;
+  if (typeof record.requestId !== "string" || !record.requestId) return null;
+  const source = record.source === "fallback" ? "fallback" : "user";
+  return { accountId: record.accountId, requestId: record.requestId, source };
+}
+
+/** Reads the queued target account id from metadata, or null when no switch is queued. */
+export function pendingAccountIdFromMetadata(metadata: Readonly<Record<string, unknown>> | null | undefined): string | null {
+  return pendingSwitchFromMetadata(metadata)?.accountId ?? null;
+}
+
 /** Quota pool a model draws from. */
-export const quotaPoolSchema = z.enum(["gemini", "third-party", "all"]);
+export const quotaPoolSchema = z.enum(["gemini", "third-party", "all", "unknown"]);
 export type QuotaPool = z.infer<typeof quotaPoolSchema>;
 
 /** Infers which agy quota pool a model id or label uses. */
@@ -49,15 +151,45 @@ export function quotaPoolForModel(model: string | null | undefined): "gemini" | 
   return "gemini";
 }
 
+/**
+ * Whether `account` supports `model` based on its cached `agy models` list.
+ * Returns `null` when unknown (no model specified or catalog not yet loaded).
+ */
+export function accountSupportsModel(
+  account: { supportedModels?: readonly string[] | null },
+  model: string | null | undefined,
+): boolean | null {
+  if (!model || !account.supportedModels) return null;
+  const normalize = (id: string) => id.trim().toLowerCase().replace(/^antigravity\//, "");
+  const normalized = normalize(model);
+  if (!normalized) return null;
+  const alias = (value: string) =>
+    value.replace(/[()]/g, "").replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  const modelAlias = alias(normalized);
+  const effortSuffix = /-(minimal|low|medium|high|xhigh|max)$/;
+  const stripped = normalized.replace(effortSuffix, "");
+  return account.supportedModels.some((id) => {
+    const candidate = normalize(id);
+    if (candidate === normalized || (modelAlias !== "" && alias(candidate) === modelAlias)) return true;
+    if (normalized === stripped && candidate.replace(effortSuffix, "") === normalized) return true;
+    return false;
+  });
+}
+
 export const accountIdSchema = z
   .string()
   .regex(/^(default|a[0-9a-f]{8})$/, "Unknown account id");
+
+export const defaultAccountIdSchema = z.union([accountIdSchema, z.literal(AUTO_ACCOUNT_ID)]);
+export type DefaultAccountId = z.infer<typeof defaultAccountIdSchema>;
 
 export const accountLabelSchema = z
   .string()
   .trim()
   .min(1, "Enter a name")
   .max(40, "Use at most 40 characters");
+
+export const accountNoteSchema = z.string().trim().max(80, "Use at most 80 characters");
 
 export const quotaBucketSchema = z.object({
   id: z.string(),
@@ -87,8 +219,19 @@ export const accountStatusSchema = z.enum([
   "error",
 ]);
 
-export const failureReasonSchema = z.enum(["quota", "auth", "transient", "error"]);
+export const failureReasonSchema = z.enum(["quota", "low-quota", "auth", "transient", "error"]);
 export type FailureReason = z.infer<typeof failureReasonSchema>;
+
+const createdRedirectSchema = z.object({
+  from: accountIdSchema,
+  to: accountIdSchema,
+  reason: failureReasonSchema,
+});
+
+export function createdRedirectFromMetadata(metadata: Readonly<Record<string, unknown>> | null | undefined) {
+  const parsed = createdRedirectSchema.safeParse(metadata?.[CREATED_REDIRECT_METADATA_KEY]);
+  return parsed.success && parsed.data.from === configuredAccountIdFromMetadata(metadata) ? parsed.data : null;
+}
 
 export const accountCooldownSchema = z.object({
   pool: quotaPoolSchema,
@@ -130,6 +273,10 @@ export const accountSummarySchema = z.object({
   cooldowns: z.array(accountCooldownSchema),
   /** Per-account Orchestrator override for profile accounts; null inherits the global choice. */
   orchestratorOverride: orchestratorChoiceSchema.nullable(),
+  /** Optional short user note/tag (for example "Main", "Claude only", or "Backup Ultra"). */
+  note: z.string().nullable().default(null),
+  /** Cached model IDs this account supports (`agy models`), or null when not yet queried. */
+  supportedModels: z.array(z.string()).nullable().default(null),
 });
 
 export type AccountSummary = z.infer<typeof accountSummarySchema>;
@@ -147,6 +294,8 @@ export const fallbackSettingsSchema = z.object({
   retries: z.number().int().min(0).max(3),
   /** order: list order; quota: highest remaining quota for the model's pool; reset: soonest reset with quota left. */
   strategy: fallbackStrategySchema,
+  /** Proactive switch threshold (0 disables; e.g. 0.05 switches when remaining <= 5%). */
+  preemptiveThreshold: z.number().min(0).max(0.5).default(0),
 });
 
 export type FallbackSettings = z.infer<typeof fallbackSettingsSchema>;
@@ -154,7 +303,10 @@ export type FallbackSettings = z.infer<typeof fallbackSettingsSchema>;
 export const accountsStateSchema = z.object({
   /** Accounts in configured fallback priority order. */
   accounts: z.array(accountSummarySchema),
-  defaultAccountId: accountIdSchema,
+  /** Configured default for new agents: a specific account id, or "auto" for smart selection. */
+  defaultAccountId: defaultAccountIdSchema,
+  /** Concrete account id currently preferred, or null when "auto" has no eligible account. */
+  resolvedDefaultAccountId: accountIdSchema.nullable().default(null),
   /** Resolved agy executable, or null when it was not found. */
   agyPath: z.string().nullable(),
   agyVersion: z.string().nullable(),
@@ -197,10 +349,10 @@ export const renameAccountRpc = defineRpc({
   output: accountsStateSchema,
 });
 
-/** Chooses the account new Antigravity agents get. */
+/** Chooses the account new Antigravity agents get (or "auto" for smart selection). */
 export const setDefaultAccountRpc = defineRpc({
   name: "accounts.set-default",
-  input: z.object({ accountId: accountIdSchema }).strict(),
+  input: z.object({ accountId: defaultAccountIdSchema }).strict(),
   output: accountsStateSchema,
 });
 
@@ -216,13 +368,15 @@ export const moveAccountRpc = defineRpc({
   output: accountsStateSchema,
 });
 
-/** Updates per-account options: whether fallback may use it, and optional Orchestrator override. */
+/** Updates per-account options: fallback eligibility, note/tag, and optional Orchestrator override. */
 export const setAccountOptionsRpc = defineRpc({
   name: "accounts.set-options",
   input: z
     .object({
       accountId: accountIdSchema,
       fallbackEnabled: z.boolean().optional(),
+      /** Pass null (or empty string) to clear the account's note/tag. */
+      note: accountNoteSchema.nullable().optional(),
       /** Pass null to inherit the global Orchestrator setting, or `{ planner, executor }` to override. */
       orchestratorOverride: orchestratorChoiceSchema.nullable().optional(),
     })
@@ -333,7 +487,7 @@ export const switchAgentAccountRpc = defineRpc({
     })
     .strict(),
   output: z.object({
-    result: z.enum(["switched", "scheduled", "unchanged"]),
+    result: z.enum(["switched", "scheduled", "unchanged", "busy"]),
     accountLabel: z.string(),
   }),
 });
@@ -818,3 +972,90 @@ export function cleanSwarmPlanLabel(task: string | null | undefined): string | n
   if (cleaned.length < 2 || !CJK_RE.test(cleaned)) return null;
   return cleaned.length > 28 ? `${cleaned.slice(0, 27)}…` : cleaned;
 }
+
+// ---- Artifacts & Composer Attachments ------------------------------------------------------
+
+export const artifactKindSchema = z.enum(["markdown", "image", "code", "text", "binary"]);
+export type ArtifactKind = z.infer<typeof artifactKindSchema>;
+
+export const agentArtifactInfoSchema = z.object({
+  conversationId: z.string(),
+  owner: z.enum(["main", "subagent"]),
+  ownerLabel: z.string().nullable(),
+  /** Relative path inside the conversation's brain directory. */
+  path: z.string(),
+  name: z.string(),
+  size: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+  kind: artifactKindSchema,
+  displayPath: z.string(),
+});
+export type AgentArtifactInfo = z.infer<typeof agentArtifactInfoSchema>;
+
+export const listAgentArtifactsRpc = defineRpc({
+  name: "artifacts.list",
+  input: z.object({ agentId: z.string().min(1).max(200) }).strict(),
+  output: z.object({
+    conversationId: z.string().nullable(),
+    items: z.array(agentArtifactInfoSchema),
+  }),
+});
+
+export const artifactPathSchema = z.string().min(1).max(1024);
+
+export const readAgentArtifactRpc = defineRpc({
+  name: "artifacts.read",
+  input: z
+    .object({
+      agentId: z.string().min(1).max(200),
+      conversationId: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i),
+      path: artifactPathSchema,
+    })
+    .strict(),
+  output: z.object({
+    path: z.string(),
+    displayPath: z.string(),
+    kind: artifactKindSchema,
+    size: z.number().int().nonnegative(),
+    content: z.string().nullable(),
+    dataUri: z.string().nullable(),
+    truncated: z.boolean(),
+    tooLarge: z.boolean(),
+  }),
+});
+
+export const attachmentItemSchema = z.object({
+  id: z.string(),
+  identifier: z.string(),
+  title: z.string(),
+  subtitle: z.string().optional(),
+  url: z.string().url(),
+  text: z.string(),
+  resourceType: z.string(),
+});
+
+export const searchArtifactsAttachmentRpc = defineRpc({
+  name: "artifacts.search",
+  input: z.object({ query: z.string() }),
+  output: z.object({
+    items: z.array(attachmentItemSchema),
+  }),
+});
+
+// ---- Native Compact Tool Cards -------------------------------------------------------------
+
+export const COMPACT_TOOL_TIMELINE_KIND = "antigravity-compact-tool";
+
+export const compactToolCardSchema = z.object({
+  tool: z.enum(["schedule", "run_workflow", "send_message"]),
+  variant: z.enum(["cron", "timer", "default"]).optional(),
+  expr: z.string().nullable().optional(),
+  target: z.string().nullable().optional(),
+  label: z.string().nullable().optional(),
+  title: z.string().optional(),
+  subtitle: z.string().nullable(),
+  detail: z.string().nullable(),
+  output: z.string().nullable(),
+  status: z.enum(["running", "completed", "failed", "canceled"]),
+});
+export type CompactToolCard = z.infer<typeof compactToolCardSchema>;
