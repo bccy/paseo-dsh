@@ -36,7 +36,6 @@ const { SubagentReader } = require("../server/antigravity/subagents.ts");
 const { registerAntigravityServer } = require("../server/antigravity/index.ts");
 const { detectDshPresence, isDshBinaryResolvable } = require("../index.server.ts");
 const { createAntigravityTimelineTransforms } = require("../client/antigravity/transform.ts");
-const { formatQuestionEcho } = require("../client/antigravity/questionModel.ts");
 
 function makeTempDir(t, prefix = "paseo-ag-test-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -558,10 +557,10 @@ test("migrateLegacyDataDir copies files, preserves symlinks verbatim, leaves leg
 });
 
 // ============================================================================
-// 4. Deterministic `tool_call` transformer precedence + echo suppression
+// 4. Deterministic `tool_call` transformer precedence
 // ============================================================================
 
-test("Antigravity tool_call transforms handle invoke_subagent, manage_subagents, ask_question, echo suppression, and let DSH tools fall through", () => {
+test("Antigravity tool_call transforms handle invoke_subagent, manage_subagents, and let ask_question and DSH tools fall through", () => {
   const transforms = createAntigravityTimelineTransforms();
 
   // 4a. invoke_subagent (sub_agent with agy brain log)
@@ -629,15 +628,7 @@ test("Antigravity tool_call transforms handle invoke_subagent, manage_subagents,
   assert.equal(manageList?.items[0].kind, agContracts.SUBAGENT_LIST_TIMELINE_KIND);
   assert.equal(manageList.items[0].data.states[0].state, "done");
 
-  // 4d. ask_question + plain-text echo suppression
-  const askInput = {
-    questions: [
-      {
-        question: "Which target should we deploy?",
-        options: ["Staging", "Production"],
-      },
-    ],
-  };
+  // 4d. ask_question falls through so Paseo 0.18.2+ handles it via native ACP question cards
   const askRes = transforms.transformToolCall({
     type: "tool_call",
     callId: "call-4",
@@ -645,25 +636,18 @@ test("Antigravity tool_call transforms handle invoke_subagent, manage_subagents,
     status: "running",
     detail: {
       type: "unknown",
-      input: askInput,
+      input: {
+        questions: [
+          {
+            question: "Which target should we deploy?",
+            options: ["Staging", "Production"],
+          },
+        ],
+      },
       output: null,
     },
   });
-  assert.equal(askRes?.items[0].kind, agContracts.ASK_QUESTION_TIMELINE_KIND);
-  assert.equal(askRes.items[0].data.callId, "call-4");
-  assert.equal(askRes.items[0].data.questions.length, 1);
-
-  const echoText = formatQuestionEcho(askRes.items[0].data.questions);
-  assert.deepEqual(
-    transforms.transformAssistantMessage({ type: "assistant_message", text: echoText }),
-    { items: [] },
-    "matching plain-text question echo must be suppressed",
-  );
-  assert.equal(
-    transforms.transformAssistantMessage({ type: "assistant_message", text: "Normal assistant reply." }),
-    undefined,
-    "normal assistant replies must not be suppressed",
-  );
+  assert.equal(askRes, undefined, "ask_question must fall through to dsh-inline-tool on Paseo 0.18.2+");
 
   // 4e. Normal DSH tools return undefined so dsh-inline-tool maps them to dsh-tool
   for (const name of ["bash", "read_file", "edit_file", "search_grep"]) {
@@ -766,11 +750,11 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
 
     const toolTx = transformers.get("dsh-inline-tool");
     assert.ok(toolTx, "dsh-inline-tool transformer registered");
-    assert.ok(transformers.has("antigravity-ask-question-echo"), "echo suppression transformer registered");
+    assert.equal(transformers.has("antigravity-ask-question-echo"), false, "ask_question echo transformer removed");
     assert.ok(renderers.has("dsh-tool"));
     assert.ok(renderers.has(agContracts.SUBAGENT_TIMELINE_KIND));
     assert.ok(renderers.has(agContracts.SUBAGENT_LIST_TIMELINE_KIND));
-    assert.ok(renderers.has(agContracts.ASK_QUESTION_TIMELINE_KIND));
+    assert.equal(renderers.has("antigravity-ask-question"), false, "custom ask_question renderer removed");
     assert.ok(renderers.has(agContracts.STEPS_TIMELINE_KIND));
     assert.ok(renderers.has(agContracts.FALLBACK_TIMELINE_KIND));
 
@@ -780,6 +764,23 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
       item: {
         type: "tool_call",
         callId: "ag-1",
+        name: "update_steps",
+        status: "running",
+        detail: {
+          type: "unknown",
+          input: { steps: [{ title: "Run checks", status: "in_progress" }] },
+          output: null,
+        },
+      },
+    });
+    assert.equal(agResult.items[0].kind, agContracts.STEPS_TIMELINE_KIND);
+
+    // ask_question now falls through to dsh-tool while Paseo 0.18.2+ renders the native question card
+    const askFallback = toolTx.transform({
+      phase: "complete",
+      item: {
+        type: "tool_call",
+        callId: "ag-ask-1",
         name: "ask_question",
         status: "running",
         detail: {
@@ -789,7 +790,8 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
         },
       },
     });
-    assert.equal(agResult.items[0].kind, agContracts.ASK_QUESTION_TIMELINE_KIND);
+    assert.equal(askFallback.items[0].kind, "dsh-tool");
+    assert.equal(askFallback.items[0].data.name, "ask_question");
 
     // Normal DSH tool call still maps to dsh-tool
     const dshResult = toolTx.transform({

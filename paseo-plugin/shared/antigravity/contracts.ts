@@ -888,7 +888,6 @@ export function matchAntigravityCommandSummary(summaries: ToolSummaries | undefi
 
 export const SUBAGENT_TIMELINE_KIND = "antigravity-subagent";
 export const SUBAGENT_LIST_TIMELINE_KIND = "antigravity-subagents-check";
-export const ASK_QUESTION_TIMELINE_KIND = "antigravity-ask-question";
 export const STEPS_TIMELINE_KIND = "antigravity-steps";
 
 export const stepStatusSchema = z.enum(["pending", "in_progress", "done", "skipped", "failed"]);
@@ -925,21 +924,6 @@ export const subagentCheckSchema = z.object({
   status: z.enum(["running", "completed", "failed", "canceled"]),
 });
 export type SubagentCheck = z.infer<typeof subagentCheckSchema>;
-
-export const askQuestionEntrySchema = z.object({
-  question: z.string(),
-  options: z.array(z.string()),
-  multiSelect: z.boolean(),
-});
-export type AskQuestionEntry = z.infer<typeof askQuestionEntrySchema>;
-
-export const askQuestionCardSchema = z.object({
-  callId: z.string(),
-  questions: z.array(askQuestionEntrySchema),
-  output: z.string().nullable(),
-  status: z.enum(["running", "completed", "failed", "canceled"]),
-});
-export type AskQuestionCard = z.infer<typeof askQuestionCardSchema>;
 
 const CJK_RE = /[\u4e00-\u9fff]/;
 const SWARM_EXPLICIT_ROLE_RE =

@@ -6,13 +6,11 @@ import type {
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { createElement, useSyncExternalStore, type ComponentType } from "react";
 import {
-  ASK_QUESTION_TIMELINE_KIND,
   COMPACT_TOOL_TIMELINE_KIND,
   FALLBACK_TIMELINE_KIND,
   STEPS_TIMELINE_KIND,
   SUBAGENT_LIST_TIMELINE_KIND,
   SUBAGENT_TIMELINE_KIND,
-  askQuestionCardSchema,
   compactToolCardSchema,
   fallbackEventSchema,
   refreshAccountsRpc,
@@ -28,7 +26,6 @@ import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource, createArtifactsView } fr
 import { CompactToolRow } from "./compactTool";
 import { ComposerAccount } from "./composer";
 import { errorMessage, translateAntigravity, useAntigravityTranslation } from "./messages";
-import { AskQuestionRow } from "./questions";
 import { QuotaSidebarItem } from "./sidebar";
 import { createStepsViews } from "./steps";
 import { createStepsStore } from "./stepsModel";
@@ -44,7 +41,6 @@ export type { AntigravityTabProps } from "./AntigravityTab";
 export type { AgentObservation, ObservedAgent } from "./agents";
 export type {
   AntigravityTimelineTransforms,
-  AssistantMessageTimelineItem,
   ToolCallTimelineItem,
 } from "./transform";
 export { AntigravityTabContent } from "./AntigravityTab";
@@ -79,8 +75,7 @@ export interface AntigravityClientHandle {
 /**
  * Registers Antigravity's client-side contributions inside `dsh-paseo`:
  * - Timeline renderers (`antigravity-fallback`, `antigravity-subagent`,
- *   `antigravity-subagents-check`, `antigravity-ask-question`)
- * - `assistant_message` echo-suppression transformer for `ask_question`
+ *   `antigravity-subagents-check`, `antigravity-steps`, `antigravity-compact-tool`)
  * - Draft/New-workspace composer account selector (`account`)
  * - Subagents agent panel (`subagents`)
  * - Running subagents workspace row badge (`running-subagents`)
@@ -270,12 +265,6 @@ export function contributeAntigravityClient(
       Component: subagents.SubagentCheckRow,
     }),
     client.addTimelineRenderer({
-      kind: ASK_QUESTION_TIMELINE_KIND,
-      version: 1,
-      schema: askQuestionCardSchema,
-      Component: AskQuestionRow,
-    }),
-    client.addTimelineRenderer({
       kind: STEPS_TIMELINE_KIND,
       version: 1,
       schema: stepsCardSchema,
@@ -287,7 +276,6 @@ export function contributeAntigravityClient(
       schema: compactToolCardSchema,
       Component: CompactToolRow,
     }),
-    transforms.registerEchoTransform(client),
     registerLiveTitle(
       "antigravity open artifacts command title refresh",
       () => translate("artifacts.commandOpen"),

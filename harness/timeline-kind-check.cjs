@@ -51,7 +51,6 @@ function readKinds(source) {
         if (name === './agents') return { observeAgents: () => ({ stop: noop, useNotifications: noop, subscribe: () => noop, workspaceRunningSubagents: () => new Map(), notify: noop }) };
         if (name === './composer') return { ComposerAccount: () => null };
         if (name === './messages') return { errorMessage: String, messages: { message: (k) => ({ key: k }) } };
-        if (name === './questions') return { AskQuestionRow: () => null };
         if (name === './sidebar') return { QuotaSidebarItem: () => null };
         if (name === './steps') return { createStepsViews: () => ({ StepsTimelineRow: () => null, makePopover: () => () => null }) };
         if (name === './stepsModel') return fromBuild(path.join(build, 'client/antigravity/stepsModel.js'));
@@ -145,7 +144,6 @@ assert.deepEqual(
     'antigravity-fallback',
     'antigravity-subagent',
     'antigravity-subagents-check',
-    'antigravity-ask-question',
     'antigravity-steps',
     'antigravity-compact-tool',
   ].sort(),

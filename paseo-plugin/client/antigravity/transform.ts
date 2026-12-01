@@ -1,48 +1,29 @@
 import type { PluginTimelineTransformResult } from "@getpaseo/plugin";
-import type {
-  PluginClientContext,
-  PluginTimelineTransformerContribution,
-} from "@getpaseo/plugin/client";
+import type { PluginTimelineTransformerContribution } from "@getpaseo/plugin/client";
 import {
-  ASK_QUESTION_TIMELINE_KIND,
   COMPACT_TOOL_TIMELINE_KIND,
   STEPS_TIMELINE_KIND,
   SUBAGENT_LIST_TIMELINE_KIND,
   SUBAGENT_TIMELINE_KIND,
-  type AskQuestionCard,
   type CompactToolCard,
   type StepsCard,
   type SubagentCard,
   type SubagentCheck,
 } from "../../shared/antigravity/contracts";
-import {
-  extractToolOutput,
-  formatQuestionEcho,
-  normalizeEchoText,
-  parseAskQuestions,
-} from "./questionModel";
 import { parseUpdateSteps } from "./stepsModel";
 
 export type ToolCallTimelineItem = Parameters<
   PluginTimelineTransformerContribution<"tool_call">["transform"]
 >[0]["item"];
 
-export type AssistantMessageTimelineItem = Parameters<
-  PluginTimelineTransformerContribution<"assistant_message">["transform"]
->[0]["item"];
-
 export interface AntigravityTimelineTransforms {
   /**
    * Transforms Antigravity-specific tool calls (`invoke_subagent`, `manage_subagents`,
-   * `swarm`, `ask_question`) BEFORE `dsh-inline-tool` runs, returning `undefined` for every other tool.
+   * `swarm`, `update_steps`, `schedule`, `run_workflow`, `send_message`) BEFORE `dsh-inline-tool`
+   * runs, returning `undefined` for every other tool (including `ask_question`, which Paseo 0.18.2+
+   * handles via native ACP form elicitation question cards).
    */
   transformToolCall(item: ToolCallTimelineItem): PluginTimelineTransformResult | undefined;
-  /** Suppresses `agy acp`'s duplicate plain-text question echo in assistant messages. */
-  transformAssistantMessage(item: AssistantMessageTimelineItem): PluginTimelineTransformResult | undefined;
-  /** Registers the `assistant_message` echo-suppression transformer on `client`. */
-  registerEchoTransform(client: PluginClientContext): () => void;
-  /** Clears cached question-echo signatures. */
-  clear(): void;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -50,7 +31,15 @@ const UUID_ANYWHERE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const UUID_GLOBAL = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 /** agy logs live under `<home>/.gemini/antigravity-cli/brain/<conversation>/`. */
 const AGY_LOG = /[/\\]brain[/\\][0-9a-f-]{36}[/\\]/i;
-const MAX_ECHO_CACHE = 200;
+
+function extractToolOutput(output: unknown): string | null {
+  if (typeof output === "string") return output.trim() || null;
+  if (output && typeof output === "object" && "output" in output) {
+    const inner = (output as { output?: unknown }).output;
+    if (typeof inner === "string") return inner.trim() || null;
+  }
+  return null;
+}
 
 function cut(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
@@ -302,24 +291,16 @@ function killedStates(input: unknown, output: unknown): SubagentCheck["states"] 
  * - `invoke_subagent` becomes a live card of the child it started;
  * - `manage_subagents` becomes a one-line summary;
  * - `swarm` (`add`, `kill`, `status`, `title`, `model`) becomes worker cards or status/check rows;
- * - `ask_question` becomes an interactive question card (and hides agy's duplicate plain-text list).
+ * - `update_steps` becomes a collapsible task checklist row;
+ * - `schedule` / `run_workflow` / `send_message` become compact tool rows.
+ *
+ * `ask_question` is intentionally left untouched so Paseo 0.18.2+'s native ACP form elicitation
+ * question card owns the interaction while the tool call falls through to `dsh-inline-tool`.
  *
  * Exported as a factory so `index.client.tsx` can run `transformToolCall` deterministically
  * BEFORE `dsh-inline-tool` inside a single `tool_call` transformer.
  */
 export function createAntigravityTimelineTransforms(): AntigravityTimelineTransforms {
-  const knownQuestionEchoes = new Set<string>();
-
-  function rememberEcho(signature: string) {
-    if (!signature) return;
-    knownQuestionEchoes.delete(signature);
-    knownQuestionEchoes.add(signature);
-    if (knownQuestionEchoes.size > MAX_ECHO_CACHE) {
-      const oldest = knownQuestionEchoes.keys().next().value;
-      if (oldest) knownQuestionEchoes.delete(oldest);
-    }
-  }
-
   function transformToolCall(item: ToolCallTimelineItem): PluginTimelineTransformResult | undefined {
     const status = item.status;
     if (item.name === "invoke_subagent" && item.detail.type === "sub_agent") {
@@ -448,20 +429,6 @@ export function createAntigravityTimelineTransforms(): AntigravityTimelineTransf
 
       return undefined;
     }
-    if (item.name === "ask_question" && item.detail.type === "unknown") {
-      const questions = parseAskQuestions(item.detail.input);
-      if (!questions) return undefined;
-      if (questions.some((entry) => entry.options.length > 0)) {
-        rememberEcho(formatQuestionEcho(questions));
-      }
-      const data: AskQuestionCard = {
-        callId: item.callId,
-        questions,
-        output: extractToolOutput(item.detail.output),
-        status,
-      };
-      return { items: [{ type: "plugin", kind: ASK_QUESTION_TIMELINE_KIND, version: 1, data }] };
-    }
     if (item.name === "update_steps" && item.detail.type === "unknown") {
       const steps = parseUpdateSteps(item.detail.input);
       if (!steps) return undefined;
@@ -483,36 +450,8 @@ export function createAntigravityTimelineTransforms(): AntigravityTimelineTransf
     return undefined;
   }
 
-  function transformAssistantMessage(item: AssistantMessageTimelineItem): PluginTimelineTransformResult | undefined {
-    if (knownQuestionEchoes.size === 0) return undefined;
-    const normalized = normalizeEchoText(item.text);
-    if (normalized && knownQuestionEchoes.has(normalized)) {
-      return { items: [] };
-    }
-    return undefined;
-  }
-
-  function registerEchoTransform(client: PluginClientContext): () => void {
-    const removeEchoTransform = client.addTimelineTransformer({
-      id: "antigravity-ask-question-echo",
-      query: { itemType: "assistant_message" },
-      transform: ({ item }) => transformAssistantMessage(item),
-    });
-    return () => {
-      void removeEchoTransform();
-      knownQuestionEchoes.clear();
-    };
-  }
-
-  function clear() {
-    knownQuestionEchoes.clear();
-  }
-
   return {
     transformToolCall,
-    transformAssistantMessage,
-    registerEchoTransform,
-    clear,
   };
 }
 
