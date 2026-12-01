@@ -181,11 +181,18 @@ const zhCN = {
     strategyOrder: "按列表优先级顺序",
     strategyQuota: "剩余额度最多优先",
     strategyReset: "最快重置优先",
+    backgroundRefresh: "后台额度刷新",
+    backgroundRefreshHint:
+      "控制定时后台额度与模型检查范围。空闲备用账号仍会在触发自动切换或手动点击刷新时按需查询。",
+    backgroundRefreshAll: "全部账号（每 15 分钟）",
+    backgroundRefreshActive: "仅当前默认账号",
+    backgroundRefreshManual: "仅手动与按需刷新",
   },
   fallback: {
     switch: "「{{from}}」{{reason}}，已切换到「{{to}}」继续",
     retry: "「{{from}}」出错，正在重试（{{attempt}}/{{retries}}）",
     exhausted: "没有可接手的 Antigravity 账号，已停止自动切换",
+    sessionStopped: "备选账号同样出错，已停止自动切换以避免影响其他健康账号",
     reason: {
       quota: "额度用完",
       "low-quota": "低额度预切",

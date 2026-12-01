@@ -267,6 +267,7 @@ export function observeAgents(
   let workspaceSubagents: WorkspaceSubagents = new Map();
   let accounts: AccountsState | undefined;
   let accountSignature = "";
+  let modelCatalogSignature = "";
 
   const openAntigravityConsole = () => {
     navigation?.onOpenAntigravityTab?.();
@@ -564,18 +565,37 @@ export function observeAgents(
 
   // ---- Orchestrator pill --------------------------------------------------------------------
 
+  function accountCatalogKnown(accountId: string, state: OrchestratorState): boolean {
+    if (
+      state.planners.some((family) => family.accounts.includes(accountId)) ||
+      state.executors.some((family) => family.accounts.includes(accountId))
+    ) {
+      return true;
+    }
+    const summary = accounts?.accounts.find((entry) => entry.id === accountId);
+    return Boolean(summary && summary.supportedModels !== null);
+  }
+
   function effectiveOrchestrator(agent: ObservedAgent, state: OrchestratorState) {
     const override = agent.account !== SYSTEM_ACCOUNT_ID ? state.overrides[agent.account] : undefined;
     const savedPlanner = override ? override.planner : state.planner;
     const savedExecutor = override ? override.executor : state.executor;
+    const catalogKnown = accountCatalogKnown(agent.account, state);
     const plannerFamily = state.planners.find((family) => family.variants.some((variant) => variant.label === savedPlanner));
     const executorFamily = state.executors.find((family) => family.variants.some((variant) => variant.label === savedExecutor));
     return {
       isOverride: Boolean(override),
+      catalogKnown,
       savedPlanner,
       savedExecutor,
-      effectivePlanner: plannerFamily && plannerFamily.accounts.includes(agent.account) ? savedPlanner : null,
-      effectiveExecutor: executorFamily && executorFamily.accounts.includes(agent.account) ? savedExecutor : null,
+      effectivePlanner:
+        savedPlanner && (!catalogKnown || Boolean(plannerFamily?.accounts.includes(agent.account)))
+          ? savedPlanner
+          : null,
+      effectiveExecutor:
+        savedExecutor && (!catalogKnown || Boolean(executorFamily?.accounts.includes(agent.account)))
+          ? savedExecutor
+          : null,
     };
   }
 
@@ -598,6 +618,7 @@ export function observeAgents(
     role: "planner" | "executor",
     families: readonly ModelFamily[],
     saved: string | null,
+    catalogKnown: boolean,
     overrideAccountId?: string,
   ): PluginButtonMenuEntry<PluginText>[] {
     const scope = overrideAccountId ? { accountId: overrideAccountId } : {};
@@ -607,7 +628,7 @@ export function observeAgents(
         onPress: () => chooseOrchestrator(agent, { ...scope, [role]: label }),
       });
       const chosen = family.variants.some((variant) => variant.label === saved);
-      const missing = !family.accounts.includes(agent.account);
+      const missing = catalogKnown && !family.accounts.includes(agent.account);
       if (family.variants.length === 1) {
         const only = family.variants[0]!;
         return {
@@ -655,7 +676,8 @@ export function observeAgents(
       return;
     }
     const state = orchestrator;
-    const { isOverride, savedPlanner, savedExecutor, effectivePlanner, effectiveExecutor } = effectiveOrchestrator(agent, state);
+    const { isOverride, catalogKnown, savedPlanner, savedExecutor, effectivePlanner, effectiveExecutor } =
+      effectiveOrchestrator(agent, state);
     const overrideAccountId = isOverride ? agent.account : undefined;
     let label: PluginText;
     if (effectivePlanner && effectiveExecutor) {
@@ -674,14 +696,20 @@ export function observeAgents(
         id: "planner",
         title: translateAntigravity("orchestrator.planner"),
         icon: "Sparkles",
-        behavior: { kind: "menu", items: roleMenu(agent, "planner", state.planners, savedPlanner, overrideAccountId) },
+        behavior: {
+          kind: "menu",
+          items: roleMenu(agent, "planner", state.planners, savedPlanner, catalogKnown, overrideAccountId),
+        },
       },
       {
         kind: "item",
         id: "executor",
         title: translateAntigravity("orchestrator.executor"),
         icon: "Cpu",
-        behavior: { kind: "menu", items: roleMenu(agent, "executor", state.executors, savedExecutor, overrideAccountId) },
+        behavior: {
+          kind: "menu",
+          items: roleMenu(agent, "executor", state.executors, savedExecutor, catalogKnown, overrideAccountId),
+        },
       },
       { kind: "separator", id: "separator" },
       {
@@ -709,16 +737,16 @@ export function observeAgents(
     }
   }
 
-  async function readOrchestrator(refresh = false) {
+  async function readOrchestrator(refresh = false, background = false) {
     try {
-      orchestrator = await client.rpc(getOrchestratorRpc, { refresh });
+      orchestrator = await client.rpc(getOrchestratorRpc, { refresh, background });
       agents.forEach(renderOrchestratorPill);
     } catch (error) {
       if (!lifetime.signal.aborted) console.warn("[dsh-paseo:antigravity] orchestrator settings unavailable", error);
     }
   }
-  void readOrchestrator();
-  const orchestratorTimer = setInterval(() => void readOrchestrator(), 10 * 60_000);
+  void readOrchestrator(false, true);
+  const orchestratorTimer = setInterval(() => void readOrchestrator(false, true), 10 * 60_000);
 
   let polling = false;
   async function pollSubagents(forceAll = false) {
@@ -779,15 +807,22 @@ export function observeAgents(
     if (lifetime.signal.aborted || (accounts && accounts.revision > next.revision)) return;
     accounts = next;
     agents.forEach(renderAccountPill);
+    agents.forEach(renderOrchestratorPill);
     emit();
     // Refresh Orchestrator model lists whenever account membership, sign-in state, or overrides change.
     const nextSignature = next.accounts
       .map((a) => `${a.id}:${a.status}:${a.email ?? ""}:${JSON.stringify(a.orchestratorOverride)}`)
       .join("|");
+    const nextModelCatalogSig = next.accounts
+      .map((a) => `${a.id}:${a.supportedModels ? a.supportedModels.length : "null"}`)
+      .join("|");
     if (accountSignature && nextSignature !== accountSignature) {
-      void readOrchestrator(true);
+      void readOrchestrator(true, true);
+    } else if (modelCatalogSignature && nextModelCatalogSig !== modelCatalogSignature) {
+      void readOrchestrator(false, true);
     }
     accountSignature = nextSignature;
+    modelCatalogSignature = nextModelCatalogSig;
   }
 
   let retry: Timer | undefined;
@@ -824,7 +859,11 @@ export function observeAgents(
       nextMembers.push(member);
       nextCounts.set(member.account, (nextCounts.get(member.account) ?? 0) + 1);
     }
-    counts = nextCounts;
+    const sameCounts =
+      counts !== null &&
+      counts.size === nextCounts.size &&
+      [...nextCounts].every(([accountId, count]) => counts!.get(accountId) === count);
+    if (!sameCounts) counts = nextCounts;
     memberSnapshot = nextMembers;
     publishWorkspaceSubagents();
     emit();
@@ -965,8 +1004,6 @@ export function observeAgents(
       async onSubmit({ agent, args }) {
         if (!isAntigravityProvider(agent.provider)) return notify(translateAntigravity("only"));
         try {
-          const state = await client.rpc(getOrchestratorRpc, {});
-          orchestrator = state;
           const member = agents.get(agent.id) ?? {
             id: agent.id,
             workspace: agent.workspaceId ?? null,
@@ -975,6 +1012,9 @@ export function observeAgents(
             model: agent.model ?? null,
             title: agent.title ?? null,
           };
+          const state = await client.rpc(getOrchestratorRpc, { accountId: member.account });
+          orchestrator = state;
+          agents.forEach(renderOrchestratorPill);
           const eff = effectiveOrchestrator(member, state);
           const scope = eff.isOverride ? { accountId: member.account } : {};
           const input = args.trim();

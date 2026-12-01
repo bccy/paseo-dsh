@@ -1,6 +1,6 @@
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, SettingsCard, SettingsRow, SettingsSelect, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
 import {
   AUTO_ACCOUNT_ID,
@@ -11,10 +11,12 @@ import {
   removeAccountRpc,
   renameAccountRpc,
   setAccountOptionsRpc,
+  setBackgroundRefreshRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
   signOutAccountRpc,
   type AccountSummary,
+  type BackgroundRefreshMode,
   type DefaultAccountId,
   type FallbackStrategy,
 } from "../../shared/antigravity/contracts";
@@ -94,6 +96,38 @@ function AddAccountCard({ colors, onAdd }: { colors: Colors; onAdd(): void }) {
   );
 }
 
+function ManageAgentsDialogHost({
+  colors,
+  account,
+  accounts,
+  observation,
+  onOpenAgent,
+  onClose,
+}: {
+  colors: Colors;
+  account: AccountSummary;
+  accounts: readonly AccountSummary[];
+  observation: AgentObservation;
+  onOpenAgent?: (agentId: string) => void;
+  onClose(): void;
+}) {
+  const members = useSyncExternalStore(observation.subscribe, observation.members);
+  const filtered = useMemo(
+    () => members.filter((member) => member.account === account.id),
+    [members, account.id],
+  );
+  return (
+    <AccountAgentsDialog
+      colors={colors}
+      account={account}
+      accounts={accounts}
+      agents={filtered}
+      onOpenAgent={onOpenAgent}
+      onClose={onClose}
+    />
+  );
+}
+
 /**
  * Embeddable Antigravity Accounts & Settings content for Tab 2 of the unified Console.
  * Renders directly inside the Console's outer scroll container (no inner `ScrollView`
@@ -113,7 +147,6 @@ export function AntigravityTabContent({
   const toast = useToast();
   const { data, error, accept, refetch } = useAccounts();
   const counts = useSyncExternalStore(observation.subscribe, observation.counts);
-  const members = useSyncExternalStore(observation.subscribe, observation.members);
   const create = useRpc(createAccountRpc);
   const refresh = useRpc(refreshAccountsRpc);
   const rename = useRpc(renameAccountRpc);
@@ -123,6 +156,7 @@ export function AntigravityTabContent({
   const remove = useRpc(removeAccountRpc);
   const setDefault = useRpc(setDefaultAccountRpc);
   const setFallback = useRpc(setFallbackRpc);
+  const setBackgroundRefresh = useRpc(setBackgroundRefreshRpc);
   const signOut = useRpc(signOutAccountRpc);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -467,6 +501,21 @@ export function AntigravityTabContent({
                   .catch((reason: unknown) => toast.error(errorMessage(reason)));
               }}
             />
+            <SettingsSelect
+              label={t("settings.backgroundRefresh")}
+              hint={t("settings.backgroundRefreshHint")}
+              value={data.backgroundRefresh}
+              options={[
+                { value: "all", label: t("settings.backgroundRefreshAll") },
+                { value: "active", label: t("settings.backgroundRefreshActive") },
+                { value: "manual", label: t("settings.backgroundRefreshManual") },
+              ]}
+              onValueChange={(value) => {
+                void setBackgroundRefresh({ mode: value as BackgroundRefreshMode })
+                  .then(accept)
+                  .catch((reason: unknown) => toast.error(errorMessage(reason)));
+              }}
+            />
             <OrchestratorRows colors={colors} accounts={data.accounts} onChange={(state) => observation.setOrchestrator(state)} />
             <SettingsRow label={t("overview.cli")} hint={data.agyPath ?? undefined}>
               <Text style={{ ...font.small, color: data.agyPath ? colors.foreground : colors.statusWarning }}>
@@ -555,11 +604,11 @@ export function AntigravityTabContent({
         <RecoverFilesDialog colors={colors} account={dialog.account} onClose={() => setDialog(null)} />
       ) : null}
       {dialog?.kind === "manageAgents" && data ? (
-        <AccountAgentsDialog
+        <ManageAgentsDialogHost
           colors={colors}
           account={dialog.account}
           accounts={data.accounts}
-          agents={members.filter((member) => member.account === dialog.account.id)}
+          observation={observation}
           onOpenAgent={
             navigation?.openAgent
               ? (agentId) => navigation.openAgent({ agentId, serverId: host.id })

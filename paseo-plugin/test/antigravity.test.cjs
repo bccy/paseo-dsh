@@ -5196,3 +5196,278 @@ test("FallbackController.redirectForOpen deduplicates repeated opens for the sam
     controller.dispose();
   }
 });
+
+test("v0.3.2: OrchestratorSettings.supportedModelIds includes effort-stripped base family IDs and labels", () => {
+  const { OrchestratorSettings } = require("../server/antigravity/orchestrator.ts");
+  const { SYSTEM_ACCOUNT_ID } = require("../shared/antigravity/contracts.ts");
+
+  const fakeService = {
+    store: {
+      readonlyData: () => ({
+        systemEmail: "user@example.com",
+        accounts: [],
+      }),
+    },
+  };
+  const orch = new OrchestratorSettings(fakeService);
+  orch.catalogs.set(SYSTEM_ACCOUNT_ID, {
+    identity: "user@example.com",
+    fetchedAt: Date.now(),
+    models: [
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+      { id: "gemini-4-hydrogen-minimal", label: "Gemini 4 Hydrogen (Minimal)" },
+      { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+    ],
+  });
+
+  const ids = orch.supportedModelIds(SYSTEM_ACCOUNT_ID);
+  assert.ok(Array.isArray(ids));
+  assert.ok(ids.includes("gemini-4-neon-high"));
+  assert.ok(ids.includes("gemini-4-neon"), "effort-stripped base family ID must be present");
+  assert.ok(ids.includes("Gemini 4 Neon (High)"));
+  assert.ok(ids.includes("gemini-4-hydrogen"), "minimal effort suffix must also be stripped");
+  assert.ok(ids.includes("claude-sonnet-5-5"));
+  assert.ok(ids.includes("Claude Sonnet 5.5"));
+});
+
+test("v0.3.2: AccountStore migrates invalid backgroundRefresh to all and OrchestratorSettings respects refresh scopes", async (t) => {
+  const { AccountStore } = require("../server/antigravity/store.ts");
+  const { OrchestratorSettings } = require("../server/antigravity/orchestrator.ts");
+  const { SYSTEM_ACCOUNT_ID } = require("../shared/antigravity/contracts.ts");
+
+  const tmp = makeTempDir(t, "paseo-ag-bgrefresh-");
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = tmp;
+  t.after(() => {
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+  });
+
+  writeJson(path.join(tmp, "plugin-data", "dsh-paseo", "antigravity", "accounts.json"), {
+    version: 1,
+    defaultAccountId: SYSTEM_ACCOUNT_ID,
+    backgroundRefresh: "invalid-mode",
+    accounts: [],
+  });
+
+  const store = new AccountStore();
+  const loaded = await store.load();
+  assert.equal(loaded.backgroundRefresh, "all", "invalid persisted backgroundRefresh must reset to all");
+
+  await store.update((data) => {
+    data.backgroundRefresh = "active";
+  });
+  const store2 = new AccountStore();
+  assert.equal((await store2.load()).backgroundRefresh, "active");
+
+  // Verify OrchestratorSettings.state probing scope across active/manual/accountId
+  let mode = "active";
+  const probed = [];
+  const fakeService = {
+    init: async () => {},
+    backgroundRefreshMode: () => mode,
+    state: async () => ({
+      resolvedDefaultAccountId: "a11111111",
+      accounts: [
+        { id: SYSTEM_ACCOUNT_ID, kind: "system", usable: true, status: "signed-in", email: "sys@example.com", orchestratorOverride: null },
+        { id: "a11111111", kind: "profile", usable: true, status: "signed-in", email: "a1@example.com", orchestratorOverride: null },
+        { id: "a22222222", kind: "profile", usable: true, status: "signed-in", email: "a2@example.com", orchestratorOverride: null },
+      ],
+    }),
+    store: { readonlyData: () => ({ systemEmail: "sys@example.com", accounts: [] }) },
+  };
+  const orch = new OrchestratorSettings(fakeService);
+  orch.catalog = async (accountId) => {
+    probed.push(accountId);
+    return [{ id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" }];
+  };
+
+  // In "active" mode, background state probes only resolvedDefaultAccountId
+  await orch.state(false, { background: true });
+  assert.deepEqual(probed, ["a11111111"]);
+
+  // In "manual" mode, background state probes zero accounts and does not fabricate an error
+  probed.length = 0;
+  mode = "manual";
+  const manualState = await orch.state(false, { background: true });
+  assert.deepEqual(probed, []);
+  assert.equal(manualState.error, null);
+
+  // Explicit accountId probes only that target account even in "manual" mode
+  probed.length = 0;
+  await orch.state(false, { accountId: "a22222222" });
+  assert.deepEqual(probed, ["a22222222"]);
+});
+
+test("v0.3.2: FallbackController ignores non-account out-of-turn idle exits and only cools account-scoped ones", async () => {
+  const { FallbackController } = require("../server/antigravity/fallback.ts");
+  const { PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const { ACCOUNT_METADATA_KEY } = require("../shared/antigravity/contracts.ts");
+
+  const hooks = new Map();
+  const fakeServer = {
+    addHook(name, fn) {
+      hooks.set(name, fn);
+      return () => hooks.delete(name);
+    },
+  };
+  const sent = [];
+  const notes = [];
+  const service = {
+    init: async () => {},
+    setCooldownProvider: () => {},
+    onStatusUpdated: () => () => {},
+    notifyChange: () => {},
+    labelOf: (id) => id,
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "order", preemptiveThreshold: 0 }),
+    knownQuota: () => null,
+    refreshOne: async () => {},
+  };
+  const controller = new FallbackController(service, new PendingSwitches());
+  const unregister = controller.register(fakeServer);
+  const paseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({
+          agent: { id: "ag-idle", archivedAt: null, status: "idle", model: "gemini-4-neon", metadata: { [ACCOUNT_METADATA_KEY]: "a11111111" } },
+        }),
+        send: async (prompt) => { sent.push(prompt); },
+        timeline: { append: async (entry) => { notes.push(entry); } },
+      }),
+    },
+  };
+
+  try {
+    const turnAfter = hooks.get("agent.turn.after");
+    // 1. Out-of-turn transient/idle process exit (no turnId, no prior turn.before) -> completely ignored
+    await turnAfter(
+      {
+        agent: { id: "ag-idle", provider: "antigravity", metadata: { [ACCOUNT_METADATA_KEY]: "a11111111" } },
+        turnId: undefined,
+        outcome: { kind: "failed", error: { message: "ACP process exited unexpectedly" } },
+      },
+      { paseo },
+    );
+    assert.deepEqual(controller.cooldownsOf("a11111111"), [], "non-account out-of-turn exit must not set cooldown");
+    assert.equal(sent.length, 0, "out-of-turn exit must never send Continue.");
+    assert.equal(notes.length, 0);
+
+    // 2. Out-of-turn quota rejection -> sets cooldown without sending Continue.
+    await turnAfter(
+      {
+        agent: { id: "ag-idle", provider: "antigravity", metadata: { [ACCOUNT_METADATA_KEY]: "a11111111" } },
+        turnId: undefined,
+        outcome: { kind: "failed", error: { message: "HTTP 429 resource_exhausted" } },
+      },
+      { paseo },
+    );
+    const cds = controller.cooldownsOf("a11111111");
+    assert.equal(cds.length, 1);
+    assert.equal(cds[0].reason, "quota");
+    assert.equal(sent.length, 0, "out-of-turn quota failure must not send Continue.");
+  } finally {
+    unregister();
+    controller.dispose();
+  }
+});
+
+test("v0.3.2: FallbackController stops cascading cooldowns on repeated non-account errors and releases tentative cooldown", async () => {
+  const { FallbackController } = require("../server/antigravity/fallback.ts");
+  const { PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const { ACCOUNT_METADATA_KEY } = require("../shared/antigravity/contracts.ts");
+
+  const hooks = new Map();
+  const fakeServer = {
+    addHook(name, fn) {
+      hooks.set(name, fn);
+      return () => hooks.delete(name);
+    },
+  };
+  let activeAccount = "acc-1";
+  const sent = [];
+  const notes = [];
+  const accountsList = [
+    { id: "acc-1", label: "A1", kind: "profile", usable: true, fallbackEnabled: true, status: "signed-in", quota: null },
+    { id: "acc-2", label: "A2", kind: "profile", usable: true, fallbackEnabled: true, status: "signed-in", quota: null },
+    { id: "acc-3", label: "A3", kind: "profile", usable: true, fallbackEnabled: true, status: "signed-in", quota: null },
+  ];
+  const service = {
+    init: async () => {},
+    setCooldownProvider: () => {},
+    onStatusUpdated: () => () => {},
+    notifyChange: () => {},
+    labelOf: (id) => accountsList.find((a) => a.id === id)?.label ?? id,
+    fallbackSettings: () => ({ enabled: true, retries: 0, strategy: "order", preemptiveThreshold: 0 }),
+    knownQuota: () => null,
+    refreshOne: async () => {},
+    state: async () => ({ accounts: accountsList }),
+    requireAccount: (id) => accountsList.find((a) => a.id === id) ?? null,
+    quotaFor: async () => ({ status: "signed-in", quota: null }),
+    hasSignInFile: async () => true,
+    ensureAccountProfile: async () => {},
+  };
+  const pending = new PendingSwitches();
+  const controller = new FallbackController(service, pending);
+  const unregister = controller.register(fakeServer);
+
+  const makeAgent = () => ({
+    id: "ag-cascade",
+    provider: "antigravity",
+    archivedAt: null,
+    status: "idle",
+    model: "gemini-4-neon",
+    metadata: { [ACCOUNT_METADATA_KEY]: activeAccount },
+  });
+  const paseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: makeAgent() }),
+        setMetadata: async (patch) => {
+          if (patch[ACCOUNT_METADATA_KEY]) activeAccount = patch[ACCOUNT_METADATA_KEY];
+        },
+        reload: async () => {},
+        send: async (prompt) => {
+          sent.push({ account: activeAccount, prompt });
+        },
+        timeline: {
+          append: async (entry) => {
+            notes.push(entry.data);
+          },
+          refetch: async () => ({ agent: makeAgent(), entries: [] }),
+        },
+      }),
+    },
+  };
+
+  try {
+    const turnBefore = hooks.get("agent.turn.before");
+    const turnAfter = hooks.get("agent.turn.after");
+
+    // Turn 1 on acc-1 fails with a non-account error -> tentative cooldown on acc-1, switches to acc-2 and resumes
+    await turnBefore({ agent: makeAgent(), turnId: "t1" }, { paseo });
+    await turnAfter(
+      { agent: makeAgent(), turnId: "t1", outcome: { kind: "failed", error: { message: "503 backend unavailable" } } },
+      { paseo },
+    );
+    assert.equal(activeAccount, "acc-2", "first non-account error should probe backup acc-2");
+    assert.equal(controller.cooldownsOf("acc-1").length, 1, "acc-1 should hold tentative cooldown while probing acc-2");
+    assert.equal(sent.length, 1);
+
+    // Turn 2 (automated resume) on acc-2 ALSO fails with a non-account error -> session failure:
+    // stop switching (never touch acc-3), release tentative cooldown on acc-1, and append sessionFailure note
+    await turnBefore({ agent: makeAgent(), turnId: "t2" }, { paseo });
+    await turnAfter(
+      { agent: makeAgent(), turnId: "t2", outcome: { kind: "failed", error: { message: "503 backend unavailable" } } },
+      { paseo },
+    );
+    assert.equal(activeAccount, "acc-2", "must NOT cascade to acc-3 after probe also failed");
+    assert.deepEqual(controller.cooldownsOf("acc-1"), [], "tentative cooldown on acc-1 must be released");
+    assert.deepEqual(controller.cooldownsOf("acc-2"), [], "acc-2 must not be cooled on session failure");
+    const lastNote = notes[notes.length - 1];
+    assert.equal(lastNote.event, "exhausted");
+    assert.equal(lastNote.sessionFailure, true);
+  } finally {
+    unregister();
+    controller.dispose();
+  }
+});

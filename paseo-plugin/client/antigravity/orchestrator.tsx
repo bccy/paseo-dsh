@@ -1,7 +1,7 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { Modal, SettingsRow, SettingsSelect, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import {
   getOrchestratorRpc,
@@ -88,7 +88,13 @@ function missingOn(
   const family = families.find((entry) => entry.variants.some((variant) => variant.label === label));
   if (!family) return [];
   return accounts
-    .filter((account) => account.usable && account.status === "signed-in" && !family.accounts.includes(account.id))
+    .filter(
+      (account) =>
+        account.usable &&
+        account.status === "signed-in" &&
+        account.supportedModels !== null &&
+        !family.accounts.includes(account.id),
+    )
     .map((account) => displayLabel(account.label, t, account.kind));
 }
 
@@ -127,6 +133,10 @@ export function OrchestratorRows({
             void read({ refresh: true })
               .then((next) => {
                 cache.setQueryData(ORCHESTRATOR_QUERY_KEY, next);
+                void cache.invalidateQueries({
+                  queryKey: ORCHESTRATOR_QUERY_KEY,
+                  predicate: (entry) => entry.queryKey.length > ORCHESTRATOR_QUERY_KEY.length,
+                });
                 onChange(next);
               })
               .catch((reason: unknown) => toast.error(errorMessage(reason)))
@@ -141,6 +151,10 @@ export function OrchestratorRows({
     void save(patch)
       .then(({ state: next }) => {
         cache.setQueryData(ORCHESTRATOR_QUERY_KEY, next);
+        void cache.invalidateQueries({
+          queryKey: ORCHESTRATOR_QUERY_KEY,
+          predicate: (entry) => entry.queryKey.length > ORCHESTRATOR_QUERY_KEY.length,
+        });
         onChange(next);
         toast.show(t("orchestrator.applied.none"), { durationMs: 2500 });
       })
@@ -224,7 +238,12 @@ export function AccountOrchestratorDialog({
   const cache = useQueryClient();
   const read = useRpc(getOrchestratorRpc);
   const save = useRpc(setOrchestratorRpc);
-  const query = useQuery({ queryKey: ORCHESTRATOR_QUERY_KEY, queryFn: () => read({}), staleTime: 60_000 });
+  const accountQueryKey = useMemo(() => [...ORCHESTRATOR_QUERY_KEY, account.id] as const, [account.id]);
+  const query = useQuery({
+    queryKey: accountQueryKey,
+    queryFn: () => read({ accountId: account.id }),
+    staleTime: 60_000,
+  });
   const state = query.data;
   const label = displayLabel(account.label, t, account.kind);
 
@@ -267,7 +286,8 @@ export function AccountOrchestratorDialog({
               executor: executor === DEFAULT_VALUE ? null : executor,
             },
       );
-      cache.setQueryData(ORCHESTRATOR_QUERY_KEY, result.state);
+      cache.setQueryData(accountQueryKey, result.state);
+      void cache.invalidateQueries({ queryKey: ORCHESTRATOR_QUERY_KEY, exact: true });
       onSaved(result.state);
       toast.show(t("dialog.overrideSaved", { label }), { variant: "success" });
       onClose();

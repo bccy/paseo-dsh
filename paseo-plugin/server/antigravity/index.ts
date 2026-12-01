@@ -17,6 +17,7 @@ import {
   savedFilesRpc,
   searchArtifactsAttachmentRpc,
   setAccountOptionsRpc,
+  setBackgroundRefreshRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
   setOrchestratorRpc,
@@ -92,6 +93,16 @@ export function registerAntigravityServer(
   let warmup: NodeJS.Timeout | null = null;
   let quotaTimer: NodeJS.Timeout | null = null;
   let sweepTimer: NodeJS.Timeout | null = null;
+  let quotaRunning = false;
+  let sweepRunning = false;
+
+  const activeRefreshTarget = (state: {
+    resolvedDefaultAccountId: string | null;
+    accounts: readonly { id: string; usable: boolean; status: string }[];
+  }): string | null =>
+    state.resolvedDefaultAccountId ??
+    state.accounts.find((account) => account.usable && account.status !== "signed-out")?.id ??
+    null;
 
   const fallback = new FallbackController(service, pending, orchestrator, opts.notifications);
   service.setModelProvider((accountId) => orchestrator.supportedModelIds(accountId));
@@ -205,7 +216,30 @@ export function registerAntigravityServer(
       onContext?.(ctx);
       await ready;
       await service.setFallback(patch);
+      if (patch.enabled === false) fallback.cancelAllRetries();
       return service.state();
+    });
+
+    server.handle(setBackgroundRefreshRpc, async ({ mode }, ctx) => {
+      onContext?.(ctx);
+      await ready;
+      const prev = service.backgroundRefreshMode();
+      const changed = await service.setBackgroundRefresh(mode);
+      const state = await service.state();
+      if (changed && mode !== "manual") {
+        if (mode === "all") {
+          void service
+            .refreshAll()
+            .then(() => orchestrator.state(false, { background: true }))
+            .catch(() => undefined);
+        } else if (prev === "manual") {
+          const target = activeRefreshTarget(state);
+          void (target ? service.refreshOne(target) : Promise.resolve())
+            .then(() => orchestrator.state(false, { background: true }))
+            .catch(() => undefined);
+        }
+      }
+      return state;
     });
 
     server.handle(setDefaultAccountRpc, async ({ accountId }, ctx) => {
@@ -273,6 +307,7 @@ export function registerAntigravityServer(
     server.handle(switchAgentAccountRpc, async (input, ctx) => {
       onContext?.(ctx);
       await ready;
+      fallback.cancelAgent(input.agentId);
       fallback.clearCooldown(input.accountId);
       return switchAgentAccount(ctx.paseo, service, pending, { ...input, manual: true });
     });
@@ -324,10 +359,10 @@ export function registerAntigravityServer(
       return artifacts.searchAttachments(query);
     });
 
-    server.handle(getOrchestratorRpc, async ({ refresh }, ctx) => {
+    server.handle(getOrchestratorRpc, async ({ refresh, background, accountId }, ctx) => {
       onContext?.(ctx);
       await ready;
-      return orchestrator.state(refresh ?? false);
+      return orchestrator.state(refresh ?? false, { background, accountId });
     });
 
     server.handle(setOrchestratorRpc, async ({ planner, executor, accountId, inheritGlobal, applyTo }, ctx) => {
@@ -362,25 +397,67 @@ export function registerAntigravityServer(
       if (disposed || (!presence.agyInstalled && !presence.hasAntigravityAccounts)) return;
       warmup = setTimeout(() => {
         if (disposed) return;
-        void ready.then(() => service.refreshAll()).catch((error: unknown) => {
-          console.error("dsh-paseo/antigravity: initial refresh failed", error);
-        });
+        void ready
+          .then(async () => {
+            const mode = service.backgroundRefreshMode();
+            if (mode === "manual") return;
+            if (mode === "active") {
+              const state = await service.state();
+              const target = activeRefreshTarget(state);
+              if (target) await service.refreshOne(target);
+              await orchestrator.state(false, { background: true }).catch(() => undefined);
+              return;
+            }
+            await service.refreshAll();
+            await orchestrator.state(false, { background: true }).catch(() => undefined);
+          })
+          .catch((error: unknown) => {
+            console.error("dsh-paseo/antigravity: initial refresh failed", error);
+          });
       }, 3000);
       warmup.unref?.();
       quotaTimer = setInterval(() => {
-        if (disposed) return;
+        if (disposed || quotaRunning) return;
+        quotaRunning = true;
         void ready
           .then(async () => {
+            const mode = service.backgroundRefreshMode();
+            if (mode === "manual") return;
             const state = await service.state();
-            const target = state.resolvedDefaultAccountId ?? state.accounts[0]?.id;
-            if (target) await service.refreshOne(target);
+            const now = Date.now();
+            const due = new Set<string>();
+            const target = activeRefreshTarget(state);
+            if (target) due.add(target);
+            if (mode === "all") {
+              for (const account of state.accounts) {
+                if (!account.usable || account.status !== "signed-in" || !account.quota) continue;
+                const expired = account.quota.some((group) =>
+                  group.buckets.some((bucket) => {
+                    if (bucket.disabled || !bucket.resetTime) return false;
+                    const resetAt = Date.parse(bucket.resetTime);
+                    return Number.isFinite(resetAt) && resetAt <= now;
+                  }),
+                );
+                if (expired) due.add(account.id);
+              }
+            }
+            await Promise.all([...due].map((id) => service.refreshOne(id)));
           })
-          .catch(() => undefined);
+          .catch(() => undefined)
+          .finally(() => {
+            quotaRunning = false;
+          });
       }, 3 * 60_000);
       quotaTimer.unref?.();
       sweepTimer = setInterval(() => {
-        if (disposed) return;
-        void ready.then(() => service.refreshAll()).catch(() => undefined);
+        if (disposed || sweepRunning) return;
+        sweepRunning = true;
+        void ready
+          .then(() => (service.backgroundRefreshMode() === "all" ? service.refreshAll() : undefined))
+          .catch(() => undefined)
+          .finally(() => {
+            sweepRunning = false;
+          });
       }, 15 * 60_000);
       sweepTimer.unref?.();
     })
