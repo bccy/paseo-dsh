@@ -23,6 +23,14 @@ import { REWIND_COPY, type RewindCopy } from "../shared/rewind-notice";
 
 export type Locale = "en" | "zh-CN";
 
+function detectHostLocale(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().locale ?? "";
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Resolve the display locale.
  *
@@ -30,14 +38,24 @@ export type Locale = "en" | "zh-CN";
  * asks for English on a Chinese host, which is the only way to opt a machine out
  * of its own locale. Without it the first set of `LC_ALL`, `LC_MESSAGES`, `LANG`
  * decides, matching how the rest of the toolchain reads the environment.
+ * On Windows, where those POSIX variables are normally unset, fall back to the
+ * host OS locale via Intl before defaulting to English.
  */
-export function resolveLocale(env: Record<string, string | undefined> = process.env): Locale {
+export function resolveLocale(
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+  systemLocale?: string,
+): Locale {
   const explicit = env.DSH_PASEO_LANG?.trim().toLowerCase();
   if (explicit !== undefined && explicit !== "") return explicit.startsWith("zh") ? "zh-CN" : "en";
 
   for (const key of ["LC_ALL", "LC_MESSAGES", "LANG"] as const) {
     const value = env[key]?.trim().toLowerCase();
     if (value !== undefined && value !== "") return value.startsWith("zh") ? "zh-CN" : "en";
+  }
+  if (platform === "win32") {
+    const hostLocale = (systemLocale ?? detectHostLocale()).trim().toLowerCase();
+    if (hostLocale.startsWith("zh")) return "zh-CN";
   }
   return "en";
 }
