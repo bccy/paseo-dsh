@@ -17,12 +17,17 @@ export const FAKE_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
  */
 export function sessionEnv(accountId: string, current: Readonly<Record<string, string>>): Record<string, string> {
   if (accountId === SYSTEM_ACCOUNT_ID) return {};
-  return {
-    HOME: profileHome(accountId),
+  const home = profileHome(accountId);
+  const env: Record<string, string> = {
+    HOME: home,
     SSH_CONNECTION: current.SSH_CONNECTION || FAKE_SSH_CONNECTION,
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
     ANTIGRAVITY_HOME: profileCliDir(accountId),
   };
+  if (process.platform === "win32") {
+    env.USERPROFILE = home;
+  }
+  return env;
 }
 
 /** Full environment for the plugin's own agy calls (probes and sign-in). */
@@ -32,7 +37,7 @@ export function commandEnv(accountId: string): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(env)) if (value !== undefined) base[key] = value;
   Object.assign(env, sessionEnv(accountId, base));
   // Never let a probe or sign-in open a browser on the daemon host or update the CLI.
-  env.BROWSER = "/usr/bin/false";
+  env.BROWSER = process.platform === "win32" ? "NUL" : "/usr/bin/false";
   env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
   return env;
 }
@@ -62,6 +67,7 @@ export function runAgy(
       env: options.env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: false,
+      windowsHide: true,
     });
     let stdout = "";
     let stderr = "";
@@ -249,6 +255,7 @@ export function readPlan(agyPath: string, accountId: string): Promise<AccountPla
       env: commandEnv(accountId),
       stdio: ["pipe", "pipe", "pipe"],
       detached: false,
+      windowsHide: true,
     });
     let settled = false;
     let exited = false;

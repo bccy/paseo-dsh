@@ -67,8 +67,12 @@ export interface PathResolveOptions {
   paseoHome?: string;
   homeDir?: string;
   pathEnv?: string;
-  /** Override default system search paths (`["/opt/homebrew/bin/agy", "/usr/local/bin/agy"]`), primarily for tests. */
+  /** Override default system search paths, primarily for tests. */
   systemCandidates?: readonly string[];
+  /** Override platform detection, primarily for tests. */
+  platform?: NodeJS.Platform;
+  /** Override Windows LOCALAPPDATA lookup, primarily for tests. */
+  localAppData?: string;
 }
 
 export interface MigrateOptions {
@@ -143,22 +147,53 @@ function errorCode(error: unknown): string | undefined {
     : undefined;
 }
 
+const WIN_EXE_EXT_RE = /\.(?:exe|cmd|bat|com)$/i;
+
+function withWindowsExecutableVariants(basePath: string, isWin: boolean): string[] {
+  if (!isWin || WIN_EXE_EXT_RE.test(basePath)) return [basePath];
+  return [`${basePath}.exe`, `${basePath}.cmd`, `${basePath}.bat`, `${basePath}.com`, basePath];
+}
+
+function defaultSystemCandidates(homeDir: string, isWin: boolean, localAppData?: string): string[] {
+  if (!isWin) return ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"];
+  const list: string[] = [];
+  if (localAppData) list.push(path.join(localAppData, "agy", "bin", "agy.exe"));
+  const fallbackLocal = path.join(homeDir, "AppData", "Local", "agy", "bin", "agy.exe");
+  if (!list.includes(fallbackLocal)) list.push(fallbackLocal);
+  return list;
+}
+
 function buildAgyCandidates(
   configured: string | null,
   homeDir: string,
   pathEnv: string,
-  systemCandidates: readonly string[] = ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"],
+  systemCandidates?: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  localAppData: string | undefined = process.env.LOCALAPPDATA,
 ): string[] {
+  const isWin = platform === "win32";
+  const delimiter = isWin ? ";" : ":";
+  const hasSep = (value: string) => (isWin ? /[/\\]/.test(value) : value.includes("/"));
   const candidates: string[] = [];
+  const push = (candidate: string) => {
+    for (const expanded of withWindowsExecutableVariants(candidate, isWin)) {
+      if (!candidates.includes(expanded)) candidates.push(expanded);
+    }
+  };
   if (configured) {
-    if (path.isAbsolute(configured)) candidates.push(configured);
-    else if (configured.includes("/")) candidates.push(path.resolve(homeDir, configured));
+    if (path.isAbsolute(configured)) push(configured);
+    else if (hasSep(configured)) push(path.resolve(homeDir, configured));
   }
-  const name = configured && !configured.includes("/") ? configured : "agy";
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (dir) candidates.push(path.join(dir, name));
+  const name = configured && !hasSep(configured) ? configured : "agy";
+  for (const rawDir of pathEnv.split(delimiter)) {
+    const dir = isWin ? rawDir.trim().replace(/^"|"$/g, "") : rawDir;
+    if (dir) push(path.join(dir, name));
   }
-  candidates.push(path.join(homeDir, ".local", "bin", "agy"), ...systemCandidates);
+  push(path.join(homeDir, ".local", "bin", "agy"));
+  const fallbackCandidates = systemCandidates ?? defaultSystemCandidates(homeDir, isWin, localAppData);
+  for (const candidate of fallbackCandidates) {
+    if (candidate) push(candidate);
+  }
   return candidates;
 }
 
@@ -224,7 +259,14 @@ export async function resolveAgy(options?: PathResolveOptions): Promise<string |
   const homeDir = options?.homeDir ?? REAL_HOME;
   const pathEnv = options?.pathEnv ?? process.env.PATH ?? "";
   const configured = await configuredAgyCommand(paseoHomeDir);
-  const candidates = buildAgyCandidates(configured, homeDir, pathEnv, options?.systemCandidates);
+  const candidates = buildAgyCandidates(
+    configured,
+    homeDir,
+    pathEnv,
+    options?.systemCandidates,
+    options?.platform,
+    options?.localAppData,
+  );
   for (const candidate of candidates) {
     if (await isExecutable(candidate)) return candidate;
   }
@@ -237,7 +279,14 @@ export function resolveAgySync(options?: PathResolveOptions): string | null {
   const homeDir = options?.homeDir ?? REAL_HOME;
   const pathEnv = options?.pathEnv ?? process.env.PATH ?? "";
   const configured = configuredAgyCommandSync(paseoHomeDir);
-  const candidates = buildAgyCandidates(configured, homeDir, pathEnv, options?.systemCandidates);
+  const candidates = buildAgyCandidates(
+    configured,
+    homeDir,
+    pathEnv,
+    options?.systemCandidates,
+    options?.platform,
+    options?.localAppData,
+  );
   for (const candidate of candidates) {
     if (isExecutableSync(candidate)) return candidate;
   }
@@ -352,6 +401,13 @@ async function copyPreservingSymlinks(src: string, dest: string): Promise<void> 
   const stat = await fs.lstat(src);
   if (stat.isSymbolicLink()) {
     const linkTarget = await fs.readlink(src);
+    if (process.platform === "win32") {
+      const targetStat = await fs.stat(path.resolve(path.dirname(src), linkTarget)).catch(() => null);
+      if (targetStat?.isDirectory()) {
+        await fs.symlink(linkTarget, dest, "junction");
+        return;
+      }
+    }
     await fs.symlink(linkTarget, dest);
     return;
   }

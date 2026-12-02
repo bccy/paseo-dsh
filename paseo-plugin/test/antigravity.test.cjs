@@ -28,6 +28,7 @@ const { UsageStatsEngine } = require("../server/usage-stats.ts");
 const {
   detectAntigravityPresence,
   migrateLegacyDataDir,
+  resolveAgy,
   resolveAgySync,
   shouldRegisterAntigravityOpenHookSync,
 } = require("../server/antigravity/paths.ts");
@@ -5553,4 +5554,48 @@ test("ask_question tool_call maps to structured Q&A summary and fields in dsh-to
   );
   assert.equal(skipped.fields?.receipt, "已跳过");
   assert.equal(skipped.fields?.args[1]?.value, "文本输入");
+});
+
+test("resolveAgy & resolveAgySync find agy.exe via Windows PATH and LOCALAPPDATA fallback", async (t) => {
+  const root = makeTempDir(t, "paseo-win-agy-");
+  const homeDir = path.join(root, "home");
+  const paseoHomeDir = path.join(root, "paseo-home");
+  const localAppData = path.join(root, "local-app-data");
+  const pathBin = path.join(root, "win-bin");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(paseoHomeDir, { recursive: true });
+  fs.mkdirSync(pathBin, { recursive: true });
+
+  // 1. LOCALAPPDATA\agy\bin\agy.exe default fallback when PATH has no agy
+  const defaultExe = makeExecutable(path.join(localAppData, "agy", "bin", "agy.exe"));
+  const fallbackOpts = {
+    paseoHome: paseoHomeDir,
+    homeDir,
+    pathEnv: pathBin,
+    platform: "win32",
+    localAppData,
+  };
+  assert.equal(resolveAgySync(fallbackOpts), defaultExe);
+  assert.equal(await resolveAgy(fallbackOpts), defaultExe);
+
+  // 2. Quoted PATH entry with agy.exe takes precedence over fallback
+  const pathExe = makeExecutable(path.join(pathBin, "agy.exe"));
+  const quotedPathOpts = {
+    ...fallbackOpts,
+    pathEnv: `"${pathBin}";${path.join(root, "other")}`,
+  };
+  assert.equal(resolveAgySync(quotedPathOpts), pathExe);
+  assert.equal(await resolveAgy(quotedPathOpts), pathExe);
+
+  // 3. Explicit systemCandidates: [] suppresses default Windows fallback
+  const emptyDir = path.join(root, "empty");
+  fs.mkdirSync(emptyDir, { recursive: true });
+  assert.equal(
+    resolveAgySync({
+      ...fallbackOpts,
+      pathEnv: emptyDir,
+      systemCandidates: [],
+    }),
+    null,
+  );
 });

@@ -57,11 +57,15 @@ async function readDirSafe(dir: string): Promise<Dirent[]> {
 }
 
 /**
- * Ensures `link` is a symlink to `target`. Leaves real files and directories alone.
- * Refuses self-referential links (`link === target`) and cross-profile targets so a
- * misconfigured `HOME` can never create an `ELOOP` symlink cycle.
+ * Ensures `link` is a symlink (or NTFS junction for directories on Windows) to `target`.
+ * Leaves real files and directories alone. Refuses self-referential links (`link === target`)
+ * and cross-profile targets so a misconfigured `HOME` can never create an `ELOOP` symlink cycle.
  */
-async function ensureLink(link: string, target: string): Promise<void> {
+async function ensureLink(
+  link: string,
+  target: string,
+  options?: { isDirectory?: boolean; allowEpermSkip?: boolean },
+): Promise<void> {
   const resolvedLink = path.resolve(link);
   const resolvedTarget = path.resolve(target);
   if (resolvedLink === resolvedTarget || isProfileHomePath(resolvedTarget)) {
@@ -80,15 +84,30 @@ async function ensureLink(link: string, target: string): Promise<void> {
   try {
     const stat = await fs.lstat(link);
     if (!stat.isSymbolicLink()) return;
-    if ((await fs.readlink(link)) === target) return;
+    const currentTarget = await fs.readlink(link);
+    if (currentTarget === target || path.resolve(path.dirname(link), currentTarget) === resolvedTarget) return;
     await fs.unlink(link);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
   }
+  const isWin = process.platform === "win32";
+  const useJunction =
+    isWin &&
+    (options?.isDirectory ?? (await fs.stat(target).then((st) => st.isDirectory(), () => false)));
   try {
-    await fs.symlink(target, link);
+    if (useJunction) {
+      await fs.symlink(target, link, "junction");
+    } else {
+      await fs.symlink(target, link);
+    }
   } catch (error) {
-    if (errorCode(error) !== "EEXIST") throw error;
+    const code = errorCode(error);
+    if (code === "EEXIST") return;
+    // Unprivileged Windows hosts without Developer Mode cannot create file symlinks;
+    // skip mirrored non-directory entries instead of creating hardlinks (which would look like
+    // real user-created files to savedFiles()/removeProfile()).
+    if (isWin && !useJunction && options?.allowEpermSkip && code === "EPERM") return;
+    throw error;
   }
 }
 
@@ -118,6 +137,7 @@ async function pruneLinks(dir: string, sourceDir: string, keep: ReadonlySet<stri
     const resolvedTarget = path.resolve(dir, rawTarget);
     if (
       path.dirname(rawTarget) === sourceDir ||
+      path.dirname(resolvedTarget) === path.resolve(sourceDir) ||
       resolvedTarget === path.resolve(link) ||
       isProfileHomePath(resolvedTarget)
     ) {
@@ -135,7 +155,10 @@ async function mirror(
   for (const entry of await readDirSafe(sourceDir)) {
     if (skip(entry.name)) continue;
     keep.add(entry.name);
-    await ensureLink(path.join(destinationDir, entry.name), path.join(sourceDir, entry.name));
+    await ensureLink(path.join(destinationDir, entry.name), path.join(sourceDir, entry.name), {
+      isDirectory: entry.isDirectory(),
+      allowEpermSkip: true,
+    });
   }
   await pruneLinks(destinationDir, sourceDir, keep);
 }
@@ -159,7 +182,7 @@ async function syncProfile(accountId: string, orchestratorOverride?: Orchestrato
   for (const name of SHARED_CLI_DIRS) {
     const target = path.join(REAL_CLI_DIR, name);
     await fs.mkdir(target, { recursive: true });
-    await ensureLink(path.join(cli, name), target);
+    await ensureLink(path.join(cli, name), target, { isDirectory: true });
   }
   await syncSettings(cli, orchestratorOverride);
   return home;
@@ -427,7 +450,16 @@ async function moveAcrossVolumes(accountId: string, source: string, target: stri
   if (!stat) return;
   if (stat.isSymbolicLink()) {
     const linkTarget = await fs.readlink(source);
-    await fs.symlink(linkTarget, target);
+    if (process.platform === "win32") {
+      const targetStat = await fs.stat(path.resolve(path.dirname(source), linkTarget)).catch(() => null);
+      if (targetStat?.isDirectory()) {
+        await fs.symlink(linkTarget, target, "junction");
+      } else {
+        await fs.symlink(linkTarget, target);
+      }
+    } else {
+      await fs.symlink(linkTarget, target);
+    }
     if ((await profileEntry(accountId, source))?.isSymbolicLink()) {
       await fs.unlink(source).catch(() => undefined);
     }
