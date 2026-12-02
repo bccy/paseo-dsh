@@ -588,6 +588,23 @@ export interface ToolCardsText {
    * the head may have replaced with the body's own title — `/name` calls need it.
    */
   skillCard: { name: string; location: string; provider: string; instructions: string };
+  /** Structured Q&A card for `ask_question` / `ask_user_question` tool rows. */
+  questionCard: {
+    question: string;
+    questionIndex: (index: number) => string;
+    mode: string;
+    singleSelect: string;
+    multiSelect: string;
+    freeText: string;
+    optionCount: string;
+    options: string;
+    optionsIndex: (index: number) => string;
+    recommended: string;
+    answer: string;
+    answerIndex: (index: number) => string;
+    skipped: string;
+    multiSummary: (count: number, first: string) => string;
+  };
 }
 
 /**
@@ -1504,6 +1521,22 @@ const TEXT: Record<Locale, UiText> = {
       // `./tool-call-data`), so the card names the skill's resource location, the
       // provider (only the managed-by form carries one), and the instruction body.
       skillCard: { name: "Name", location: "Location", provider: "Provider", instructions: "Instructions" },
+      questionCard: {
+        question: "Question",
+        questionIndex: (index) => `Question ${String(index)}`,
+        mode: "Type",
+        singleSelect: "Single choice",
+        multiSelect: "Multiple choice",
+        freeText: "Free text",
+        optionCount: "Options",
+        options: "Choices",
+        optionsIndex: (index) => `Choices ${String(index)}`,
+        recommended: "Recommended",
+        answer: "Answer",
+        answerIndex: (index) => `Answer ${String(index)}`,
+        skipped: "Skipped",
+        multiSummary: (count, first) => `${String(count)} questions · ${first}`,
+      },
     },
     // DSH's common tool failures (codes from `dsh-tools`: the approval trio,
     // the abort pair, `TOOL_CONTEXT_UNAVAILABLE`, `UNKNOWN_TOOL`). A user's
@@ -2284,6 +2317,22 @@ const TEXT: Record<Locale, UiText> = {
       // `skill` 行的结果只有 `renderSkillContent()` 的文本（见 `./tool-call-data`）：
       // 卡里给出技能资源的位置、提供方（仅 managed 形态的文本自带），以及指令正文。
       skillCard: { name: "名称", location: "位置", provider: "提供方", instructions: "指令" },
+      questionCard: {
+        question: "问题",
+        questionIndex: (index) => `问题 ${String(index)}`,
+        mode: "题型",
+        singleSelect: "单选",
+        multiSelect: "多选",
+        freeText: "文本输入",
+        optionCount: "选项数",
+        options: "选项",
+        optionsIndex: (index) => `选项 ${String(index)}`,
+        recommended: "推荐",
+        answer: "回答",
+        answerIndex: (index) => `回答 ${String(index)}`,
+        skipped: "已跳过",
+        multiSummary: (count, first) => `${String(count)} 题 · ${first}`,
+      },
     },
     // DSH 常见的工具失败（码来自 `dsh-tools`：审批三连、中止两连、
     // `TOOL_CONTEXT_UNAVAILABLE`、`UNKNOWN_TOOL`）。用户拒绝是决定而不是故障，

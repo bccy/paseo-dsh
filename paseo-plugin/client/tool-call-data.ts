@@ -2223,6 +2223,170 @@ function skillCard(output: unknown, failed: boolean): ToolMapping | null {
   };
 }
 
+const QUESTION_RECOMMENDED_PREFIX = /^(?:\(recommended\)|\[recommended\]|（推荐）|【推荐】)\s*/i;
+const QUESTION_SKIPPED_TEXT = "user skipped";
+
+interface ParsedQuestionEntry {
+  question: string;
+  options: string[];
+  multiSelect: boolean;
+}
+
+function parseQuestionEntries(input: unknown): ParsedQuestionEntry[] | null {
+  if (!isRecord(input) || !Array.isArray(input.questions) || input.questions.length === 0) return null;
+  const entries: ParsedQuestionEntry[] = [];
+  for (const raw of input.questions) {
+    if (!isRecord(raw) || typeof raw.question !== "string" || raw.question.trim() === "") return null;
+    const options: string[] = [];
+    if (Array.isArray(raw.options)) {
+      for (const option of raw.options) {
+        if (typeof option === "string") {
+          const trimmed = option.trim();
+          if (trimmed !== "") options.push(trimmed);
+        } else if (isRecord(option) && typeof option.label === "string" && option.label.trim() !== "") {
+          const label = option.label.trim();
+          const desc = typeof option.description === "string" ? option.description.trim() : "";
+          options.push(desc !== "" ? `${label} — ${desc}` : label);
+        } else {
+          return null;
+        }
+      }
+    }
+    entries.push({
+      question: raw.question.trim(),
+      options,
+      multiSelect: raw.is_multi_select === true || raw.isMultiSelect === true || raw.multiSelect === true,
+    });
+  }
+  return entries.length > 0 ? entries : null;
+}
+
+function extractQuestionOutputText(output: unknown): string {
+  if (typeof output === "string") return output.trim();
+  if (isRecord(output) && typeof output.output === "string") return output.output.trim();
+  return "";
+}
+
+function formatQuestionOption(raw: string, recommendedTag: string): { text: string; clean: string } {
+  const match = QUESTION_RECOMMENDED_PREFIX.exec(raw);
+  if (match) {
+    const rest = raw.slice(match[0].length).trim();
+    if (rest !== "") return { text: `[${recommendedTag}] ${rest}`, clean: rest };
+  }
+  return { text: raw, clean: raw };
+}
+
+function humanizeQuestionAnswer(entry: ParsedQuestionEntry, raw: string, recommendedTag: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "") return "";
+  if (/^\d+$/u.test(trimmed)) {
+    const idx = Number(trimmed) - 1;
+    if (idx >= 0 && idx < entry.options.length) {
+      return formatQuestionOption(entry.options[idx]!, recommendedTag).clean;
+    }
+  }
+  if (entry.multiSelect && /^\d+(?:\s*[,，、\s]\s*\d+)+$/u.test(trimmed)) {
+    const indices = trimmed
+      .split(/[,，、\s]+/u)
+      .filter(Boolean)
+      .map((part) => Number(part) - 1);
+    if (indices.length > 0 && indices.every((idx) => idx >= 0 && idx < entry.options.length)) {
+      return indices.map((idx) => formatQuestionOption(entry.options[idx]!, recommendedTag).clean).join(" · ");
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Structured Q&A card for `ask_question` (Antigravity ACP native question cards)
+ * and `ask_user_question` when carried as an `unknown` tool call:
+ * - Head summary shows the question prompt (or `N questions · first prompt`).
+ * - Expanded block lays out question type, prompt, numbered choices, and any
+ *   recorded answer instead of a raw `questions: [...]` JSON dump.
+ */
+function askQuestionCard(input: unknown, output: unknown, failed: boolean): ToolMapping | null {
+  if (failed) return null;
+  const entries = parseQuestionEntries(input);
+  if (entries === null) return null;
+  const qc = localeText().toolCards.questionCard;
+  const multi = entries.length > 1;
+  const args: ToolFieldEntry[] = [];
+  const copyLines: string[] = [];
+
+  entries.forEach((entry, index) => {
+    const n = index + 1;
+    const modeLabel =
+      entry.options.length === 0
+        ? qc.freeText
+        : entry.multiSelect
+          ? qc.multiSelect
+          : qc.singleSelect;
+    args.push(proseEntry(multi ? qc.questionIndex(n) : qc.question, entry.question));
+    args.push({ kind: "fact", label: qc.mode, value: modeLabel });
+    if (entry.options.length > 0) {
+      args.push({ kind: "fact", label: qc.optionCount, value: String(entry.options.length) });
+      const formattedOptions = entry.options.map(
+        (opt, optIdx) => `${String(optIdx + 1)}. ${formatQuestionOption(opt, qc.recommended).text}`,
+      );
+      args.push(proseEntry(multi ? qc.optionsIndex(n) : qc.options, formattedOptions.join("\n")));
+      copyLines.push(`${multi ? `${String(n)}. ` : ""}${entry.question}\n${formattedOptions.join("\n")}`);
+    } else {
+      copyLines.push(`${multi ? `${String(n)}. ` : ""}${entry.question}`);
+    }
+  });
+
+  const outputText = extractQuestionOutputText(output);
+  const result: ToolFieldEntry[] = [];
+  let receipt = "";
+  if (outputText !== "") {
+    const blocks = outputText.split(/\n(?=A\d+:\s*)/u);
+    const byIndex = new Map<number, string>();
+    for (const block of blocks) {
+      const match = /^A(\d+):\s*([\s\S]*)$/u.exec(block.trim());
+      if (match) byIndex.set(Number(match[1]) - 1, (match[2] ?? "").trim());
+    }
+    if (byIndex.size > 0) {
+      const values = [...byIndex.values()];
+      if (values.every((value) => value.toLowerCase() === QUESTION_SKIPPED_TEXT)) {
+        receipt = qc.skipped;
+      } else {
+        entries.forEach((entry, index) => {
+          const rawAnswer = byIndex.get(index);
+          if (!rawAnswer) return;
+          const display =
+            rawAnswer.toLowerCase() === QUESTION_SKIPPED_TEXT
+              ? qc.skipped
+              : humanizeQuestionAnswer(entry, rawAnswer, qc.recommended);
+          if (display !== "") {
+            result.push(proseEntry(multi ? qc.answerIndex(index + 1) : qc.answer, display));
+            copyLines.push(`${multi ? qc.answerIndex(index + 1) : qc.answer}: ${display}`);
+          }
+        });
+      }
+    } else if (outputText.toLowerCase() === QUESTION_SKIPPED_TEXT) {
+      receipt = qc.skipped;
+    } else {
+      const display =
+        entries.length === 1
+          ? humanizeQuestionAnswer(entries[0]!, outputText, qc.recommended)
+          : outputText;
+      result.push(proseEntry(qc.answer, display));
+      copyLines.push(`${qc.answer}: ${display}`);
+    }
+  }
+
+  const firstQuestion = entries[0]!.question;
+  return {
+    summary: multi ? qc.multiSummary(entries.length, firstQuestion) : firstQuestion,
+    args,
+    result,
+    receipt,
+    body: "",
+    copyText: copyLines.join("\n\n"),
+    hideResultCaption: false,
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* The 17 rows that still printed their wire name (2026-11-07)                */
 /* -------------------------------------------------------------------------- */
@@ -2796,6 +2960,9 @@ function toolMapping(
       return runCodeCard(input, failed);
     case "skill":
       return skillCard(output, failed);
+    case "ask_question":
+    case "ask_user_question":
+      return askQuestionCard(input, output, failed);
     // The 2026-11-07 batch: the tools that were still anonymous rows.
     case "memory_update":
       return memoryUpdateCard(input, output, failed);

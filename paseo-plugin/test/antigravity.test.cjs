@@ -5471,3 +5471,86 @@ test("v0.3.2: FallbackController stops cascading cooldowns on repeated non-accou
     controller.dispose();
   }
 });
+
+test("ask_question tool_call maps to structured Q&A summary and fields in dsh-tool", () => {
+  const { toolCallData } = require("../client/tool-call-data.ts");
+  const { setLocale } = require("../client/locale.ts");
+
+  setLocale("zh-CN");
+  const single = toolCallData(
+    {
+      type: "tool_call",
+      callId: "call-q1",
+      name: "ask_question",
+      status: "completed",
+      detail: {
+        type: "unknown",
+        input: {
+          questions: [
+            {
+              question: "这次完全重写前端，你最看重的核心目标是什么？",
+              is_multi_select: false,
+              options: ["(Recommended) 视觉质感与效率兼顾", "极致效率优先"],
+            },
+          ],
+        },
+        output: null,
+      },
+    },
+    "complete",
+  );
+  assert.equal(single.label, "提问");
+  assert.equal(single.summary, "这次完全重写前端，你最看重的核心目标是什么？");
+  assert.equal(single.hasDetail, true);
+  assert.equal(single.fields?.args[0]?.kind, "text");
+  assert.equal(single.fields?.args[0]?.label, "问题");
+  assert.equal(single.fields?.args[1]?.kind, "fact");
+  assert.equal(single.fields?.args[1]?.value, "单选");
+  assert.equal(single.fields?.args[2]?.value, "2");
+  assert.match(single.fields?.args[3]?.value ?? "", /1\. \[推荐\] 视觉质感与效率兼顾/);
+  assert.deepEqual(single.fields?.result, []);
+  assert.ok((single.fields?.copyText ?? "").includes("这次完全重写前端"));
+
+  const multiWithAnswers = toolCallData(
+    {
+      type: "tool_call",
+      callId: "call-q2",
+      name: "ask_question",
+      status: "completed",
+      detail: {
+        type: "unknown",
+        input: {
+          questions: [
+            { question: "是否推送提交？", is_multi_select: false, options: ["(Recommended) 推送", "暂不推送"] },
+            { question: "勾选已验证现象：", is_multi_select: true, options: ["弹窗正常", "单选多选正常", "无双卡片"] },
+          ],
+        },
+        output: "A1: 1\nA2: 1, 3",
+      },
+    },
+    "complete",
+  );
+  assert.equal(multiWithAnswers.summary, "2 题 · 是否推送提交？");
+  assert.equal(multiWithAnswers.fields?.result.length, 2);
+  assert.equal(multiWithAnswers.fields?.result[0]?.label, "回答 1");
+  assert.equal(multiWithAnswers.fields?.result[0]?.value, "推送");
+  assert.equal(multiWithAnswers.fields?.result[1]?.label, "回答 2");
+  assert.equal(multiWithAnswers.fields?.result[1]?.value, "弹窗正常 · 无双卡片");
+
+  const skipped = toolCallData(
+    {
+      type: "tool_call",
+      callId: "call-q3",
+      name: "ask_question",
+      status: "completed",
+      detail: {
+        type: "unknown",
+        input: { questions: [{ question: "需要补充说明吗？", is_multi_select: false, options: [] }] },
+        output: "User Skipped",
+      },
+    },
+    "complete",
+  );
+  assert.equal(skipped.fields?.receipt, "已跳过");
+  assert.equal(skipped.fields?.args[1]?.value, "文本输入");
+});
