@@ -10,6 +10,7 @@ import { Icon, Markdown, ScrollView, TextInput, copyText, useToast } from "@getp
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import {
+  Image,
   Platform,
   Pressable,
   Text,
@@ -352,6 +353,7 @@ function transcriptToMarkdown(
   report: string | null,
   t: Translate,
   locale: string,
+  truncationNote?: string | null,
 ): string {
   const lines: string[] = [
     `# ${displaySubagentName(summary, t, locale)}`,
@@ -360,6 +362,7 @@ function transcriptToMarkdown(
     `- **${t("subagents.markdown.state")}**: ${t(`subagents.state.${summary.state}`)}`,
     summary.model ? `- **${t("subagents.markdown.model")}**: ${summary.model}` : "",
     `- **${t("subagents.markdown.tokens")}**: ${summary.inputTokens} ${t("subagents.tokens.input")} / ${summary.cachedTokens} ${t("subagents.tokens.cached")} / ${summary.outputTokens} ${t("subagents.tokens.output")}`,
+    truncationNote ? `- **Note**: ${truncationNote}` : "",
     "",
   ].filter(Boolean);
   if (report) {
@@ -1838,7 +1841,7 @@ function ArtifactPreview({
 }) {
   const readArtifact = useRpc(subagentArtifactRpc);
   const query = useQuery({
-    queryKey: ["antigravity-accounts", "subagent-artifact", agentId, subagentId, artifact.path],
+    queryKey: ["antigravity-accounts", "subagent-artifact", agentId, subagentId, artifact.path, artifact.updatedAt, artifact.size],
     queryFn: () => readArtifact({ agentId, subagentId, path: artifact.path }),
     staleTime: 10_000,
   });
@@ -1851,6 +1854,46 @@ function ArtifactPreview({
   }
   const data = query.data;
   if (!data) return null;
+  if (data.kind === "image") {
+    return (
+      <View
+        style={{
+          borderWidth: 1,
+          borderColor: colors.border,
+          borderRadius: radius.md,
+          backgroundColor: colors.surface1,
+          padding: space.md,
+          alignItems: "center",
+        }}
+      >
+        {data.tooLarge || !data.dataUri ? (
+          <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("artifacts.imageTooLarge")}</Text>
+        ) : (
+          <Image
+            source={{ uri: data.dataUri }}
+            resizeMode="contain"
+            accessibilityLabel={artifact.name}
+            style={{ width: "100%", height: 280, borderRadius: radius.sm }}
+          />
+        )}
+      </View>
+    );
+  }
+  if (data.kind === "binary") {
+    return (
+      <View
+        style={{
+          borderWidth: 1,
+          borderColor: colors.border,
+          borderRadius: radius.md,
+          backgroundColor: colors.surface1,
+          padding: space.md,
+        }}
+      >
+        <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("artifacts.binaryNotice")}</Text>
+      </View>
+    );
+  }
   return (
     <View
       style={{
@@ -1906,6 +1949,7 @@ function Detail({
   const [activitySearch, setActivitySearch] = useState("");
   const [follow, setFollow] = useState(false);
   const [openArtifact, setOpenArtifact] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
 
   const query = useQuery({
     queryKey: ["antigravity-accounts", "subagent", agentId, summary.id],
@@ -1913,6 +1957,14 @@ function Detail({
     staleTime: 1000,
     refetchInterval: summary.state === "running" ? 3000 : false,
   });
+  const { refetch: refetchDetail } = query;
+  const detailSignal = `${summary.state}|${summary.steps}|${summary.reportedAt ?? ""}|${summary.updatedAt ?? ""}`;
+  const prevSignalRef = useRef<string>(detailSignal);
+  useEffect(() => {
+    if (prevSignalRef.current === detailSignal) return;
+    prevSignalRef.current = detailSignal;
+    void refetchDetail();
+  }, [detailSignal, refetchDetail]);
   const detail = query.data;
   const entries = detail?.entries ?? [];
   const artifacts = detail?.artifacts ?? [];
@@ -1970,6 +2022,36 @@ function Detail({
   const typeLabel = subagentTypeLabel(summary.type, t);
   const title = displaySubagentName(summary, t, locale);
 
+  async function handleCopyTranscript() {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const source = detail?.truncated
+        ? await read({ agentId, subagentId: summary.id, full: true }).catch(() => detail)
+        : detail;
+      const exportEntries = source?.entries ?? entries;
+      const exportReport = source?.report ?? detail?.report ?? null;
+      const truncationNote = source?.truncated
+        ? t("subagents.transcriptTruncatedNote", {
+            shown: exportEntries.length,
+            total: source.totalEntries ?? exportEntries.length,
+          })
+        : null;
+      const md = transcriptToMarkdown(summary, exportEntries, exportReport, t, locale, truncationNote);
+      await copyText(md);
+      toast.show(
+        source?.truncated
+          ? t("subagents.transcriptCopiedPartial", { count: exportEntries.length })
+          : t("subagents.transcriptCopied"),
+        { durationMs: 2500 },
+      );
+    } catch (reason) {
+      toast.error(errorMessage(reason));
+    } finally {
+      setExporting(false);
+    }
+  }
+
   return (
     <ScrollView ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ padding: pad, paddingBottom: pad + 56, gap: space.xl }}>
       <View style={{ gap: space.sm }}>
@@ -2008,11 +2090,9 @@ function Detail({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("subagents.copyTranscript")}
-              onPress={() => {
-                const md = transcriptToMarkdown(summary, entries, detail?.report ?? null, t, locale);
-                void copyText(md).then(() => toast.show(t("subagents.transcriptCopied"), { durationMs: 2500 }));
-              }}
-              style={{ flexDirection: "row", alignItems: "center", gap: 4, padding: space.xs }}
+              disabled={exporting}
+              onPress={() => void handleCopyTranscript()}
+              style={{ flexDirection: "row", alignItems: "center", gap: 4, padding: space.xs, opacity: exporting ? 0.5 : 1 }}
             >
               <Icon name="FileDown" size={14} color={colors.foregroundMuted} />
               <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("subagents.copyTranscript")}</Text>

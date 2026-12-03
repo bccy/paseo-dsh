@@ -11,11 +11,12 @@ import type { PaseoApi } from "./types";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_TEXT_BYTES = 256 * 1024;
-const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+export const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_ATTACHMENT_TEXT_BYTES = 48 * 1024;
 const MAX_SEARCH_BRAINS = 60;
 const MAX_SEARCH_RESULTS = 20;
 const MAX_LIST_ITEMS = 120;
+const MAX_LIST_SUBAGENTS = 30;
 const MAX_REL_PATH_LEN = 1024;
 const SEARCH_CONCURRENCY = 6;
 const SEARCH_INDEX_TTL_MS = 15_000;
@@ -31,7 +32,7 @@ const TEXT_EXTS = new Set([
   ".txt", ".csv", ".tsv", ".log", ".ini", ".cfg", ".conf", ".env", ".pbtxt", ".jsonl",
 ]);
 
-const IMAGE_MIME: Readonly<Record<string, string>> = {
+export const IMAGE_MIME: Readonly<Record<string, string>> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -77,10 +78,41 @@ export interface SafeReadResult {
   truncated: boolean;
   tooLarge: boolean;
   realPath: string;
+  mtimeMs?: number;
 }
 
 export function decodeTextPrefix(raw: SafeReadResult): string {
   return new TextDecoder().decode(raw.buffer, { stream: raw.truncated });
+}
+
+/**
+ * Opens and reads a file strictly anchored inside `rootDir` without following symlinks,
+ * verifying path segments, `O_NOFOLLOW`, `dev/ino` identity, and `realpath` containment
+ * on the same file descriptor to prevent symlink escapes and TOCTOU swaps.
+ */
+export async function readSafeRelativeFile(
+  rootDir: string,
+  segments: readonly string[],
+  maxBytes: number,
+  options?: { allowDotSegments?: boolean; rejectIfTooLarge?: boolean },
+): Promise<SafeReadResult> {
+  return withSafeRelativeFile(rootDir, segments, options?.allowDotSegments === true, async (handle, realPath) => {
+    const { size, mtimeMs } = await handle.stat();
+    if (options?.rejectIfTooLarge && size > maxBytes) {
+      return { buffer: Buffer.alloc(0), size, mtimeMs, truncated: false, tooLarge: true, realPath };
+    }
+    const buffer = Buffer.alloc(Math.min(size, maxBytes));
+    let filled = 0;
+    while (filled < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, filled);
+      if (!bytesRead) break;
+      filled += bytesRead;
+    }
+    return { buffer: buffer.subarray(0, filled), size, mtimeMs, truncated: size > maxBytes, tooLarge: false, realPath };
+  }).catch((error: unknown) => {
+    if (error instanceof Error && error.message.startsWith("[ARTIFACT_")) throw error;
+    throw new Error("[ARTIFACT_UNREADABLE] Artifact could not be read.", { cause: error });
+  });
 }
 
 export async function withSafeRelativeFile<T>(
@@ -155,31 +187,6 @@ export async function withSafeRelativeFile<T>(
   }
 }
 
-export async function readSafeRelativeFile(
-  rootDir: string,
-  segments: readonly string[],
-  maxBytes: number,
-  options?: { allowDotSegments?: boolean; rejectIfTooLarge?: boolean },
-): Promise<SafeReadResult> {
-  return withSafeRelativeFile(rootDir, segments, options?.allowDotSegments === true, async (handle, realPath) => {
-    const { size } = await handle.stat();
-    if (options?.rejectIfTooLarge && size > maxBytes) {
-      return { buffer: Buffer.alloc(0), size, truncated: false, tooLarge: true, realPath };
-    }
-    const buffer = Buffer.alloc(Math.min(size, maxBytes));
-    let filled = 0;
-    while (filled < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, filled);
-      if (!bytesRead) break;
-      filled += bytesRead;
-    }
-    return { buffer: buffer.subarray(0, filled), size, truncated: size > maxBytes, tooLarge: false, realPath };
-  }).catch((error: unknown) => {
-    if (error instanceof Error && error.message.startsWith("[ARTIFACT_")) throw error;
-    throw new Error("[ARTIFACT_UNREADABLE] Artifact could not be read.", { cause: error });
-  });
-}
-
 export function splitArtifactPath(relativePath: string): { cleaned: string; segments: string[] } {
   if (relativePath.length > MAX_REL_PATH_LEN || relativePath.includes("\\") || relativePath.includes("\0")) {
     throw new Error("[ARTIFACT_INVALID_PATH] Invalid artifact path.");
@@ -214,21 +221,28 @@ export async function scanBrainFiles(
   limit = 60,
   budget: ScanBudget = { dirsLeft: 24, entriesLeft: 300, lstatsLeft: 100 },
   cliDir = REAL_CLI_DIR,
-): Promise<AgentArtifactInfo[]> {
+): Promise<{ files: AgentArtifactInfo[]; truncated: boolean }> {
   const root = brainDir(cliDir, conversationId);
-  if (!budget.dirsLeft || !spend(budget, "lstatsLeft")) return [];
+  if (!budget.dirsLeft || !spend(budget, "lstatsLeft")) return { files: [], truncated: true };
   const rootStat = await fs.lstat(root).catch(() => null);
-  if (!rootStat?.isDirectory() || rootStat.isSymbolicLink()) return [];
+  if (!rootStat?.isDirectory() || rootStat.isSymbolicLink()) return { files: [], truncated: false };
   const found: AgentArtifactInfo[] = [];
+  let truncated = false;
   const realRoot = await fs.realpath(root).catch(() => null);
-  if (!realRoot) return [];
+  if (!realRoot) return { files: [], truncated: false };
   const maxCollect = Math.min(limit * 2, 100);
 
   async function walk(dir: string, depth: number): Promise<void> {
-    if (!budget.entriesLeft || !budget.lstatsLeft || found.length >= maxCollect || !spend(budget, "dirsLeft")) return;
+    if (!budget.entriesLeft || !budget.lstatsLeft || found.length >= maxCollect || !spend(budget, "dirsLeft")) {
+      truncated = true;
+      return;
+    }
     const expected = path.join(realRoot!, path.relative(root, dir));
     if ((await fs.realpath(dir).catch(() => null)) !== expected) return;
-    if (dir !== root && !spend(budget, "lstatsLeft")) return;
+    if (dir !== root && !spend(budget, "lstatsLeft")) {
+      truncated = true;
+      return;
+    }
     const before = dir === root ? rootStat : await fs.lstat(dir).catch(() => null);
     if (!before?.isDirectory() || !spend(budget, "lstatsLeft")) return;
     const entries = await fs.opendir(dir).catch(() => null);
@@ -243,10 +257,14 @@ export async function scanBrainFiles(
       ) {
         return;
       }
-      while (budget.lstatsLeft && found.length < maxCollect && spend(budget, "entriesLeft")) {
+      for (;;) {
         const entry = await entries.read();
         if (!entry) break;
         if (entry.isSymbolicLink() || isIgnoredArtifactName(entry.name)) continue;
+        if (!budget.lstatsLeft || found.length >= maxCollect || !spend(budget, "entriesLeft")) {
+          truncated = true;
+          break;
+        }
         const full = path.join(dir, entry.name);
         const rel = path.relative(root, full).split(path.sep).join("/");
         if (rel.length > MAX_REL_PATH_LEN) continue;
@@ -255,7 +273,10 @@ export async function scanBrainFiles(
           continue;
         }
         if (!entry.isFile()) continue;
-        if (!spend(budget, "lstatsLeft")) break;
+        if (!spend(budget, "lstatsLeft")) {
+          truncated = true;
+          break;
+        }
         const stat = await fs.lstat(full).catch(() => null);
         if (!stat?.isFile() || (await fs.realpath(full).catch(() => null)) !== path.join(expected, entry.name)) continue;
         found.push({
@@ -276,7 +297,11 @@ export async function scanBrainFiles(
   }
 
   await walk(root, 0);
-  return found.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, limit);
+  if (found.length > limit) truncated = true;
+  return {
+    files: found.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, limit),
+    truncated,
+  };
 }
 
 function reportPreview(prefix: string): Record<string, string> {
@@ -335,27 +360,56 @@ export class ArtifactReader {
     private readonly cliDir = REAL_CLI_DIR,
   ) {}
 
-  async list(paseo: PaseoApi, agentId: string): Promise<{ conversationId: string | null; items: AgentArtifactInfo[] }> {
+  /** Lists artifacts for an Antigravity agent (main conversation + all of its subagents). */
+  async list(
+    paseo: PaseoApi,
+    agentId: string,
+  ): Promise<{ conversationId: string | null; items: AgentArtifactInfo[]; partial?: boolean }> {
     const info = await this.context.conversationOf(paseo, agentId, { fresh: true });
     const conversationId = info?.conversationId;
     if (!conversationId) return { conversationId: null, items: [] };
-    const budget = { dirsLeft: 32, entriesLeft: 600, lstatsLeft: 200 };
-    const subList = await this.subagents.list(paseo, agentId).catch(() => ({ conversationId, subagents: [] }));
+    // Enumerate subagents with their own independent discovery cap so artifact lstat budgets never starve discovery.
+    const subList = await this.subagents
+      .list(paseo, agentId, { expectedConversationId: conversationId, skipCost: true })
+      .catch(() => ({ conversationId, subagents: [] }));
     if (subList.conversationId !== conversationId) return { conversationId: subList.conversationId, items: [] };
-    const conversations = [null, ...subList.subagents];
-    const groups = await mapConcurrent(conversations, 4, async (sub) => {
-      if (!sub) return scanBrainFiles(conversationId, "main", null, 80, budget, this.cliDir);
-      if (!budget.dirsLeft || !budget.entriesLeft || !budget.lstatsLeft) return [];
-      if (!(await this.subagents.isVerifiedChild(paseo, agentId, sub.id, conversationId, subList))) return [];
-      return scanBrainFiles(sub.id, "subagent", sub.displayName ?? sub.role ?? sub.type ?? sub.id.slice(0, 8), 30, budget, this.cliDir);
+
+    let partial = subList.subagents.length > MAX_LIST_SUBAGENTS;
+    const cappedSubs = subList.subagents.slice(0, MAX_LIST_SUBAGENTS);
+    const mainBudget: ScanBudget = { dirsLeft: 24, entriesLeft: 500, lstatsLeft: 200 };
+    const mainPromise = scanBrainFiles(conversationId, "main", null, 80, mainBudget, this.cliDir).then(({ files, truncated }) => {
+      if (truncated || mainBudget.dirsLeft === 0 || mainBudget.entriesLeft === 0 || mainBudget.lstatsLeft === 0) partial = true;
+      return files;
     });
-    const items = groups
-      .flat()
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-      .slice(0, MAX_LIST_ITEMS);
+
+    const subGroups = await mapConcurrent(cappedSubs, 4, async (sub) => {
+      const subBudget: ScanBudget = { dirsLeft: 12, entriesLeft: 200, lstatsLeft: 80 };
+      const verified = await this.subagents.isVerifiedChild(paseo, agentId, sub.id, undefined, conversationId, subList);
+      if (!verified) return [];
+      const { files, truncated } = await scanBrainFiles(
+        sub.id,
+        "subagent",
+        sub.displayName ?? sub.role ?? sub.type ?? sub.id.slice(0, 8),
+        30,
+        subBudget,
+        this.cliDir,
+      );
+      if (truncated || subBudget.dirsLeft === 0 || subBudget.entriesLeft === 0 || subBudget.lstatsLeft === 0) partial = true;
+      return files;
+    });
+
+    const mainFiles = await mainPromise;
+    const allItems = [...mainFiles, ...subGroups.flat()].sort(
+      (a, b) =>
+        Date.parse(b.updatedAt) - Date.parse(a.updatedAt) ||
+        a.conversationId.localeCompare(b.conversationId) ||
+        a.path.localeCompare(b.path),
+    );
+    if (allItems.length > MAX_LIST_ITEMS) partial = true;
+    const items = allItems.slice(0, MAX_LIST_ITEMS);
     const latest = await this.context.conversationOf(paseo, agentId, { fresh: true });
     if (latest?.conversationId !== conversationId) return { conversationId: latest?.conversationId ?? null, items: [] };
-    return { conversationId, items };
+    return { conversationId, items, ...(partial ? { partial: true } : {}) };
   }
 
   async read(
@@ -377,7 +431,7 @@ export class ArtifactReader {
     const info = await this.context.conversationOf(paseo, agentId, { fresh: true });
     if (!info?.conversationId) throw new Error("[ARTIFACT_NO_CONVERSATION] No conversation found for this agent.");
     if (conversationId !== info.conversationId) {
-      const verified = await this.subagents.isVerifiedChild(paseo, agentId, conversationId, info.conversationId);
+      const verified = await this.subagents.isVerifiedChild(paseo, agentId, conversationId, undefined, info.conversationId);
       if (!verified) {
         throw new Error("[ARTIFACT_NOT_OWNED] That artifact does not belong to this agent.");
       }
@@ -444,16 +498,18 @@ export class ArtifactReader {
     };
   }
 
-  private async getSearchIndex() {
+  private async getSearchIndex(priorityIds?: readonly string[]) {
     const rootMtime = (await fs.stat(path.join(this.cliDir, "brain")).catch(() => null))?.mtimeMs ?? 0;
+    const hasMissingPriority = Boolean(priorityIds?.some((id) => UUID.test(id) && !this.directoryTimes.has(id)));
     if (
+      !hasMissingPriority &&
       !this.moreDirectories &&
       this.searchIndexCache?.rootMtime === rootMtime &&
       Date.now() - this.searchIndexCache.at < SEARCH_INDEX_TTL_MS
     ) {
       return { hits: this.searchIndexCache.hits, readStats: MAX_SEARCH_RESULTS * 15 };
     }
-    this.buildingIndex ??= this.buildSearchIndex()
+    this.buildingIndex ??= this.buildSearchIndex(priorityIds)
       .then((result) => {
         this.searchIndexCache = { at: Date.now(), rootMtime, hits: result.hits };
         return result;
@@ -464,7 +520,7 @@ export class ArtifactReader {
     return this.buildingIndex;
   }
 
-  private async buildSearchIndex() {
+  private async buildSearchIndex(priorityIds?: readonly string[]) {
     const root = path.join(this.cliDir, "brain");
     const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
     const ids = entries.filter((e) => e.isDirectory() && UUID.test(e.name)).map((e) => e.name);
@@ -473,21 +529,37 @@ export class ArtifactReader {
       if (!present.has(id)) this.directoryTimes.delete(id);
     }
 
-    const unknown = ids.filter((id) => !this.directoryTimes.has(id));
-    const known = ids.filter((id) => this.directoryTimes.has(id));
+    // Prioritize explicitly requested active workspace conversations first so cold-start probing never misses them.
+    const prioritized = (priorityIds ?? []).filter((id) => present.has(id));
+    const prioritySet = new Set(prioritized);
+    const unknown = ids.filter((id) => !prioritySet.has(id) && !this.directoryTimes.has(id));
+    const known = ids.filter((id) => !prioritySet.has(id) && this.directoryTimes.has(id));
     const cursor = this.refreshCursor % (known.length || 1);
-    const probe = [...unknown, ...known.slice(cursor), ...known.slice(0, cursor)].slice(0, 500);
+    const probe = [...prioritized, ...unknown, ...known.slice(cursor), ...known.slice(0, cursor)].slice(0, 500);
     await mapConcurrent(probe, SEARCH_CONCURRENCY, async (id) => {
       const stat = await fs.lstat(path.join(root, id)).catch(() => null);
       if (stat?.isDirectory()) this.directoryTimes.set(id, stat.mtimeMs);
       else this.directoryTimes.delete(id);
     });
-    this.refreshCursor = cursor + Math.max(0, probe.length - unknown.length);
-    this.moreDirectories = unknown.length > probe.length;
-    const recent = [...this.directoryTimes]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, MAX_SEARCH_BRAINS)
-      .map(([id]) => ({ id }));
+    this.refreshCursor = cursor + Math.max(0, probe.length - prioritized.length - unknown.length);
+    this.moreDirectories = unknown.length > Math.max(0, probe.length - prioritized.length);
+    const recentIds: string[] = [];
+    const recentSeen = new Set<string>();
+    for (const id of prioritized) {
+      if (this.directoryTimes.has(id) && !recentSeen.has(id)) {
+        recentSeen.add(id);
+        recentIds.push(id);
+      }
+    }
+    for (const [id] of [...this.directoryTimes].sort((a, b) => b[1] - a[1])) {
+      if (recentIds.length >= MAX_SEARCH_BRAINS) break;
+      if (!recentSeen.has(id)) {
+        recentSeen.add(id);
+        recentIds.push(id);
+      }
+    }
+    const recent = recentIds.map((id) => ({ id }));
+    // Reserve space for actual attachment reads even after a 500-directory cold probe.
     const scanStats = Math.min(220, 600 - probe.length - 30);
     const budget = { dirsLeft: 19, entriesLeft: 3000, lstatsLeft: scanStats };
     const metaByConv = await readConversationMeta(
@@ -501,7 +573,7 @@ export class ArtifactReader {
       const convRoot = brainDir(this.cliDir, id);
       const meta = metaByConv.get(id);
       const convTitle = meta?.title ?? meta?.workspaceName ?? id.slice(0, 8);
-      const files = await scanBrainFiles(id, "main", null, 40, budget, this.cliDir);
+      const { files } = await scanBrainFiles(id, "main", null, 40, budget, this.cliDir);
       for (const file of files) {
         if (file.kind === "binary" || file.kind === "image" || file.size === 0 || file.size > 512 * 1024) continue;
         const segments = file.path.split("/");
@@ -585,7 +657,10 @@ export class ArtifactReader {
     return { hits: groups.flat(), readStats: 600 - probe.length - (scanStats - budget.lstatsLeft) };
   }
 
-  async searchAttachments(query: string): Promise<{
+  /**
+   * Searches recent Antigravity brain artifacts and subagent reports for the composer attachment picker.
+   */
+  async searchAttachments(query: string, conversationIds?: readonly string[]): Promise<{
     items: Array<{
       id: string;
       identifier: string;
@@ -596,7 +671,8 @@ export class ArtifactReader {
       resourceType: string;
     }>;
   }> {
-    const { hits, readStats } = await this.getSearchIndex();
+    const { hits, readStats } = await this.getSearchIndex(conversationIds);
+    const preferred = new Set((conversationIds ?? []).map((id) => id.toLowerCase()));
     const terms = query
       .trim()
       .toLowerCase()
@@ -605,7 +681,11 @@ export class ArtifactReader {
 
     const matched = hits
       .filter((hit) => terms.every((term) => hit.searchText.includes(term)))
-      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .sort((a, b) => {
+        const aPref = preferred.has(a.conversationId.toLowerCase()) ? 1 : 0;
+        const bPref = preferred.has(b.conversationId.toLowerCase()) ? 1 : 0;
+        return bPref - aPref || b.mtimeMs - a.mtimeMs;
+      })
       .slice(0, MAX_SEARCH_RESULTS);
 
     let statsLeft = readStats;

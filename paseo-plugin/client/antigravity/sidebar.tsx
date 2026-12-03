@@ -3,9 +3,9 @@ import {
   type PluginPopoverProps,
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
   AUTO_ACCOUNT_ID,
   SYSTEM_ACCOUNT_ID,
@@ -16,19 +16,46 @@ import {
   type QuotaBucket,
   type QuotaGroup,
 } from "../../shared/antigravity/contracts";
+import { bucketForWindow, groupForPool, isBucketResetExpired } from "./accountQuota";
 import { percent, relative } from "./format";
-import { displayLabel } from "./labels";
-import { antigravityLogoSvg } from "./logo";
+import { displayLabel, shortPlan } from "./labels";
+import { antigravityMark } from "./logo";
 import { errorMessage, useAntigravityTranslation } from "./messages";
 import { font, radius, remainingTone, space, tabular, tint, toneColor, type Colors } from "./theme";
-import { Badge, Bar, Button, Divider, IconButton, Muted } from "./ui";
+import { Badge, Bar, Button, Muted } from "./ui";
 import { useAccounts } from "./useAccounts";
 
 // Geometry follows the other footer rows (host status, built-in usage summary).
 const FONT_SIZE = 12;
 const ICON_SIZE = 14;
-const SIDEBAR_LOGO = { svg: antigravityLogoSvg("sidebar") };
-const POPOVER_LOGO = { svg: antigravityLogoSvg("popover") };
+const SIDEBAR_LOGO = { svg: antigravityMark };
+
+// Host PluginPopoverSurface adds 24px horizontal padding + 2px border and clamps outer width to [280, 420].
+const POPOVER_CHROME_X = 26;
+const POPOVER_MIN_INNER = 254;
+const POPOVER_MAX_INNER = 394;
+const POPOVER_FALLBACK_INNER = 310;
+
+let measuredRowWidth = 0;
+const rowWidthListeners = new Set<() => void>();
+
+function publishSidebarRowWidth(width: number) {
+  const rounded = Math.round(width);
+  if (rounded <= 0 || rounded === measuredRowWidth) return;
+  measuredRowWidth = rounded;
+  for (const listener of rowWidthListeners) listener();
+}
+
+function subscribeSidebarRowWidth(listener: () => void) {
+  rowWidthListeners.add(listener);
+  return () => {
+    rowWidthListeners.delete(listener);
+  };
+}
+
+function getSidebarRowWidth() {
+  return measuredRowWidth;
+}
 
 export interface QuotaSidebarItemOptions {
   readonly consoleScreenId: string;
@@ -38,25 +65,29 @@ export interface QuotaSidebarItemOptions {
 
 export type QuotaSidebarItemProps = PluginSidebarItemProps & QuotaSidebarItemOptions;
 
-/** The quota group the sidebar summarizes: Gemini when present, else the first group. */
-function primaryGroup(groups: readonly QuotaGroup[]): QuotaGroup | null {
-  return groups.find((group) => /gemini/i.test(group.name) && !/argon/i.test(group.name)) ?? groups[0] ?? null;
-}
-
-function bucketFor(group: QuotaGroup | null, window: string): QuotaBucket | null {
-  return group?.buckets.find((bucket) => bucket.window.trim().toLowerCase() === window && !bucket.disabled) ?? null;
-}
-
 function isWindowDisabled(group: QuotaGroup | null, window: string): boolean {
   if (!group) return false;
   const matching = group.buckets.filter((bucket) => bucket.window.trim().toLowerCase() === window);
   return matching.length > 0 && matching.every((bucket) => bucket.disabled);
 }
 
-function Meter({ colors, label, bucket, locale }: { colors: Colors; label: string; bucket: QuotaBucket | null; locale: string }) {
-  const fraction = bucket?.remainingFraction ?? null;
-  const tone = remainingTone(fraction);
-  const warn = tone === "warning" || tone === "danger";
+function Meter({
+  colors,
+  label,
+  bucket,
+  now,
+  locale,
+}: {
+  colors: Colors;
+  label: string;
+  bucket: QuotaBucket | null;
+  now: number;
+  locale: string;
+}) {
+  const expired = isBucketResetExpired(bucket, now);
+  const fraction = expired ? null : (bucket?.remainingFraction ?? null);
+  const tone = expired ? "neutral" : remainingTone(fraction);
+  const warn = !expired && (tone === "warning" || tone === "danger");
   return (
     <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
       <Text style={{ fontSize: FONT_SIZE, fontWeight: "600", color: colors.foregroundMuted }}>{label}</Text>
@@ -93,9 +124,17 @@ function PopoverMeter({
   locale: string;
 }) {
   const { t } = useAntigravityTranslation();
-  const fraction = bucket?.remainingFraction ?? null;
-  const tone = remainingTone(fraction);
-  const warn = tone === "warning" || tone === "danger";
+  const expired = isBucketResetExpired(bucket, now);
+  const fraction = expired ? null : (bucket?.remainingFraction ?? null);
+  const tone = expired ? "neutral" : remainingTone(fraction);
+  const warn = !expired && (tone === "warning" || tone === "danger");
+  const resetText =
+    bucket?.resetTime && !bucket.disabled
+      ? expired
+        ? t("resetting")
+        : t("resets", { time: relative(bucket.resetTime, now, locale) })
+      : null;
+
   return (
     <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.xs }}>
@@ -110,17 +149,15 @@ function PopoverMeter({
             color: warn ? toneColor(colors, tone) : colors.foreground,
           }}
         >
-          {fraction === null ? "—" : percent(fraction, locale)}
+          {expired || fraction === null ? "—" : percent(fraction, locale)}
         </Text>
       </View>
-      <Bar colors={colors} fraction={fraction ?? 0} tone={fraction === null ? "neutral" : tone} height={5} />
-      <Text numberOfLines={1} style={{ fontSize: 11, lineHeight: 14, color: colors.foregroundMuted }}>
-        {bucket?.resetTime && !bucket.disabled
-          ? Date.parse(bucket.resetTime) <= now
-            ? t("resetting")
-            : t("resets", { time: relative(bucket.resetTime, now, locale) })
-          : "\u00a0"}
-      </Text>
+      <Bar colors={colors} fraction={fraction ?? 0} tone={fraction === null ? "neutral" : tone} height={4} />
+      {resetText ? (
+        <Text numberOfLines={1} style={{ fontSize: 11, lineHeight: 14, color: colors.foregroundMuted }}>
+          {resetText}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -128,48 +165,56 @@ function PopoverMeter({
 function PopoverAccountRow({
   account,
   colors,
+  singleAccount,
   isSelectedDefault,
   isResolvedAuto,
   now,
   locale,
   busy,
+  showTopDivider,
   onSelectDefault,
 }: {
   account: AccountSummary;
   colors: Colors;
+  singleAccount: boolean;
   isSelectedDefault: boolean;
   isResolvedAuto: boolean;
   now: number;
   locale: string;
   busy: boolean;
+  showTopDivider: boolean;
   onSelectDefault(): void;
 }) {
   const { t } = useAntigravityTranslation();
   const name = displayLabel(account.label, t, account.kind);
-  const group = account.quota ? primaryGroup(account.quota) : null;
-  const fiveHour = bucketFor(group, "5h");
-  const weekly = bucketFor(group, "weekly");
+  const planTag = shortPlan(account.plan, name);
+  const group = groupForPool(account.quota, "gemini");
+  const fiveHour = bucketForWindow(group, "5h");
+  const weekly = bucketForWindow(group, "weekly");
   const activeCooldowns = account.cooldowns.filter((entry) => Date.parse(entry.until) > now);
   const geminiCooling = activeCooldowns.some((entry) => entry.pool === "all" || entry.pool === "gemini");
   const signedIn = account.status === "signed-in";
+  const highlighted = !singleAccount && (isSelectedDefault || isResolvedAuto);
+  const subLabel = [planTag, account.note].filter(Boolean).join(" · ");
 
   return (
     <View
       style={{
-        padding: space.sm + 2,
-        borderRadius: radius.md,
-        borderWidth: 1,
-        borderColor: isSelectedDefault || isResolvedAuto ? tint(colors.accent, 0.45) : colors.border,
-        backgroundColor: isSelectedDefault || isResolvedAuto ? tint(colors.accent, 0.05) : colors.surface1,
+        paddingVertical: singleAccount ? space.xs : space.sm,
+        paddingHorizontal: singleAccount ? 2 : space.sm,
+        borderRadius: singleAccount ? 0 : radius.md,
+        backgroundColor: highlighted ? tint(colors.accent, 0.07) : "transparent",
+        borderTopWidth: showTopDivider ? 1 : 0,
+        borderTopColor: tint(colors.foreground, 0.06),
         gap: space.xs + 2,
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs + 2 }}>
         <View
           style={{
-            width: 7,
-            height: 7,
-            borderRadius: 4,
+            width: 6,
+            height: 6,
+            borderRadius: 3,
             backgroundColor: !account.usable
               ? colors.statusWarning
               : signedIn
@@ -182,16 +227,16 @@ function PopoverAccountRow({
         <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
           {name}
         </Text>
-        {account.note ? (
+        {subLabel ? (
           <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, flexShrink: 2 }}>
-            · {account.note}
+            {subLabel}
           </Text>
         ) : null}
         <View style={{ flex: 1 }} />
-        {isResolvedAuto ? (
-          <Badge colors={colors} label={t("autoRouting.short")} tone="accent" />
+        {singleAccount ? null : isResolvedAuto ? (
+          <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>{t("autoRouting.short")}</Text>
         ) : isSelectedDefault ? (
-          <Badge colors={colors} label={t("badgeDefault")} tone="accent" icon="Star" />
+          <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>{t("badgeDefault")}</Text>
         ) : account.usable ? (
           <Pressable
             accessibilityRole="button"
@@ -200,19 +245,17 @@ function PopoverAccountRow({
             onPress={onSelectDefault}
             style={(state) => ({
               paddingHorizontal: space.xs + 2,
-              height: 22,
-              borderRadius: radius.pill,
+              height: 26,
+              borderRadius: radius.sm,
               flexDirection: "row",
               alignItems: "center",
-              gap: 3,
               backgroundColor:
                 (state as { hovered?: boolean }).hovered || state.pressed
                   ? tint(colors.foreground, 0.08)
-                  : tint(colors.foreground, 0.04),
+                  : "transparent",
               opacity: busy ? 0.5 : 1,
             })}
           >
-            <Icon name="Star" size={11} color={colors.foregroundMuted} />
             <Text style={{ fontSize: 11, fontWeight: "500", color: colors.foregroundMuted }}>
               {t("sidebar.setDefault")}
             </Text>
@@ -250,142 +293,242 @@ function PopoverAccountRow({
   );
 }
 
+/** Shared multi-account quota & default-switcher body for desktop popover and compact modal sheet (PR #24). */
+function QuotaOverview({
+  colors,
+  compact,
+  active = true,
+  consoleScreenId,
+  onOpenAntigravity,
+  close,
+  openScreen,
+}: {
+  colors: Colors;
+  compact: boolean;
+  active?: boolean;
+  consoleScreenId: string;
+  onOpenAntigravity: () => void;
+  close(): void;
+  openScreen: PluginPopoverProps["openScreen"];
+}) {
+  const { t, locale } = useAntigravityTranslation();
+  const toast = useToast();
+  const { data, error, accept, refetch } = useAccounts();
+  const refresh = useRpc(refreshAccountsRpc);
+  const setDefault = useRpc(setDefaultAccountRpc);
+  const [refreshing, setRefreshing] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  const rowWidth = useSyncExternalStore(subscribeSidebarRowWidth, getSidebarRowWidth);
+
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [active]);
+
+  const accounts = data?.accounts ?? [];
+  const signedInCount = accounts.filter((entry) => entry.usable && entry.status === "signed-in").length;
+  const isAuto = data?.defaultAccountId === AUTO_ACCOUNT_ID;
+  const singleAccount = accounts.length === 1;
+  const showAutoToggle = accounts.length > 1 || isAuto;
+  const isRefreshing = refreshing || Boolean(data?.refreshing);
+
+  const innerWidth =
+    rowWidth > 0
+      ? Math.max(POPOVER_MIN_INNER, Math.min(POPOVER_MAX_INNER, rowWidth - POPOVER_CHROME_X))
+      : POPOVER_FALLBACK_INNER;
+
+  async function chooseDefault(accountId: DefaultAccountId) {
+    if (switching) return;
+    setSwitching(true);
+    try {
+      accept(await setDefault({ accountId }));
+    } catch (reason) {
+      toast.error(errorMessage(reason));
+    } finally {
+      setSwitching(false);
+    }
+  }
+
+  const accountRows = accounts.map((account, index) => (
+    <PopoverAccountRow
+      key={account.id}
+      account={account}
+      colors={colors}
+      singleAccount={singleAccount}
+      isSelectedDefault={!isAuto && data?.defaultAccountId === account.id}
+      isResolvedAuto={isAuto && data?.resolvedDefaultAccountId === account.id}
+      now={now}
+      locale={locale}
+      busy={switching}
+      showTopDivider={!singleAccount && index > 0}
+      onSelectDefault={() => void chooseDefault(account.id as DefaultAccountId)}
+    />
+  ));
+
+  return (
+    <View style={{ width: compact ? "100%" : innerWidth, gap: space.sm }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs + 2 }}>
+        {!compact ? (
+          <>
+            <Icon icon={SIDEBAR_LOGO} size={15} color={colors.foreground} />
+            <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground }}>
+              {t("sidebar.shortTitle")}
+            </Text>
+          </>
+        ) : null}
+        {accounts.length > 1 ? (
+          <Text
+            accessibilityLabel={t("sidebar.signedInSummary", { signedIn: signedInCount, total: accounts.length })}
+            style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}
+          >
+            {signedInCount}/{accounts.length}
+          </Text>
+        ) : null}
+        <View style={{ flex: 1 }} />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("refreshAll")}
+          accessibilityState={{ disabled: isRefreshing, busy: isRefreshing }}
+          disabled={isRefreshing}
+          onPress={() => {
+            setRefreshing(true);
+            void refresh({ async: true })
+              .then(accept)
+              .catch((reason: unknown) => toast.error(errorMessage(reason)))
+              .finally(() => setRefreshing(false));
+          }}
+          style={(state) => ({
+            width: 26,
+            height: 26,
+            borderRadius: radius.sm,
+            alignItems: "center",
+            justifyContent: "center",
+            opacity: isRefreshing ? 0.65 : 1,
+            backgroundColor:
+              (state as { hovered?: boolean }).hovered || state.pressed
+                ? tint(colors.foreground, 0.07)
+                : "transparent",
+          })}
+        >
+          {isRefreshing ? (
+            <ActivityIndicator size="small" color={colors.foregroundMuted} />
+          ) : (
+            <Icon name="RefreshCw" size={14} color={colors.foregroundMuted} />
+          )}
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("sidebar.openConsole")}
+          onPress={() => {
+            close();
+            onOpenAntigravity();
+            openScreen({ screenId: consoleScreenId, params: { tab: "antigravity" } });
+          }}
+          style={(state) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 3,
+            height: 26,
+            paddingHorizontal: space.sm,
+            borderRadius: radius.sm,
+            backgroundColor:
+              (state as { hovered?: boolean }).hovered || state.pressed
+                ? tint(colors.foreground, 0.08)
+                : tint(colors.foreground, 0.04),
+          })}
+        >
+          <Text style={{ ...font.caption, fontWeight: "500", color: colors.foreground }}>
+            {t("sidebar.openConsole")}
+          </Text>
+          <Icon name="ArrowUpRight" size={12} color={colors.foregroundMuted} />
+        </Pressable>
+      </View>
+
+      {error && accounts.length === 0 ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.xs }}>
+          <Text numberOfLines={2} style={{ ...font.caption, color: colors.statusDanger, flex: 1 }}>
+            {errorMessage(error)}
+          </Text>
+          <Button colors={colors} size="sm" variant="secondary" label={t("retry")} onPress={() => void refetch()} />
+        </View>
+      ) : accounts.length === 0 ? (
+        <Muted colors={colors}>{t("loading")}</Muted>
+      ) : compact ? (
+        <View style={{ gap: singleAccount ? 0 : 4 }}>{accountRows}</View>
+      ) : (
+        <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ gap: singleAccount ? 0 : 4 }}>
+          {accountRows}
+        </ScrollView>
+      )}
+
+      {data && showAutoToggle ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingTop: space.xs,
+            borderTopWidth: 1,
+            borderTopColor: tint(colors.foreground, 0.06),
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            disabled={switching}
+            onPress={() => {
+              const fallbackTarget =
+                data.resolvedDefaultAccountId ??
+                accounts.find((entry) => entry.usable && entry.status === "signed-in")?.id ??
+                accounts.find((entry) => entry.usable)?.id ??
+                SYSTEM_ACCOUNT_ID;
+              void chooseDefault((isAuto ? fallbackTarget : AUTO_ACCOUNT_ID) as DefaultAccountId);
+            }}
+            style={(state) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              height: 24,
+              paddingHorizontal: space.sm,
+              borderRadius: radius.sm,
+              backgroundColor: isAuto
+                ? tint(colors.accent, 0.14)
+                : (state as { hovered?: boolean }).hovered
+                  ? tint(colors.foreground, 0.07)
+                  : "transparent",
+            })}
+          >
+            <Icon name="Sparkles" size={12} color={isAuto ? colors.accent : colors.foregroundMuted} />
+            <Text style={{ ...font.caption, fontWeight: "500", color: isAuto ? colors.accent : colors.foregroundMuted }}>
+              {isAuto ? t("sidebar.autoOn") : t("sidebar.autoOff")}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 function makeQuotaPopover(consoleScreenId: string, onOpenAntigravity: () => void) {
   return function QuotaPopover({ theme, layout, close, openScreen }: PluginPopoverProps) {
-    const { colors } = theme;
-    const { t, locale } = useAntigravityTranslation();
-    const toast = useToast();
-    const { data, accept } = useAccounts();
-    const refresh = useRpc(refreshAccountsRpc);
-    const setDefault = useRpc(setDefaultAccountRpc);
-    const [refreshing, setRefreshing] = useState(false);
-    const [switching, setSwitching] = useState(false);
-    const [now, setNow] = useState(Date.now);
-
-    useEffect(() => {
-      const timer = setInterval(() => setNow(Date.now()), 30_000);
-      return () => clearInterval(timer);
-    }, []);
-
-    const accounts = data?.accounts ?? [];
-    const signedInCount = accounts.filter((entry) => entry.usable && entry.status === "signed-in").length;
-    const isAuto = data?.defaultAccountId === AUTO_ACCOUNT_ID;
-
-    async function chooseDefault(accountId: DefaultAccountId) {
-      if (switching) return;
-      setSwitching(true);
-      try {
-        accept(await setDefault({ accountId }));
-      } catch (reason) {
-        toast.error(errorMessage(reason));
-      } finally {
-        setSwitching(false);
-      }
-    }
-
     return (
-      <View style={{ width: layout.compact ? "100%" : 344, gap: space.md }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-          <Icon icon={POPOVER_LOGO} size={18} color={colors.foreground} />
-          <Text numberOfLines={1} style={{ ...font.heading, color: colors.foreground, flex: 1 }}>
-            {t("title")}
-          </Text>
-          <IconButton
-            colors={colors}
-            icon="RefreshCw"
-            label={t("refreshAll")}
-            loading={refreshing}
-            onPress={() => {
-              setRefreshing(true);
-              void refresh({})
-                .then(accept)
-                .catch((reason: unknown) => toast.error(errorMessage(reason)))
-                .finally(() => setRefreshing(false));
-            }}
-          />
-          <Button
-            colors={colors}
-            size="sm"
-            variant="secondary"
-            icon="ExternalLink"
-            label={t("sidebar.openConsole")}
-            onPress={() => {
-              close();
-              onOpenAntigravity();
-              openScreen({ screenId: consoleScreenId, params: { tab: "antigravity" } });
-            }}
-          />
-        </View>
-
-        {data ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexWrap: "wrap" }}>
-            <Muted colors={colors} small>
-              {t("sidebar.signedInSummary", { signedIn: signedInCount, total: accounts.length })}
-            </Muted>
-            <View style={{ flex: 1 }} />
-            <Pressable
-              accessibilityRole="button"
-              disabled={switching}
-              onPress={() => {
-                const fallbackTarget =
-                  data.resolvedDefaultAccountId ??
-                  accounts.find((entry) => entry.usable && entry.status === "signed-in")?.id ??
-                  accounts.find((entry) => entry.usable)?.id ??
-                  SYSTEM_ACCOUNT_ID;
-                void chooseDefault((isAuto ? fallbackTarget : AUTO_ACCOUNT_ID) as DefaultAccountId);
-              }}
-              style={(state) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                height: 24,
-                paddingHorizontal: space.sm,
-                borderRadius: radius.pill,
-                backgroundColor: isAuto
-                  ? tint(colors.accent, 0.16)
-                  : (state as { hovered?: boolean }).hovered
-                    ? tint(colors.foreground, 0.08)
-                    : tint(colors.foreground, 0.05),
-              })}
-            >
-              <Icon name="Sparkles" size={12} color={isAuto ? colors.accent : colors.foregroundMuted} />
-              <Text style={{ ...font.caption, fontWeight: "500", color: isAuto ? colors.accent : colors.foregroundMuted }}>
-                {isAuto ? t("sidebar.autoOn") : t("sidebar.autoOff")}
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
-
-        <Divider colors={colors} />
-
-        {accounts.length === 0 ? (
-          <Muted colors={colors}>{t("loading")}</Muted>
-        ) : (
-          // PluginPopoverSurface already wraps popover content in a host ScrollView
-          // (BottomSheetScrollView on compact, FloatingScrollView on wide).
-          <View style={{ gap: space.sm }}>
-            {accounts.map((account) => (
-              <PopoverAccountRow
-                key={account.id}
-                account={account}
-                colors={colors}
-                isSelectedDefault={!isAuto && data?.defaultAccountId === account.id}
-                isResolvedAuto={isAuto && data?.resolvedDefaultAccountId === account.id}
-                now={now}
-                locale={locale}
-                busy={switching}
-                onSelectDefault={() => void chooseDefault(account.id as DefaultAccountId)}
-              />
-            ))}
-          </View>
-        )}
-      </View>
+      <QuotaOverview
+        colors={theme.colors}
+        compact={layout.compact}
+        consoleScreenId={consoleScreenId}
+        onOpenAntigravity={onOpenAntigravity}
+        close={close}
+        openScreen={openScreen}
+      />
     );
   };
 }
 
 function QuotaSidebarItemBody({
   theme,
+  layout,
   currentScreen,
   openScreen,
   openPopover,
@@ -395,17 +538,29 @@ function QuotaSidebarItemBody({
   const { colors } = theme;
   const { t, locale } = useAntigravityTranslation();
   const { data } = useAccounts();
+  const [now, setNow] = useState(Date.now);
+  const [compactOpen, setCompactOpen] = useState(false);
   const onOpenRef = useRef(onOpenAntigravity);
   onOpenRef.current = onOpenAntigravity;
   const Popover = useMemo(
     () => makeQuotaPopover(consoleScreenId, () => onOpenRef.current()),
     [consoleScreenId],
   );
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!layout.compact && compactOpen) setCompactOpen(false);
+  }, [layout.compact, compactOpen]);
+
   const targetId = data?.resolvedDefaultAccountId ?? data?.defaultAccountId;
   const account = targetId ? data?.accounts.find((entry) => entry.id === targetId) : undefined;
-  const group = account?.quota ? primaryGroup(account.quota) : null;
-  const fiveHour = bucketFor(group, "5h");
-  const weekly = bucketFor(group, "weekly");
+  const group = groupForPool(account?.quota, "gemini");
+  const fiveHour = bucketForWindow(group, "5h");
+  const weekly = bucketForWindow(group, "weekly");
   const fiveHourDisabled = isWindowDisabled(group, "5h");
   const weeklyDisabled = isWindowDisabled(group, "weekly");
   const hideFiveHour = fiveHourDisabled && !fiveHour && Boolean(weekly || !weeklyDisabled);
@@ -424,49 +579,76 @@ function QuotaSidebarItemBody({
   const describe = (bucket: QuotaBucket | null, disabled: boolean) =>
     disabled
       ? t("off")
-      : bucket?.remainingFraction === null || bucket?.remainingFraction === undefined
-        ? "—"
-        : percent(bucket.remainingFraction, locale);
+      : isBucketResetExpired(bucket, now)
+        ? t("resetting")
+        : bucket?.remainingFraction === null || bucket?.remainingFraction === undefined
+          ? "—"
+          : percent(bucket.remainingFraction, locale);
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={t("sidebar.label", {
-        fiveHour: describe(fiveHour, fiveHourDisabled),
-        weekly: describe(weekly, weeklyDisabled),
-      })}
-      onPress={() => {
-        if (typeof openPopover === "function") {
-          openPopover(Popover);
-        } else {
-          onOpenAntigravity();
-          openScreen({ screenId: consoleScreenId, params: { tab: "antigravity" } });
-        }
-      }}
-      style={(state) => ({
-        width: "100%",
-        minHeight: 28,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-        paddingVertical: 4,
-        paddingHorizontal: 8,
-        borderRadius: 8,
-        backgroundColor: active
-          ? colors.surface2
-          : (state as { hovered?: boolean }).hovered || state.pressed
-            ? tint(colors.foreground, 0.05)
-            : "transparent",
-      })}
-    >
-      {accountUnhealthy ? (
-        <Icon name="AlertTriangle" size={ICON_SIZE} color={colors.statusWarning} />
-      ) : (
-        <Icon icon={SIDEBAR_LOGO} size={ICON_SIZE} color={colors.foregroundMuted} />
-      )}
-      {!hideFiveHour ? <Meter colors={colors} label="5H" bucket={fiveHour} locale={locale} /> : null}
-      {!hideWeekly ? <Meter colors={colors} label="7D" bucket={weekly} locale={locale} /> : null}
-    </Pressable>
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={t("sidebar.label", {
+          fiveHour: describe(fiveHour, fiveHourDisabled),
+          weekly: describe(weekly, weeklyDisabled),
+        })}
+        onLayout={(event) => publishSidebarRowWidth(event.nativeEvent.layout.width)}
+        onPress={() => {
+          if (layout.compact) {
+            setCompactOpen(true);
+          } else if (typeof openPopover === "function") {
+            openPopover(Popover);
+          } else {
+            onOpenAntigravity();
+            openScreen({ screenId: consoleScreenId, params: { tab: "antigravity" } });
+          }
+        }}
+        style={(state) => ({
+          width: "100%",
+          minHeight: 28,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          paddingVertical: 4,
+          paddingHorizontal: 8,
+          borderRadius: 8,
+          backgroundColor: active
+            ? colors.surface2
+            : (state as { hovered?: boolean }).hovered || state.pressed
+              ? tint(colors.foreground, 0.05)
+              : "transparent",
+        })}
+      >
+        {accountUnhealthy ? (
+          <Icon name="AlertTriangle" size={ICON_SIZE} color={colors.statusWarning} />
+        ) : (
+          <Icon icon={SIDEBAR_LOGO} size={ICON_SIZE} color={colors.foregroundMuted} />
+        )}
+        {!hideFiveHour ? <Meter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} /> : null}
+        {!hideWeekly ? <Meter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} /> : null}
+      </Pressable>
+      {layout.compact ? (
+        <Modal
+          open={compactOpen}
+          onOpenChange={setCompactOpen}
+          title={t("sidebar.shortTitle")}
+          icon={<Icon icon={SIDEBAR_LOGO} size={15} color={colors.foreground} />}
+        >
+          <Modal.Content>
+            <QuotaOverview
+              colors={colors}
+              compact
+              active={compactOpen}
+              consoleScreenId={consoleScreenId}
+              onOpenAntigravity={() => onOpenRef.current()}
+              close={() => setCompactOpen(false)}
+              openScreen={openScreen}
+            />
+          </Modal.Content>
+        </Modal>
+      ) : null}
+    </>
   );
 }
 

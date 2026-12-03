@@ -26,6 +26,7 @@ type HoverState = PressableStateCallbackType & { hovered?: boolean };
 export interface AccountPopoverSnapshot {
   readonly accounts: readonly AccountSummary[];
   readonly currentAccountId: string;
+  readonly pendingAccountId?: string | null;
   readonly running: boolean;
 }
 
@@ -34,6 +35,7 @@ export interface AccountPopoverOptions {
   readonly read: () => AccountPopoverSnapshot;
   readonly subscribe: (listener: () => void) => () => void;
   readonly onSwitch: (account: AccountSummary, when: "now" | "after-turn", toast?: ToastApi) => void;
+  readonly onCancelPending?: (toast?: ToastApi) => void;
   readonly onManage: () => void;
 }
 
@@ -283,6 +285,44 @@ export function makeAccountPopover(
             </View>
           );
         })}
+
+        {snapshot.pendingAccountId && snapshot.pendingAccountId !== snapshot.currentAccountId && options.onCancelPending ? (
+          <>
+            <PopoverHairline theme={theme} marginVertical={4} />
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                close();
+                options.onCancelPending?.(toast);
+              }}
+              style={({ hovered = false, pressed }: HoverState) => {
+                const fill = rowActiveFill(hovered, pressed);
+                return [rowBox({ compact }), fill === undefined ? undefined : { backgroundColor: colors[fill] }];
+              }}
+            >
+              <View style={{ width: MARK_BOX, height: MARK_BOX, alignItems: "center", justifyContent: "center" }}>
+                <Icon name="X" size={MARK_BOX} color={colors.statusWarning} />
+              </View>
+              <Text
+                numberOfLines={1}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  fontSize: TITLE_FONT_SIZE,
+                  fontWeight: "400",
+                  color: colors.statusWarning,
+                }}
+              >
+                {(() => {
+                  const target = snapshot.accounts.find((entry) => entry.id === snapshot.pendingAccountId);
+                  return t("cancelPendingSwitch", {
+                    label: target ? displayLabel(target.label, t, target.kind) : snapshot.pendingAccountId,
+                  });
+                })()}
+              </Text>
+            </Pressable>
+          </>
+        ) : null}
 
         {snapshot.accounts.length > 0 ? <PopoverHairline theme={theme} marginVertical={4} /> : null}
 

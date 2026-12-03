@@ -2224,6 +2224,7 @@ function skillCard(output: unknown, failed: boolean): ToolMapping | null {
 }
 
 const QUESTION_RECOMMENDED_PREFIX = /^(?:\(recommended\)|\[recommended\]|（推荐）|【推荐】)\s*/i;
+const QUESTION_RECOMMENDED_SUFFIX = /\s*(?:\(recommended\)|\[recommended\]|（推荐）|【推荐】)$/i;
 const QUESTION_SKIPPED_TEXT = "user skipped";
 
 interface ParsedQuestionEntry {
@@ -2268,9 +2269,14 @@ function extractQuestionOutputText(output: unknown): string {
 }
 
 function formatQuestionOption(raw: string, recommendedTag: string): { text: string; clean: string } {
-  const match = QUESTION_RECOMMENDED_PREFIX.exec(raw);
-  if (match) {
-    const rest = raw.slice(match[0].length).trim();
+  const prefixMatch = QUESTION_RECOMMENDED_PREFIX.exec(raw);
+  if (prefixMatch) {
+    const rest = raw.slice(prefixMatch[0].length).trim();
+    if (rest !== "") return { text: `[${recommendedTag}] ${rest}`, clean: rest };
+  }
+  const suffixMatch = QUESTION_RECOMMENDED_SUFFIX.exec(raw);
+  if (suffixMatch) {
+    const rest = raw.slice(0, suffixMatch.index).trim();
     if (rest !== "") return { text: `[${recommendedTag}] ${rest}`, clean: rest };
   }
   return { text: raw, clean: raw };

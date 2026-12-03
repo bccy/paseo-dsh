@@ -1,9 +1,12 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  accountRemovalPreviewRpc,
+  cancelPendingSwitchRpc,
   cancelSignInRpc,
   clearCooldownRpc,
   createAccountRpc,
   getOrchestratorRpc,
+  getSignInStatusRpc,
   listAccountsRpc,
   listAgentArtifactsRpc,
   listSubagentsRpc,
@@ -14,6 +17,7 @@ import {
   refreshAccountsRpc,
   removeAccountRpc,
   renameAccountRpc,
+  routingPreviewRpc,
   savedFilesRpc,
   searchArtifactsAttachmentRpc,
   setAccountOptionsRpc,
@@ -21,11 +25,14 @@ import {
   setDefaultAccountRpc,
   setFallbackRpc,
   setOrchestratorRpc,
+  setWorkspaceDefaultAccountRpc,
   signOutAccountRpc,
+  startSignInAsyncRpc,
   startSignInRpc,
   subagentArtifactRpc,
   subagentCountsRpc,
   subagentDetailRpc,
+  submitSignInAsyncRpc,
   submitSignInRpc,
   switchAgentAccountRpc,
   toolSummariesRpc,
@@ -35,7 +42,15 @@ import { AccountService } from "./accounts";
 import { ArtifactReader } from "./artifacts";
 import { ContextReader } from "./context";
 import { FallbackController } from "./fallback";
-import { PendingSwitches, migrateAccountAgents, registerHooks, switchAgentAccount } from "./hooks";
+import {
+  PendingSwitches,
+  cancelPendingSwitch,
+  countActiveAgentsOnAccount,
+  migrateAccountAgents,
+  previewAccountRemoval,
+  registerHooks,
+  switchAgentAccount,
+} from "./hooks";
 import { OrchestratorSettings } from "./orchestrator";
 import {
   detectAntigravityPresence,
@@ -163,16 +178,29 @@ export function registerAntigravityServer(
       return service.state();
     });
 
-    server.handle(refreshAccountsRpc, async ({ accountId }, ctx) => {
+    server.handle(refreshAccountsRpc, async ({ accountId, async: runAsync }, ctx) => {
       onContext?.(ctx);
       await ready;
       if (accountId) {
         service.requireAccount(accountId);
-        await service.refreshOne(accountId, { forcePlan: true });
+        if (runAsync) {
+          service.startRefreshOne(accountId, { forcePlan: true });
+        } else {
+          await service.refreshOne(accountId, { forcePlan: true });
+        }
         orchestrator.invalidateAccount(accountId);
+      } else if (runAsync) {
+        service.startRefreshAll({ forcePlan: true });
       } else {
         await service.refreshAll({ forcePlan: true });
       }
+      return service.state();
+    });
+
+    server.handle(setWorkspaceDefaultAccountRpc, async ({ workspaceId, accountId }, ctx) => {
+      onContext?.(ctx);
+      await ready;
+      await service.setWorkspaceDefault(workspaceId, accountId);
       return service.state();
     });
 
@@ -262,12 +290,21 @@ export function registerAntigravityServer(
       return { moved };
     });
 
-    server.handle(removeAccountRpc, async ({ accountId }, ctx) => {
+    server.handle(accountRemovalPreviewRpc, async ({ accountId }, ctx) => {
+      onContext?.(ctx);
+      await ready;
+      return previewAccountRemoval(ctx.paseo, service, pending, accountId);
+    });
+
+    server.handle(removeAccountRpc, async ({ accountId, force }, ctx) => {
       onContext?.(ctx);
       await ready;
       fallback.clearCooldown(accountId);
       orchestrator.invalidateAccount(accountId);
-      const moved = await service.remove(accountId);
+      const moved = await service.remove(accountId, {
+        force,
+        checkActiveAgents: force ? undefined : () => countActiveAgentsOnAccount(ctx.paseo, pending, accountId),
+      });
       return { state: await service.state(), moved };
     });
 
@@ -298,8 +335,30 @@ export function registerAntigravityServer(
       return service.state();
     });
 
+    server.handle(startSignInAsyncRpc, async ({ accountId }, ctx) => {
+      onContext?.(ctx);
+      await ready;
+      return service.startSignInAsync(accountId);
+    });
+
+    server.handle(submitSignInAsyncRpc, async ({ loginId, code }, ctx) => {
+      onContext?.(ctx);
+      await ready;
+      return service.submitSignInAsync(loginId, code, (accountId: string) => {
+        fallback.clearCooldown(accountId);
+        orchestrator.invalidateAccount(accountId);
+      });
+    });
+
+    server.handle(getSignInStatusRpc, async ({ loginId }, ctx) => {
+      onContext?.(ctx);
+      await ready;
+      return service.getSignInStatus(loginId);
+    });
+
     server.handle(cancelSignInRpc, async ({ loginId }, ctx) => {
       onContext?.(ctx);
+      await ready;
       service.cancelSignIn(loginId);
       return {};
     });
@@ -310,6 +369,18 @@ export function registerAntigravityServer(
       fallback.cancelAgent(input.agentId);
       fallback.clearCooldown(input.accountId);
       return switchAgentAccount(ctx.paseo, service, pending, { ...input, manual: true });
+    });
+
+    server.handle(cancelPendingSwitchRpc, async ({ agentId }, ctx) => {
+      onContext?.(ctx);
+      await ready;
+      return cancelPendingSwitch(ctx.paseo, pending, agentId);
+    });
+
+    server.handle(routingPreviewRpc, async ({ model, workspaceId }, ctx) => {
+      onContext?.(ctx);
+      await ready;
+      return fallback.previewRouting(model, workspaceId);
     });
 
     server.handle(migrateAccountAgentsRpc, async (input, ctx) => {
@@ -329,9 +400,9 @@ export function registerAntigravityServer(
       return { counts: await subagents.counts(ctx.paseo, agentIds) };
     });
 
-    server.handle(subagentDetailRpc, async ({ agentId, subagentId }, ctx) => {
+    server.handle(subagentDetailRpc, async ({ agentId, subagentId, full }, ctx) => {
       onContext?.(ctx);
-      return subagents.detail(ctx.paseo, agentId, subagentId);
+      return subagents.detail(ctx.paseo, agentId, subagentId, { full });
     });
 
     server.handle(subagentArtifactRpc, async ({ agentId, subagentId, path: artifactPath }, ctx) => {
@@ -354,9 +425,9 @@ export function registerAntigravityServer(
       return artifacts.read(ctx.paseo, agentId, conversationId, artifactPath);
     });
 
-    server.handle(searchArtifactsAttachmentRpc, async ({ query }, ctx) => {
+    server.handle(searchArtifactsAttachmentRpc, async ({ query, conversationIds }, ctx) => {
       onContext?.(ctx);
-      return artifacts.searchAttachments(query);
+      return artifacts.searchAttachments(query, conversationIds);
     });
 
     server.handle(getOrchestratorRpc, async ({ refresh, background, accountId }, ctx) => {
@@ -365,13 +436,16 @@ export function registerAntigravityServer(
       return orchestrator.state(refresh ?? false, { background, accountId });
     });
 
-    server.handle(setOrchestratorRpc, async ({ planner, executor, accountId, inheritGlobal, applyTo }, ctx) => {
-      onContext?.(ctx);
-      await ready;
-      const state = await orchestrator.save({ planner, executor, accountId, inheritGlobal });
-      const applied = applyTo ? await orchestrator.apply(ctx.paseo, applyTo) : "none";
-      return { state, applied };
-    });
+    server.handle(
+      setOrchestratorRpc,
+      async ({ planner, executor, accountId, inheritGlobal, replaceOverride, applyTo }, ctx) => {
+        onContext?.(ctx);
+        await ready;
+        const state = await orchestrator.save({ planner, executor, accountId, inheritGlobal, replaceOverride });
+        const applied = applyTo ? await orchestrator.apply(ctx.paseo, applyTo) : "none";
+        return { state, applied };
+      },
+    );
 
     // Must return synchronously: a returned promise closes the subscription when it settles.
     server.handle(watchAccountsSubscription, (_input, ctx) => {
@@ -478,7 +552,15 @@ export * from "./stats";
 export { AccountService } from "./accounts";
 export { ContextReader, conversationIdFrom } from "./context";
 export { FallbackController } from "./fallback";
-export { PendingSwitches, registerHooks, switchAgentAccount, migrateAccountAgents } from "./hooks";
+export {
+  PendingSwitches,
+  cancelPendingSwitch,
+  countActiveAgentsOnAccount,
+  migrateAccountAgents,
+  previewAccountRemoval,
+  registerHooks,
+  switchAgentAccount,
+} from "./hooks";
 export { OrchestratorSettings } from "./orchestrator";
 export { SubagentReader } from "./subagents";
 export { createUsageSource, quotaWindows } from "./usage";

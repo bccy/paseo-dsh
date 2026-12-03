@@ -159,10 +159,38 @@ export class OrchestratorSettings {
   private readonly failures = new Map<string, number>();
   private readonly pendingReloads = new Set<string>();
   private readonly timers = new Set<NodeJS.Timeout>();
+  private globalSettingsCache: { planner: string | null; executor: string | null } = { planner: null, executor: null };
   private writing: Promise<unknown> = Promise.resolve();
   private writeSeq = 0;
 
-  constructor(private readonly service: AccountService) {}
+  constructor(private readonly service: AccountService) {
+    // Local build wires this from server/antigravity/index.ts as well; keeping it here matches upstream
+    // v0.4.0 so a standalone orchestrator still feeds the account service with its catalog. Optional
+    // call so partial/duck-typed services (unit tests, bootstrap) can still construct this class.
+    this.service.setModelProvider?.((accountId) => this.supportedModelIds(accountId));
+    // Prime global orchestrator settings cache asynchronously so synchronous routing paths stay aligned.
+    void this.refreshGlobalSettingsCache();
+  }
+
+  private async refreshGlobalSettingsCache(): Promise<{ planner: string | null; executor: string | null }> {
+    const settings = await readSettingsJson().catch((): SettingsJson => ({}));
+    const next = {
+      planner: savedRole(settings, "planner"),
+      executor: savedRole(settings, "executor"),
+    };
+    this.globalSettingsCache = next;
+    return next;
+  }
+
+  /** Synchronous view of effective planner and executor models for an account (override -> cached global). */
+  cachedEffectiveModelsForAccount(accountId: string): { planner: string | null; executor: string | null } {
+    if (accountId === SYSTEM_ACCOUNT_ID) return { ...this.globalSettingsCache };
+    const override = this.accountOrchestratorOverride(accountId);
+    return {
+      planner: override && override.planner !== undefined ? override.planner : this.globalSettingsCache.planner,
+      executor: override && override.executor !== undefined ? override.executor : this.globalSettingsCache.executor,
+    };
+  }
 
   invalidateAccount(accountId: string): void {
     this.catalogs.delete(accountId);
@@ -170,9 +198,26 @@ export class OrchestratorSettings {
   }
 
   private currentIdentity(accountId: string): string {
-    const data = this.service.store.readonlyData();
+    // Partial/duck-typed account services (unit tests, early bootstrap) may not expose a store yet;
+    // treat the identity as unknown instead of throwing inside synchronous routing helpers.
+    const store = this.service?.store as
+      | { readonlyData?: () => { systemEmail?: string | null; accounts?: Array<{ id: string; email?: string | null }> } }
+      | undefined;
+    if (!store || typeof store.readonlyData !== "function") return "";
+    const data = store.readonlyData();
     if (accountId === SYSTEM_ACCOUNT_ID) return data.systemEmail ?? "";
-    return data.accounts.find((entry) => entry.id === accountId)?.email ?? "";
+    return data.accounts?.find((entry) => entry.id === accountId)?.email ?? "";
+  }
+
+  /** Per-account Orchestrator override, tolerant of services without a full account store. */
+  private accountOrchestratorOverride(
+    accountId: string,
+  ): { planner?: string | null; executor?: string | null } | null {
+    const store = this.service?.store as
+      | { get?: (id: string) => { orchestrator?: { planner?: string | null; executor?: string | null } | null } | null | undefined }
+      | undefined;
+    if (!store || typeof store.get !== "function") return null;
+    return store.get(accountId)?.orchestrator ?? null;
   }
 
   /** Returns cached model ids, effort-stripped family ids, and display labels for `accountId` when valid, else null. */
@@ -190,6 +235,15 @@ export class OrchestratorSettings {
         }),
       ),
     ];
+  }
+
+  /** True when the cached model catalog for `accountId` is present, matches current identity, and is within TTL. */
+  isCatalogFresh(accountId: string): boolean {
+    const cached = this.catalogs.get(accountId);
+    if (!cached) return false;
+    const identity = this.currentIdentity(accountId);
+    if (identity && cached.identity && cached.identity !== identity) return false;
+    return Date.now() - cached.fetchedAt < CATALOG_TTL_MS;
   }
 
   /**
@@ -227,7 +281,24 @@ export class OrchestratorSettings {
     return this.supportsModel(accountId, model);
   }
 
+  /** Resolves the effective planner and executor model labels for an account (override -> global settings). */
+  async effectiveModelsForAccount(accountId: string): Promise<{ planner: string | null; executor: string | null }> {
+    const global = await this.refreshGlobalSettingsCache();
+    if (accountId === SYSTEM_ACCOUNT_ID) {
+      return { ...global };
+    }
+    const override = this.accountOrchestratorOverride(accountId);
+    return {
+      planner: override && override.planner !== undefined ? override.planner : global.planner,
+      executor: override && override.executor !== undefined ? override.executor : global.executor,
+    };
+  }
+
   private catalog(accountId: string, identity: string, refresh: boolean): Promise<CatalogModel[] | null> {
+    // Never launch `agy models` against an isolated/unsafe profile account.
+    if (accountId !== SYSTEM_ACCOUNT_ID && this.service.isUnsafe?.(accountId) === true) {
+      return Promise.resolve(null);
+    }
     const cached = this.catalogs.get(accountId);
     const usable = cached && cached.identity === identity ? cached : undefined;
     if (usable && !refresh && Date.now() - usable.fetchedAt < CATALOG_TTL_MS) return Promise.resolve(usable.models);
@@ -237,7 +308,11 @@ export class OrchestratorSettings {
     const inflight = this.fetching.get(accountId);
     if (inflight) return inflight;
     const task = (async () => {
-      if (accountId !== SYSTEM_ACCOUNT_ID && !(await this.service.hasSignInFile(accountId))) {
+      if (
+        accountId !== SYSTEM_ACCOUNT_ID &&
+        typeof this.service.hasSignInFile === "function" &&
+        !(await this.service.hasSignInFile(accountId))
+      ) {
         return null;
       }
       const agy = await this.service.agy();
@@ -330,6 +405,10 @@ export class OrchestratorSettings {
     let settings: SettingsJson = {};
     try {
       settings = await readSettingsJson();
+      this.globalSettingsCache = {
+        planner: savedRole(settings, "planner"),
+        executor: savedRole(settings, "executor"),
+      };
     } catch (failure) {
       error = failure instanceof Error ? failure.message : String(failure);
     }
@@ -340,12 +419,17 @@ export class OrchestratorSettings {
         overrides[account.id] = account.orchestratorOverride;
       }
     }
+    const accountVariants: Record<string, string[]> = {};
+    for (const [id, models] of ordered) {
+      accountVariants[id] = [...new Set(models.map((m) => m.label))];
+    }
     return {
       planner: savedRole(settings, "planner"),
       executor: savedRole(settings, "executor"),
       overrides,
       planners: familiesFor(PLANNER_FAMILIES, ordered, curated),
       executors: familiesFor(EXECUTOR_FAMILIES, ordered, curated),
+      accountVariants,
       error,
     };
   }
@@ -359,33 +443,48 @@ export class OrchestratorSettings {
     executor?: string | null;
     accountId?: string;
     inheritGlobal?: boolean;
+    replaceOverride?: boolean;
   }): Promise<OrchestratorState> {
     await this.service.store.load();
     this.service.store.assertWritable();
-    const state = await this.state(false, { accountId: update.accountId });
-    const known = (families: readonly ModelFamily[], label: string) =>
-      families.some((family) => family.variants.some((variant) => variant.label === label));
-    if (update.planner && !known(state.planners, update.planner)) {
-      throw new Error(`${update.planner} is not a planner model your accounts can use.`);
-    }
-    if (update.executor && !known(state.executors, update.executor)) {
-      throw new Error(`${update.executor} is not an executor model your accounts can use.`);
-    }
     if (update.accountId === SYSTEM_ACCOUNT_ID) {
       throw new Error("The system account uses the global Orchestrator setting.");
     }
-    if (update.accountId) {
-      if (update.inheritGlobal) {
-        await this.service.setAccountOptions(update.accountId, { orchestratorOverride: null });
-        return this.state(false, { accountId: update.accountId });
+    // Restoring global inheritance or resetting to agy default needs no model catalog probe first.
+    if (update.accountId && update.inheritGlobal) {
+      await this.service.patchAccountOrchestrator(update.accountId, { inheritGlobal: true });
+      return this.state(false, { background: true, accountId: update.accountId });
+    }
+    const needsValidation = Boolean(update.planner || update.executor);
+    if (needsValidation) {
+      const state = await this.state(false, { accountId: update.accountId });
+      const known = (families: readonly ModelFamily[], label: string) =>
+        families.some((family) => family.variants.some((variant) => variant.label === label));
+      const accountAllowed = update.accountId ? state.accountVariants?.[update.accountId] : undefined;
+      if (update.planner) {
+        if (!known(state.planners, update.planner)) {
+          throw new Error(`${update.planner} is not a planner model your accounts can use.`);
+        }
+        if (accountAllowed && !accountAllowed.includes(update.planner)) {
+          throw new Error(`${update.planner} is not available on this account.`);
+        }
       }
-      const existing = state.overrides[update.accountId] ?? { planner: state.planner, executor: state.executor };
-      const next: OrchestratorChoice = {
-        planner: update.planner !== undefined ? update.planner : existing.planner,
-        executor: update.executor !== undefined ? update.executor : existing.executor,
-      };
-      await this.service.setAccountOptions(update.accountId, { orchestratorOverride: next });
-      return this.state(false, { accountId: update.accountId });
+      if (update.executor) {
+        if (!known(state.executors, update.executor)) {
+          throw new Error(`${update.executor} is not an executor model your accounts can use.`);
+        }
+        if (accountAllowed && !accountAllowed.includes(update.executor)) {
+          throw new Error(`${update.executor} is not available on this account.`);
+        }
+      }
+    }
+    if (update.accountId) {
+      await this.service.patchAccountOrchestrator(update.accountId, {
+        planner: update.planner,
+        executor: update.executor,
+        replaceOverride: update.replaceOverride,
+      });
+      return this.state(false, { background: true, accountId: update.accountId });
     }
 
     const run = this.writing.then(async () => {
@@ -403,6 +502,10 @@ export class OrchestratorSettings {
       const temp = `${SETTINGS_FILE}.paseo-${process.pid}-${Date.now()}-${++this.writeSeq}.tmp`;
       await fs.writeFile(temp, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 });
       await fs.rename(temp, SETTINGS_FILE);
+      this.globalSettingsCache = {
+        planner: savedRole(settings, "planner"),
+        executor: savedRole(settings, "executor"),
+      };
     });
     this.writing = run.catch(() => undefined);
     await run;

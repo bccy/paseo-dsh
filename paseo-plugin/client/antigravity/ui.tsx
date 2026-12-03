@@ -133,12 +133,14 @@ export function Badge({
   tone = "neutral",
   dot = false,
   icon,
+  maxWidth,
 }: {
   colors: Colors;
   label: string;
   tone?: Tone;
   dot?: boolean;
   icon?: string;
+  maxWidth?: number;
 }) {
   const color = toneColor(colors, tone);
   return (
@@ -149,6 +151,7 @@ export function Badge({
         gap: 5,
         paddingHorizontal: space.sm,
         height: 22,
+        maxWidth,
         borderRadius: radius.pill,
         backgroundColor: tone === "neutral" ? tint(colors.foreground, 0.06) : tint(color, 0.13),
       }}
@@ -157,7 +160,12 @@ export function Badge({
       {icon ? <Icon name={icon} size={12} color={tone === "neutral" ? colors.foregroundMuted : color} /> : null}
       <Text
         numberOfLines={1}
-        style={{ ...font.caption, fontWeight: "500", color: tone === "neutral" ? colors.foregroundMuted : color }}
+        style={{
+          ...font.caption,
+          fontWeight: "500",
+          color: tone === "neutral" ? colors.foregroundMuted : color,
+          flexShrink: 1,
+        }}
       >
         {label}
       </Text>

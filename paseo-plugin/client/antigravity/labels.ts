@@ -36,3 +36,17 @@ export function joinList(items: readonly string[], locale: string): string {
   }
   return items.join(safeLocale(locale).toLowerCase().startsWith("zh") ? "、" : ", ");
 }
+
+/** Shortens a Google AI plan string for compact pills/popovers and avoids echoing the account name. */
+export function shortPlan(plan: string | null | undefined, accountLabel?: string): string | null {
+  if (!plan) return null;
+  const cleaned = plan
+    .trim()
+    .replace(/^Google\s+AI\s+/i, "")
+    .replace(/^Google\s+One\s+/i, "")
+    .replace(/\s+Plan$/i, "")
+    .trim();
+  if (!cleaned) return null;
+  if (accountLabel && accountLabel.toLowerCase().includes(cleaned.toLowerCase())) return null;
+  return cleaned;
+}

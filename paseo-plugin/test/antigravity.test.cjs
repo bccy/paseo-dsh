@@ -5741,3 +5741,927 @@ test("open-artifacts command prefers workspaceLayout.open and falls back to open
     handle.dispose();
   }
 });
+
+// ===== v0.4.0 upstream backend core regressions =====
+// 移植自 Kel077/paseo-antigravity-console v0.4.0 的 core.test.ts（按本仓库后端契约裁剪/改写；
+// pricing、client/quota、pendingQuestions、agentTasks 等本仓库不存在或不适用的用例未移植）。
+// 适配点：
+// - AccountStore 的磁盘 schema 版本为 1（上游为 4），因此恢复/版本锁用例按本地版本构造夹具；
+// - 本仓库 PendingSwitches 以 beginSwitch/endSwitch + activeAgentIdsForAccount 表达上游的
+//   beginOpen/commitOpenAccount/inflightIntent，故 in-flight open 用例按本地 API 改写；
+// - Orchestrator 用例使用不带 `antigravity/` 前缀的模型 id，以真实走到 fallback 的 unknown-role
+//   评分分支（本地 isOrchestratorModel 目前不做前缀剥离，见交付报告）；
+// - 全部用例只使用 PASEO_HOME + fs.mkdtempSync 临时目录隔离，不读写真实 ~/.paseo 或 ~/.gemini。
+
+/** 轮询等待异步状态（登录状态机等），超时抛错避免挂死测试进程。 */
+async function waitForV040(check, timeoutMs, label) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** 构造上游 AccountSummary 形状的账号快照，只覆盖本组用例读取的字段。 */
+function accountV040(overrides = {}) {
+  return {
+    id: "default",
+    label: "Account",
+    kind: "system",
+    isDefaultForNewAgents: false,
+    status: "signed-in",
+    email: null,
+    plan: null,
+    statusDetail: null,
+    checkedAt: new Date().toISOString(),
+    quota: null,
+    createdAt: null,
+    usable: true,
+    fallbackEnabled: true,
+    cooldowns: [],
+    orchestratorOverride: null,
+    note: null,
+    supportedModels: null,
+    ...overrides,
+  };
+}
+
+/** 构造 quota 分组；fraction 为 null/undefined 的池不出现（模拟账号无该池）。 */
+function quotaV040({ gemini = null, argon = null, thirdParty = null } = {}) {
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const groups = [];
+  for (const [name, fraction] of [
+    ["Gemini", gemini],
+    ["Gemini 4 Argon", argon],
+    ["Claude / GPT", thirdParty],
+  ]) {
+    if (fraction === null || fraction === undefined) continue;
+    groups.push({
+      name,
+      buckets: [
+        {
+          id: name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+          name: "5h",
+          window: "5h",
+          remainingFraction: fraction,
+          resetTime: future,
+          disabled: false,
+        },
+      ],
+    });
+  }
+  return groups;
+}
+
+test("v0.4.0 contracts: quotaPoolForModel & groupForPool isolate Argon from Gemini and third-party pools", () => {
+  const { quotaPoolForModel, groupForPool, isOrchestratorModel } = agContracts;
+  const { exhausted, resetOfExhausted } = require("../server/antigravity/fallback.ts");
+
+  assert.equal(quotaPoolForModel("gemini-4-neon-high"), "gemini");
+  assert.equal(quotaPoolForModel("gemini-4-argon-high"), "argon");
+  assert.equal(quotaPoolForModel("antigravity/gemini-4-argon"), "argon");
+  assert.equal(quotaPoolForModel("claude-opus-5-5"), "third-party");
+  assert.equal(quotaPoolForModel("gpt-6.2-astra"), "third-party");
+  assert.equal(quotaPoolForModel(null), "gemini");
+  // 本地 isOrchestratorModel 只接受裸模型 id（不剥离 antigravity/ 前缀），故这里断言本地契约形式。
+  assert.equal(isOrchestratorModel("gemini-pro-orchestrator-v1"), true);
+  assert.equal(isOrchestratorModel("gemini-4-neon-high"), false);
+
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const groups = [
+    { name: "Gemini", buckets: [{ id: "g5h", name: "5h", window: "5h", remainingFraction: 0.9, resetTime: null, disabled: false }] },
+    { name: "Gemini 4 Argon", buckets: [{ id: "a5h", name: "5h", window: "5h", remainingFraction: 0.1, resetTime: future, disabled: false }] },
+    { name: "Claude / GPT", buckets: [{ id: "c5h", name: "5h", window: "5h", remainingFraction: 0.5, resetTime: null, disabled: false }] },
+  ];
+  assert.equal(groupForPool(groups, "gemini")?.name, "Gemini");
+  assert.equal(groupForPool(groups, "argon")?.name, "Gemini 4 Argon");
+  assert.equal(groupForPool(groups, "third-party")?.name, "Claude / GPT");
+  // 账号没有独立 Argon 组时安全回落到通用 Gemini 组，而不是 third-party。
+  assert.equal(groupForPool([groups[0]], "argon")?.name, "Gemini");
+  assert.equal(groupForPool(null, "gemini"), null);
+
+  // 池穷尽必须相互独立：Argon 见底不得把 Gemini 一起判死。
+  const quota = [
+    { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: future, disabled: false }] },
+    { name: "Gemini 4 Argon", buckets: [{ id: "a", name: "5h", window: "5h", remainingFraction: 0, resetTime: future, disabled: false }] },
+  ];
+  assert.equal(exhausted(quota, "gemini"), false);
+  assert.equal(exhausted(quota, "argon"), true);
+  assert.equal(resetOfExhausted(quota, "argon"), Date.parse(future));
+  assert.equal(resetOfExhausted(quota, "gemini"), null);
+});
+
+test("v0.4.0 fallback: cooling pool never inflates unknown-role Orchestrator scoring and probe-timeout accounts stay ineligible", async () => {
+  const { FallbackController } = require("../server/antigravity/fallback.ts");
+  const { PendingSwitches } = require("../server/antigravity/hooks.ts");
+  // 本地 isOrchestratorModel 不做 provider 前缀剥离，用裸 id 才能走到 unknown-role 评分分支。
+  const orchestratorModel = "gemini-pro-orchestrator-v1";
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const quotaA = [
+    { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0.02, resetTime: future, disabled: false }] },
+    { name: "Claude / GPT", buckets: [{ id: "c", name: "5h", window: "5h", remainingFraction: 0.97, resetTime: future, disabled: false }] },
+  ];
+  const quotaB = [
+    { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: future, disabled: false }] },
+    { name: "Claude / GPT", buckets: [{ id: "c", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: future, disabled: false }] },
+  ];
+  let aTimedOut = false;
+  const makeAccounts = () => [
+    accountV040({
+      id: "default",
+      label: "AccountA",
+      kind: "system",
+      status: aTimedOut ? "error" : "signed-in",
+      email: "a@example.com",
+      statusDetail: aTimedOut ? "agy did not answer within 5s" : null,
+      quota: quotaA,
+      createdAt: null,
+    }),
+    accountV040({
+      id: "a50000001",
+      label: "AccountB",
+      kind: "profile",
+      createdAt: new Date().toISOString(),
+      quota: quotaB,
+    }),
+  ];
+  const mockService = {
+    init: async () => undefined,
+    store: {
+      readonlyData: () => ({
+        systemFallbackEnabled: true,
+        accounts: [{ id: "a50000001", unsafeDetail: null, fallbackEnabled: true }],
+        order: ["default", "a50000001"],
+      }),
+      get: (id) => (id === "default" ? undefined : { id, unsafeDetail: null, fallbackEnabled: true }),
+    },
+    setCooldownProvider() {},
+    setDefaultResolver() {},
+    notifyChange() {},
+    currentRevision: () => 1,
+    workspaceDefaultFor: () => null,
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "quota", preemptiveThreshold: 0 }),
+    labelOf: (id) => (id === "default" ? "AccountA" : "AccountB"),
+    knownStatus: (id) => (id === "default" && aTimedOut ? "error" : "signed-in"),
+    knownQuota: (id) => (id === "default" ? quotaA : quotaB),
+    cachedAccountsSnapshot: makeAccounts,
+    state: async () => ({
+      accounts: makeAccounts(),
+      defaultAccountId: "auto",
+      fallback: { enabled: true, retries: 1, strategy: "quota", preemptiveThreshold: 0 },
+      revision: 1,
+    }),
+    assertAccountOpenable() {},
+    isRemoving: () => false,
+    isUnsafe: () => false,
+    lastProbeTimedOut: (id) => id === "default" && aTimedOut,
+    hasSignInFile: async () => true,
+    refreshOne: async () => undefined,
+  };
+  const controller = new FallbackController(mockService, new PendingSwitches(), {
+    supportsModel: () => true,
+    effectiveModelsForAccount: async () => ({ planner: null, executor: null }),
+    cachedEffectiveModelsForAccount: () => ({ planner: null, executor: null }),
+  });
+
+  // 1) 未知角色 Orchestrator：Claude（third-party）冷却不得把账号整体判死，
+  //    也不得用冷却池 97% 的高余量抬评分——只按可用的 Gemini 池 2% 计分。
+  controller.setCooldown("default", "third-party", Date.now() + 60_000, "quota");
+  assert.equal(controller.isEligible("default", orchestratorModel), true);
+  assert.equal(controller.remainingQuota("default", orchestratorModel), 0.02);
+  const preview = await controller.previewRouting(orchestratorModel);
+  assert.equal(preview.chosenId, "a50000001");
+  assert.equal(await controller.pickHealthyBest(orchestratorModel), "a50000001");
+  controller.clearCooldown("default");
+
+  // 2) 最近一次探针超时的账号必须同步判定为不合格（Auto 才能改选），preview 里标 probe-timeout，
+  //    且 pickBestSync 侧栏口径与 preview 一致。
+  aTimedOut = true;
+  assert.equal(controller.isEligible("default", "gemini-4-neon-high"), false);
+  const timeoutAccounts = makeAccounts();
+  assert.equal(controller.pickBestSync(timeoutAccounts, "gemini-4-neon-high", "order"), "a50000001");
+  const timeoutPreview = await controller.previewRouting("gemini-4-neon-high");
+  assert.equal(timeoutPreview.candidates.find((candidate) => candidate.accountId === "default")?.reason, "probe-timeout");
+  assert.equal(timeoutPreview.chosenId, "a50000001");
+  controller.dispose();
+});
+
+test("v0.4.0 fallback: previewRouting explains candidates/exclusions and matches real routing incl. workspace default", async () => {
+  const { FallbackController } = require("../server/antigravity/fallback.ts");
+  const { PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const iso = new Date().toISOString();
+  const accounts = [
+    accountV040({
+      id: "default",
+      label: "System",
+      kind: "system",
+      isDefaultForNewAgents: true,
+      quota: quotaV040({ gemini: 0.9, thirdParty: 0.9 }),
+      createdAt: null,
+    }),
+    accountV040({ id: "a10000001", label: "SignedOut", kind: "profile", status: "signed-out", createdAt: iso, quota: quotaV040({ gemini: 0.8 }) }),
+    accountV040({ id: "a10000002", label: "Cooling", kind: "profile", createdAt: iso, quota: quotaV040({ gemini: 0.7 }) }),
+    accountV040({ id: "a10000003", label: "FallbackOff", kind: "profile", fallbackEnabled: false, createdAt: iso, quota: quotaV040({ gemini: 0.6 }) }),
+    accountV040({ id: "a10000004", label: "Workspace", kind: "profile", createdAt: iso, quota: quotaV040({ gemini: 0.2 }) }),
+  ];
+  const mockService = {
+    init: async () => undefined,
+    store: {
+      readonlyData: () => ({
+        systemFallbackEnabled: true,
+        accounts: accounts.filter((account) => account.id !== "default").map((account) => ({ id: account.id, unsafeDetail: null, fallbackEnabled: account.fallbackEnabled })),
+        order: accounts.map((account) => account.id),
+      }),
+      get: (id) => (id === "default" ? undefined : accounts.find((account) => account.id === id) ?? null),
+    },
+    setCooldownProvider() {},
+    setDefaultResolver() {},
+    notifyChange() {},
+    currentRevision: () => 1,
+    state: async () => ({
+      accounts,
+      defaultAccountId: "auto",
+      fallback: { enabled: true, retries: 1, strategy: "quota", preemptiveThreshold: 0 },
+      revision: 1,
+    }),
+    workspaceDefaultFor: (workspaceId) => (workspaceId === "wks_1" ? "a10000004" : null),
+    knownQuota: (id) => accounts.find((account) => account.id === id)?.quota ?? null,
+    labelOf: (id) => accounts.find((account) => account.id === id)?.label ?? id,
+    isRemoving: () => false,
+    isUnsafe: () => false,
+    lastProbeTimedOut: () => false,
+    hasSignInFile: async () => true,
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "quota", preemptiveThreshold: 0 }),
+  };
+  const controller = new FallbackController(mockService, new PendingSwitches(), {
+    // a10000004 不支持 Claude，用来覆盖 unsupported-model 排除原因。
+    supportsModel: (id, model) => !(id === "a10000004" && /claude/i.test(model ?? "")),
+    effectiveModelsForAccount: async () => ({ planner: null, executor: null }),
+    cachedEffectiveModelsForAccount: () => ({ planner: null, executor: null }),
+  });
+  controller.setCooldown("a10000002", "gemini", Date.now() + 60_000, "quota");
+
+  const preview = await controller.previewRouting("gemini-4-neon-high");
+  const reasons = Object.fromEntries(preview.candidates.map((candidate) => [candidate.accountId, candidate.reason]));
+  assert.deepEqual(reasons, {
+    default: "eligible",
+    a10000001: "signed-out",
+    a10000002: "cooldown",
+    a10000003: "fallback-disabled",
+    a10000004: "eligible",
+  });
+  assert.equal(preview.chosenId, "default");
+  assert.equal(preview.chosenLabel, "System");
+  assert.equal(preview.pool, "gemini");
+  assert.equal(preview.timedOut, false);
+  assert.equal(preview.model, "gemini-4-neon-high");
+  assert.equal(agContracts.routingDecisionSchema.safeParse(preview).success, true);
+  // preview 与真实选路一致：quota 策略下最高分账号、同步 pickBestSync 同结果。
+  assert.equal(await controller.pickHealthyBest("gemini-4-neon-high"), preview.chosenId);
+  assert.equal(controller.pickBestSync(accounts, "gemini-4-neon-high", "quota"), preview.chosenId);
+
+  // 工作区默认优先于全局 Auto 选路（即使配额更低），也只在该工作区生效。
+  const scoped = await controller.previewRouting("gemini-4-neon-high", "wks_1");
+  assert.equal(scoped.chosenId, "a10000004");
+  assert.equal((await controller.previewRouting("gemini-4-neon-high")).chosenId, "default");
+
+  // Argon 模型显示 Argon 池（账号无独立 Argon 组时回落到 Gemini 池计分）。
+  const argon = await controller.previewRouting("gemini-4-argon-high");
+  assert.equal(argon.pool, "argon");
+  assert.equal(argon.model, "gemini-4-argon-high");
+  assert.equal(argon.chosenId, controller.pickBestSync(accounts, "gemini-4-argon-high", "quota"));
+
+  // 不支持该模型的账号被解释为 unsupported-model，且不影响其他候选。
+  const unsupported = await controller.previewRouting("claude-opus-5-5");
+  assert.equal(unsupported.candidates.find((candidate) => candidate.accountId === "a10000004")?.reason, "unsupported-model");
+  assert.equal(unsupported.pool, "third-party");
+  controller.dispose();
+});
+
+test("v0.4.0 store: AccountStore rotates .bak, recovers corrupt JSON, and refuses overwrite on read I/O error", async (t) => {
+  const dir = makeTempDir(t, "paseo-ag-store-");
+  const { AccountStore } = require("../server/antigravity/store.ts");
+  const file = path.join(dir, "accounts.json");
+  const store = new AccountStore(() => file);
+  await store.load();
+  await store.update((data) => {
+    data.workspaceDefaults["wks_1"] = "auto";
+    data.accounts.push({
+      id: "a12345678",
+      label: "Work",
+      createdAt: new Date().toISOString(),
+      email: null,
+      unsafeDetail: null,
+      orchestrator: null,
+      note: null,
+      fallbackEnabled: true,
+      credentialFiles: [],
+    });
+  });
+  // 第二次写入把上一份有效索引轮换进 .bak。
+  await store.update((data) => {
+    data.workspaceDefaults["wks_2"] = "a12345678";
+  });
+  assert.equal(fs.existsSync(`${file}.bak`), true);
+  const bak = JSON.parse(fs.readFileSync(`${file}.bak`, "utf8"));
+  assert.equal(bak.workspaceDefaults.wks_1, "auto");
+  assert.equal(bak.workspaceDefaults.wks_2, undefined);
+  const live = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(live.workspaceDefaults.wks_2, "a12345678");
+
+  // 主索引损坏：先留档为 .corrupt-*，再从 .bak 恢复并把恢复结果写回主索引。
+  fs.writeFileSync(file, "{not-valid-json", "utf8");
+  const recovered = new AccountStore(() => file);
+  const loaded = await recovered.load();
+  assert.equal(loaded.accounts.some((account) => account.id === "a12345678"), true);
+  assert.equal(loaded.workspaceDefaults.wks_1, "auto");
+  assert.ok(fs.readdirSync(dir).some((name) => name.startsWith("accounts.json.corrupt-")));
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).workspaceDefaults.wks_1, "auto");
+
+  // 恢复后立刻重启（期间没有任何写入）仍必须保留恢复出的索引。
+  const restarted = new AccountStore(() => file);
+  assert.equal((await restarted.load()).workspaceDefaults.wks_1, "auto");
+
+  // 主索引缺失但 .bak 仍在：恢复并回写主文件。
+  fs.rmSync(file);
+  const fromBak = new AccountStore(() => file);
+  assert.equal((await fromBak.load()).workspaceDefaults.wks_1, "auto");
+  assert.equal(fs.existsSync(file), true);
+
+  // 非 ENOENT 读错误（EISDIR）：只读锁，且不得重命名/清空目标。
+  const badPath = path.join(dir, "is-a-directory");
+  fs.mkdirSync(badPath);
+  const readOnlyStore = new AccountStore(() => badPath);
+  await readOnlyStore.load();
+  assert.match(readOnlyStore.readOnlyReason() ?? "", /read-only|could not read/i);
+  await assert.rejects(
+    () => readOnlyStore.update((data) => { data.defaultAccountId = "default"; }),
+    /read-only|EISDIR|could not read/i,
+  );
+  assert.equal(fs.statSync(badPath).isDirectory(), true);
+});
+
+test("v0.4.0 store: unreadable .bak and newer schema versions lock accounts read-only without losing data", async (t) => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) {
+    t.skip("chmod 000 对 root 无效，无法模拟不可读备份");
+    return;
+  }
+  const dir = makeTempDir(t, "paseo-ag-store-ro-");
+  const { AccountStore } = require("../server/antigravity/store.ts");
+  const acctFile = path.join(dir, "accounts.json");
+  // 只有 .bak（主文件缺失）且备份不可读：必须只读保护，绝不重置为空索引覆盖备份。
+  fs.writeFileSync(
+    `${acctFile}.bak`,
+    JSON.stringify({ version: 1, defaultAccountId: "auto", accounts: [], workspaceDefaults: { wks_keep: "auto" } }),
+    "utf8",
+  );
+  fs.chmodSync(`${acctFile}.bak`, 0o000);
+  const store = new AccountStore(() => acctFile);
+  await store.load();
+  assert.match(store.readOnlyReason() ?? "", /read-only/i);
+  await assert.rejects(
+    () => store.update((data) => { data.defaultAccountId = "default"; }),
+    /read-only/i,
+  );
+  fs.chmodSync(`${acctFile}.bak`, 0o600);
+  assert.equal(JSON.parse(fs.readFileSync(`${acctFile}.bak`, "utf8")).workspaceDefaults.wks_keep, "auto");
+  const recovered = new AccountStore(() => acctFile);
+  assert.equal((await recovered.load()).workspaceDefaults.wks_keep, "auto");
+
+  // 更高 schema 版本：只读锁，且原文件既不被重命名成 .corrupt-* 也不被覆盖。
+  const futureFile = path.join(dir, "future-accounts.json");
+  fs.writeFileSync(
+    futureFile,
+    JSON.stringify({ version: 2, defaultAccountId: "auto", accounts: [], workspaceDefaults: { wks_future: "auto" } }),
+    "utf8",
+  );
+  const futureStore = new AccountStore(() => futureFile);
+  await futureStore.load();
+  assert.match(futureStore.readOnlyReason() ?? "", /read-only/i);
+  await assert.rejects(
+    () => futureStore.update((data) => { data.defaultAccountId = "default"; }),
+    /read-only|Unsupported/i,
+  );
+  assert.equal(fs.existsSync(futureFile), true);
+  assert.equal(JSON.parse(fs.readFileSync(futureFile, "utf8")).version, 2);
+  assert.equal(fs.readdirSync(dir).some((name) => name.startsWith("future-accounts.json.corrupt-")), false);
+});
+
+test("v0.4.0 profile: credential deletion whitelist protects user files and non-credential sidecars", (t) => {
+  const root = makeTempDir(t, "paseo-ag-cred-");
+  const { isSafeDeletableCredentialPath } = require("../server/antigravity/profile.ts");
+  const home = path.join(root, "home");
+  const cli = path.join(home, ".gemini", "antigravity-cli");
+
+  // 普通用户文档、嵌套夹具、共享会话目录里的文件都绝不能被当成可删凭证。
+  assert.equal(isSafeDeletableCredentialPath(home, cli, path.join(home, ".gemini", "author-notes.md")), false);
+  assert.equal(isSafeDeletableCredentialPath(home, cli, path.join(home, ".gemini", "demo", "fixtures", "credentials.json")), false);
+  assert.equal(isSafeDeletableCredentialPath(home, cli, path.join(cli, "brain", "conv-1", "auth.md")), false);
+  assert.equal(isSafeDeletableCredentialPath(home, cli, path.join(cli, "conversations", "token.db")), false);
+  assert.equal(isSafeDeletableCredentialPath(home, cli, path.join(cli, "plugin_data", "creds.json")), false);
+  assert.equal(isSafeDeletableCredentialPath(home, cli, path.join(cli, "settings.toml")), false);
+  assert.equal(isSafeDeletableCredentialPath(home, cli, path.join(home, "notes.md")), false);
+  assert.equal(isSafeDeletableCredentialPath(home, cli, path.join(home, ".gemini", "acp-auth-state.json")), false);
+
+  // agy 自身 CLI 目录里的知名凭证文件、以及 .gemini 根下的精确凭证文件名允许删除。
+  assert.equal(isSafeDeletableCredentialPath(home, cli, path.join(cli, "oauth_creds.json")), true);
+  assert.equal(isSafeDeletableCredentialPath(home, cli, path.join(home, ".gemini", "oauth_creds.json")), true);
+});
+
+test("v0.4.0 agy: probeLogFile refuses symlink targets/dirs and truncates oversized regular files safely", async (t) => {
+  const dir = makeTempDir(t, "paseo-ag-probe-log-");
+  const { probeLogFile } = require("../server/antigravity/agy.ts");
+  const logDir = path.join(dir, "probe-logs");
+  fs.mkdirSync(logDir, { recursive: true });
+  const victim = path.join(dir, "victim.txt");
+  const bigPayload = "X".repeat(300 * 1024);
+  fs.writeFileSync(victim, bigPayload, "utf8");
+  fs.symlinkSync(victim, path.join(logDir, "a12345678.log"));
+
+  // 日志路径被种下符号链接：拒绝打开且绝不截断链接目标。
+  assert.equal(await probeLogFile("a12345678", dir), null);
+  assert.equal(fs.statSync(victim).size, bigPayload.length);
+
+  // 普通超大日志文件安全截断为 0。
+  const regularLog = path.join(logDir, "default.log");
+  fs.writeFileSync(regularLog, bigPayload, "utf8");
+  assert.equal(await probeLogFile("default", dir), regularLog);
+  assert.equal(fs.statSync(regularLog).size, 0);
+
+  // probe-logs 目录本身是符号链接：拒绝。
+  const badBase = path.join(dir, "bad-base");
+  fs.mkdirSync(badBase, { recursive: true });
+  fs.symlinkSync(logDir, path.join(badBase, "probe-logs"));
+  assert.equal(await probeLogFile("default", badBase), null);
+
+  // 数据根是普通文件：拒绝（不会在文件路径下建目录）。
+  const fileRoot = path.join(dir, "not-a-dir");
+  fs.writeFileSync(fileRoot, "x", "utf8");
+  assert.equal(await probeLogFile("default", fileRoot), null);
+});
+
+test("v0.4.0 hooks: countActiveAgentsOnAccount retains mid-pagination opens and fails closed on enumeration errors", async () => {
+  const { PendingSwitches, countActiveAgentsOnAccount } = require("../server/antigravity/hooks.ts");
+  const { ACCOUNT_METADATA_KEY } = agContracts;
+  const accountId = "a40000001";
+  const pending = new PendingSwitches();
+  let pageCalls = 0;
+  const fakePaseo = {
+    agents: {
+      list: async (options = {}) => {
+        pageCalls += 1;
+        if (!options.page?.cursor) {
+          // 第 1 页快照后宿主确认了该 agent 的 open；同时分页中途又发起了另一个 in-flight open。
+          pending.endSwitch("agent-confirmed-mid-page");
+          pending.beginSwitch("agent-started-mid-page", accountId);
+          return { entries: [], pageInfo: { hasMore: true, nextCursor: "page-2" } };
+        }
+        return {
+          entries: [
+            { agent: { id: "agent-live", provider: "antigravity", metadata: { [ACCOUNT_METADATA_KEY]: accountId } } },
+            { agent: { id: "agent-archived", provider: "antigravity", archivedAt: "2026-01-01T00:00:00.000Z", metadata: { [ACCOUNT_METADATA_KEY]: accountId } } },
+          ],
+          pageInfo: { hasMore: false },
+        };
+      },
+    },
+  };
+  pending.beginSwitch("agent-confirmed-mid-page", accountId);
+  const count = await countActiveAgentsOnAccount(fakePaseo, pending, accountId);
+  assert.equal(pageCalls, 2);
+  // 预捕获（分页中确认）+ 分页中新增 in-flight + 列表内 active 共 3 个；archived 不计入。
+  assert.equal(count, 3);
+
+  // 枚举失败必须 fail-closed：宁可拒绝删除，也不能把未知当成 0 个活跃 agent。
+  const failing = { agents: { list: async () => { throw new Error("host unavailable"); } } };
+  await assert.rejects(
+    () => countActiveAgentsOnAccount(failing, new PendingSwitches(), accountId),
+    /Could not verify whether active agents are using this account/,
+  );
+});
+
+test("v0.4.0 hooks: previewAccountRemoval reports active/inbound agents and saved files before deletion", async () => {
+  const { PendingSwitches, previewAccountRemoval } = require("../server/antigravity/hooks.ts");
+  const { ACCOUNT_METADATA_KEY, PENDING_ACCOUNT_METADATA_KEY, accountRemovalPreviewSchema } = agContracts;
+  const accountId = "a30000001";
+  const pending = new PendingSwitches();
+  pending.beginSwitch("agent-in-flight", accountId);
+  let initCalls = 0;
+  let savedCall = null;
+  const fakeService = {
+    init: async () => { initCalls += 1; },
+    savedFiles: async (id, options) => {
+      savedCall = { id, options };
+      return { items: ["notes.md", ".config/settings.json"], folder: "~/Antigravity Console/Account" };
+    },
+  };
+  const entries = [
+    { agent: { id: "agent-active", title: "Active", provider: "antigravity", metadata: { [ACCOUNT_METADATA_KEY]: accountId } } },
+    { agent: { id: "agent-inbound", title: "Inbound", provider: "antigravity", metadata: { [PENDING_ACCOUNT_METADATA_KEY]: accountId } } },
+    { agent: { id: "agent-other", title: "Other", provider: "antigravity", metadata: { [ACCOUNT_METADATA_KEY]: "a30000002" } } },
+    { agent: { id: "agent-archived", title: "Archived", provider: "antigravity", archivedAt: "2026-01-01T00:00:00.000Z", metadata: { [ACCOUNT_METADATA_KEY]: accountId } } },
+    { agent: { id: "agent-dsh", title: "Dsh", provider: "dsh", metadata: { [ACCOUNT_METADATA_KEY]: accountId } } },
+  ];
+  const fakePaseo = { agents: { list: async () => ({ entries, pageInfo: { hasMore: false } }) } };
+  const preview = await previewAccountRemoval(fakePaseo, fakeService, pending, accountId);
+
+  assert.equal(initCalls, 1);
+  assert.deepEqual(savedCall, { id: accountId, options: { forRemoval: true } });
+  assert.deepEqual(preview.activeAgents.map((agent) => agent.id).sort(), ["agent-active", "agent-in-flight"]);
+  assert.deepEqual(
+    preview.activeAgents.find((agent) => agent.id === "agent-active"),
+    { id: "agent-active", title: "Active", running: false },
+  );
+  assert.deepEqual(
+    preview.activeAgents.find((agent) => agent.id === "agent-in-flight"),
+    { id: "agent-in-flight", title: null, running: true },
+  );
+  assert.deepEqual(preview.pendingInboundAgents, [{ id: "agent-inbound", title: "Inbound" }]);
+  assert.deepEqual(preview.savedFiles, { items: ["notes.md", ".config/settings.json"], folder: "~/Antigravity Console/Account" });
+  assert.equal(accountRemovalPreviewSchema.safeParse(preview).success, true);
+});
+
+test("v0.4.0 signin: SignInManager.submit triggers onCodeWritten before signal exit on cancel", async (t) => {
+  const { spawn } = require("node:child_process");
+  const { SignInManager } = require("../server/antigravity/signin.ts");
+  const root = makeTempDir(t, "paseo-ag-signin-cancel-");
+  const manager = new SignInManager();
+  const child = spawn(
+    process.execPath,
+    ["-e", "process.stdin.on('data', () => {}); setInterval(() => {}, 1000);"],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  t.after(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // 已经退出。
+    }
+  });
+  const exited = new Promise((resolve) => {
+    child.once("exit", (code) => resolve(code));
+    child.once("error", () => resolve(null));
+  });
+  const loginId = "test-login-cancel-after-write";
+  const expiryTimer = setTimeout(() => undefined, 60_000);
+  expiryTimer.unref?.();
+  manager.pending.set(loginId, {
+    loginId,
+    accountId: "a60000001",
+    logFile: path.join(root, "acp-login-cancel.log"),
+    child,
+    output: "",
+    url: "",
+    state: null,
+    startedAt: Date.now(),
+    expiresAt: Date.now() + 60_000,
+    expiryTimer,
+    exited,
+    submitting: false,
+  });
+
+  let writtenAt = null;
+  await assert.rejects(
+    () =>
+      manager.submit(loginId, "4/0AbCdEfGhIjKlMnOpQrStUvWxYz", {
+        onCodeWritten: (at) => {
+          writtenAt = at;
+          // 模拟用户在 code 刚写入 stdin 的瞬间取消
+          manager.cancel(loginId);
+        },
+      }),
+    /Sign-in failed/i,
+  );
+  assert.ok(writtenAt !== null && Number.isFinite(writtenAt), "onCodeWritten must fire before the child is killed");
+  await exited;
+  clearTimeout(expiryTimer);
+});
+
+test("v0.4.0 accounts: AccountService async sign-in reports starting → waiting → cancelled status", async (t) => {
+  const root = makeTempDir(t, "paseo-ag-signin-async-");
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = path.join(root, "paseo-home");
+  t.after(() => {
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+  });
+
+  const { AccountService } = require("../server/antigravity/accounts.ts");
+  const { AccountStore } = require("../server/antigravity/store.ts");
+  const { profileHome } = require("../server/antigravity/paths.ts");
+  const accountId = "a9f8e7d6b";
+  const store = new AccountStore();
+  await store.update((data) => {
+    data.accounts.push({ id: accountId, label: "Async", createdAt: new Date().toISOString() });
+  });
+  fs.mkdirSync(profileHome(accountId), { recursive: true });
+  const fakeAgy = makeExecutable(
+    path.join(root, "fake-agy.js"),
+    `#!${process.execPath}
+const fs = require("node:fs");
+const logIdx = process.argv.indexOf("--log-file");
+if (logIdx >= 0 && process.argv[logIdx + 1]) {
+  fs.writeFileSync(process.argv[logIdx + 1], "using file-based token storage for this profile\\n");
+}
+process.stdout.write("Open https://accounts.google.com/o/oauth2/auth?state=st-async\\n");
+process.stdin.on("data", () => {});
+setInterval(() => {}, 1000);
+`,
+  );
+  const service = new AccountService();
+  // 白盒桩：跳过 PATH 上的真实 agy 探测，并且不把真实 HOME 镜像进 profile（不碰用户 ~/.gemini）。
+  service.agy = async () => fakeAgy;
+  service.ensureAccountProfile = async () => {};
+  t.after(async () => {
+    await service.dispose().catch(() => undefined);
+  });
+
+  const initial = await service.startSignInAsync(accountId);
+  assert.equal(initial.phase, "starting");
+  assert.equal(initial.accountId, accountId);
+  assert.ok(initial.loginId);
+  // 异步启动：先立即返回 starting，再由后台把 URL 填进 waiting 状态。
+  const waiting = await waitForV040(
+    () => {
+      const status = service.getSignInStatus(initial.loginId);
+      return status?.phase === "waiting" ? status : null;
+    },
+    10_000,
+    "sign-in waiting phase",
+  );
+  assert.match(waiting.url ?? "", /^https:\/\/accounts\.google\.com\//);
+  assert.equal(typeof waiting.expiresAt, "string");
+  assert.equal(service.getSignInStatus("missing-login-id"), null);
+
+  service.cancelSignIn(initial.loginId);
+  assert.equal(service.getSignInStatus(initial.loginId)?.phase, "cancelled");
+});
+
+test("v0.4.0 hooks: agent.create/open prefer workspace default account and complete Paseo 0.19 mid-entry fusion", async () => {
+  const { registerHooks, PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const { profileCliDir } = require("../server/antigravity/paths.ts");
+  const {
+    ACCOUNT_METADATA_KEY,
+    CREATED_AUTO_METADATA_KEY,
+    CREATED_DEFAULT_SOURCE_METADATA_KEY,
+    CREATED_MODEL_METADATA_KEY,
+  } = agContracts;
+
+  const hooks = [];
+  const fakeServer = {
+    addHook: (name, handler) => {
+      hooks.push({ name, handler });
+      return () => {};
+    },
+  };
+  const accounts = new Map([
+    ["acct-ws", { id: "acct-ws", label: "WS", unsafeDetail: null, fallbackEnabled: true, credentialFiles: [] }],
+    ["acct-global", { id: "acct-global", label: "Global", unsafeDetail: null, fallbackEnabled: true, credentialFiles: [] }],
+    ["acct-explicit", { id: "acct-explicit", label: "Explicit", unsafeDetail: null, fallbackEnabled: true, credentialFiles: [] }],
+  ]);
+  const ensured = [];
+  const fakeService = {
+    init: async () => undefined,
+    hasWorkspaceDefaults: () => true,
+    workspaceDefaultFor: (workspaceId) => (workspaceId === "wks_1" ? "acct-ws" : null),
+    state: async () => ({ defaultAccountId: "acct-global", resolvedDefaultAccountId: "acct-global", accounts: [] }),
+    fallbackSettings: () => ({ enabled: false, retries: 0, strategy: "order", preemptiveThreshold: 0 }),
+    store: { get: (id) => accounts.get(id) ?? null },
+    knownStatus: () => "signed-in",
+    hasSignInFile: async () => true,
+    isRemoving: () => false,
+    isUnsafe: () => false,
+    labelOf: (id) => accounts.get(id)?.label ?? id,
+    ensureAccountProfile: async (id) => {
+      ensured.push(id);
+    },
+  };
+  const removers = registerHooks(fakeServer, fakeService, new PendingSwitches(), undefined, {
+    registerOpenBefore: true,
+  });
+  const makePaseo = () => {
+    const writes = [];
+    return {
+      writes,
+      paseo: {
+        agents: {
+          ref: () => ({
+            current: () => ({ id: "ag-x", model: "gemini-3-pro" }),
+            refresh: async () => ({ agent: { id: "ag-x", model: "gemini-3-pro" } }),
+            setMetadata: async (patch) => {
+              writes.push(patch);
+            },
+          }),
+        },
+      },
+    };
+  };
+  try {
+    const createBefore = hooks.find((hook) => hook.name === "agent.create.before");
+    const openBefore = hooks.find((hook) => hook.name === "agent.open.before");
+    assert.ok(createBefore, "expected agent.create.before hook");
+    assert.ok(openBefore, "expected agent.open.before hook");
+    const create = (request) => createBefore.handler({ request }, {});
+
+    // A) 创建时有 workspaceId：工作区默认优先于全局默认。
+    const createdWs = await create({
+      config: { provider: "antigravity", model: "gemini-3-pro" },
+      metadata: {},
+      workspaceId: "wks_1",
+    });
+    assert.equal(createdWs.metadata[ACCOUNT_METADATA_KEY], "acct-ws");
+    assert.equal(createdWs.metadata[CREATED_MODEL_METADATA_KEY], "gemini-3-pro");
+    assert.equal(createdWs.metadata[CREATED_AUTO_METADATA_KEY], undefined);
+
+    // B) 该工作区没有默认：回落到全局 defaultAccountId。
+    const createdGlobal = await create({
+      config: { provider: "antigravity", model: "gemini-3-pro" },
+      metadata: {},
+      workspaceId: "wks_2",
+    });
+    assert.equal(createdGlobal.metadata[ACCOUNT_METADATA_KEY], "acct-global");
+
+    // C) 显式指定的账号不被工作区默认覆盖。
+    const createdExplicit = await create({
+      config: { provider: "antigravity", model: "gemini-3-pro" },
+      metadata: { [ACCOUNT_METADATA_KEY]: "acct-explicit" },
+      workspaceId: "wks_1",
+    });
+    assert.equal(createdExplicit.metadata[ACCOUNT_METADATA_KEY], "acct-explicit");
+
+    // D) 旧宿主 create 不带 workspaceId：打 createdDefaultSource 标记，把默认分配推迟给 open.before。
+    const deferred = await create({
+      config: { provider: "antigravity", model: "gemini-3-pro" },
+      metadata: {},
+    });
+    assert.equal(deferred.metadata[CREATED_DEFAULT_SOURCE_METADATA_KEY], "global");
+    assert.equal(deferred.metadata[ACCOUNT_METADATA_KEY], undefined);
+
+    // E) Paseo 0.19 融合：open.before 带着 workspaceId 接上被推迟的默认分配，并按工作区默认落库。
+    const fused = makePaseo();
+    const fusedResult = await openBefore.handler(
+      {
+        request: {
+          agentId: "ag-x",
+          provider: "antigravity",
+          purpose: "interactive",
+          metadata: deferred.metadata,
+          workspaceId: "wks_1",
+          env: {},
+        },
+      },
+      { paseo: fused.paseo },
+    );
+    assert.equal(fusedResult.env.ANTIGRAVITY_HOME, profileCliDir("acct-ws"));
+    await waitForV040(() => fused.writes.length >= 1, 2_000, "fused metadata write");
+    assert.equal(fused.writes[0][ACCOUNT_METADATA_KEY], "acct-ws");
+    assert.equal(fused.writes[0][CREATED_MODEL_METADATA_KEY], "gemini-3-pro");
+    assert.equal(fused.writes[0][CREATED_DEFAULT_SOURCE_METADATA_KEY], null);
+    assert.deepEqual(ensured, ["acct-ws"]);
+
+    // F) 纯中途切入（create 未触发）：无 account / createdModel 元数据时同样按工作区默认接管并异步持久化。
+    ensured.length = 0;
+    const midEntry = makePaseo();
+    const midResult = await openBefore.handler(
+      {
+        request: {
+          agentId: "ag-x",
+          provider: "antigravity",
+          purpose: "interactive",
+          metadata: {},
+          workspaceId: "wks_1",
+          env: {},
+        },
+      },
+      { paseo: midEntry.paseo },
+    );
+    assert.equal(midResult.env.ANTIGRAVITY_HOME, profileCliDir("acct-ws"));
+    await waitForV040(() => midEntry.writes.length >= 1, 2_000, "mid-entry metadata write");
+    assert.equal(midEntry.writes[0][ACCOUNT_METADATA_KEY], "acct-ws");
+    assert.deepEqual(ensured, ["acct-ws"]);
+
+    // G) 该工作区无默认时中途切入回落到全局默认。
+    const midGlobal = makePaseo();
+    const midGlobalResult = await openBefore.handler(
+      {
+        request: {
+          agentId: "ag-x",
+          provider: "antigravity",
+          purpose: "interactive",
+          metadata: {},
+          workspaceId: "wks_2",
+          env: {},
+        },
+      },
+      { paseo: midGlobal.paseo },
+    );
+    assert.equal(midGlobalResult.env.ANTIGRAVITY_HOME, profileCliDir("acct-global"));
+
+    // H) history 回放不得重排账号或写元数据。
+    const history = makePaseo();
+    const historyResult = await openBefore.handler(
+      {
+        request: {
+          agentId: "ag-x",
+          provider: "antigravity",
+          purpose: "history",
+          metadata: {},
+          workspaceId: "wks_1",
+          env: {},
+        },
+      },
+      { paseo: history.paseo },
+    );
+    assert.equal(historyResult.env.ANTIGRAVITY_HOME, undefined);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(history.writes.length, 0);
+  } finally {
+    for (const remove of removers) remove();
+  }
+});
+
+test("askQuestionCard formats both prefix and suffix Recommended markers and strips them from answers", () => {
+  const { toolCallData } = require("../client/tool-call-data.ts");
+  const suffixCard = toolCallData(
+    {
+      type: "tool_call",
+      callId: "call-q-suffix",
+      name: "ask_question",
+      status: "completed",
+      detail: {
+        type: "unknown",
+        input: {
+          questions: [
+            {
+              question: "选择部署方案？",
+              is_multi_select: false,
+              options: ["增量灰度 (Recommended)", "全量直推"],
+            },
+          ],
+        },
+        output: "A1: 1",
+      },
+    },
+    "complete",
+  );
+  assert.match(suffixCard.fields?.args[3]?.value ?? "", /1\. \[推荐\] 增量灰度/);
+  assert.equal(suffixCard.fields?.result[0]?.value, "增量灰度");
+});
+
+test("v0.4.0 client accountQuota handles expired reset buckets, probe-timeout exclusion, and Argon/Gemini isolation", () => {
+  const { isBucketResetExpired, pickBestLocal, compactQuotaSummary } = require("../client/antigravity/accountQuota.ts");
+  const now = Date.parse("2026-12-03T12:00:00Z");
+  assert.equal(isBucketResetExpired({ id: "b1", name: "5h", window: "5h", remainingFraction: 0, resetTime: "2026-12-03T11:59:00Z", disabled: false }, now), true);
+  assert.equal(isBucketResetExpired({ id: "b2", name: "5h", window: "5h", remainingFraction: 0.5, resetTime: "2026-12-03T13:00:00Z", disabled: false }, now), false);
+
+  const mkAccount = (id, overrides = {}) => ({
+    id,
+    label: id,
+    kind: "profile",
+    usable: true,
+    fallbackEnabled: true,
+    status: "signed-in",
+    statusDetail: null,
+    email: null,
+    plan: null,
+    note: null,
+    checkedAt: null,
+    isDefaultForNewAgents: false,
+    orchestratorOverride: null,
+    supportedModels: null,
+    cooldowns: [],
+    quota: [
+      {
+        name: "Gemini Models",
+        buckets: [{ id: "g5h", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: "2026-12-03T16:00:00Z", disabled: false }],
+      },
+      {
+        name: "Argon Models",
+        buckets: [{ id: "a5h", name: "5h", window: "5h", remainingFraction: 0.2, resetTime: "2026-12-03T16:00:00Z", disabled: false }],
+      },
+    ],
+    ...overrides,
+  });
+
+  const timedOut = mkAccount("timed-out", { status: "error", statusDetail: "agy did not answer within 15s" });
+  const healthy = mkAccount("healthy", {
+    quota: [
+      {
+        name: "Gemini Models",
+        buckets: [{ id: "g5h", name: "5h", window: "5h", remainingFraction: 0.5, resetTime: "2026-12-03T16:00:00Z", disabled: false }],
+      },
+      {
+        name: "Argon Models",
+        buckets: [{ id: "a5h", name: "5h", window: "5h", remainingFraction: 0.9, resetTime: "2026-12-03T16:00:00Z", disabled: false }],
+      },
+    ],
+  });
+  const picked = pickBestLocal([timedOut, healthy], "gemini-4-argon-high", "quota", now);
+  assert.equal(picked?.id, "healthy");
+  assert.equal(compactQuotaSummary(healthy, "gemini-4-argon-high", "en", now), "5h 90%");
+  assert.equal(compactQuotaSummary(healthy, "gemini-4-neon-high", "en", now), "5h 50%");
+});
+
+

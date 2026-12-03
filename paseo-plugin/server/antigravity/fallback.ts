@@ -5,29 +5,66 @@ import {
   PENDING_ACCOUNT_METADATA_KEY,
   SYSTEM_ACCOUNT_ID,
   accountIdFromMetadata,
+  groupForPool,
+  isOrchestratorModel,
+  isProbeTimedOut,
+  pendingSwitchFromMetadata,
+  runtimeAccountFromMetadata,
   isAntigravityProvider,
   quotaPoolForModel,
   type AccountCooldown,
   type AccountSummary,
   type FallbackEvent,
   type FallbackStrategy,
+  type ModelQuotaPool,
   type QuotaGroup,
   type QuotaPool,
+  type RoutingCandidate,
+  type RoutingDecision,
+  type RoutingExclusionReason,
 } from "../../shared/antigravity/contracts";
 import type { AccountService } from "./accounts";
-import { switchAgentAccount, type PendingSwitches } from "./hooks";
 import type { PluginNotificationsDispatcher } from "../notifications";
+import { switchAgentAccount, type PendingSwitches } from "./hooks";
+import { orderedAccountIds } from "./store";
 import type { PaseoApi } from "./types";
 
 export type FailureKind = FallbackEvent["reason"];
 
+async function awaitWithin<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<undefined>((resolve) => { timer = setTimeout(resolve, ms, undefined); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The prompt that resumes an agent after a retry or an account switch; the conversation carries the task. */
 const RESUME_PROMPT = "Continue.";
 
-const QUOTA = /resource.?exhausted|\b429\b|quota|usage limit|rate.?limit|limit (reached|exceeded)|exhausted|too many requests/i;
-const AUTH = /authenticat|sign.?in|log.?in|unauthori[sz]ed|\b401\b|\b403\b|permission.?denied|invalid.?grant|credentials/i;
+const CAPACITY = /\bno capacity\b|\bcapacity\b|overloaded|model.?overloaded|resource.?temporarily.?unavailable|service.?unavailable/i;
+const QUOTA = /resource.?exhausted|\b429\b|quota|usage limit|rate.?limit|limit (reached|exceeded)|too many requests/i;
+const AUTH = /unauthenticat|unauthori[sz]ed|\b401\b|authentication (?:required|failed)|invalid.?grant|not signed in|please sign in|sign.?in required|login required|token.*(?:expired|revoked|invalid)/i;
 const TRANSIENT =
   /\b5\d\d\b|unavailable|deadline|timed? ?out|timeout|econn|etimedout|socket|network|overloaded|capacity|internal|temporar|did not initialize|exited/i;
+
+export function classify(message: string, code?: string): FailureKind {
+  const text = `${code ?? ""} ${message}`;
+  // Explicit capacity/overload signals take precedence over generic 429/RESOURCE_EXHAUSTED codes.
+  if (CAPACITY.test(text)) return "transient";
+  if (QUOTA.test(text)) return "quota";
+  if (AUTH.test(text)) return "auth";
+  if (TRANSIENT.test(text)) return "transient";
+  return "error";
+}
+
+function isAccountScoped(reason: FailureKind): boolean {
+  return reason === "quota" || reason === "auth";
+}
 
 /**
  * Remaining fraction at or below which a quota bucket is treated as unusable.
@@ -46,18 +83,6 @@ const AGY_SOFT_FAILURE_LINE =
   /^\s*⚠\uFE0F?\s*(?:(?:individual\s+|model\s+)?quota\s+(?:reached|exceeded|exhausted)|you\s+(?:have\s+)?reached\s+(?:your|the)\s+(?:usage|quota|rate)\s+limit|rate\s+limit\s+(?:reached|exceeded)|resource[_\s]+exhausted|too\s+many\s+requests|you\s+are\s+not\s+logged\s+into\s+antigravity|authentication\s+(?:failed|required)|please\s+sign\s+in\s+to\s+antigravity)\b/i;
 
 const RESET_IN_RE = /\bresets?\s+in\s+(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i;
-
-export function classify(message: string, code?: string): FailureKind {
-  const text = `${code ?? ""} ${message}`;
-  if (QUOTA.test(text)) return "quota";
-  if (AUTH.test(text)) return "auth";
-  if (TRANSIENT.test(text)) return "transient";
-  return "error";
-}
-
-function isAccountScoped(reason: FailureKind): boolean {
-  return reason === "quota" || reason === "auth";
-}
 
 /** Parses `Resets in 1h1m24s` / `Resets in 11m21s` into milliseconds, or null if absent. */
 export function parseResetDelayMs(message: string): number | null {
@@ -200,39 +225,68 @@ function quotaSnapshot(groups: readonly QuotaGroup[] | null) {
   }
   return buckets;
 }
-
-interface AccountCooldownState {
-  all?: CooldownEntry;
-  gemini?: CooldownEntry;
-  "third-party"?: CooldownEntry;
-  unknown?: CooldownEntry;
-}
+type AccountCooldownState = Partial<Record<QuotaPool, CooldownEntry>>;
 
 export interface ModelSupport {
   supportsModel(accountId: string, model: string | null | undefined): boolean | null;
   ensureModelSupport?(accountId: string, model: string | null | undefined): Promise<boolean | null>;
+  isCatalogFresh?(accountId: string): boolean;
+  effectiveModelsForAccount?(accountId: string): Promise<{ planner: string | null; executor: string | null }>;
+  cachedEffectiveModelsForAccount?(accountId: string): { planner: string | null; executor: string | null };
 }
 
-/** Picks the QuotaGroup matching a model pool (`gemini` vs `third-party`). */
-export function groupForPool(
-  groups: readonly QuotaGroup[] | null,
-  pool: "gemini" | "third-party",
-): QuotaGroup | null {
-  if (!groups?.length) return null;
-  if (pool === "third-party") {
-    return (
-      groups.find((group) => /claude|gpt|3p|third/i.test(group.name)) ??
-      groups.find((group) => !/gemini/i.test(group.name)) ??
-      null
-    );
-  }
-  return groups.find((group) => /gemini/i.test(group.name) && !/argon/i.test(group.name)) ?? groups[0] ?? null;
+/**
+ * `PendingSwitches` helper set used by the local `hooks.ts` and upstream v0.4.0. The local DSH
+ * build ships a different subset (it lacks `deferFailure`/`isRequestInvalid`/`clearFailedRedirects`
+ * and keeps `hasPendingOrActive`/`isManual`), so every call site probes the capability first.
+ */
+type PendingSwitchesCompat = PendingSwitches &
+  Partial<{
+    effectiveAccountId(
+      agentId: string,
+      metadata: Readonly<Record<string, unknown>>,
+      paseo?: PaseoApi,
+    ): string;
+    deferFailure(agentId: string, callback: (accountId: string, historical: boolean) => void): boolean;
+    isRequestInvalid(agentId: string, requestId: string): boolean;
+    clearFailedRedirects(accountId?: string): boolean;
+    hasPendingOrActive(agentId: string): boolean;
+    isManual(agentId: string): boolean;
+    wasDeferredForTurn(agentId: string, turnId?: string | null): boolean;
+  }>;
+
+/**
+ * Account-service helpers added by upstream v0.4.0. They are optional here so this module still
+ * type-checks and runs against the local service snapshot while `accounts.ts` is being ported.
+ */
+type AccountServiceCompat = AccountService &
+  Partial<{
+    knownStatus(accountId: string): AccountSummary["status"];
+    cachedAccountsSnapshot(): readonly AccountSummary[];
+    currentRevision(): number;
+    hasSignInFile(accountId: string): Promise<boolean>;
+    workspaceDefaultFor(workspaceId: string | null | undefined): string | null;
+    isUnsafe(accountId: string): boolean;
+    isRemoving(accountId: string): boolean;
+    lastProbeTimedOut(accountId: string): boolean;
+    assertAccountOpenable(accountId: string): void;
+  }>;
+
+interface ResolvedPoolSpec {
+  /** Union of all candidate pools (used conservatively during failure verification). */
+  pools: ModelQuotaPool[];
+  /** Pools explicitly configured by the model or Orchestrator planner/executor settings. */
+  explicitPools: ModelQuotaPool[];
+  isOrchestrator: boolean;
+  unknownOrchestratorRole: boolean;
 }
+
+export { groupForPool };
 
 /** Earliest reset among exhausted buckets in the target pool, else null. When `now` is given, ignores already-elapsed timestamps. */
 export function resetOfExhausted(
   groups: readonly QuotaGroup[] | null,
-  pool: "gemini" | "third-party",
+  pool: ModelQuotaPool,
   now?: number,
 ): number | null {
   const group = groupForPool(groups, pool);
@@ -250,7 +304,7 @@ export function resetOfExhausted(
 /** True when a known quota says the account cannot serve the next request for `pool`. When `now` is given, ignores expired reset windows. */
 export function exhausted(
   groups: readonly QuotaGroup[] | null,
-  pool: "gemini" | "third-party",
+  pool: ModelQuotaPool,
   now?: number,
 ): boolean {
   const group = groupForPool(groups, pool);
@@ -281,7 +335,7 @@ export function hasExpiredReset(groups: readonly QuotaGroup[] | null, now = Date
 /** Minimum remaining fraction (0..1) across active buckets of `pool` (or all pools when null), or -1 when unknown. */
 function poolRemainingScore(
   groups: readonly QuotaGroup[] | null,
-  pool: "gemini" | "third-party" | null,
+  pool: ModelQuotaPool | null,
   now = Date.now(),
 ): number {
   const targetGroups = pool ? (groupForPool(groups, pool) ? [groupForPool(groups, pool)!] : []) : (groups ?? []);
@@ -301,7 +355,7 @@ function poolRemainingScore(
 /** Earliest future reset timestamp among active buckets of `pool` (or all pools when null), or Infinity when unknown. */
 function poolSoonestReset(
   groups: readonly QuotaGroup[] | null,
-  pool: "gemini" | "third-party" | null,
+  pool: ModelQuotaPool | null,
   now = Date.now(),
 ): number {
   const targetGroups = pool ? (groupForPool(groups, pool) ? [groupForPool(groups, pool)!] : []) : (groups ?? []);
@@ -324,21 +378,55 @@ export class FallbackController {
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
   /** Agents that entered `agent.turn.before` and have not yet settled in `agent.turn.after`. */
   private readonly activeTurns = new Set<string>();
-  /** Monotonic generation per agent so stale failure handlers never drop a newer chain. */
+  private readonly latestTurn = new Map<string, string>();
   private readonly turnGen = new Map<string, number>();
+  /** Serialized background failure-processing queues per agent so turn.after returns immediately. */
+  private readonly backgroundWork = new Map<string, Promise<void>>();
+  /** Last resolved Orchestrator roles per account so sync routing matches async health gating. */
+  private readonly resolvedOrchestratorRoles = new Map<string, { planner: string | null; executor: string | null }>();
+  /** Deferred timeline records for opens redirected by the preemptive low-quota switch. */
   private readonly redirectTimers = new Map<string, NodeJS.Timeout>();
   private readonly redirectInflight = new Set<string>();
-  private readonly handling = new Set<string>();
+  private sequence = 0;
+  private fallbackEpoch = 0;
   private disposed = false;
   private noteSeq = 0;
+  private readonly pending: PendingSwitchesCompat;
 
   constructor(
-    private readonly service: AccountService,
-    private readonly pending: PendingSwitches,
+    private readonly service: AccountServiceCompat,
+    pending: PendingSwitches,
     private readonly models?: ModelSupport,
     private readonly notifications?: PluginNotificationsDispatcher,
   ) {
-    this.service.setCooldownProvider((accountId) => this.cooldownsOf(accountId));
+    this.pending = pending as PendingSwitchesCompat;
+    // Fake/partial account services (unit tests, early bootstrap) may not implement these yet.
+    this.service.setCooldownProvider?.((accountId) => this.cooldownsOf(accountId));
+    this.service.setDefaultResolver?.((accounts, strategy) => this.pickBestSync(accounts, null, strategy));
+  }
+
+  /** Runs async per-agent post-turn work in the same FIFO queue as failure handling so turn.after returns immediately. */
+  enqueueAgentWork(agentId: string, task: () => Promise<void>, onError?: (error: unknown) => void): void {
+    this.enqueueBackground(
+      agentId,
+      task,
+      onError ?? ((error) => console.error(`dsh-paseo/antigravity: background work for ${agentId} failed`, error)),
+    );
+  }
+
+  private enqueueBackground(agentId: string, task: () => Promise<void>, onError: (error: unknown) => void): void {
+    const previous = this.backgroundWork.get(agentId) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(() => {
+        if (this.disposed) return;
+        return task();
+      })
+      .catch(onError);
+    this.backgroundWork.set(agentId, next);
+    void next.finally(() => {
+      if (this.backgroundWork.get(agentId) === next) this.backgroundWork.delete(agentId);
+    });
   }
 
   /** Active (non-expired) cooldown entries for an account. */
@@ -347,7 +435,7 @@ export class FallbackController {
     if (!entry) return [];
     const now = Date.now();
     const active: AccountCooldown[] = [];
-    for (const pool of ["all", "gemini", "third-party"] as const) {
+    for (const pool of ["all", "unknown", "gemini", "argon", "third-party"] as const) {
       const item = entry[pool];
       if (!item) continue;
       if (item.until <= now) {
@@ -356,11 +444,12 @@ export class FallbackController {
       }
       active.push({ pool, reason: item.reason, until: new Date(item.until).toISOString() });
     }
-    if (!entry.all && !entry.gemini && !entry["third-party"]) this.cooldowns.delete(accountId);
+    if (!active.length) this.cooldowns.delete(accountId);
     return active;
   }
 
-  private activeCooldown(accountId: string, pool: "gemini" | "third-party"): CooldownEntry | null {
+  private activeCooldown(accountId: string, pool: QuotaPool | null): CooldownEntry | null {
+    pool ??= "unknown";
     const entry = this.cooldowns.get(accountId);
     if (!entry) return null;
     const now = Date.now();
@@ -373,14 +462,8 @@ export class FallbackController {
       if (pooled.until > now) return pooled;
       delete entry[pool];
     }
-    if (!entry.all && !entry.gemini && !entry["third-party"]) this.cooldowns.delete(accountId);
+    if (!Object.keys(entry).length) this.cooldowns.delete(accountId);
     return null;
-  }
-
-  private nextGen(agentId: string): number {
-    const next = (this.turnGen.get(agentId) ?? 0) + 1;
-    this.turnGen.set(agentId, next);
-    return next;
   }
 
   private setCooldown(
@@ -456,49 +539,45 @@ export class FallbackController {
     if (this.chains.get(agentId) === chain) this.chains.delete(agentId);
   }
 
-  /** Cancels any pending automatic retry and resets the failure chain for an agent (e.g. manual switch). */
-  cancelAgent(agentId: string): void {
-    this.cancelRetry(agentId);
-    this.nextGen(agentId);
-    this.dropChain(agentId);
-  }
-
-  /** Cancels all pending automatic retries and clears active failure chains (e.g. fallback turned off). */
-  cancelAllRetries(): void {
-    for (const timer of this.retryTimers.values()) clearTimeout(timer);
-    this.retryTimers.clear();
-    for (const [agentId, chain] of this.chains.entries()) {
-      this.nextGen(agentId);
-      this.clearTentativeCooldown(chain.tentative);
-    }
-    this.chains.clear();
-  }
-
   /** Clears active cooldowns for one account (or all accounts when omitted). */
-  clearCooldown(accountId?: string): boolean {
+  clearCooldown(accountId?: string, clearRedirects = true): boolean {
+    const clearedRedirect = clearRedirects ? this.clearFailedRedirects(accountId) : false;
     if (!accountId) {
-      if (this.cooldowns.size === 0) return false;
+      if (!this.cooldowns.size && !clearedRedirect) return false;
       this.cooldowns.clear();
       this.service.notifyChange();
       return true;
     }
-    const removed = this.cooldowns.delete(accountId);
+    const removed = this.cooldowns.delete(accountId) || clearedRedirect;
     if (removed) this.service.notifyChange();
     return removed;
   }
 
   /** Automatically clears cooldowns that fresh account status proves have resolved. */
-  reconcileStatus(accountId: string, status: AccountSummary["status"], quota: QuotaGroup[] | null): void {
+  reconcileStatus(accountId: string, status: AccountSummary["status"], quota: QuotaGroup[] | null, identityChanged = false): void {
+    if (identityChanged || status === "signed-out") this.clearFailedRedirects(accountId);
     const entry = this.cooldowns.get(accountId);
-    if (!entry || status !== "signed-in") return;
+    if (!entry) return;
     let changed = false;
-    if (entry.all?.reason === "auth") {
+    if (entry.unknown) {
+      const baseline = entry.unknown.baseline;
+      const reset = status === "signed-in" && baseline && [...quotaSnapshot(quota)].some(([key, now]) => {
+        const old = baseline.get(key);
+        return old && ((Date.now() >= old.reset && now.reset > old.reset + 60_000) ||
+          (old.fraction !== null && now.fraction !== null && now.fraction >= old.fraction + 0.05 - Number.EPSILON));
+      });
+      if (status === "signed-out" || identityChanged || reset) {
+        delete entry.unknown;
+        changed = true;
+      }
+    }
+    if (status === "signed-in" && entry.all?.reason === "auth") {
       delete entry.all;
       changed = true;
     }
-    for (const pool of ["gemini", "third-party"] as const) {
+    for (const pool of ["gemini", "argon", "third-party"] as const) {
       const item = entry[pool];
-      if (item?.reason !== "quota") continue;
+      if (status !== "signed-in" || item?.reason !== "quota") continue;
       if (exhausted(quota, pool)) continue;
       const freshScore = poolRemainingScore(quota, pool);
       if (freshScore <= EXHAUSTED_THRESHOLD) continue;
@@ -513,7 +592,7 @@ export class FallbackController {
         changed = true;
       }
     }
-    if (!entry.all && !entry.gemini && !entry["third-party"]) this.cooldowns.delete(accountId);
+    if (!Object.keys(entry).length) this.cooldowns.delete(accountId);
     if (changed) this.service.notifyChange();
   }
 
@@ -525,27 +604,144 @@ export class FallbackController {
     }
   }
 
+  invalidatePreemptive(agentId: string): void {
+    this.turnGen.set(agentId, ++this.sequence);
+    this.cancelRetry(agentId);
+  }
+
+  /** Cancels any pending automatic retry and resets the failure chain for an agent (e.g. manual switch). */
+  cancelAgent(agentId: string): void {
+    this.invalidatePreemptive(agentId);
+    this.dropChain(agentId);
+  }
+
+  /** Cancels all pending automatic retries, active failure chains, and in-flight handlers (e.g. fallback turned off). */
+  cancelAllRetries(): void {
+    this.fallbackEpoch += 1;
+    for (const timer of this.retryTimers.values()) clearTimeout(timer);
+    this.retryTimers.clear();
+    for (const chain of this.chains.values()) this.clearTentativeCooldown(chain.tentative);
+    this.chains.clear();
+  }
+
+  private cancellation(agentId: string) {
+    // Reserve an identity even for an agent first observed at turn.after.
+    if (!this.turnGen.has(agentId)) this.turnGen.set(agentId, ++this.sequence);
+    const gen = this.turnGen.get(agentId);
+    const epoch = this.fallbackEpoch;
+    return () =>
+      this.disposed ||
+      this.turnGen.get(agentId) !== gen ||
+      this.fallbackEpoch !== epoch ||
+      !this.service.fallbackSettings().enabled;
+  }
+
+  private clearFailedRedirects(accountId?: string): boolean {
+    return this.pending.clearFailedRedirects?.(accountId) === true;
+  }
+
+  private isRequestInvalid(agentId: string, requestId: string): boolean {
+    return this.pending.isRequestInvalid?.(agentId, requestId) === true;
+  }
+
+  private pendingEffectiveAccountId(
+    agentId: string,
+    metadata: Readonly<Record<string, unknown>>,
+    paseo: PaseoApi,
+  ): string {
+    return this.pending.effectiveAccountId?.(agentId, metadata, paseo) ?? accountIdFromMetadata(metadata);
+  }
+
+  /**
+   * Upstream hooks lets a queued manual switch claim the failure callback; the local hooks build has
+   * no such callback, so it yields while a manual or pending switch owns the agent instead.
+   */
+  private deferFailure(agentId: string, callback: (accountId: string, historical: boolean) => void): boolean {
+    if (typeof this.pending.deferFailure === "function") {
+      return this.pending.deferFailure(agentId, callback) === true;
+    }
+    return this.pending.hasPendingOrActive?.(agentId) === true || this.pending.isManual?.(agentId) === true;
+  }
+
+  /**
+   * Upstream v0.4.0 hooks run failure handling on the shared per-agent background queue so the
+   * notification hook returns immediately; the local hooks build has no deferred-failure callback,
+   * so it keeps the original inline processing (same behavior the local build always had).
+   */
+  private get deferredFailureCallbacks(): boolean {
+    return typeof this.pending.deferFailure === "function";
+  }
+
+  /**
+   * The local hooks build handles failures inline (the hook itself awaits), while upstream v0.4.0
+   * runs the same work on a background queue. Inline mode must never await slow/hung CLI probes:
+   * failover has to stay immediate and bounded, exactly like the pre-v0.4.0 local build.
+   */
+  private get inlineFailureHandling(): boolean {
+    return typeof this.pending.deferFailure !== "function";
+  }
+
+  /** True when a manual/pending switch owns this agent and failure handling must yield to it. */
+  private shouldYieldToPendingSwitch(agentId: string, turnId?: string | null): boolean {
+    return (
+      this.pending.hasPendingOrActive?.(agentId) === true ||
+      this.pending.isManual?.(agentId) === true ||
+      this.pending.wasDeferredForTurn?.(agentId, turnId) === true
+    );
+  }
+
+  private knownStatusOf(accountId: string): AccountSummary["status"] | null {
+    if (typeof this.service.knownStatus === "function") return this.service.knownStatus(accountId);
+    return this.cachedAccounts().find((entry) => entry.id === accountId)?.status ?? null;
+  }
+
+  private async hasSignInFileOf(accountId: string): Promise<boolean> {
+    if (typeof this.service.hasSignInFile !== "function") return true;
+    return this.service.hasSignInFile(accountId).catch(() => false);
+  }
+
+  private cachedAccounts(): readonly AccountSummary[] {
+    return this.service.cachedAccountsSnapshot?.() ?? [];
+  }
+
+  private currentRevisionValue(): number {
+    return this.service.currentRevision?.() ?? 0;
+  }
+
+  private isRemovingAccount(accountId: string): boolean {
+    return this.service.isRemoving?.(accountId) === true;
+  }
+
+  private workspaceDefaultFor(workspaceId?: string | null): string | null {
+    return this.service.workspaceDefaultFor?.(workspaceId) ?? null;
+  }
+
+  private labelOf(accountId: string): string {
+    const labelOf = this.service.labelOf as ((id: string) => string) | undefined;
+    return typeof labelOf === "function" ? labelOf.call(this.service, accountId) : accountId;
+  }
+
   register(
     server: PluginServerContext,
     options?: { onContext?: (ctx: PluginHandlerContext) => void },
   ): () => void {
-    const removers = [
-      this.service.onStatusUpdated(({ accountId, status, quota }) => {
-        this.reconcileStatus(accountId, status, quota);
+    const removers: Array<() => void> = [
+      this.service.onStatusUpdated(({ accountId, status, quota, identityChanged }) => {
+        this.reconcileStatus(accountId, status, quota, identityChanged);
       }),
-      server.addHook("agent.turn.before", async ({ agent }, ctx) => {
+      server.addHook("agent.turn.before", async ({ agent, turnId }, ctx) => {
         options?.onContext?.(ctx);
         if (!isAntigravityProvider(agent.provider)) return;
-        this.cancelRetry(agent.id);
-        this.pending.clearDeferredTurn(agent.id);
+        this.invalidatePreemptive(agent.id);
         this.activeTurns.add(agent.id);
+        if (turnId) this.latestTurn.set(agent.id, turnId);
+        else this.latestTurn.delete(agent.id);
         const chain = this.chains.get(agent.id);
         if (chain) {
           if (chain.resumeState === "sending" || chain.resumeState === "sent") {
             chain.resumeState = "running";
           } else {
             // A fresh user-initiated turn cancels any previous failure chain and tentative cooldown.
-            this.nextGen(agent.id);
             this.dropChain(agent.id);
           }
         }
@@ -554,132 +750,490 @@ export class FallbackController {
         options?.onContext?.(ctx);
         this.cancelRetry(agent.id);
         this.activeTurns.delete(agent.id);
-        this.pending.clearDeferredTurn(agent.id);
-        this.nextGen(agent.id);
+        this.turnGen.delete(agent.id);
+        this.latestTurn.delete(agent.id);
         this.dropChain(agent.id);
       }),
       server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, ctx) => {
         options?.onContext?.(ctx);
         const { paseo } = ctx;
         if (!isAntigravityProvider(agent.provider)) return;
+        const latestTurn = this.latestTurn.get(agent.id);
+        if (turnId && latestTurn && turnId !== latestTurn) return;
         const resumeInFlight = this.chains.get(agent.id)?.resumeState;
         const hadActiveTurn =
           this.activeTurns.delete(agent.id) || resumeInFlight === "sending" || resumeInFlight === "sent";
-        // Out-of-turn failures (no turnId and no active turn, e.g. idle ACP process exit) must never
-        // invalidate an in-flight failure handler, cancel an armed retry timer, or send `Continue.`.
+        // Out-of-turn failures (no turnId and no active turn) must never invalidate an in-flight
+        // failure handler, cancel an armed retry timer, or send `Continue.` to resume an old task.
         if (outcome.kind === "failed" && !turnId && !hadActiveTurn) {
+          const errorText = `${outcome.error.code ?? ""} ${outcome.error.message}`;
           const outOfTurnReason = classify(outcome.error.message, outcome.error.code);
-          if (!isAccountScoped(outOfTurnReason)) return;
-          if (this.pending.hasPendingOrActive(agent.id) || this.pending.isManual(agent.id)) return;
-          await this.service.init();
-          if (!this.service.fallbackSettings().enabled || this.disposed) return;
-          const snapshot = await paseo.agents
-            .ref(agent.id)
-            .refresh()
-            .catch(() => null);
-          if (this.disposed) return;
-          const currentAccount = accountIdFromMetadata(snapshot?.agent.metadata ?? agent.metadata);
-          const model =
-            snapshot?.agent.model ?? ("model" in agent && typeof agent.model === "string" ? agent.model : null);
-          const pool = quotaPoolForModel(model);
-          const cooldownPool: QuotaPool = outOfTurnReason === "auth" ? "all" : model?.trim() ? pool : "unknown";
-          const now = Date.now();
-          const knownBefore = this.service.knownQuota(currentAccount);
-          const baselineScore = outOfTurnReason === "quota" ? poolRemainingScore(knownBefore, pool) : -1;
-          const resetDelayMs = outOfTurnReason === "quota" ? parseResetDelayMs(outcome.error.message) : null;
-          const until =
-            outOfTurnReason === "quota"
-              ? ((model?.trim() ? resetOfExhausted(knownBefore, pool, now) : null) ??
-                (resetDelayMs !== null ? now + resetDelayMs : now + 30 * 60_000))
-              : now + 6 * 3_600_000;
-          this.setCooldown(currentAccount, cooldownPool, until, outOfTurnReason, baselineScore);
-          if (outOfTurnReason === "quota") {
-            void Promise.resolve(this.service.refreshOne(currentAccount))
-              .then(() => {
-                if (this.disposed || !model?.trim()) return;
-                const freshUntil = resetOfExhausted(this.service.knownQuota(currentAccount), pool, Date.now());
-                const active = this.activeCooldown(currentAccount, pool);
-                if (freshUntil !== null && active?.reason === "quota") {
-                  this.setCooldown(currentAccount, cooldownPool, freshUntil, outOfTurnReason, active.baselineScore);
-                }
-              })
-              .catch(() => undefined);
+          if (!isAccountScoped(outOfTurnReason) && !(outOfTurnReason === "transient" && (QUOTA.test(errorText) || CAPACITY.test(errorText)))) {
+            return;
+          }
+          const epochAtFailure = this.fallbackEpoch;
+          const recordOutOfTurnCooldown = async (forcedAccountId?: string) => {
+            await this.service.init();
+            if (!this.service.fallbackSettings().enabled || this.disposed || this.fallbackEpoch !== epochAtFailure) return;
+            const accountId = forcedAccountId ?? this.pendingEffectiveAccountId(agent.id, agent.metadata, paseo);
+            const snapshot = await paseo.agents.ref(agent.id).refresh().catch(() => null);
+            if (this.disposed || !this.service.fallbackSettings().enabled || this.fallbackEpoch !== epochAtFailure) return;
+            const model = snapshot?.agent.model ?? ("model" in agent && typeof agent.model === "string" ? agent.model : null);
+            await this.service.refreshOne(accountId, { skipPlan: true, timeoutMs: 10_000 }).catch(() => undefined);
+            if (this.disposed || !this.service.fallbackSettings().enabled || this.fallbackEpoch !== epochAtFailure) return;
+            const verified = await this.verifyFailureReason(accountId, model, outOfTurnReason, errorText);
+            if (this.disposed || !this.service.fallbackSettings().enabled || this.fallbackEpoch !== epochAtFailure) return;
+            if (!isAccountScoped(verified.reason)) return;
+            this.applyAccountCooldown(accountId, model, verified, parseResetDelayMs(outcome.error.message));
+          };
+          const report = (error: unknown) => {
+            console.error(`dsh-paseo/antigravity: out-of-turn cooldown for ${agent.id} failed`, error);
+          };
+          if (this.deferredFailureCallbacks) {
+            if (this.deferFailure(agent.id, (id) => { this.enqueueBackground(agent.id, () => recordOutOfTurnCooldown(id), report); })) return;
+            this.enqueueBackground(agent.id, () => recordOutOfTurnCooldown(), report);
+          } else {
+            if (this.shouldYieldToPendingSwitch(agent.id)) return;
+            await recordOutOfTurnCooldown().catch(report);
           }
           return;
         }
-        this.cancelRetry(agent.id);
-        if (this.pending.hasPendingOrActive(agent.id) || this.pending.wasDeferredForTurn(agent.id, turnId)) {
-          // A manual after-turn account switch is pending, running, or already claimed this turn:
-          // yield to it instead of cooling the newly switched account or racing it.
-          this.nextGen(agent.id);
-          this.dropChain(agent.id);
-          return;
-        }
-        if (outcome.kind === "canceled") {
-          // A canceled turn ends the chain and clears any tentative cooldown.
-          this.nextGen(agent.id);
-          this.dropChain(agent.id);
-          return;
-        }
-        await this.service.init();
-        const settings = this.service.fallbackSettings();
-        if (!settings.enabled) {
-          if (outcome.kind !== "failed") this.dropChain(agent.id);
-          return;
-        }
-        if (this.handling.has(agent.id)) return;
-        this.handling.add(agent.id);
-        try {
-          let failureError: { message: string; code?: string } | null = null;
-          let model: string | null = null;
-          let currentAccount = accountIdFromMetadata(agent.metadata);
-          if (outcome.kind === "failed") {
-            failureError = outcome.error;
-          } else {
-            // `agy acp` emits quota/auth warnings as normal assistant messages and resolves
-            // `session/prompt` cleanly (`outcome.kind === "completed"`). Inspect the latest turn tail.
+        this.invalidatePreemptive(agent.id);
+        if (outcome.kind !== "failed") {
+          if (outcome.kind === "canceled") {
+            // A canceled turn ends the chain and clears any tentative cooldown.
+            this.dropChain(agent.id);
+            return;
+          }
+          // `agy acp` reports quota/auth rejections (e.g. HTTP 429) as a warning line inside a normal
+          // `assistant_message` and resolves `session/prompt` with `stopReason: "end_turn"`, so a
+          // `completed` outcome still needs the same failure handling as a JSON-RPC error.
+          if (turnId) this.latestTurn.set(agent.id, turnId);
+          const softTurnId = turnId ?? null;
+          const failedTurnStale = this.cancellation(agent.id);
+          const ownerGen = this.turnGen.get(agent.id)!;
+          const report = (error: unknown) => {
+            console.error(`dsh-paseo/antigravity: soft-failure check for ${agent.id} failed`, error);
+          };
+          const inspectFinishedTurn = async () => {
+            if (this.disposed || !this.service.fallbackSettings().enabled) {
+              this.dropChain(agent.id, true);
+              return;
+            }
+            if (this.shouldYieldToPendingSwitch(agent.id, turnId)) {
+              // A manual after-turn account switch is pending, running, or already claimed this turn:
+              // yield to it instead of cooling the newly switched account or racing it.
+              this.dropChain(agent.id, true);
+              return;
+            }
             const page = await paseo.agents
               .ref(agent.id)
               .timeline.refetch({ direction: "tail", limit: 6 })
               .catch(() => null);
-            model = page?.agent?.model ?? null;
-            if (page?.agent?.metadata) currentAccount = accountIdFromMetadata(page.agent.metadata);
-            failureError = extractSoftTurnFailure(page?.entries, turnId ?? null);
-            if (!failureError) {
-              // A completed turn confirms any tentative cooldown from a prior fallback probe.
+            if (this.disposed) return;
+            const soft = extractSoftTurnFailure(page?.entries, softTurnId);
+            if (!soft) {
+              // A completed turn confirms any tentative cooldown.
               this.dropChain(agent.id, true);
               return;
             }
-          }
-          if (model === null) {
-            const snapshot = await paseo.agents
-              .ref(agent.id)
-              .refresh()
-              .catch(() => null);
-            model = snapshot?.agent.model ?? null;
-            if (snapshot?.agent.metadata) currentAccount = accountIdFromMetadata(snapshot.agent.metadata);
-          }
-          const ownerGen = this.nextGen(agent.id);
+            const settings = this.service.fallbackSettings();
+            if (!settings.enabled || failedTurnStale()) return;
+            const metadata = page?.agent?.metadata ?? agent.metadata;
+            const model = page?.agent?.model ?? ("model" in agent && typeof agent.model === "string" ? agent.model : null);
+            const accountId = this.pendingEffectiveAccountId(agent.id, metadata, paseo);
+            await this.handleFailure(
+              paseo,
+              agent.id,
+              accountId,
+              model,
+              soft,
+              settings.retries,
+              settings.strategy,
+              null,
+              page?.agent?.model ?? null,
+              failedTurnStale, softTurnId, false, false, ownerGen,
+            );
+          };
+          // Dispatch asynchronously on the shared per-agent queue (upstream hooks) so this notification
+          // hook returns immediately and never hits Paseo's 30s hook timeout; the local hooks build
+          // preserves its original inline soft-failure handling.
+          if (this.deferredFailureCallbacks) this.enqueueBackground(agent.id, inspectFinishedTurn, report);
+          else await inspectFinishedTurn().catch(report);
+          return;
+        }
+        if (turnId) this.latestTurn.set(agent.id, turnId);
+        const failedTurnStale = this.cancellation(agent.id);
+        const ownerGen = this.turnGen.get(agent.id)!;
+        const failedTurnId = turnId ?? this.latestTurn.get(agent.id) ?? null;
+        const processFailure = async (forcedAccountId: string | undefined, deferred: boolean, historical = false) => {
+          await this.service.init();
+          const settings = this.service.fallbackSettings();
+          if (!settings.enabled || this.disposed || (!deferred && failedTurnStale())) return;
+          const accountId = forcedAccountId ?? this.pendingEffectiveAccountId(agent.id, agent.metadata, paseo);
+          const snapshot = await paseo.agents.ref(agent.id).refresh().catch(() => null);
+          if (this.disposed || !this.service.fallbackSettings().enabled || (!deferred && failedTurnStale())) return;
+          const model = snapshot?.agent.model ?? ("model" in agent && typeof agent.model === "string" ? agent.model : null);
+          const metadata = snapshot?.agent.metadata ?? agent.metadata;
+          const queued = pendingSwitchFromMetadata(metadata);
           await this.handleFailure(
             paseo,
             agent.id,
-            currentAccount,
+            accountId,
             model,
-            failureError,
+            outcome.error,
             settings.retries,
             settings.strategy,
-            ownerGen,
+            queued?.requestId === runtimeAccountFromMetadata(metadata)?.consumedRequestId ? null : queued,
+            snapshot?.agent.model ?? null,
+            failedTurnStale, failedTurnId, deferred, historical, ownerGen,
           );
-        } catch (error) {
+        };
+        const report = (error: unknown) => {
           console.error(`dsh-paseo/antigravity: fallback for ${agent.id} failed`, error);
-        } finally {
-          this.handling.delete(agent.id);
+        };
+        // Dispatch asynchronously on the shared per-agent queue (after hooks' recordTurn) so this
+        // notification hook returns immediately and never hits Paseo's 30s hook timeout.
+        if (this.deferredFailureCallbacks) {
+          if (this.deferFailure(agent.id, (id, historical) => { this.enqueueBackground(agent.id, () => processFailure(id, true, historical), report); })) return;
+          this.enqueueBackground(agent.id, () => processFailure(undefined, false), report);
+          return;
         }
+        // Local hooks build: keep the original inline processing (a deferred manual switch yields first).
+        if (this.shouldYieldToPendingSwitch(agent.id, turnId)) {
+          this.dropChain(agent.id);
+          return;
+        }
+        await processFailure(undefined, false).catch(report);
       }),
     ];
     return () => {
       for (const remove of removers) remove();
     };
+  }
+
+  private buildPoolSpec(
+    model: string | null | undefined,
+    resolved: { planner: string | null; executor: string | null } | null | undefined,
+  ): ResolvedPoolSpec {
+    if (!model?.trim()) {
+      return { pools: [], explicitPools: [], isOrchestrator: false, unknownOrchestratorRole: false };
+    }
+    if (!isOrchestratorModel(model)) {
+      const pool = quotaPoolForModel(model);
+      return { pools: [pool], explicitPools: [pool], isOrchestrator: false, unknownOrchestratorRole: false };
+    }
+    const explicitSet = new Set<ModelQuotaPool>();
+    let unknownOrchestratorRole = !resolved;
+    if (resolved) {
+      if (resolved.planner) explicitSet.add(quotaPoolForModel(resolved.planner));
+      else unknownOrchestratorRole = true;
+      if (resolved.executor) explicitSet.add(quotaPoolForModel(resolved.executor));
+      else unknownOrchestratorRole = true;
+    }
+    const poolSet = new Set<ModelQuotaPool>(explicitSet);
+    if (unknownOrchestratorRole) {
+      // agy's default Orchestrator roles may draw from either Gemini or third-party (Claude) pools.
+      poolSet.add("gemini");
+      poolSet.add("third-party");
+    }
+    return {
+      pools: [...poolSet],
+      explicitPools: [...explicitSet],
+      isOrchestrator: true,
+      unknownOrchestratorRole,
+    };
+  }
+
+  private resolvePoolsSync(accountId: string, model: string | null | undefined): ResolvedPoolSpec {
+    if (!model?.trim() || !isOrchestratorModel(model)) return this.buildPoolSpec(model, null);
+    const resolved =
+      this.models?.cachedEffectiveModelsForAccount?.(accountId) ??
+      this.resolvedOrchestratorRoles.get(accountId) ??
+      null;
+    return this.buildPoolSpec(model, resolved);
+  }
+
+  /** Resolves all quota pools drawn by `model` (expanding Orchestrator planner + executor roles). */
+  private async poolsForModel(
+    accountId: string,
+    model: string | null | undefined,
+  ): Promise<ResolvedPoolSpec> {
+    if (!model?.trim() || !isOrchestratorModel(model)) return this.buildPoolSpec(model, null);
+    const resolved =
+      (await this.models?.effectiveModelsForAccount?.(accountId).catch(() => null)) ??
+      this.models?.cachedEffectiveModelsForAccount?.(accountId) ??
+      this.resolvedOrchestratorRoles.get(accountId) ??
+      null;
+    if (resolved) this.resolvedOrchestratorRoles.set(accountId, resolved);
+    return this.buildPoolSpec(model, resolved);
+  }
+
+  /**
+   * Combined quota + cooldown gating for launching/switching onto `accountId` under `spec`.
+   * - Explicit role pools block if ANY explicit pool is cooling down or exhausted.
+   * - Unknown agy default roles inspect every candidate pool (preferring pools present in the account's
+   *   quota groups or currently cooling down) and combine exhaustion + cooldown per pool: the account is
+   *   blocked iff NO candidate pool remains both non-exhausted and non-cooling.
+   */
+  private gatingProblem(
+    accountId: string,
+    quota: readonly QuotaGroup[] | null,
+    spec: ResolvedPoolSpec,
+  ): { kind: "cooldown" | "exhausted"; reason: FailureKind } | null {
+    if (!spec.pools.length) {
+      const cooling = this.activeCooldown(accountId, null);
+      return cooling ? { kind: "cooldown", reason: cooling.reason } : null;
+    }
+    if (!spec.isOrchestrator) {
+      const pool = spec.pools[0]!;
+      const cooling = this.activeCooldown(accountId, pool);
+      if (cooling) return { kind: "cooldown", reason: cooling.reason };
+      if (exhausted(quota, pool)) return { kind: "exhausted", reason: "quota" };
+      return null;
+    }
+    const unknownCooling = this.activeCooldown(accountId, "unknown");
+    if (unknownCooling) return { kind: "cooldown", reason: unknownCooling.reason };
+    for (const pool of spec.explicitPools) {
+      const cooling = this.activeCooldown(accountId, pool);
+      if (cooling) return { kind: "cooldown", reason: cooling.reason };
+      if (exhausted(quota, pool)) return { kind: "exhausted", reason: "quota" };
+    }
+    if (spec.unknownOrchestratorRole) {
+      const observedPools = quota
+        ? spec.pools.filter((pool) => groupForPool(quota, pool) !== null || this.activeCooldown(accountId, pool) !== null)
+        : spec.pools;
+      const checkPools = observedPools.length > 0 ? observedPools : spec.pools;
+      let firstCooldown: CooldownEntry | null = null;
+      let anyExhausted = false;
+      let anyAvailable = false;
+      for (const pool of checkPools) {
+        const cooling = this.activeCooldown(accountId, pool);
+        const drained = exhausted(quota, pool);
+        if (cooling) firstCooldown ??= cooling;
+        if (drained) anyExhausted = true;
+        if (!cooling && !drained) anyAvailable = true;
+      }
+      if (!anyAvailable) {
+        if (anyExhausted) return { kind: "exhausted", reason: "quota" };
+        if (firstCooldown) return { kind: "cooldown", reason: firstCooldown.reason };
+      }
+    }
+    return null;
+  }
+
+  /** Effective remaining fraction (0..1, or -1 if unknown) for scoring and proactive switches. */
+  private scoreForSpec(accountId: string, quota: readonly QuotaGroup[] | null, spec: ResolvedPoolSpec): number {
+    if (!spec.pools.length) return poolRemainingScore(quota, null);
+    if (!spec.isOrchestrator) return poolRemainingScore(quota, spec.pools[0]!);
+    if (spec.explicitPools.length > 0) {
+      const scores = spec.explicitPools.map((pool) => poolRemainingScore(quota, pool));
+      if (scores.every((s) => s < 0)) return -1;
+      const known = scores.filter((s) => s >= 0);
+      return Math.min(...known);
+    }
+    // Both roles use agy's unknown default: score only by currently non-cooling candidate pools
+    // so a cooling pool with high remaining quota cannot inflate an account's rank.
+    const usablePools = spec.pools.filter((pool) => this.activeCooldown(accountId, pool) === null);
+    const targetPools = usablePools.length > 0 ? usablePools : spec.pools;
+    return Math.max(...targetPools.map((pool) => poolRemainingScore(quota, pool)));
+  }
+
+  private soonestResetForSpec(accountId: string, quota: readonly QuotaGroup[] | null, spec: ResolvedPoolSpec): number {
+    if (!spec.pools.length) return poolSoonestReset(quota, null);
+    if (!spec.isOrchestrator) return poolSoonestReset(quota, spec.pools[0]!);
+    const targetPools =
+      spec.explicitPools.length > 0
+        ? spec.explicitPools
+        : (() => {
+            const usable = spec.pools.filter((pool) => this.activeCooldown(accountId, pool) === null);
+            return usable.length > 0 ? usable : spec.pools;
+          })();
+    return Math.min(...targetPools.map((pool) => poolSoonestReset(quota, pool)));
+  }
+
+  private displayPoolForSpec(spec: ResolvedPoolSpec): QuotaPool {
+    if (!spec.pools.length) return "gemini";
+    if (!spec.isOrchestrator) return spec.pools[0]!;
+    if (spec.explicitPools.length === 1 && !spec.unknownOrchestratorRole) return spec.explicitPools[0]!;
+    return "unknown";
+  }
+
+  /** Cross-checks text classification against authoritative fresh account status and quota. */
+  private async verifyFailureReason(
+    accountId: string,
+    model: string | null | undefined,
+    initial: FailureKind,
+    errorText = "",
+  ): Promise<{ reason: FailureKind; exhaustedPools: ModelQuotaPool[]; isOrchestrator: boolean }> {
+    const status = this.knownStatusOf(accountId);
+    const quota = this.service.knownQuota(accountId);
+    const { pools, explicitPools, isOrchestrator, unknownOrchestratorRole } = await this.poolsForModel(accountId, model);
+
+    const checkQuota =
+      initial === "quota" || (initial === "transient" && (QUOTA.test(errorText) || CAPACITY.test(errorText)));
+    if (checkQuota && status === "signed-in" && quota && pools.length > 0) {
+      const exhaustedPools = pools.filter((pool) => exhausted(quota, pool));
+      if (initial === "transient") {
+        // Only upgrade an explicit capacity/transient 429 to quota when it can be attributed to a known
+        // active role pool, or when ALL candidate pools for an unknown-role Orchestrator are exhausted.
+        if (!unknownOrchestratorRole) {
+          if (exhaustedPools.length > 0) return { reason: "quota", exhaustedPools, isOrchestrator };
+        } else {
+          const explicitExhausted = explicitPools.filter((pool) => exhausted(quota, pool));
+          if (explicitExhausted.length > 0) {
+            return { reason: "quota", exhaustedPools: explicitExhausted, isOrchestrator };
+          }
+          const presentPools = pools.filter((pool) => groupForPool(quota, pool) !== null);
+          const checkPools = presentPools.length > 0 ? presentPools : pools;
+          if (checkPools.every((pool) => exhausted(quota, pool))) {
+            return { reason: "quota", exhaustedPools, isOrchestrator };
+          }
+        }
+      } else {
+        if (exhaustedPools.length > 0) {
+          return { reason: "quota", exhaustedPools, isOrchestrator };
+        }
+        // Never downgrade Orchestrator 429s to transient when an underlying default role pool is unknown.
+        if (isOrchestrator && unknownOrchestratorRole) {
+          return { reason: "quota", exhaustedPools: [], isOrchestrator };
+        }
+        const allHealthy = pools.every((pool) => !exhausted(quota, pool) && poolRemainingScore(quota, pool) > 0.05);
+        if (allHealthy) {
+          return { reason: "transient", exhaustedPools: [], isOrchestrator };
+        }
+      }
+    }
+
+    if (initial === "auth") {
+      if (status === "signed-out") {
+        return { reason: "auth", exhaustedPools: [], isOrchestrator };
+      }
+      const hasToken = accountId === SYSTEM_ACCOUNT_ID || (await this.hasSignInFileOf(accountId));
+      if (!hasToken) {
+        return { reason: "auth", exhaustedPools: [], isOrchestrator };
+      }
+      if (status === "signed-in") {
+        return { reason: "error", exhaustedPools: [], isOrchestrator };
+      }
+      // Probe returned an error/timeout while a token still exists: avoid locking the whole account for 6h.
+      return { reason: "transient", exhaustedPools: [], isOrchestrator };
+    }
+
+    return { reason: initial, exhaustedPools: [], isOrchestrator };
+  }
+
+  private applyAccountCooldown(
+    accountId: string,
+    model: string | null,
+    verified: { reason: FailureKind; exhaustedPools: ModelQuotaPool[]; isOrchestrator: boolean },
+    resetDelayMs: number | null = null,
+  ): void {
+    const now = Date.now();
+    if (verified.reason === "auth") {
+      this.setCooldown(accountId, "all", now + 6 * 3_600_000, "auth");
+      return;
+    }
+    const knownQuota = this.service.knownQuota(accountId);
+    // `agy` soft warnings carry `Resets in 11m21s`; honour it before falling back to the default window.
+    const fallbackUntil = () =>
+      resetDelayMs !== null ? now + resetDelayMs : now + (knownQuota ? 30 * 60_000 : 10 * 60_000);
+    const baselineScore = verified.reason === "quota" && model?.trim() && !verified.isOrchestrator
+      ? poolRemainingScore(knownQuota, quotaPoolForModel(model))
+      : -1;
+    if (verified.reason === "quota" && verified.exhaustedPools.length > 0) {
+      for (const pool of verified.exhaustedPools) {
+        const until = resetOfExhausted(knownQuota, pool) ?? fallbackUntil();
+        this.setCooldown(accountId, pool, until, "quota", baselineScore);
+      }
+      return;
+    }
+    const pool: QuotaPool =
+      verified.isOrchestrator || !model?.trim() ? "unknown" : quotaPoolForModel(model);
+    const until =
+      verified.reason === "quota"
+        ? ((pool !== "unknown" ? resetOfExhausted(knownQuota, pool) : null) ?? fallbackUntil())
+        : now + 10 * 60_000;
+    this.setCooldown(accountId, pool, until, verified.reason, baselineScore);
+  }
+
+  /** Chooses a higher-quota account while creating or opening a session. */
+  async lowQuotaTarget(accountId: string, model?: string | null, excluded: ReadonlySet<string> = new Set()): Promise<string | null> {
+    if (!model?.trim()) return null;
+    if (isOrchestratorModel(model)) {
+      await this.poolsForModel(accountId, model).catch(() => undefined);
+    }
+    const deadline = Date.now() + 1500;
+    const order = () => {
+      try {
+        return JSON.stringify(orderedAccountIds(this.service.store.readonlyData()));
+      } catch {
+        // Partial/duck-typed account services (unit tests) have no store; the order then never changes.
+        return "";
+      }
+    };
+    const remaining = (id: string) => this.remainingQuota(id, model);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const settings = this.service.fallbackSettings();
+      const score = remaining(accountId);
+      if (!settings.enabled || settings.preemptiveThreshold <= 0 || score < 0 || score > settings.preemptiveThreshold) return null;
+      const orderBefore = order();
+      const next = await this.pickHealthyNext(accountId, new Set([accountId, ...excluded]), model, settings.strategy, {
+        minScore: score + 0.05, requireKnownQuota: true, budgetMs: deadline - Date.now(),
+      });
+      const latest = this.service.fallbackSettings();
+      if (latest.strategy !== settings.strategy || order() !== orderBefore) continue;
+      const current = remaining(accountId);
+      if (!next || !latest.enabled || latest.preemptiveThreshold <= 0 || current < 0 ||
+          current > latest.preemptiveThreshold || remaining(next) <= current + 0.05 || !this.isEligible(next, model)) return null;
+      return next;
+    }
+    return null;
+  }
+
+  remainingQuota(accountId: string, model?: string | null) {
+    const spec = this.resolvePoolsSync(accountId, model);
+    return this.scoreForSpec(accountId, this.service.knownQuota(accountId), spec);
+  }
+
+  supportsModel(accountId: string, model?: string | null): boolean {
+    return !model?.trim() || this.models?.supportsModel(accountId, model) !== false;
+  }
+
+  isEligible(accountId: string, model?: string | null): boolean {
+    if (this.isRemovingAccount(accountId) || this.service.lastProbeTimedOut?.(accountId)) return false;
+    const hasModel = Boolean(model && model.trim());
+    const spec = this.resolvePoolsSync(accountId, model);
+    const quota = this.service.knownQuota(accountId);
+    const store = this.service.store as unknown as
+      | {
+          get?: (id: string) => { unsafeDetail?: string | null; fallbackEnabled?: boolean } | null | undefined;
+          readonlyData?: () => { systemFallbackEnabled?: boolean };
+        }
+      | undefined;
+    const liveChecks = () =>
+      this.knownStatusOf(accountId) !== "signed-out" &&
+      this.gatingProblem(accountId, hasModel ? quota : null, spec) === null &&
+      (!hasModel || this.models?.supportsModel(accountId, model) !== false);
+    if (typeof store?.get !== "function") {
+      // Partial/duck-typed account services (unit tests, early bootstrap) have no account store;
+      // fall through to the live status/quota checks instead of blocking every account.
+      return liveChecks();
+    }
+    const account = store.get(accountId) ?? null;
+    // Partial stores used by older callers may omit these fields; absence keeps the account enabled
+    // (the default in the persisted schema) instead of silently disabling every profile account.
+    const enabled =
+      accountId === SYSTEM_ACCOUNT_ID
+        ? typeof store.readonlyData === "function"
+          ? store.readonlyData().systemFallbackEnabled === true
+          : this.service.fallbackSettings().enabled === true
+        : account
+          ? (account.unsafeDetail === null || account.unsafeDetail === undefined) &&
+            (account.fallbackEnabled === undefined || account.fallbackEnabled === true) &&
+            this.service.isUnsafe?.(accountId) !== true
+          : false;
+    return enabled === true && liveChecks();
   }
 
   private async handleFailure(
@@ -690,21 +1244,38 @@ export class FallbackController {
     error: { message: string; code?: string },
     retries: number,
     strategy: FallbackStrategy,
+    userPending: ReturnType<typeof pendingSwitchFromMetadata>,
+    expectedModel: string | null,
+    failedTurnStale: () => boolean,
+    failedTurnId: string | null,
+    deferred: boolean,
+    historical: boolean,
     ownerGen: number,
   ): Promise<void> {
     const stale = () =>
-      this.disposed ||
-      this.turnGen.get(agentId) !== ownerGen ||
-      this.pending.hasPendingOrActive(agentId) ||
-      this.pending.isManual(agentId);
-    const reason = classify(error.message, error.code);
-    const accountScoped = isAccountScoped(reason);
+      historical ||
+      failedTurnStale() ||
+      !this.service.fallbackSettings().enabled ||
+      (failedTurnId !== null && this.latestTurn.get(agentId) !== failedTurnId);
+    const errorText = `${error.code ?? ""} ${error.message}`;
+    const initialReason = classify(error.message, error.code);
     const pool = quotaPoolForModel(model);
-    if (stale()) return;
-
+    const fromLabel = this.labelOf(current);
+    const message = error.message.slice(0, 400);
+    // The failure may have changed the quota; refresh first and verify classification against live state.
+    // In inline (local hooks) mode this refresh happens in the background so a slow `agy /usage` can
+    // never stall the failover switch or hit Paseo's hook timeout; upstream runs it on the async queue.
+    const refreshFailedAccount = () =>
+      Promise.resolve(this.service.refreshOne(current, { skipPlan: true, timeoutMs: 10_000 })).catch(() => undefined);
+    if (this.inlineFailureHandling) void refreshFailedAccount();
+    else await refreshFailedAccount();
+    const verified = await this.verifyFailureReason(current, model, initialReason, errorText);
+    const reason = verified.reason;
+    const accountScoped = isAccountScoped(reason);
+    if (this.disposed || !this.service.fallbackSettings().enabled || (stale() && (!deferred || !accountScoped))) return;
     const existing = this.chains.get(agentId);
     let chain: Chain;
-    if (existing) {
+    if (!stale() && existing) {
       if (existing.resumeState !== "idle") {
         chain = existing;
         chain.resumeState = "idle";
@@ -715,19 +1286,15 @@ export class FallbackController {
       }
       this.chains.set(agentId, chain);
       chain.tried.add(current);
-    } else {
+    } else if (!stale()) {
       chain = { attempts: 0, tried: new Set<string>([current]), ownerGen, resumeState: "idle" };
       this.chains.set(agentId, chain);
+    } else {
+      chain = { attempts: 0, tried: new Set<string>(), ownerGen, resumeState: "idle" };
     }
 
-    const fromLabel = this.service.labelOf(current);
-    const message = error.message.slice(0, 400);
-    const now = Date.now();
-    const cooldownPool: QuotaPool = reason === "auth" ? "all" : pool;
-    const resetDelayMs = reason === "quota" ? parseResetDelayMs(error.message) : null;
-
     const maxRetries = !accountScoped && chain.probedFallback ? 0 : retries;
-    if (!accountScoped && chain.attempts < maxRetries) {
+    if (!stale() && !accountScoped && chain.attempts < maxRetries) {
       chain.attempts += 1;
       const attempt = chain.attempts;
       await this.note(paseo, agentId, { event: "retry", reason, from: fromLabel, to: null, attempt, retries, message });
@@ -761,19 +1328,15 @@ export class FallbackController {
     const abortTentative = () => {
       if (chain.tentative || chain.probedFallback) this.releaseChain(agentId, chain, ownerGen);
     };
-
-    const knownBefore = this.service.knownQuota(current);
-    const baselineScore = reason === "quota" ? poolRemainingScore(knownBefore, pool) : -1;
-    const until =
-      reason === "quota"
-        ? (resetOfExhausted(knownBefore, pool, now) ??
-          (resetDelayMs !== null ? now + resetDelayMs : now + 30 * 60_000))
-        : reason === "auth"
-          ? now + 6 * 3_600_000
-          : now + 10 * 60_000;
+    const resetDelayMs = reason === "quota" ? parseResetDelayMs(error.message) : null;
     if (accountScoped) {
-      this.setCooldown(current, cooldownPool, until, reason, baselineScore);
+      this.applyAccountCooldown(current, model, verified, resetDelayMs);
     } else {
+      const cooldownPool: QuotaPool = verified.isOrchestrator || !model?.trim() ? "unknown" : pool;
+      const until =
+        reason === "transient" && initialReason === "quota"
+          ? Date.now() + 3 * 60_000
+          : Date.now() + 10 * 60_000;
       chain.probedFallback = true;
       chain.tentative = this.setTentativeCooldown(current, cooldownPool, until, reason);
     }
@@ -782,29 +1345,36 @@ export class FallbackController {
       return;
     }
 
-    if (reason === "quota") {
-      // Refresh the failed account's quota in the background *after* setting cooldown so
-      // baselineScore protects against immediate self-clearing on a soft limit, while still
-      // updating the sidebar and refining `until` without stalling failover on `agy -p /usage`.
-      void Promise.resolve(this.service.refreshOne(current))
-        .then(() => {
-          if (this.disposed) return;
-          const freshUntil = resetOfExhausted(this.service.knownQuota(current), pool, Date.now());
-          const active = this.activeCooldown(current, pool);
-          if (freshUntil !== null && active?.reason === "quota") {
-            this.setCooldown(current, cooldownPool, freshUntil, reason, active.baselineScore);
-          }
-        })
-        .catch(() => undefined);
-    }
-
     // Keep trying candidates when one fails to open (e.g. an account that lacks the agent's model).
-    for (;;) {
-      if (stale()) {
-        abortTentative();
-        return;
+    let preferred: string | null = null;
+    if (userPending?.source === "user" && userPending.accountId !== current &&
+        !this.isRequestInvalid(agentId, userPending.requestId)) {
+      const id = userPending.accountId;
+      if (!await this.healthOf(id, model) && (!model?.trim() || this.models?.supportsModel(id, model) !== false)) preferred = id;
+      else {
+        chain.tried.add(id);
+        console.warn(`dsh-paseo/antigravity: queued account ${id} is unavailable for ${agentId}; trying fallback candidates`);
       }
-      const next = await this.pickNext(current, chain.tried, model, strategy);
+    }
+    let lastDecision: RoutingDecision | undefined;
+    for (;;) {
+      let next: string | null = preferred;
+      let probeTimedOut = false;
+      if (!next) {
+        const picked = await this.pickHealthyNextDetailed(
+          current,
+          chain.tried,
+          model,
+          strategy,
+          // Inline (local hooks) mode must switch immediately from already-known state; the async
+          // upstream queue can afford bounded probes, the synchronous hook path cannot.
+          this.inlineFailureHandling ? { skipProbe: true } : {},
+        );
+        next = picked.id;
+        probeTimedOut = picked.timedOut;
+        lastDecision = picked.decision;
+      }
+      preferred = null;
       if (stale()) {
         abortTentative();
         return;
@@ -819,19 +1389,51 @@ export class FallbackController {
           attempt: chain.attempts,
           retries,
           message,
+          ...(probeTimedOut ? { probeTimedOut: true } : {}),
+          ...(lastDecision ? { decision: lastDecision } : {}),
         });
         return;
       }
       chain.tried.add(next);
-      let switchOutcome;
-      try {
-        switchOutcome = await switchAgentAccount(paseo, this.service, this.pending, {
-          agentId,
-          accountId: next,
-          when: "now",
-          manual: true,
-          expectedCurrentAccountId: current,
+      const continueOn = async (obsolete: () => boolean) => {
+        if (obsolete()) {
+          abortTentative();
+          return;
+        }
+        chain.attempts = 0;
+        await this.note(paseo, agentId, {
+          event: "switch", reason, from: fromLabel, to: this.labelOf(next),
+          attempt: 0, retries, message,
+          ...(lastDecision ? { decision: lastDecision } : {}),
         });
+        if (!obsolete()) await this.resume(paseo, agentId, obsolete, chain, ownerGen);
+        else abortTentative();
+      };
+      try {
+        // The local hooks build takes (manual + expectedCurrentAccountId); upstream v0.4.0 takes
+        // (source + expectedFrom/expectedModel + shouldAbort). Send one object carrying both shapes
+        // and rely on each implementation reading only the fields it knows.
+        const outcome = await switchAgentAccount(
+          paseo,
+          this.service,
+          this.pending,
+          {
+            agentId,
+            accountId: next,
+            when: "now",
+            manual: true,
+            expectedCurrentAccountId: current,
+            source: "fallback",
+            expectedFrom: current,
+            expectedModel,
+            shouldAbort: stale,
+            requireNotRunning: true,
+          } as unknown as Parameters<typeof switchAgentAccount>[3],
+        );
+        if (stale() || (outcome.result !== "switched" && outcome.result !== "scheduled")) {
+          abortTentative();
+          return;
+        }
       } catch (switchError) {
         if (stale()) {
           abortTentative();
@@ -843,35 +1445,20 @@ export class FallbackController {
         );
         continue;
       }
-      if (stale() || switchOutcome.result === "unchanged") {
-        // The user already moved this agent to another account while fallback was in flight.
-        abortTentative();
-        return;
-      }
-      chain.attempts = 0;
-      await this.note(paseo, agentId, {
-        event: "switch",
-        reason,
-        from: fromLabel,
-        to: this.service.labelOf(next),
-        attempt: 0,
-        retries,
-        message,
-      });
-      if (!stale()) await this.resume(paseo, agentId, stale, chain, ownerGen);
-      else abortTentative();
+      await continueOn(stale);
       return;
     }
   }
 
-  /** Synchronous best-account pick from already-loaded account state (used for Auto default preview). */
+  /**
+   * Synchronous best-account pick from already-loaded account state (used for UI default preview).
+   */
   pickBestSync(
     accounts: readonly AccountSummary[],
     model?: string | null,
     strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
   ): string | null {
     const hasModel = Boolean(model && model.trim());
-    const pool = hasModel ? quotaPoolForModel(model) : null;
     const candidates: Array<{
       id: string;
       orderIndex: number;
@@ -882,147 +1469,507 @@ export class FallbackController {
     }> = [];
     for (let index = 0; index < accounts.length; index += 1) {
       const account = accounts[index]!;
-      if (!account.usable || !account.fallbackEnabled || account.status === "signed-out" || account.status === "error") {
+      if (
+        !account.usable ||
+        !account.fallbackEnabled ||
+        account.status === "signed-out" ||
+        account.status === "error" ||
+        this.isRemovingAccount(account.id) ||
+        this.service.lastProbeTimedOut?.(account.id) ||
+        isProbeTimedOut(account)
+      ) {
         continue;
       }
-      if (pool ? this.activeCooldown(account.id, pool) : this.cooldownsOf(account.id).length > 0) continue;
-      if (pool && (this.models?.supportsModel(account.id, model) === false || exhausted(account.quota, pool, Date.now()))) continue;
+      const spec = this.resolvePoolsSync(account.id, model);
+      if (this.gatingProblem(account.id, hasModel ? account.quota : null, spec) !== null) continue;
+      if (hasModel && this.models?.supportsModel(account.id, model) === false) continue;
       candidates.push({
         id: account.id,
         orderIndex: index,
         signedIn: account.status === "signed-in",
         isProfile: account.kind === "profile",
-        score: poolRemainingScore(account.quota, pool),
-        soonestReset: poolSoonestReset(account.quota, pool),
+        score: this.scoreForSpec(account.id, account.quota, spec),
+        soonestReset: this.soonestResetForSpec(account.id, account.quota, spec),
       });
     }
     if (!candidates.length) return null;
     // Prefer verified signed-in accounts over unprobed "unknown" accounts so an unverified system
     // entry never shadows healthy profile accounts. On cold start (all unknown), prefer profiles.
     const signedInCandidates = candidates.filter((entry) => entry.signedIn);
-    const poolCandidates =
+    const ranked =
       signedInCandidates.length > 0
         ? signedInCandidates
         : candidates.some((entry) => entry.isProfile)
           ? candidates.filter((entry) => entry.isProfile)
           : candidates;
     if (strategy === "quota") {
-      poolCandidates.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
-    } else if (strategy === "reset") {
-      poolCandidates.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
-    }
-    return poolCandidates[0]!.id;
-  }
-
-  remainingQuota(accountId: string, model?: string | null): number {
-    return poolRemainingScore(this.service.knownQuota(accountId), model?.trim() ? quotaPoolForModel(model) : null);
-  }
-
-  supportsModel(accountId: string, model?: string | null): boolean {
-    return !model?.trim() || this.models?.supportsModel(accountId, model) !== false;
-  }
-
-  /** Picks the best eligible account across all accounts for a new agent (Auto routing mode). */
-  async pickBest(
-    model?: string | null,
-    strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
-    tried: ReadonlySet<string> = new Set(),
-  ): Promise<string | null> {
-    const state = await this.service.state();
-    return this.selectFromOrdered(state.accounts, tried, model, strategy, { preferSignedIn: true });
-  }
-
-  /** Chooses a higher-quota account when current remaining quota is at or below `preemptiveThreshold`. */
-  async lowQuotaTarget(
-    accountId: string,
-    model?: string | null,
-    excluded: ReadonlySet<string> = new Set(),
-  ): Promise<string | null> {
-    if (!model?.trim()) return null;
-    const settings = this.service.fallbackSettings();
-    const threshold = settings.preemptiveThreshold ?? 0;
-    const score = this.remainingQuota(accountId, model);
-    if (!settings.enabled || threshold <= 0 || score < 0 || score > threshold) return null;
-    const tried = new Set([accountId, ...excluded]);
-    const next = await this.pickNext(accountId, tried, model, settings.strategy, {
-      minScore: score + 0.05,
-      requireKnownQuota: true,
-    });
-    if (!next) return null;
-    const nextScore = this.remainingQuota(next, model);
-    if (nextScore <= score + 0.05) return null;
-    return next;
-  }
-
-  private async selectFromOrdered(
-    ordered: readonly AccountSummary[],
-    tried: ReadonlySet<string>,
-    model?: string | null,
-    strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
-    options?: { minScore?: number; requireKnownQuota?: boolean; preferSignedIn?: boolean },
-  ): Promise<string | null> {
-    const hasModel = Boolean(model && model.trim());
-    const pool = hasModel ? quotaPoolForModel(model) : null;
-    const candidates: Array<{
-      id: string;
-      orderIndex: number;
-      signedIn: boolean;
-      isProfile: boolean;
-      score: number;
-      soonestReset: number;
-    }> = [];
-    for (let index = 0; index < ordered.length; index += 1) {
-      const account = ordered[index]!;
-      const id = account.id;
-      if (tried.has(id)) continue;
-      if (!account.fallbackEnabled) continue;
-      if (pool ? this.activeCooldown(id, pool) : this.cooldownsOf(id).length > 0) continue;
-      if (!account.usable || account.status === "signed-out" || account.status === "error") continue;
-      if (hasModel && this.models?.supportsModel(id, model) === false) continue;
-      const knownBefore = this.service.knownQuota(id);
-      if (id !== SYSTEM_ACCOUNT_ID && account.status === "unknown") {
-        await this.service.refreshOne(id, { skipPlan: true, timeoutMs: 5000 }).catch(() => undefined);
-      } else if (pool && exhausted(knownBefore, pool) && hasExpiredReset(knownBefore)) {
-        // Only background-refresh when cached quota looked exhausted but its reset window has elapsed.
-        void this.service.refreshOne(id, { skipPlan: true, timeoutMs: 5000 }).catch(() => undefined);
-      }
-      const known = this.service.knownQuota(id);
-      if (pool && exhausted(known, pool, Date.now())) continue;
-      const score = poolRemainingScore(known, pool);
-      if (options?.requireKnownQuota && score < 0) continue;
-      if (options?.minScore !== undefined && (score < 0 || score <= options.minScore)) continue;
-      const fresh = (await this.service.state()).accounts.find((entry) => entry.id === id);
-      if (!fresh || fresh.status === "signed-out" || fresh.status === "error" || !fresh.usable || !fresh.fallbackEnabled) {
-        continue;
-      }
-      if (hasModel && this.models?.supportsModel(id, model) === false) continue;
-      candidates.push({
-        id,
-        orderIndex: index,
-        signedIn: fresh.status === "signed-in",
-        isProfile: fresh.kind === "profile",
-        score,
-        soonestReset: poolSoonestReset(known, pool),
-      });
-    }
-
-    if (!candidates.length) return null;
-    let ranked = candidates;
-    if (options?.preferSignedIn) {
-      const signedInCandidates = candidates.filter((entry) => entry.signedIn);
-      ranked =
-        signedInCandidates.length > 0
-          ? signedInCandidates
-          : candidates.some((entry) => entry.isProfile)
-            ? candidates.filter((entry) => entry.isProfile)
-            : candidates;
-    }
-    if (strategy === "quota") {
       ranked.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
     } else if (strategy === "reset") {
       ranked.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
     }
     return ranked[0]!.id;
+  }
+
+  /** Explains why each account was selected or excluded for a model using current snapshots. */
+  async previewRouting(
+    model?: string | null,
+    workspaceId?: string | null,
+  ): Promise<RoutingDecision> {
+    await this.service.init();
+    const state = await this.service.state();
+    const strategy = state.fallback.strategy;
+    const hasModel = Boolean(model && model.trim());
+    const wsDefault = this.workspaceDefaultFor(workspaceId);
+    const effectiveDefault = wsDefault ?? state.defaultAccountId;
+    const ordered = state.accounts;
+    const specsByAccount = new Map<string, ResolvedPoolSpec>();
+    for (const account of ordered) {
+      specsByAccount.set(account.id, await this.poolsForModel(account.id, model));
+    }
+    const candidates: RoutingCandidate[] = [];
+    const eligible: Array<{ id: string; orderIndex: number; score: number; soonestReset: number }> = [];
+
+    for (let index = 0; index < ordered.length; index += 1) {
+      const account = ordered[index]!;
+      const spec = specsByAccount.get(account.id) ?? this.resolvePoolsSync(account.id, model);
+      const known = this.service.knownQuota(account.id);
+      const rawScore = this.scoreForSpec(account.id, known, spec);
+      const score = rawScore >= 0 ? rawScore : null;
+      const gate = this.gatingProblem(account.id, hasModel ? known : null, spec);
+      let reason: RoutingExclusionReason = "eligible";
+      if (!account.usable || this.isRemovingAccount(account.id)) reason = "unusable";
+      else if (account.status === "signed-out") reason = "signed-out";
+      else if (this.service.lastProbeTimedOut?.(account.id) || isProbeTimedOut(account)) reason = "probe-timeout";
+      else if (!account.fallbackEnabled && effectiveDefault === "auto") reason = "fallback-disabled";
+      else if (gate?.kind === "cooldown") reason = "cooldown";
+      else if (hasModel && this.models?.supportsModel(account.id, model) === false) reason = "unsupported-model";
+      else if (gate?.kind === "exhausted") reason = "exhausted";
+
+      candidates.push({
+        accountId: account.id,
+        label: account.label,
+        score,
+        checkedAt: account.checkedAt,
+        reason,
+      });
+      if (reason === "eligible") {
+        eligible.push({
+          id: account.id,
+          orderIndex: index,
+          score: rawScore,
+          soonestReset: this.soonestResetForSpec(account.id, known, spec),
+        });
+      }
+    }
+
+    let chosenId: string | null = null;
+    if (effectiveDefault !== "auto") {
+      const direct = candidates.find((c) => c.accountId === effectiveDefault && c.reason === "eligible");
+      if (direct) chosenId = direct.accountId;
+    }
+    if (!chosenId && eligible.length > 0) {
+      if (strategy === "quota") {
+        eligible.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
+      } else if (strategy === "reset") {
+        eligible.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
+      }
+      chosenId = eligible[0]!.id;
+    }
+    const chosenLabel = chosenId ? this.labelOf(chosenId) : null;
+    const displaySpec =
+      (chosenId ? specsByAccount.get(chosenId) : undefined) ??
+      (ordered[0] ? specsByAccount.get(ordered[0].id) : undefined) ??
+      this.resolvePoolsSync(SYSTEM_ACCOUNT_ID, model);
+    return {
+      model: hasModel ? model!.trim() : null,
+      pool: hasModel ? this.displayPoolForSpec(displaySpec) : "gemini",
+      strategy,
+      chosenId,
+      chosenLabel,
+      timedOut: false,
+      candidates,
+    };
+  }
+
+  /**
+   * Picks the best eligible account from an ordered list using shared eligibility rules,
+   * short bounded probes for unknown profiles (never risking hook timeouts), and optional score bounds.
+   * When the probe budget expires, falls back to the in-memory account snapshot so already-known
+   * healthy candidates are still evaluated instead of being discarded en masse.
+   */
+  private async selectFromOrderedDetailed(
+    ordered: readonly AccountSummary[],
+    tried: ReadonlySet<string>,
+    model: string | null | undefined,
+    strategy: FallbackStrategy,
+    options?: {
+      minScore?: number;
+      requireKnownQuota?: boolean;
+      budgetMs?: number;
+      currentId?: string;
+      preferSignedIn?: boolean;
+      /** Synchronous callers (local hooks inline path) must not launch CLI probes. */
+      skipProbe?: boolean;
+    },
+    initialRevision?: number,
+  ): Promise<{ id: string | null; timedOut: boolean; decision: RoutingDecision }> {
+    const hasModel = Boolean(model && model.trim());
+    const minScore = options?.minScore;
+    const requireKnownQuota = options?.requireKnownQuota === true;
+    const totalBudget = options?.budgetMs ?? 8000;
+    const deadline = Date.now() + totalBudget;
+    // Reserve a small tail window so already-known candidates still get verified when probes run slow.
+    const probeDeadline = Date.now() + Math.max(0, totalBudget - Math.min(1200, Math.floor(totalBudget * 0.2)));
+    let timedOut = false;
+    let lastAccounts = ordered;
+    let lastRevision = initialRevision;
+    const reasons = new Map<string, RoutingExclusionReason>();
+    // Resolve per-account Orchestrator role pools up front (within budget) so pre-filtering, scoring,
+    // and healthOf evaluate the exact same quota pools for every candidate.
+    const specsByAccount = new Map<string, ResolvedPoolSpec>();
+    if (hasModel && isOrchestratorModel(model)) {
+      const rem = Math.max(0, deadline - Date.now());
+      if (rem > 20) {
+        await awaitWithin(
+          Promise.all(
+            ordered.map(async (account) => {
+              specsByAccount.set(account.id, await this.poolsForModel(account.id, model));
+            }),
+          ),
+          Math.min(500, rem),
+        );
+      }
+    }
+    const specOf = (accountId: string): ResolvedPoolSpec =>
+      specsByAccount.get(accountId) ?? this.resolvePoolsSync(accountId, model);
+
+    const freshAccounts = async (): Promise<readonly AccountSummary[]> => {
+      const remaining = deadline - Date.now();
+      if (remaining > 150) {
+        const fresh = await awaitWithin(this.service.state(), remaining);
+        if (fresh) {
+          lastAccounts = fresh.accounts;
+          lastRevision = fresh.revision;
+          return lastAccounts;
+        }
+      }
+      // At or near the deadline, read the latest synchronous in-memory snapshot instead of discarding all candidates.
+      const live = this.cachedAccounts();
+      if (live.length > 0) {
+        lastAccounts = live;
+        lastRevision = this.currentRevisionValue();
+        return lastAccounts;
+      }
+      if (lastRevision !== undefined && this.currentRevisionValue() === lastRevision) return lastAccounts;
+      return lastAccounts;
+    };
+    const probe = async (accountId: string, remaining: number): Promise<boolean> => {
+      const timeoutMs = Math.min(4500, remaining);
+      const request = this.service.refreshOne(accountId, { skipPlan: true, timeoutMs });
+      const res = await awaitWithin(request.then(() => true), timeoutMs).catch(() => undefined);
+      // Treat both outer awaitWithin expiry and inner CLI timeout (which resolves refreshOne with error status) as probe timeout.
+      if (res === undefined || this.service.lastProbeTimedOut?.(accountId)) {
+        timedOut = true;
+        return false;
+      }
+      return true;
+    };
+
+    const isFreshUnsupported = (accountId: string): boolean => {
+      if (!hasModel || !this.models) return false;
+      if (this.models.supportsModel(accountId, model) !== false) return false;
+      // Only pre-filter negative catalog results while the catalog is still within TTL so upgraded accounts can re-probe.
+      return this.models.isCatalogFresh ? this.models.isCatalogFresh(accountId) : true;
+    };
+
+    const eligibleBeforeProbe: AccountSummary[] = [];
+    for (const account of ordered) {
+      if (options?.currentId && account.id === options.currentId) {
+        reasons.set(account.id, "current");
+        continue;
+      }
+      if (tried.has(account.id)) {
+        reasons.set(account.id, "tried");
+        continue;
+      }
+      if (!account.usable || this.isRemovingAccount(account.id)) {
+        reasons.set(account.id, "unusable");
+        continue;
+      }
+      if (account.status === "signed-out") {
+        reasons.set(account.id, "signed-out");
+        continue;
+      }
+      if (!account.fallbackEnabled) {
+        reasons.set(account.id, "fallback-disabled");
+        continue;
+      }
+      const spec = specOf(account.id);
+      if (this.gatingProblem(account.id, null, spec)?.kind === "cooldown") {
+        reasons.set(account.id, "cooldown");
+        continue;
+      }
+      if (isFreshUnsupported(account.id)) {
+        reasons.set(account.id, "unsupported-model");
+        continue;
+      }
+      eligibleBeforeProbe.push(account);
+    }
+
+    const buildDecision = (chosenId: string | null, snapshotAccounts: readonly AccountSummary[]): RoutingDecision => {
+      const byId = new Map(snapshotAccounts.map((a) => [a.id, a]));
+      const candidates: RoutingCandidate[] = ordered.map((orig) => {
+        const fresh = byId.get(orig.id) ?? orig;
+        const spec = specOf(fresh.id);
+        const known = this.service.knownQuota(fresh.id);
+        const rawScore = this.scoreForSpec(fresh.id, known, spec);
+        return {
+          accountId: fresh.id,
+          label: fresh.label,
+          score: rawScore >= 0 ? rawScore : null,
+          checkedAt: fresh.checkedAt,
+          reason: reasons.get(fresh.id) ?? "eligible",
+        };
+      });
+      const displaySpec =
+        (chosenId ? specOf(chosenId) : undefined) ??
+        (ordered[0] ? specOf(ordered[0].id) : undefined) ??
+        this.resolvePoolsSync(SYSTEM_ACCOUNT_ID, model);
+      return {
+        model: hasModel ? model!.trim() : null,
+        pool: hasModel ? this.displayPoolForSpec(displaySpec) : "gemini",
+        strategy,
+        chosenId,
+        chosenLabel: chosenId ? this.labelOf(chosenId) : null,
+        timedOut,
+        candidates,
+      };
+    };
+
+    if (!eligibleBeforeProbe.length) {
+      return { id: null, timedOut: false, decision: buildDecision(null, ordered) };
+    }
+
+    const evaluate = (account: AccountSummary, orderIndex: number) => {
+      if (!account.usable || this.isRemovingAccount(account.id)) {
+        reasons.set(account.id, "unusable");
+        return null;
+      }
+      if (account.status === "signed-out") {
+        reasons.set(account.id, "signed-out");
+        return null;
+      }
+      if (!account.fallbackEnabled) {
+        reasons.set(account.id, "fallback-disabled");
+        return null;
+      }
+      const spec = specOf(account.id);
+      const known = this.service.knownQuota(account.id);
+      const gate = this.gatingProblem(account.id, hasModel ? known : null, spec);
+      if (gate?.kind === "cooldown") {
+        reasons.set(account.id, "cooldown");
+        return null;
+      }
+      if (isFreshUnsupported(account.id)) {
+        reasons.set(account.id, "unsupported-model");
+        return null;
+      }
+      if (gate?.kind === "exhausted") {
+        reasons.set(account.id, "exhausted");
+        return null;
+      }
+      if (this.service.lastProbeTimedOut?.(account.id)) {
+        timedOut = true;
+        reasons.set(account.id, "probe-timeout");
+        return null;
+      }
+      const score = this.scoreForSpec(account.id, known, spec);
+      if (requireKnownQuota && score < 0) {
+        reasons.set(account.id, "unknown-quota");
+        return null;
+      }
+      if (minScore !== undefined && (score < 0 || score <= minScore)) {
+        reasons.set(account.id, score < 0 ? "unknown-quota" : "low-score");
+        return null;
+      }
+      reasons.set(account.id, "eligible");
+      return {
+        id: account.id,
+        orderIndex,
+        score,
+        soonestReset: this.soonestResetForSpec(account.id, known, spec),
+      };
+    };
+
+    const verifyCandidate = async (id: string): Promise<boolean> => {
+      if (id !== SYSTEM_ACCOUNT_ID) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          timedOut = true;
+          reasons.set(id, "probe-timeout");
+          return false;
+        }
+        const hasToken = await awaitWithin(this.hasSignInFileOf(id), remaining);
+        if (hasToken === undefined) {
+          timedOut = true;
+          reasons.set(id, "probe-timeout");
+          return false;
+        }
+        if (!hasToken) {
+          reasons.set(id, "signed-out");
+          return false;
+        }
+      }
+      if (!hasModel || !this.models) return true;
+      const fresh = this.models.isCatalogFresh ? this.models.isCatalogFresh(id) : true;
+      const known = this.models.supportsModel(id, model);
+      if (known !== null && fresh) {
+        if (!known) reasons.set(id, "unsupported-model");
+        return known;
+      }
+      const remaining = deadline - Date.now();
+      if (!this.models.ensureModelSupport || remaining <= 0) {
+        return known !== false;
+      }
+      const supported = await awaitWithin(
+        this.models.ensureModelSupport(id, model).catch(() => null),
+        Math.min(4000, remaining),
+      );
+      if (supported === false) {
+        reasons.set(id, "unsupported-model");
+        return false;
+      }
+      return true;
+    };
+
+    // Priority order can short-circuit as soon as the first eligible candidate checks out, but only
+    // when the caller wants the raw priority order (Auto routing prefers verified signed-in accounts).
+    if (strategy === "order" && options?.preferSignedIn !== true) {
+      for (let index = 0; index < eligibleBeforeProbe.length; index += 1) {
+        const account = eligibleBeforeProbe[index]!;
+        const needsProbe =
+          options?.skipProbe !== true &&
+          ((account.status === "unknown" && (account.id !== SYSTEM_ACCOUNT_ID || requireKnownQuota)) ||
+            Boolean(this.service.lastProbeTimedOut?.(account.id)) ||
+            hasExpiredReset(this.service.knownQuota(account.id)));
+        let candidateTimedOut = false;
+        if (needsProbe) {
+          const remaining = probeDeadline - Date.now();
+          if (remaining > 50) {
+            candidateTimedOut = !(await probe(account.id, remaining));
+          } else {
+            timedOut = true;
+            candidateTimedOut = true;
+          }
+        }
+        const accounts = await freshAccounts();
+        const fresh = accounts.find((entry) => entry.id === account.id);
+        if (!fresh) continue;
+        if ((candidateTimedOut && fresh.status === "unknown") || this.service.lastProbeTimedOut?.(account.id)) {
+          // Skip any candidate with a live or cached CLI timeout so known-healthy accounts always win until a probe succeeds.
+          timedOut = true;
+          reasons.set(account.id, "probe-timeout");
+          continue;
+        }
+        const picked = evaluate(fresh, index);
+        if (picked && (await verifyCandidate(picked.id))) {
+          return { id: picked.id, timedOut, decision: buildDecision(picked.id, accounts) };
+        }
+      }
+      return { id: null, timedOut, decision: buildDecision(null, lastAccounts) };
+    }
+
+    // For quota/reset strategies, probe unknown, previously timed-out, or expired-window profiles with bounded concurrency.
+    const toProbe =
+      options?.skipProbe === true
+        ? []
+        : eligibleBeforeProbe.filter(
+            (account) =>
+              (account.status === "unknown" && (account.id !== SYSTEM_ACCOUNT_ID || requireKnownQuota)) ||
+              Boolean(this.service.lastProbeTimedOut?.(account.id)) ||
+              hasExpiredReset(this.service.knownQuota(account.id)),
+          );
+    const timedOutProbes = new Set<string>();
+    if (toProbe.length > 0) {
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < toProbe.length) {
+          const remaining = probeDeadline - Date.now();
+          if (remaining <= 50) {
+            timedOut = true;
+            while (cursor < toProbe.length) {
+              timedOutProbes.add(toProbe[cursor++]!.id);
+            }
+            break;
+          }
+          const next = toProbe[cursor++]!;
+          const ok = await probe(next.id, remaining);
+          if (!ok) timedOutProbes.add(next.id);
+        }
+      };
+      const concurrency = Math.min(3, toProbe.length);
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    }
+
+    const accounts = await freshAccounts();
+    const freshById = new Map(accounts.map((entry) => [entry.id, entry]));
+    const candidates: Array<{ id: string; orderIndex: number; score: number; soonestReset: number }> = [];
+    for (let index = 0; index < eligibleBeforeProbe.length; index += 1) {
+      const fresh = freshById.get(eligibleBeforeProbe[index]!.id);
+      if (!fresh) continue;
+      if (timedOutProbes.has(fresh.id) && (fresh.status === "unknown" || this.service.lastProbeTimedOut?.(fresh.id))) {
+        reasons.set(fresh.id, "probe-timeout");
+        continue;
+      }
+      const evaluated = evaluate(fresh, index);
+      if (evaluated) candidates.push(evaluated);
+    }
+
+    if (!candidates.length) return { id: null, timedOut, decision: buildDecision(null, accounts) };
+    // Prefer verified signed-in accounts over unprobed "unknown" accounts so an unverified system
+    // entry never shadows healthy profile accounts; on cold start (all unknown) prefer profiles.
+    let rankedCandidates = candidates;
+    if (options?.preferSignedIn) {
+      const byId = new Map(accounts.map((entry) => [entry.id, entry]));
+      const signedIn = candidates.filter((candidate) => byId.get(candidate.id)?.status === "signed-in");
+      const profiles = candidates.filter((candidate) => byId.get(candidate.id)?.kind === "profile");
+      rankedCandidates = signedIn.length > 0 ? signedIn : profiles.length > 0 ? profiles : candidates;
+    }
+    if (strategy === "quota") {
+      rankedCandidates.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
+    } else if (strategy === "reset") {
+      rankedCandidates.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
+    }
+    for (const candidate of rankedCandidates) {
+      if (await verifyCandidate(candidate.id)) {
+        return { id: candidate.id, timedOut, decision: buildDecision(candidate.id, accounts) };
+      }
+    }
+    return { id: null, timedOut, decision: buildDecision(null, accounts) };
+  }
+
+  /**
+   * Picks the best eligible account across all accounts for a new agent (Auto routing mode).
+   */
+  async pickBest(
+    model?: string | null,
+    strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
+    options?: { budgetMs?: number; tried?: ReadonlySet<string> },
+  ): Promise<string | null> {
+    const budget = options?.budgetMs ?? 8000;
+    const deadline = Date.now() + budget;
+    const state = await awaitWithin(this.service.state(), budget);
+    const accounts = state?.accounts ?? this.cachedAccounts();
+    if (!accounts.length) return null;
+    const picked = await this.selectFromOrderedDetailed(
+      accounts,
+      options?.tried ?? new Set(),
+      model,
+      strategy,
+      { budgetMs: Math.max(0, deadline - Date.now()), preferSignedIn: true },
+      state?.revision ?? this.currentRevisionValue(),
+    );
+    return picked.id;
   }
 
   /**
@@ -1034,23 +1981,151 @@ export class FallbackController {
     tried: ReadonlySet<string>,
     model?: string | null,
     strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
-    options?: { minScore?: number; requireKnownQuota?: boolean },
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean },
   ): Promise<string | null> {
-    const state = await this.service.state();
-    const ids = state.accounts.map((account) => account.id);
-    const currentIndex = ids.indexOf(current);
-    const ordered: AccountSummary[] = [];
-    if (currentIndex < 0) {
-      // Removed current account: evaluate all configured accounts from the top of priority order.
-      ordered.push(...state.accounts);
-    } else {
-      for (let step = 1; step < ids.length; step += 1) {
-        const id = ids[(currentIndex + step) % ids.length]!;
-        const account = state.accounts.find((entry) => entry.id === id);
-        if (account) ordered.push(account);
+    const detailed = await this.pickNextDetailed(current, tried, model, strategy, options);
+    return detailed.id;
+  }
+
+  private async pickNextDetailed(
+    current: string,
+    tried: ReadonlySet<string>,
+    model?: string | null,
+    strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean },
+  ): Promise<{ id: string | null; timedOut: boolean; decision?: RoutingDecision }> {
+    const budget = options?.budgetMs ?? 8000;
+    const deadline = Date.now() + budget;
+    const state = await awaitWithin(this.service.state(), budget);
+    const accounts = state?.accounts ?? this.cachedAccounts();
+    if (!accounts.length) return { id: null, timedOut: true };
+    const index = accounts.findIndex((account) => account.id === current);
+    const ordered = index < 0 ? accounts : [...accounts.slice(index + 1), ...accounts.slice(0, index)];
+    return this.selectFromOrderedDetailed(
+      ordered,
+      tried,
+      model,
+      strategy,
+      { ...options, currentId: current, budgetMs: Math.max(0, deadline - Date.now()) },
+      state?.revision ?? this.currentRevisionValue(),
+    );
+  }
+
+  private async pickHealthyDetailed(
+    model: string | null | undefined,
+    tried: ReadonlySet<string>,
+    budgetMs: number,
+    pick: (rejected: ReadonlySet<string>, remaining: number) => Promise<{ id: string | null; timedOut: boolean; decision?: RoutingDecision }>,
+  ): Promise<{ id: string | null; timedOut: boolean; decision?: RoutingDecision }> {
+    const deadline = Date.now() + budgetMs;
+    const rejected = new Set(tried);
+    let anyTimedOut = false;
+    let lastDecision: RoutingDecision | undefined;
+    while (Date.now() < deadline + 50) {
+      const remaining = Math.max(0, deadline - Date.now());
+      const res = await pick(rejected, remaining);
+      if (res.timedOut) anyTimedOut = true;
+      if (res.decision) lastDecision = res.decision;
+      const id = res.id;
+      if (!id || rejected.has(id)) break;
+      rejected.add(id);
+      try {
+        this.service.assertAccountOpenable?.(id);
+      } catch {
+        continue;
+      }
+      // Respect strict caller budgets (e.g. short 200ms checks) while keeping a brief grace window for normal 8s budgets.
+      const left = deadline - Date.now();
+      const verifyMs = budgetMs >= 1000 ? Math.max(800, left) : left;
+      const reason = verifyMs > 0 ? await awaitWithin(this.healthOf(id, model), verifyMs) : undefined;
+      if (reason === undefined) {
+        anyTimedOut = true;
+        if (lastDecision) {
+          lastDecision = {
+            ...lastDecision,
+            chosenId: null,
+            chosenLabel: null,
+            timedOut: true,
+            candidates: lastDecision.candidates.map((c) =>
+              c.accountId === id ? { ...c, reason: "probe-timeout" } : c,
+            ),
+          };
+        }
+        continue;
+      }
+      if (reason === null && this.isEligible(id, model)) {
+        return {
+          id,
+          timedOut: anyTimedOut,
+          decision: lastDecision ? { ...lastDecision, timedOut: anyTimedOut } : undefined,
+        };
+      }
+      if (lastDecision && lastDecision.chosenId === id) {
+        const mappedReason: RoutingExclusionReason =
+          reason === "quota"
+            ? "exhausted"
+            : reason === "auth"
+              ? "signed-out"
+              : "unusable";
+        lastDecision = {
+          ...lastDecision,
+          chosenId: null,
+          chosenLabel: null,
+          timedOut: anyTimedOut,
+          candidates: lastDecision.candidates.map((c) =>
+            c.accountId === id ? { ...c, reason: mappedReason } : c,
+          ),
+        };
       }
     }
-    return this.selectFromOrdered(ordered, tried, model, strategy, options);
+    return {
+      id: null,
+      timedOut: anyTimedOut,
+      decision: lastDecision
+        ? { ...lastDecision, chosenId: null, chosenLabel: null, timedOut: anyTimedOut }
+        : undefined,
+    };
+  }
+
+  async pickHealthyBest(model?: string | null, tried: ReadonlySet<string> = new Set(), options?: { budgetMs?: number }) {
+    const res = await this.pickHealthyDetailed(model, tried, options?.budgetMs ?? 8000, async (rejected, budgetMs) => {
+      const deadline = Date.now() + budgetMs;
+      const state = await awaitWithin(this.service.state(), budgetMs);
+      const accounts = state?.accounts ?? this.cachedAccounts();
+      if (!accounts.length) return { id: null, timedOut: true };
+      return this.selectFromOrderedDetailed(
+        accounts,
+        rejected,
+        model,
+        this.service.fallbackSettings().strategy,
+        { budgetMs: Math.max(0, deadline - Date.now()) },
+        state?.revision ?? this.currentRevisionValue(),
+      );
+    });
+    return res.id;
+  }
+
+  async pickHealthyNext(
+    current: string,
+    tried: ReadonlySet<string>,
+    model?: string | null,
+    strategy?: FallbackStrategy,
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean },
+  ) {
+    const res = await this.pickHealthyNextDetailed(current, tried, model, strategy, options);
+    return res.id;
+  }
+
+  private pickHealthyNextDetailed(
+    current: string,
+    tried: ReadonlySet<string>,
+    model?: string | null,
+    strategy?: FallbackStrategy,
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean },
+  ) {
+    return this.pickHealthyDetailed(model, tried, options?.budgetMs ?? 8000, (rejected, budgetMs) =>
+      this.pickNextDetailed(current, rejected, model, strategy, { ...options, budgetMs }),
+    );
   }
 
   /**
@@ -1058,24 +2133,31 @@ export class FallbackController {
    * a missing sign-in file, a signed-out or unsafe account, an exhausted quota, or a cooldown.
    */
   async healthOf(accountId: string, model?: string | null): Promise<FailureKind | null> {
+    if (this.isRemovingAccount(accountId)) return "auth";
+    const spec = await this.poolsForModel(accountId, model);
     const hasModel = Boolean(model && model.trim());
-    const pool = hasModel ? quotaPoolForModel(model) : null;
-    const cooling = pool ? this.activeCooldown(accountId, pool) : this.cooldownsOf(accountId)[0] ?? null;
-    if (cooling) return cooling.reason;
     const state = await this.service.state();
     const account = state.accounts.find((entry) => entry.id === accountId);
     if (!account || !account.usable || account.status === "signed-out") return "auth";
-    if (account.kind === "profile" && typeof this.service.hasSignInFile === "function" && !(await this.service.hasSignInFile(accountId))) {
-      return "auth";
-    }
+    const knownQuota = this.service.knownQuota(accountId);
+    const gate = this.gatingProblem(accountId, hasModel ? knownQuota : null, spec);
+    if (gate) return gate.reason;
+    if (account.kind === "profile" && !(await this.hasSignInFileOf(accountId))) return "auth";
     if (hasModel && this.models?.supportsModel(accountId, model) === false) return "error";
-    if (pool && exhausted(this.service.knownQuota(accountId), pool, Date.now())) return "quota";
     return null;
+  }
+
+  noteOpen(paseo: PaseoApi, agentId: string, from: string, to: string, reason: FailureKind) {
+    return this.note(paseo, agentId, {
+      event: "switch", reason, from: this.labelOf(from), to: this.labelOf(to),
+      attempt: 0, retries: this.service.fallbackSettings().retries, message: "",
+    });
   }
 
   /**
    * Called while an agent's session opens on an account that cannot take it (or is below preemptive threshold).
    * Returns the account to open on instead and, once the open is over, records the change on the agent and in its timeline.
+   * Kept for the local `hooks.ts` open-before integration; upstream v0.4.0 records the same switch via `noteOpen`.
    */
   async redirectForOpen(
     paseo: PaseoApi,
@@ -1088,8 +2170,8 @@ export class FallbackController {
   ): Promise<string | null> {
     const next = explicitTarget ?? (await this.pickNext(accountId, new Set([accountId]), model));
     if (!next || !record) return next;
-    const from = this.service.labelOf(accountId);
-    const to = this.service.labelOf(next);
+    const from = this.labelOf(accountId);
+    const to = this.labelOf(next);
     // The open waits for this hook; touching the agent before it returns could deadlock.
     this.laterRedirect(agentId, 1500, async () => {
       if (this.redirectInflight.has(agentId)) return;
@@ -1137,8 +2219,10 @@ export class FallbackController {
     const snapshot = await handle.refresh().catch(() => null);
     if (
       stale() ||
+      !this.service.fallbackSettings().enabled ||
       !snapshot ||
       snapshot.agent.archivedAt ||
+      snapshot.agent.activeTurn ||
       snapshot.agent.status === "running" ||
       snapshot.agent.status === "initializing"
     ) {
@@ -1147,6 +2231,11 @@ export class FallbackController {
     }
     chain.resumeState = "sending";
     try {
+      if (stale() || !this.service.fallbackSettings().enabled) {
+        chain.resumeState = "idle";
+        release();
+        return;
+      }
       await handle.send(RESUME_PROMPT);
       if (chain.resumeState === "sending") chain.resumeState = "sent";
     } catch (error) {
@@ -1169,6 +2258,7 @@ export class FallbackController {
         data: event,
       })
       .catch((error: unknown) => console.error("dsh-paseo/antigravity: could not add the fallback note", error));
+    // Local integration: Antigravity fallback notifications (Paseo 0.18+ notification dispatcher).
     if (event.event === "switch" && event.to) {
       void this.notifications?.notifyFallbackSwitch({
         agentId,
@@ -1212,6 +2302,7 @@ export class FallbackController {
     this.retryTimers.clear();
     this.activeTurns.clear();
     this.turnGen.clear();
+    this.latestTurn.clear();
     for (const timer of this.redirectTimers.values()) clearTimeout(timer);
     this.redirectTimers.clear();
     this.redirectInflight.clear();

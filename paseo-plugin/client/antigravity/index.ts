@@ -237,7 +237,7 @@ export function contributeAntigravityClient(
           context: "global",
           onSelect: async ({ rpc }) => {
             try {
-              await rpc(refreshAccountsRpc, {});
+              await rpc(refreshAccountsRpc, { async: true });
               observation.notify(translate("commandRefreshed"));
             } catch (error) {
               observation.notify(errorMessage(error));

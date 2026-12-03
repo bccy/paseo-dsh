@@ -5,6 +5,7 @@ import { percent, relative, upper } from "./format";
 import { displayLabel } from "./labels";
 import { antigravityLogoSvg } from "./logo";
 import { useAntigravityTranslation } from "./messages";
+import { isBucketResetExpired } from "./accountQuota";
 import { font, radius, remainingTone, space, tabular, tint, toneColor, type Colors, type Tone } from "./theme";
 import { Avatar, Badge, Bar, Button, Callout, Card, Divider, hueFor, IconButton, Muted } from "./ui";
 
@@ -63,8 +64,9 @@ function Meter({
   const { t } = useAntigravityTranslation();
   // An empty slot keeps a lone meter at half width, so groups line up across cards.
   if (!bucket) return <View style={{ flex: 1 }} />;
-  const fraction = bucket.remainingFraction;
-  const tone = bucket.disabled ? "neutral" : remainingTone(fraction);
+  const expired = isBucketResetExpired(bucket, now);
+  const fraction = expired ? null : bucket.remainingFraction;
+  const tone = bucket.disabled || expired ? "neutral" : remainingTone(fraction);
   return (
     <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
@@ -76,21 +78,22 @@ function Meter({
             ...font.small,
             ...tabular,
             fontWeight: "600",
-            color: bucket.disabled
-              ? colors.foregroundMuted
-              : tone === "warning" || tone === "danger"
-                ? toneColor(colors, tone)
-                : colors.foreground,
+            color:
+              bucket.disabled || expired
+                ? colors.foregroundMuted
+                : tone === "warning" || tone === "danger"
+                  ? toneColor(colors, tone)
+                  : colors.foreground,
           }}
         >
-          {bucket.disabled ? t("off") : fraction === null ? "—" : percent(fraction, locale)}
+          {bucket.disabled ? t("off") : expired ? t("resetting") : fraction === null ? "—" : percent(fraction, locale)}
         </Text>
       </View>
-      <Bar colors={colors} fraction={bucket.disabled ? 0 : (fraction ?? 0)} tone={tone} height={5} />
+      <Bar colors={colors} fraction={bucket.disabled || expired ? 0 : (fraction ?? 0)} tone={tone} height={5} />
       {/* Always one line tall, so cards with and without reset times line up. */}
       <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
         {bucket.resetTime && !bucket.disabled
-          ? Date.parse(bucket.resetTime) <= now
+          ? expired
             ? t("resetting")
             : t("resets", { time: relative(bucket.resetTime, now, locale) })
           : "\u00a0"}
@@ -103,6 +106,7 @@ function localizeQuotaGroupName(name: string, locale: string): string {
   if (!locale.toLowerCase().startsWith("zh")) return upper(name, locale);
   const normalized = name.trim().toLowerCase();
   if (normalized === "gemini models") return "Gemini 模型";
+  if (normalized === "argon models") return "Argon 模型";
   if (normalized === "claude and gpt models") return "Claude 与 GPT 模型";
   if (normalized.endsWith(" models")) {
     return `${name.trim().slice(0, -7)} 模型`;
@@ -243,8 +247,8 @@ export function AccountCard({
   canMoveUp: boolean;
   canMoveDown: boolean;
   menuOpen: boolean;
-  onToggleMenu(): void;
-  onAction(action: CardAction): void;
+  onToggleMenu(accountId: string): void;
+  onAction(account: AccountSummary, action: CardAction): void;
 }) {
   const { t, locale } = useAntigravityTranslation();
   const isProfile = account.kind === "profile";
@@ -254,6 +258,13 @@ export function AccountCard({
   const name = displayLabel(account.label, t, account.kind);
   const justChecked = account.checkedAt !== null && now - Date.parse(account.checkedAt) < 45_000;
   const activeCooldowns = account.cooldowns.filter((item) => Date.parse(item.until) > now);
+  const isBusy = busy !== null;
+  const triggerAction = (action: CardAction) => {
+    if (!isBusy) onAction(account, action);
+  };
+  const toggleMenu = () => {
+    if (!isBusy || menuOpen) onToggleMenu(account.id);
+  };
 
   const menuItems: Array<{ id: CardAction; label: string; icon: string; danger?: boolean }> = [
     { id: "rename", label: t("action.rename"), icon: "PenLine" },
@@ -307,29 +318,36 @@ export function AccountCard({
               {(isProfile && account.status === "signed-out" ? null : account.email) ?? t(`kind.${account.kind}`)}
             </Text>
           </View>
-          <IconButton colors={colors} icon="Ellipsis" label={t("action.more")} active={menuOpen} onPress={onToggleMenu} />
+          <IconButton
+            colors={colors}
+            icon="Ellipsis"
+            label={t("action.more")}
+            active={menuOpen}
+            disabled={isBusy && !menuOpen}
+            onPress={toggleMenu}
+          />
         </View>
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs + 2 }}>
           <Badge colors={colors} label={statusLabel} tone={tone} dot />
           {account.note ? (
-            <Pressable accessibilityRole="button" onPress={() => onAction("editNote")}>
-              <Badge colors={colors} label={account.note} icon="StickyNote" />
+            <Pressable accessibilityRole="button" disabled={isBusy} onPress={() => triggerAction("editNote")}>
+              <Badge colors={colors} label={account.note} icon="StickyNote" maxWidth={180} />
             </Pressable>
           ) : null}
-          {account.plan ? <Badge colors={colors} label={account.plan} icon="Sparkles" /> : null}
+          {account.plan ? <Badge colors={colors} label={account.plan} icon="Sparkles" maxWidth={180} /> : null}
           <Badge colors={colors} label={t(`kind.${account.kind}`)} icon={isProfile ? "UserRound" : "KeyRound"} />
           {!account.fallbackEnabled ? <Badge colors={colors} label={t("badgeNoFallback")} icon="ShieldOff" /> : null}
           {account.orchestratorOverride ? (
-            <Pressable accessibilityRole="button" onPress={() => onAction("orchestratorOverride")}>
+            <Pressable accessibilityRole="button" disabled={isBusy} onPress={() => triggerAction("orchestratorOverride")}>
               <Badge colors={colors} label={t("badgeCustomOrchestrator")} tone="accent" icon="Workflow" />
             </Pressable>
           ) : null}
           {count !== undefined ? (
             <Pressable
               accessibilityRole="button"
-              disabled={count === 0}
-              onPress={() => onAction("manageAgents")}
+              disabled={count === 0 || isBusy}
+              onPress={() => triggerAction("manageAgents")}
             >
               <Badge colors={colors} label={t("agents", { count })} tone={count > 0 ? "accent" : "neutral"} icon="Bot" />
             </Pressable>
@@ -357,8 +375,8 @@ export function AccountCard({
                 icon="Play"
                 label={t("clearCooldown")}
                 loading={busy === "clearCooldown"}
-                disabled={busy !== null}
-                onPress={() => onAction("clearCooldown")}
+                disabled={isBusy}
+                onPress={() => triggerAction("clearCooldown")}
               />
             }
           />
@@ -376,7 +394,15 @@ export function AccountCard({
             title={t("callout.signedOutTitle")}
             action={
               isProfile ? (
-                <Button colors={colors} variant="primary" size="sm" icon="LogIn" label={t("action.signIn")} onPress={() => onAction("signIn")} />
+                <Button
+                  colors={colors}
+                  variant="primary"
+                  size="sm"
+                  icon="LogIn"
+                  label={t("action.signIn")}
+                  disabled={isBusy}
+                  onPress={() => triggerAction("signIn")}
+                />
               ) : undefined
             }
           >
@@ -419,8 +445,8 @@ export function AccountCard({
             icon="RefreshCw"
             label={t("action.refresh")}
             loading={busy === "refresh"}
-            disabled={busy !== null}
-            onPress={() => onAction("refresh")}
+            disabled={isBusy}
+            onPress={() => triggerAction("refresh")}
           />
         </View>
       </View>
@@ -428,7 +454,7 @@ export function AccountCard({
         <Pressable
           accessible={false}
           focusable={false}
-          onPress={onToggleMenu}
+          onPress={toggleMenu}
           style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 10 }}
         />
       ) : null}
@@ -438,8 +464,8 @@ export function AccountCard({
           title={name}
           useModal={useModalMenu}
           items={menuItems}
-          onClose={onToggleMenu}
-          onSelect={onAction}
+          onClose={toggleMenu}
+          onSelect={triggerAction}
         />
       ) : null}
     </Card>

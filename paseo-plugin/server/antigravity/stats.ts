@@ -1,7 +1,7 @@
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { SYSTEM_ACCOUNT_ID } from "../../shared/antigravity/contracts";
+import { SYSTEM_ACCOUNT_ID, UNATTRIBUTED_ACCOUNT_ID } from "../../shared/antigravity/contracts";
 import { resolvePricingKey } from "../../shared/antigravity/pricing-defaults";
 import { DAILY_HISTORY_DAYS } from "../../shared/usage";
 import {
@@ -19,6 +19,15 @@ export { buildCalendarBins };
 /** Tolerance for clock skew between Paseo's turn.before timestamp and agy's step start timestamp. */
 const TURN_START_SKEW_MS = 2_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Concurrent callers share one scan; repeat reads within this window reuse the snapshot. */
+const COLLECT_CACHE_TTL_MS = 5_000;
+const STAT_CONCURRENCY = 16;
+const MAX_CACHED_FILES = 5_000;
+const MAX_ATTRIBUTION_CONVERSATIONS = 10_000;
+const MAX_ATTRIBUTION_SPANS = 500;
+/** IANA timezone of the daemon that generated the calendar bins (v0.4.0 stats payload contract). */
+const DAEMON_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
 /**
  * Aggregates model calls from agy's conversation databases. Each generation record
@@ -38,6 +47,26 @@ interface Generation {
   output: number;
   firstToken: number;
   generation: number;
+}
+
+/**
+ * Internal per-request record. Account attribution is deliberately *not* stored here: it is
+ * resolved dynamically on read so a later `recordConversationAccount` call (e.g. a mid-conversation
+ * account switch or a delayed hook dispatch) also re-attributes already scanned generations.
+ */
+interface CallRecord extends Generation {
+  at: number;
+  conversationId: string;
+  isSubagent: boolean;
+  /** Earliest step timestamp of a subagent/worker, used when an async child finishes after the parent's turn. */
+  subagentSpawnAt?: number;
+  title?: string | null;
+  workspaceName?: string | null;
+}
+
+interface CollectedSnapshot {
+  records: CallRecord[];
+  parentById: Map<string, string>;
 }
 
 export interface AntigravityCallRecord {
@@ -81,6 +110,8 @@ export interface AntigravityUsageTotals {
 export interface AntigravityUsageBin extends AntigravityUsageTotals {
   start: number;
   end: number;
+  /** Local calendar day (`YYYY-MM-DD`) the bin starts on; mirrors the v0.4.0 usage bin contract. */
+  dayKey?: string;
 }
 
 export interface AntigravityUsageModelRow extends AntigravityUsageTotals {
@@ -97,6 +128,8 @@ export interface AntigravityUsageAccountRow extends AntigravityUsageTotals {
 export interface AntigravityUsageSummary {
   range: AntigravityRange;
   binMs: number;
+  /** IANA timezone of the daemon that generated the calendar bins. */
+  timeZone?: string;
   bins: AntigravityUsageBin[];
   totals: AntigravityUsageTotals;
   breakdown: {
@@ -106,6 +139,8 @@ export interface AntigravityUsageSummary {
   models: AntigravityUsageModelRow[];
   accounts: AntigravityUsageAccountRow[];
   conversations: number;
+  /** True when a custom price override is configured for Antigravity requests (owned by the unified pricing layer). */
+  hasCustomPricing: boolean;
   generatedAt: string;
 }
 
@@ -124,6 +159,8 @@ export interface AntigravitySummaryFilter {
   scope?: AntigravityScope;
   accountId?: string;
   model?: string;
+  /** Set by the caller when custom price overrides are active (unified billing owns the answer). */
+  hasCustomPricing?: boolean;
 }
 
 export interface AntigravityDailyFilter {
@@ -143,16 +180,25 @@ export interface UsageStatsReaderOptions {
   now?: () => number;
 }
 
+interface StepTimestampCache {
+  /** Highest `steps.idx` seen; incremental reads resume after this row. */
+  lastStepIdx: number;
+  /** Row count at the last read, so truncation/rewrites force a full rebuild. */
+  stepCount: number;
+  /** response id -> step start timestamp (ms). */
+  started: Map<string, number>;
+}
+
 interface FileCache {
+  ino: number;
+  size: number;
   conversationId: string;
   signature: string;
   lastGenIndex: number;
   generations: Generation[];
-  started: Map<string, number>;
+  steps: StepTimestampCache;
   fallback: number;
 }
-
-const SUBAGENT_MARKER = /sender=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 type SqliteModule = typeof import("node:sqlite");
 let sqlite: Promise<SqliteModule | null> | null = null;
@@ -167,6 +213,99 @@ function openSqliteReadOnly(module: SqliteModule, file: string) {
     return new module.DatabaseSync(file, { readOnly: true, timeout: 1000 });
   } catch {
     return new module.DatabaseSync(file, { timeout: 1000 });
+  }
+}
+
+async function mapConcurrent<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      results[index] = await fn(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+/**
+ * Incrementally reads `steps.metadata` timestamps by primary key `idx`, avoiding full-table
+ * protobuf decodes on large (up to 49 MB) conversation DBs. Falls back to a full scan whenever
+ * rows were truncated or deleted (`maxIdx < lastStepIdx` or `stepCount < previous.stepCount`),
+ * and always re-checks the last 2 trailing steps in case an in-progress step updated in place.
+ */
+function readStepTimestampsIncremental(
+  db: InstanceType<SqliteModule["DatabaseSync"]>,
+  previous?: StepTimestampCache,
+): { cache: StepTimestampCache; rebuilt: boolean; changedIds: Set<string> } {
+  const changedIds = new Set<string>();
+  try {
+    const summary = db
+      .prepare("SELECT COUNT(*) AS count, MAX(idx) AS maxIdx FROM steps")
+      .get() as { count?: number | null; maxIdx?: number | null } | undefined;
+    const stepCount = typeof summary?.count === "number" ? summary.count : 0;
+    const maxIdx = typeof summary?.maxIdx === "number" ? summary.maxIdx : -1;
+
+    const canIncrement =
+      Boolean(previous) && maxIdx >= previous!.lastStepIdx && stepCount >= previous!.stepCount;
+
+    if (canIncrement && previous) {
+      const started = previous.started;
+      const fromIdx = Math.max(-1, previous.lastStepIdx - 2);
+      const rows = db
+        .prepare("SELECT idx, metadata FROM steps WHERE idx > ? AND metadata IS NOT NULL ORDER BY idx")
+        .all(fromIdx) as Array<{ idx: number; metadata: Uint8Array | null }>;
+      let lastStepIdx = previous.lastStepIdx;
+      for (const step of rows) {
+        if (step.idx > lastStepIdx) lastStepIdx = step.idx;
+        if (!step.metadata) continue;
+        const meta = decode(new Uint8Array(step.metadata));
+        const id = text(message(meta, [9]), 7);
+        const at = seconds(message(meta, [1]));
+        if (id && at > 0) {
+          const ts = at * 1000;
+          if (started.get(id) !== ts) {
+            started.set(id, ts);
+            changedIds.add(id);
+          }
+        }
+      }
+      return {
+        cache: { lastStepIdx: Math.max(lastStepIdx, maxIdx), stepCount, started },
+        rebuilt: false,
+        changedIds,
+      };
+    }
+
+    const started = new Map<string, number>();
+    let lastStepIdx = -1;
+    const rows = db
+      .prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx")
+      .all() as Array<{ idx: number; metadata: Uint8Array | null }>;
+    for (const step of rows) {
+      if (step.idx > lastStepIdx) lastStepIdx = step.idx;
+      if (!step.metadata) continue;
+      const meta = decode(new Uint8Array(step.metadata));
+      const id = text(message(meta, [9]), 7);
+      const at = seconds(message(meta, [1]));
+      if (id && at > 0) started.set(id, at * 1000);
+    }
+    return {
+      cache: { lastStepIdx: Math.max(lastStepIdx, maxIdx), stepCount, started },
+      rebuilt: true,
+      changedIds,
+    };
+  } catch (error) {
+    if (error instanceof Error && /no such table: steps/i.test(error.message)) {
+      return { cache: { lastStepIdx: -1, stepCount: 0, started: new Map() }, rebuilt: false, changedIds };
+    }
+    throw error;
   }
 }
 
@@ -216,27 +355,32 @@ export async function readConversationMeta(
   const wal = await fs.stat(`${file}-wal`).catch(() => null);
   const signature = `${file}:${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`;
 
-  if (summariesCache && summariesCache.signature === signature) {
+  const sameSignature = Boolean(summariesCache && summariesCache.signature === signature);
+  if (sameSignature && summariesCache) {
     if (!requested && summariesCache.fullLoaded) return summariesCache.entries;
     if (requested && requested.every((id) => summariesCache!.entries.has(id))) {
       return summariesCache.entries;
     }
-  } else {
-    summariesCache = { signature, fullLoaded: false, entries: new Map() };
   }
 
+  // Keep previously cached titles intact while backing off after a SQLITE_BUSY/read error.
   if (Date.now() < summariesBackoffUntil) {
-    return summariesCache.entries;
+    return summariesCache?.entries ?? new Map();
   }
 
   const module = await loadSqlite();
-  if (!module) return summariesCache.entries;
+  if (!module) return summariesCache?.entries ?? new Map();
   let db: InstanceType<SqliteModule["DatabaseSync"]> | null = null;
   try {
     db = openSqliteReadOnly(module, file);
     const colRows = db.prepare("PRAGMA table_info(conversation_summaries)").all() as Array<{ name?: unknown }>;
     const cols = new Set(colRows.map((c) => (typeof c.name === "string" ? c.name : "")));
-    if (!cols.has("conversation_id")) return summariesCache.entries;
+    if (!cols.has("conversation_id")) return summariesCache?.entries ?? new Map();
+
+    const targetCache: SummariesCache =
+      sameSignature && summariesCache
+        ? summariesCache
+        : { signature, fullLoaded: false, entries: new Map() };
 
     const selectCols = ["conversation_id"];
     if (cols.has("title")) selectCols.push("title");
@@ -251,7 +395,7 @@ export async function readConversationMeta(
     }> = [];
 
     if (requested) {
-      const missing = requested.filter((id) => !summariesCache!.entries.has(id));
+      const missing = requested.filter((id) => !targetCache.entries.has(id));
       for (let i = 0; i < missing.length; i += 200) {
         const batch = missing.slice(i, i + 200);
         const placeholders = batch.map(() => "?").join(", ");
@@ -260,15 +404,15 @@ export async function readConversationMeta(
           .all(...batch) as typeof rows;
         rows.push(...found);
         for (const id of batch) {
-          if (!summariesCache.entries.has(id)) {
-            summariesCache.entries.set(id, { title: null, workspaceName: null, parentId: null });
+          if (!targetCache.entries.has(id)) {
+            targetCache.entries.set(id, { title: null, workspaceName: null, parentId: null });
           }
         }
       }
     } else {
       const allRows = db.prepare(`SELECT ${selectCols.join(", ")} FROM conversation_summaries`).all() as typeof rows;
       rows.push(...allRows);
-      summariesCache.fullLoaded = true;
+      targetCache.fullLoaded = true;
     }
 
     for (const row of rows) {
@@ -279,12 +423,13 @@ export async function readConversationMeta(
         typeof row.parent_conversation_id === "string" && row.parent_conversation_id.trim()
           ? row.parent_conversation_id.trim()
           : null;
-      summariesCache.entries.set(row.conversation_id, { title, workspaceName, parentId });
+      targetCache.entries.set(row.conversation_id, { title, workspaceName, parentId });
     }
-    return summariesCache.entries;
+    summariesCache = targetCache;
+    return targetCache.entries;
   } catch {
     summariesBackoffUntil = Date.now() + 10_000;
-    return summariesCache.entries;
+    return summariesCache?.entries ?? new Map();
   } finally {
     try {
       db?.close();
@@ -335,7 +480,7 @@ function emptyTotals(): AntigravityUsageTotals {
 
 function add(
   totals: AntigravityUsageTotals,
-  record: AntigravityCallRecord,
+  record: { input: number; cached: number; output: number; generation: number; firstToken: number },
   priced: { cost: number; priced: boolean } | null,
 ): void {
   totals.requests += 1;
@@ -344,6 +489,7 @@ function add(
   totals.output += record.output;
   totals.generationSeconds += record.generation;
   totals.firstTokenSeconds += record.firstToken;
+  // Unpriced requests still count as requests/tokens but never contribute a made-up `0` cost.
   if (priced?.priced) {
     totals.cost += priced.cost;
     totals.pricedRequests += 1;
@@ -375,11 +521,15 @@ export class UsageStatsReader {
   private readonly swarmMemberCache = new Map<string, { mtimeMs: number; size: number; members: string[] }>();
   /** Span-based per-conversation account attribution with reorder watermark. */
   private readonly conversationAccounts = new Map<string, { spans: AccountSpan[]; watermark: number }>();
-  private running: Promise<AntigravityCallRecord[]> | null = null;
+  /** Preserves display labels for accounts that were later removed so historical stats avoid raw IDs. */
+  private readonly rememberedAccountLabels = new Map<string, string>();
+  private running: Promise<CollectedSnapshot> | null = null;
+  private cachedSnapshot: { at: number; snapshot: CollectedSnapshot } | null = null;
   private loadedAttribution = false;
   private saveTimer: NodeJS.Timeout | null = null;
   private saveSeq = 0;
   private writing: Promise<void> = Promise.resolve();
+  private disposed = false;
 
   constructor(options?: UsageStatsReaderOptions) {
     this.cliDir = options?.cliDir ?? REAL_CLI_DIR;
@@ -397,7 +547,13 @@ export class UsageStatsReader {
     this.loadedAttribution = true;
     try {
       const raw = JSON.parse(fsSync.readFileSync(this.attributionFile(), "utf8")) as Record<string, unknown>;
+      if (raw && typeof raw.__labels === "object" && raw.__labels && !Array.isArray(raw.__labels)) {
+        for (const [accId, label] of Object.entries(raw.__labels as Record<string, unknown>)) {
+          if (accId && typeof label === "string" && label.trim()) this.rememberedAccountLabels.set(accId, label.trim());
+        }
+      }
       for (const [conversationId, value] of Object.entries(raw)) {
+        if (conversationId === "__labels") continue;
         if (typeof value === "string" && value) {
           this.conversationAccounts.set(conversationId, { spans: [{ accountId: value, since: 0 }], watermark: -1 });
         } else {
@@ -442,7 +598,7 @@ export class UsageStatsReader {
     return null;
   }
 
-  /** Resolves the account for a call, walking up subagent / swarm parent chains when needed. */
+  /** Resolves the account for a call, walking up subagent / swarm parent chains (up to 8 hops). */
   private accountForConversationCall(
     conversationId: string,
     at: number,
@@ -453,25 +609,28 @@ export class UsageStatsReader {
     if (own) return own;
     const visited = new Set<string>([conversationId.toLowerCase()]);
     let current = parentById.get(conversationId.toLowerCase());
-    for (let depth = 0; depth < 5 && current; depth += 1) {
-      const lower = current.toLowerCase();
-      if (visited.has(lower)) break;
-      visited.add(lower);
+    for (let depth = 0; depth < 8 && current; depth += 1) {
+      const key = current.toLowerCase();
+      if (visited.has(key)) break;
+      visited.add(key);
       const exact = this.accountForCall(current, at);
       if (exact) return exact;
       if (fallbackAt !== undefined) {
         const atSpawn = this.accountForCall(current, fallbackAt);
         if (atSpawn) return atSpawn;
       }
-      current = parentById.get(lower);
+      current = parentById.get(key);
     }
     return null;
   }
 
   /** Records the account running a conversation from `at` onward without rewriting earlier turns. */
-  recordConversationAccount(conversationId: string, accountId: string, at = this.now()): void {
-    if (!conversationId || !accountId || !Number.isFinite(at) || at < 0) return;
+  recordConversationAccount(conversationId: string, accountId: string, at = this.now(), accountLabel?: string): void {
+    if (this.disposed || !conversationId || !accountId || !Number.isFinite(at) || at < 0) return;
     this.loadAttribution();
+    if (accountLabel && accountLabel.trim()) {
+      this.rememberedAccountLabels.set(accountId, accountLabel.trim());
+    }
     const history = this.conversationAccounts.get(conversationId);
     let watermark = history?.watermark ?? -1;
     if (at <= watermark) return;
@@ -480,45 +639,65 @@ export class UsageStatsReader {
     const next = observations.findIndex((point) => point.since >= at);
     const index = next < 0 ? observations.length : next;
     const replace = observations[index]?.since === at;
-    if (replace && observations[index]?.accountId === accountId) return;
+    if (replace && observations[index]?.accountId === accountId) {
+      // Refresh LRU recency even when the span didn't change.
+      if (history) {
+        this.conversationAccounts.delete(conversationId);
+        this.conversationAccounts.set(conversationId, history);
+      }
+      return;
+    }
     observations.splice(index, replace ? 1 : 0, { accountId, since: at });
+    // A delayed batch may be replaying older event times. Keep its reorder window too.
     const cutoff = Math.min(at, this.now()) - 10 * 60_000;
     const retained = observations.filter((point, i) => {
       if (point.since >= cutoff || observations[i - 1]?.accountId !== point.accountId) return true;
       watermark = Math.max(watermark, point.since);
       return false;
     });
-    if (retained.length > 200) {
-      const dropped = retained.splice(0, retained.length - 199, { accountId: "", since: 0 });
+    if (retained.length > MAX_ATTRIBUTION_SPANS) {
+      const dropped = retained.splice(0, retained.length - (MAX_ATTRIBUTION_SPANS - 1), { accountId: "", since: 0 });
       watermark = Math.max(watermark, dropped[dropped.length - 1]!.since);
     }
+    // True LRU: re-insert at the tail so long-lived active sessions are never evicted ahead of idle ones.
+    this.conversationAccounts.delete(conversationId);
     this.conversationAccounts.set(conversationId, { spans: retained, watermark });
-    if (this.conversationAccounts.size > 2000) {
+    while (this.conversationAccounts.size > MAX_ATTRIBUTION_CONVERSATIONS) {
       const oldest = this.conversationAccounts.keys().next().value;
       if (oldest) this.conversationAccounts.delete(oldest);
+      else break;
     }
+    // Note: account attribution is resolved dynamically on read, so the file scan cache needs no invalidation.
     this.scheduleSaveAttribution();
   }
 
   private scheduleSaveAttribution(): void {
-    if (this.saveTimer) return;
+    if (this.disposed || this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
-      const body = JSON.stringify(Object.fromEntries(this.conversationAccounts));
-      const file = this.attributionFile();
-      const temp = `${file}.${process.pid}.${Date.now()}.${++this.saveSeq}.tmp`;
-      this.writing = this.writing
-        .then(async () => {
-          await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-          await fs.writeFile(temp, body, { mode: 0o600 });
-          await fs.rename(temp, file);
-        })
-        .catch(async (error: unknown) => {
-          await fs.rm(temp, { force: true }).catch(() => undefined);
-          console.error("dsh-paseo/antigravity: could not save conversation attribution", error);
-        });
+      if (!this.disposed) void this.saveAttribution();
     }, 2000);
     this.saveTimer.unref?.();
+  }
+
+  private async saveAttribution(): Promise<void> {
+    if (this.disposed) return;
+    const file = this.attributionFile();
+    const temp = `${file}.${process.pid}.${Date.now()}.${++this.saveSeq}.tmp`;
+    const serialized: Record<string, unknown> = Object.fromEntries(this.conversationAccounts);
+    if (this.rememberedAccountLabels.size > 0) serialized.__labels = Object.fromEntries(this.rememberedAccountLabels);
+    const body = JSON.stringify(serialized);
+    this.writing = this.writing
+      .then(async () => {
+        await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+        await fs.writeFile(temp, body, { mode: 0o600 });
+        await fs.rename(temp, file);
+      })
+      .catch(async (error: unknown) => {
+        await fs.rm(temp, { force: true }).catch(() => undefined);
+        console.error("dsh-paseo/antigravity: could not save conversation attribution", error);
+      });
+    await this.writing;
   }
 
   private async conversationLineage(conversationId: string): Promise<{ isSubagent: boolean; parentId: string | null }> {
@@ -604,46 +783,60 @@ export class UsageStatsReader {
     file: string,
     conversationId: string,
     signature: string,
-    birth: number,
+    stat: fsSync.Stats,
   ): Promise<FileCache | null> {
     const module = await loadSqlite();
     if (!module) return null;
-    const previous = this.files.get(file);
+    let previous = this.files.get(file);
+    // A replaced or truncated DB invalidates the incremental state; re-read it from scratch.
+    if (previous && (previous.ino !== stat.ino || stat.size < previous.size)) previous = undefined;
     const nextGenerations = previous ? [...previous.generations] : [];
     let nextLastGenIndex = previous ? previous.lastGenIndex : -1;
     let db: InstanceType<SqliteModule["DatabaseSync"]> | null = null;
     try {
       db = new module.DatabaseSync(file, { timeout: 1000 });
       db.exec("PRAGMA query_only = ON");
+      // One read transaction keeps `gen_metadata` and `steps` mutually consistent.
+      db.exec("BEGIN");
+      if (previous) {
+        const max = db.prepare("SELECT MAX(idx) AS maxIdx FROM gen_metadata").get() as { maxIdx?: number | null } | undefined;
+        if (Number(max?.maxIdx ?? -1) < previous.lastGenIndex) previous = undefined;
+      }
       const rows = db
         .prepare("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx")
-        .all(nextLastGenIndex) as Array<{ idx: number; data: Uint8Array | null }>;
+        .all(previous ? previous.lastGenIndex : -1) as Array<{ idx: number; data: Uint8Array | null }>;
+      const appended: Generation[] = [];
       for (const row of rows) {
         nextLastGenIndex = Math.max(nextLastGenIndex, row.idx);
         if (!row.data) continue;
         const generation = parseGeneration(new Uint8Array(row.data));
-        if (generation) nextGenerations.push(generation);
+        if (generation) appended.push(generation);
       }
-      const steps = db.prepare("SELECT metadata FROM steps WHERE metadata IS NOT NULL").all() as Array<{
-        metadata: Uint8Array | null;
-      }>;
-      const started = new Map<string, number>();
-      for (const step of steps) {
-        const meta = decode(step.metadata ? new Uint8Array(step.metadata) : null);
-        const responseId = text(message(meta, [9]), 7);
-        if (!responseId) continue;
-        const at = seconds(message(meta, [1]));
-        if (at > 0) started.set(responseId, at * 1000);
-      }
+      // Generation records are append-only, so only new rows are decoded.
+      const prev = previous;
+      const needsSteps =
+        !prev ||
+        rows.length > 0 ||
+        prev.generations.some((generation) => generation.responseId !== null && !prev.steps.started.has(generation.responseId));
+      const steps = needsSteps ? readStepTimestampsIncremental(db, prev?.steps).cache : prev.steps;
+      for (const generation of appended) nextGenerations.push(generation);
       const next: FileCache = {
+        ino: stat.ino,
+        size: stat.size,
         conversationId,
         signature,
         lastGenIndex: nextLastGenIndex,
         generations: nextGenerations,
-        started,
-        fallback: previous?.fallback ?? birth,
+        steps,
+        fallback: previous?.fallback ?? (stat.birthtimeMs || stat.mtimeMs),
       };
+      this.files.delete(file);
       this.files.set(file, next);
+      while (this.files.size > MAX_CACHED_FILES) {
+        const oldest = this.files.keys().next().value;
+        if (oldest) this.files.delete(oldest);
+        else break;
+      }
       return next;
     } catch (error) {
       console.error(`dsh-paseo/antigravity: could not read usage from ${path.basename(file)}`, error);
@@ -657,38 +850,67 @@ export class UsageStatsReader {
     }
   }
 
-  private async collect(): Promise<AntigravityCallRecord[]> {
+  private async collect(): Promise<CollectedSnapshot> {
     this.loadAttribution();
     const dir = path.join(this.cliDir, SHARED_CLI_DIRS[0]);
-    let names: string[] = [];
-    try {
-      names = (await fs.readdir(dir)).filter((name) => /^[0-9a-f-]{36}\.db$/i.test(name));
-    } catch {
-      return [];
-    }
+    const brainRoot = path.join(this.cliDir, "brain");
+    const [rawNames, rawBrainDirs] = await Promise.all([
+      fs.readdir(dir).catch(() => [] as string[]),
+      fs.readdir(brainRoot).catch(() => [] as string[]),
+    ]);
+    const names = rawNames.filter((name) => /^[0-9a-f-]{36}\.db$/i.test(name));
+    if (names.length === 0) return { records: [], parentById: new Map() };
+    const brainExists = new Set(rawBrainDirs);
     const conversationIds = names.map((name) => name.slice(0, -3));
     const metaByConv = await readConversationMeta(conversationIds, this.cliDir);
+
+    const statEntries = await mapConcurrent(names, STAT_CONCURRENCY, async (name) => {
+      const conversationId = name.slice(0, -3);
+      const file = path.join(dir, name);
+      const [stat, wal] = await Promise.all([
+        fs.stat(file).catch(() => null),
+        fs.stat(`${file}-wal`).catch(() => null),
+      ]);
+      if (!stat) return null;
+      return {
+        conversationId,
+        file,
+        stat,
+        signature: `${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.ino ?? 0}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`,
+      };
+    });
+
     const parentById = new Map<string, string>();
     const lineageById = new Map<string, { isSubagent: boolean; parentId: string | null }>();
     const caches: Array<{ conversationId: string; cache: FileCache }> = [];
     const seen = new Set<string>();
-
-    for (const name of names) {
-      const conversationId = name.slice(0, -3);
-      const file = path.join(dir, name);
+    let dbReads = 0;
+    for (const entry of statEntries) {
+      if (!entry) continue;
+      const { conversationId, file, stat, signature } = entry;
       seen.add(file);
-      const stat = await fs.stat(file).catch(() => null);
-      if (!stat) continue;
-      const wal = await fs.stat(`${file}-wal`).catch(() => null);
-      const signature = `${stat.mtimeMs}:${stat.size}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`;
       let cache = this.files.get(file);
       if (!cache || cache.signature !== signature) {
-        cache = (await this.readFile(file, conversationId, signature, stat.birthtimeMs || stat.mtimeMs)) ?? undefined;
+        // Yield to the event loop between SQLite reads so a stats query never starves agent turns.
+        if (dbReads > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        dbReads += 1;
+        cache = (await this.readFile(file, conversationId, signature, stat)) ?? undefined;
       }
       if (!cache) continue;
       caches.push({ conversationId, cache });
+    }
 
-      const lineage = await this.conversationLineage(conversationId);
+    // Only stat transcript heads for conversations that actually have a brain directory (avoids thousands of ENOENTs).
+    const lineages = await mapConcurrent(caches, STAT_CONCURRENCY, async ({ conversationId }) => {
+      if (!brainExists.has(conversationId)) {
+        this.subagentFlags.delete(conversationId);
+        return { isSubagent: false, parentId: null };
+      }
+      return this.conversationLineage(conversationId);
+    });
+    for (let i = 0; i < caches.length; i += 1) {
+      const { conversationId } = caches[i]!;
+      const lineage = lineages[i]!;
       const meta = metaByConv.get(conversationId);
       const parentId = lineage.parentId ?? meta?.parentId ?? null;
       lineageById.set(conversationId, { isSubagent: lineage.isSubagent || Boolean(parentId), parentId });
@@ -697,6 +919,7 @@ export class UsageStatsReader {
 
     // Also link swarm workers discovered via parent conversations' `swarm/members.json`.
     for (const { conversationId } of caches) {
+      if (!brainExists.has(conversationId)) continue;
       const workers = await this.swarmWorkersOf(conversationId);
       for (const workerId of workers) {
         const lower = workerId.toLowerCase();
@@ -709,31 +932,33 @@ export class UsageStatsReader {
       }
     }
 
-    const records: AntigravityCallRecord[] = [];
+    const records: CallRecord[] = [];
     for (const { conversationId, cache } of caches) {
       const lineage = lineageById.get(conversationId);
       const isSubagent = lineage?.isSubagent === true;
       const meta = metaByConv.get(conversationId);
+      // Earliest step timestamp for a subagent/worker, used when an async child finishes after the parent's turn.
+      let subagentSpawnAt: number | undefined;
+      if (isSubagent && cache.steps.started.size > 0) {
+        let earliest = Infinity;
+        for (const ts of cache.steps.started.values()) {
+          if (ts < earliest) earliest = ts;
+        }
+        if (Number.isFinite(earliest)) subagentSpawnAt = earliest;
+      }
+      // A call whose step is missing takes the time of the call before it.
       let last = cache.fallback;
       for (const generation of cache.generations) {
-        const at = (generation.responseId && cache.started.get(generation.responseId)) || last;
+        const at = (generation.responseId && cache.steps.started.get(generation.responseId)) || last;
         last = at;
-        const accountId = this.accountForConversationCall(conversationId, at, parentById, cache.fallback);
         records.push({
+          ...generation,
           at,
           conversationId,
           isSubagent,
-          accountId,
+          subagentSpawnAt,
           title: meta?.title ?? null,
           workspaceName: meta?.workspaceName ?? null,
-          modelId: generation.modelId,
-          label: generation.label,
-          pricingKey: generation.pricingKey,
-          input: generation.input,
-          cached: generation.cached,
-          output: generation.output,
-          firstToken: generation.firstToken,
-          generation: generation.generation,
         });
       }
     }
@@ -747,15 +972,47 @@ export class UsageStatsReader {
         this.files.delete(file);
       }
     }
-    return records;
+    return { records, parentById };
+  }
+
+  private snapshot(): Promise<CollectedSnapshot> {
+    if (this.cachedSnapshot && Date.now() - this.cachedSnapshot.at < COLLECT_CACHE_TTL_MS) {
+      return Promise.resolve(this.cachedSnapshot.snapshot);
+    }
+    // Concurrent requests share one scan.
+    if (!this.running) {
+      const task = this.collect()
+        .then((snapshot) => {
+          this.cachedSnapshot = { at: Date.now(), snapshot };
+          return snapshot;
+        })
+        .finally(() => {
+          if (this.running === task) this.running = null;
+        });
+      this.running = task;
+    }
+    return this.running;
+  }
+
+  private resolveAccountLabel(accountId: string, labelOf: (id: string) => string): string {
+    const live = labelOf(accountId);
+    if (live && live !== accountId) {
+      this.rememberedAccountLabels.set(accountId, live);
+      return live;
+    }
+    return this.rememberedAccountLabels.get(accountId) ?? live;
   }
 
   /** Normalized per-call records across all local Antigravity conversation databases. */
-  allRecords(): Promise<AntigravityCallRecord[]> {
-    this.running ??= this.collect().finally(() => {
-      this.running = null;
+  async allRecords(): Promise<AntigravityCallRecord[]> {
+    const { records, parentById } = await this.snapshot();
+    return records.map((record) => {
+      const { subagentSpawnAt, ...rest } = record;
+      return {
+        ...rest,
+        accountId: this.accountForConversationCall(record.conversationId, record.at, parentById, subagentSpawnAt),
+      };
     });
-    return this.running;
   }
 
   /** Map of accountId -> display label (including `"default"` -> System sign-in). */
@@ -764,6 +1021,7 @@ export class UsageStatsReader {
     const labels: Record<string, string> = {
       [SYSTEM_ACCOUNT_ID]: "System sign-in",
       ...(this.getAccountLabels ? this.getAccountLabels() : {}),
+      ...Object.fromEntries(this.rememberedAccountLabels),
     };
     for (const history of this.conversationAccounts.values()) {
       for (const span of history.spans) {
@@ -777,7 +1035,7 @@ export class UsageStatsReader {
 
   /** Map of pricingKey → display label for models observed in local conversation databases. */
   async seenPricingModels(): Promise<Map<string, string>> {
-    const records = await this.allRecords();
+    const { records } = await this.snapshot();
     const seen = new Map<string, string>();
     for (const record of records) {
       if (!seen.has(record.pricingKey)) {
@@ -785,6 +1043,48 @@ export class UsageStatsReader {
       }
     }
     return seen;
+  }
+
+  /**
+   * Single-conversation exact per-request cost summary (shared by subagent views to match the stats page).
+   * Unpriced requests no longer count as `0`; `cost` is `null` when nothing in the conversation could be
+   * priced, and `pricedRequests`/`unpricedRequests` expose both sides of that split.
+   */
+  async conversationCost(
+    conversationId: string,
+    pricer?: AntigravityPricerCallback,
+  ): Promise<{ cost: number | null; pricedRequests: number; unpricedRequests: number } | null> {
+    const dir = path.join(this.cliDir, SHARED_CLI_DIRS[0]);
+    const file = path.join(dir, `${conversationId}.db`);
+    const [stat, wal] = await Promise.all([
+      fs.stat(file).catch(() => null),
+      fs.stat(`${file}-wal`).catch(() => null),
+    ]);
+    if (!stat?.isFile()) return null;
+    const signature = `${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.ino ?? 0}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`;
+    let cache = this.files.get(file);
+    if (!cache || cache.signature !== signature) {
+      cache = (await this.readFile(file, conversationId, signature, stat)) ?? undefined;
+    }
+    if (!cache) return null;
+    let cost = 0;
+    let pricedRequests = 0;
+    let unpricedRequests = 0;
+    let last = cache.fallback;
+    for (const generation of cache.generations) {
+      const at = (generation.responseId && cache.steps.started.get(generation.responseId)) || last;
+      last = at;
+      const priced = pricer
+        ? pricer(generation.pricingKey, generation.input, generation.cached, generation.output)
+        : null;
+      if (priced?.priced) {
+        cost += priced.cost;
+        pricedRequests += 1;
+      } else {
+        unpricedRequests += 1;
+      }
+    }
+    return { cost: pricedRequests > 0 ? cost : null, pricedRequests, unpricedRequests };
   }
 
   /** Time-windowed Antigravity usage summary priced via an injected dual-currency pricer callback. */
@@ -803,6 +1103,7 @@ export class UsageStatsReader {
     const bins: AntigravityUsageBin[] = windows.map((window) => ({
       start: window.start,
       end: window.end,
+      dayKey: dayKey(window.start),
       ...emptyTotals(),
     }));
     const totals = emptyTotals();
@@ -812,8 +1113,10 @@ export class UsageStatsReader {
     const conversationSet = new Set<string>();
     const knownLabels = this.accountLabels();
     const resolveLabel = labelOf ?? ((id: string) => knownLabels[id] ?? id);
+    const matchesModel = (record: CallRecord): boolean =>
+      !model || record.label === model || record.pricingKey === model || record.modelId === model;
 
-    const records = await this.allRecords();
+    const { records, parentById } = await this.snapshot();
     for (const record of records) {
       if (range === "today") {
         if (record.at < firstStart || record.at >= windowEnd) continue;
@@ -821,22 +1124,33 @@ export class UsageStatsReader {
         continue;
       }
 
+      const recordAccountId = this.accountForConversationCall(
+        record.conversationId,
+        record.at,
+        parentById,
+        record.subagentSpawnAt,
+      );
       const priced = pricer
         ? pricer(record.pricingKey, record.input, record.cached, record.output)
         : null;
 
-      // Track per-account totals across the time range (before account/model filters so selectors stay complete).
-      if (record.accountId && (scope === "all" || (scope === "subagent") === record.isSubagent)) {
-        let entry = accounts.get(record.accountId);
+      // Track per-account totals respecting scope and selected model so account rows match the top tiles.
+      if ((scope === "all" || (scope === "subagent") === record.isSubagent) && matchesModel(record)) {
+        const bucketId = recordAccountId ?? UNATTRIBUTED_ACCOUNT_ID;
+        let entry = accounts.get(bucketId);
         if (!entry) {
           entry = { totals: emptyTotals(), conversations: new Set() };
-          accounts.set(record.accountId, entry);
+          accounts.set(bucketId, entry);
         }
         add(entry.totals, record, priced);
         entry.conversations.add(record.conversationId);
       }
 
-      if (accountId && record.accountId !== accountId) continue;
+      if (accountId) {
+        const matchesAccount =
+          accountId === UNATTRIBUTED_ACCOUNT_ID ? recordAccountId === null : recordAccountId === accountId;
+        if (!matchesAccount) continue;
+      }
 
       // Track main vs subagent split within the selected range & account.
       add(record.isSubagent ? breakdown.subagent : breakdown.main, record, priced);
@@ -852,7 +1166,7 @@ export class UsageStatsReader {
       }
       add(modelEntry.totals, record, priced);
 
-      if (model && record.label !== model && record.pricingKey !== model && record.modelId !== model) continue;
+      if (!matchesModel(record)) continue;
 
       const index = findBinIndex(windows, record.at);
       if (index >= 0) add(bins[index]!, record, priced);
@@ -864,6 +1178,7 @@ export class UsageStatsReader {
     return {
       range,
       binMs,
+      timeZone: DAEMON_TIME_ZONE,
       bins,
       totals,
       breakdown,
@@ -873,12 +1188,13 @@ export class UsageStatsReader {
       accounts: [...accounts.entries()]
         .map(([id, value]) => ({
           accountId: id,
-          label: resolveLabel(id),
+          label: id === UNATTRIBUTED_ACCOUNT_ID ? UNATTRIBUTED_ACCOUNT_ID : this.resolveAccountLabel(id, resolveLabel),
           conversations: value.conversations.size,
           ...value.totals,
         }))
         .sort((left, right) => right.requests - left.requests),
       conversations: conversationSet.size,
+      hasCustomPricing: filter.hasCustomPricing === true,
       generatedAt: new Date(now).toISOString(),
     };
   }
@@ -899,13 +1215,26 @@ export class UsageStatsReader {
     const tomorrowStart = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate() + 1).getTime();
     const lastEnd = Math.max(tomorrowStart, now + 60_000);
     const days = new Map<string, AntigravityUsageTotals>();
+    const matchesModel = (record: CallRecord): boolean =>
+      !model || record.label === model || record.pricingKey === model || record.modelId === model;
 
-    for (const record of await this.allRecords()) {
+    const { records, parentById } = await this.snapshot();
+    for (const record of records) {
       if (record.at < firstStart || record.at > lastEnd) continue;
-      if (accountId && record.accountId !== accountId) continue;
+      if (accountId) {
+        const recordAccountId = this.accountForConversationCall(
+          record.conversationId,
+          record.at,
+          parentById,
+          record.subagentSpawnAt,
+        );
+        const matchesAccount =
+          accountId === UNATTRIBUTED_ACCOUNT_ID ? recordAccountId === null : recordAccountId === accountId;
+        if (!matchesAccount) continue;
+      }
       if (scope === "main" && record.isSubagent) continue;
       if (scope === "subagent" && !record.isSubagent) continue;
-      if (model && record.label !== model && record.pricingKey !== model && record.modelId !== model) continue;
+      if (!matchesModel(record)) continue;
       const priced = pricer
         ? pricer(record.pricingKey, record.input, record.cached, record.output)
         : null;
@@ -928,6 +1257,7 @@ export class UsageStatsReader {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = null;
   }

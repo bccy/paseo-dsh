@@ -4,6 +4,7 @@ import {
   cleanSwarmPlanLabel,
   extractSwarmBriefLabel,
   normalizeCommandKey,
+  type ArtifactKind,
   type SubagentArtifactInfo,
   type SubagentDetail,
   type SubagentList,
@@ -13,6 +14,15 @@ import {
   type ToolSummaries,
   type TranscriptEntry,
 } from "../../shared/antigravity/contracts";
+import {
+  IMAGE_MIME,
+  MAX_IMAGE_BYTES,
+  classifyArtifactKind,
+  decodeTextPrefix,
+  readSafeRelativeFile,
+  splitArtifactPath,
+  type ScanBudget,
+} from "./artifacts";
 import type { ContextReader } from "./context";
 import { REAL_CLI_DIR } from "./paths";
 import { extractDelegationSender, isSwarmSystemMessage } from "./transcriptHead";
@@ -37,6 +47,8 @@ const STALE_MS = 12 * 60_000;
 const MAX_DEPTH = 3;
 const MAX_ENTRIES = 300;
 const MAX_LOG_CACHE = 120;
+const MAX_LIST_CACHE = 250;
+const MAX_INBOX_CACHE = 100;
 const MAX_ARTIFACT_BYTES = 256 * 1024;
 /** Step states agy may still rewrite in place. */
 const UNFINISHED = new Set(["RUNNING", "PENDING", "GENERATING", "WAITING", "QUEUED"]);
@@ -81,6 +93,8 @@ interface Child {
   swarmKilled: boolean;
   /** True when `swarm/members.json` explicitly reports this conversationId as not killed. */
   authoritativeAlive: boolean;
+  /** File modification time of the on-disk descriptor so workers that never write a transcript still time out cleanly. */
+  descriptorMtimeMs?: number;
 }
 
 interface SwarmMemberInfo {
@@ -90,6 +104,8 @@ interface SwarmMemberInfo {
   killed: boolean;
   model: string | null;
   wakeMode: string | null;
+  /** File modification time of `members.json`, used as a liveness fallback for silent workers. */
+  mtimeMs?: number;
 }
 
 interface SubagentRegistryEntry {
@@ -98,6 +114,8 @@ interface SubagentRegistryEntry {
   type: string | null;
   origin: SubagentOrigin;
   killed: boolean;
+  /** File modification time of the descriptor, used as a liveness fallback for silent workers. */
+  mtimeMs?: number;
 }
 
 interface BoardPost {
@@ -113,6 +131,14 @@ interface CachedLog {
   rows: Row[];
   /** Byte offset where each row's line starts. */
   starts: number[];
+}
+
+interface CachedInboxFile {
+  mtimeMs: number;
+  size: number;
+  sender: string | null;
+  at: string | null;
+  content: string;
 }
 
 function brainDir(cliDir: string, conversationId: string): string {
@@ -452,7 +478,8 @@ async function readSwarmMembers(
   conversationId: string,
 ): Promise<{ title: string | null; members: SwarmMemberInfo[] }> {
   const file = path.join(swarmDir(cliDir, conversationId), "members.json");
-  const raw = await fs.readFile(file, "utf8").catch(() => null);
+  const stat = await fs.stat(file).catch(() => null);
+  const raw = stat ? await fs.readFile(file, "utf8").catch(() => null) : null;
   if (!raw) return { title: null, members: [] };
   try {
     const parsed = JSON.parse(raw) as {
@@ -493,6 +520,7 @@ async function readSwarmMembers(
           killed,
           model,
           wakeMode,
+          mtimeMs: stat?.mtimeMs,
         });
       }
     }
@@ -505,10 +533,19 @@ async function readSwarmMembers(
 /** Reads `.system_generated/subagents/*.json` for a conversation. */
 async function readSubagentRegistry(cliDir: string, conversationId: string): Promise<SubagentRegistryEntry[]> {
   const dir = subagentsDir(cliDir, conversationId);
-  const names = await fs.readdir(dir).catch(() => [] as string[]);
+  const listing = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+  const candidates: Array<{ name: string; mtimeMs: number }> = [];
+  for (const entry of listing) {
+    if (!entry.isFile() || entry.isSymbolicLink() || !entry.name.endsWith(".json")) continue;
+    const stat = await fs.stat(path.join(dir, entry.name)).catch(() => null);
+    if (!stat?.isFile()) continue;
+    candidates.push({ name: entry.name, mtimeMs: stat.mtimeMs });
+    if (candidates.length >= 2000) break;
+  }
+  // Keep newest descriptors first when a long-lived session accumulates many subagents.
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const entries: SubagentRegistryEntry[] = [];
-  for (const name of names) {
-    if (!name.endsWith(".json")) continue;
+  for (const { name, mtimeMs } of candidates.slice(0, 64)) {
     try {
       const parsed = JSON.parse(await fs.readFile(path.join(dir, name), "utf8")) as {
         conversationId?: unknown;
@@ -530,6 +567,7 @@ async function readSubagentRegistry(cliDir: string, conversationId: string): Pro
         type: typeName ?? (isSwarm ? "worker" : null),
         origin: isSwarm ? "swarm" : "subagent",
         killed,
+        mtimeMs,
       });
     } catch {
       // Ignore malformed registry files.
@@ -660,14 +698,33 @@ async function listArtifacts(cliDir: string, conversationId: string): Promise<Su
   return found.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 40);
 }
 
+export type ConversationCostLookup = (
+  conversationId: string,
+) => Promise<{ cost: number | null; pricedRequests: number; unpricedRequests: number } | null>;
+
 export class SubagentReader {
   private readonly logs = new Map<string, CachedLog>();
-  private readonly listCache = new Map<string, { at: number; value: SubagentList }>();
+  private readonly listCache = new Map<string, { at: number; hasCost: boolean; value: SubagentList }>();
+  private readonly inboxCache = new Map<string, { dirMtimeMs: number; files: Map<string, CachedInboxFile> }>();
+  private readonly firstSeenDescriptor = new Map<string, number>();
+  private readonly agents: ContextReader;
+  private readonly cliDir: string;
+  private readonly costLookup?: ConversationCostLookup;
 
-  constructor(
-    private readonly agents: ContextReader,
-    private readonly cliDir: string = REAL_CLI_DIR,
-  ) {}
+  constructor(agents: ContextReader, cliDir: string = REAL_CLI_DIR, costLookup?: ConversationCostLookup) {
+    this.agents = agents;
+    this.cliDir = cliDir;
+    this.costLookup = costLookup;
+  }
+
+  private rememberList(agentId: string, entry: { at: number; hasCost: boolean; value: SubagentList }): void {
+    this.listCache.delete(agentId);
+    this.listCache.set(agentId, entry);
+    if (this.listCache.size > MAX_LIST_CACHE) {
+      const oldest = this.listCache.keys().next().value;
+      if (oldest) this.listCache.delete(oldest);
+    }
+  }
 
   private rememberLog(file: string, entry: CachedLog): void {
     this.logs.delete(file);
@@ -751,6 +808,7 @@ export class SubagentReader {
       swarmKilled?: boolean;
       authoritativeAlive?: boolean;
       preferRole?: boolean;
+      descriptorMtimeMs?: number;
     }) => {
       const existing = byId.get(incoming.id);
       if (!existing) {
@@ -766,6 +824,7 @@ export class SubagentReader {
           swarmWakeMode: incoming.swarmWakeMode ?? null,
           swarmKilled: Boolean(incoming.swarmKilled),
           authoritativeAlive: Boolean(incoming.authoritativeAlive),
+          descriptorMtimeMs: incoming.descriptorMtimeMs,
         });
         return;
       }
@@ -780,6 +839,7 @@ export class SubagentReader {
       }
       if (incoming.trustedParent) existing.trustedParent = true;
       if (incoming.fallbackModel) existing.fallbackModel = incoming.fallbackModel;
+      if (incoming.descriptorMtimeMs) existing.descriptorMtimeMs = incoming.descriptorMtimeMs;
       if (incoming.swarmWakeMode !== undefined && incoming.swarmWakeMode !== null) {
         existing.swarmWakeMode = incoming.swarmWakeMode;
       }
@@ -885,6 +945,7 @@ export class SubagentReader {
         swarmKilled: member.killed,
         authoritativeAlive: !member.killed,
         preferRole: true,
+        descriptorMtimeMs: member.mtimeMs,
       });
     }
 
@@ -897,6 +958,7 @@ export class SubagentReader {
         origin: entry.origin,
         killedAt: entry.killed ? "" : null,
         trustedParent: true,
+        descriptorMtimeMs: entry.mtimeMs,
       });
     }
 
@@ -926,28 +988,61 @@ export class SubagentReader {
     return { children: [...byId.values()], swarmTitle: swarmMembers.title };
   }
 
-  /** Messages a conversation received, by sender. */
+  /** Messages a conversation received, by sender (incrementally cached by file mtime & size). */
   private async reports(conversationId: string): Promise<Map<string, { at: string | null; content: string }>> {
     const result = new Map<string, { at: string | null; content: string }>();
     const dir = inboxDir(this.cliDir, conversationId);
+    const dirStat = await fs.stat(dir).catch(() => null);
+    if (!dirStat?.isDirectory()) {
+      this.inboxCache.delete(conversationId);
+      return result;
+    }
+    const remember = (file: CachedInboxFile): void => {
+      if (!file.sender) return;
+      const previous = result.get(file.sender);
+      if (!previous || (file.at && (!previous.at || file.at > previous.at))) {
+        result.set(file.sender, { at: file.at, content: file.content });
+      }
+    };
+    const cachedInbox = this.inboxCache.get(conversationId);
+    if (cachedInbox && cachedInbox.dirMtimeMs === dirStat.mtimeMs) {
+      for (const file of cachedInbox.files.values()) remember(file);
+      return result;
+    }
     const names = await fs.readdir(dir).catch(() => [] as string[]);
+    const nextFiles = new Map<string, CachedInboxFile>();
     for (const name of names) {
       if (!name.endsWith(".json") || name === "read.json") continue;
+      const stat = await fs.lstat(path.join(dir, name)).catch(() => null);
+      if (!stat?.isFile() || stat.isSymbolicLink()) continue;
+      const prevCached = cachedInbox?.files.get(name);
+      if (prevCached && prevCached.mtimeMs === stat.mtimeMs && prevCached.size === stat.size) {
+        nextFiles.set(name, prevCached);
+        remember(prevCached);
+        continue;
+      }
       try {
         const message = JSON.parse(await fs.readFile(path.join(dir, name), "utf8")) as {
           sender?: unknown;
           timestamp?: unknown;
           content?: unknown;
         };
-        if (typeof message.sender !== "string" || typeof message.content !== "string") continue;
+        const sender = typeof message.sender === "string" && typeof message.content === "string" ? message.sender : null;
         const at = typeof message.timestamp === "string" ? message.timestamp : null;
-        const previous = result.get(message.sender);
-        if (!previous || (at && (!previous.at || at > previous.at))) {
-          result.set(message.sender, { at, content: message.content });
-        }
+        const content = typeof message.content === "string" ? message.content : "";
+        const file: CachedInboxFile = { mtimeMs: stat.mtimeMs, size: stat.size, sender, at, content };
+        nextFiles.set(name, file);
+        remember(file);
       } catch {
         // Not a message file.
       }
+    }
+    this.inboxCache.delete(conversationId);
+    this.inboxCache.set(conversationId, { dirMtimeMs: dirStat.mtimeMs, files: nextFiles });
+    while (this.inboxCache.size > MAX_INBOX_CACHE) {
+      const oldest = this.inboxCache.keys().next().value;
+      if (oldest) this.inboxCache.delete(oldest);
+      else break;
     }
     return result;
   }
@@ -960,8 +1055,10 @@ export class SubagentReader {
     boardBrief: string | null,
     planTask: string | null,
     parentClosed: boolean,
+    knownLog?: { rows: Row[]; mtimeMs: number } | null,
+    skipCost = false,
   ): Promise<SubagentSummary> {
-    const log = await this.rows(child.id);
+    const log = knownLog ?? await this.rows(child.id);
     const rows = log?.rows ?? [];
     let tools = 0;
     let input = 0;
@@ -1075,6 +1172,8 @@ export class SubagentReader {
 
     const displayName =
       child.origin === "swarm" ? resolveSwarmDisplayName(child.role, planTask, taskText) : null;
+    // Compute authoritative per-request API cost when requested (skipped on lightweight count/artifact scans).
+    const costInfo = !skipCost && this.costLookup ? await this.costLookup(child.id).catch(() => null) : null;
 
     return {
       id: child.id,
@@ -1097,6 +1196,13 @@ export class SubagentReader {
       startedAt: rows[0]?.created_at ?? null,
       updatedAt,
       reportedAt: reportedCurrentTurn ? (reported?.at ?? null) : null,
+      ...(costInfo
+        ? {
+            estimatedCostUsd: costInfo.cost,
+            pricedRequests: costInfo.pricedRequests,
+            unpricedRequests: costInfo.unpricedRequests,
+          }
+        : {}),
     };
   }
 
@@ -1104,6 +1210,7 @@ export class SubagentReader {
     conversationId: string,
     depth: number,
     parentClosed: boolean,
+    skipCost = false,
   ): Promise<{ summaries: SubagentSummary[]; swarmTitle: string | null }> {
     if (depth > MAX_DEPTH) return { summaries: [], swarmTitle: null };
     const { children, swarmTitle } = await this.discoverChildren(conversationId);
@@ -1117,18 +1224,45 @@ export class SubagentReader {
 
     const nodes: Array<{ summary: SubagentSummary; descendants: SubagentSummary[]; index: number }> = [];
     for (const [index, child] of children.entries()) {
+      const own = await this.rows(child.id);
       // Only a conversation whose initial messages came from this parent is its child,
       // unless directly registered in the parent's own `swarm/members.json` or `subagents/*.json`.
-      if (!child.trustedParent) {
-        const own = await this.rows(child.id);
-        if (own && sentBy(own.rows, conversationId) === false) continue;
+      if (!child.trustedParent && own && sentBy(own.rows, conversationId) === false) continue;
+      // Use the descriptor mtime (or first-observed timestamp) instead of Date.now() so a worker that
+      // never writes a transcript still expires after STALE_MS instead of looking forever running.
+      let knownLog: { rows: Row[]; mtimeMs: number } | null = own;
+      if (!knownLog) {
+        const key = child.id.toLowerCase();
+        let mtimeMs = child.descriptorMtimeMs;
+        if (!mtimeMs) {
+          mtimeMs = this.firstSeenDescriptor.get(key);
+          if (!mtimeMs) {
+            mtimeMs = Date.now();
+            this.firstSeenDescriptor.set(key, mtimeMs);
+            if (this.firstSeenDescriptor.size > 500) {
+              const oldest = this.firstSeenDescriptor.keys().next().value;
+              if (oldest) this.firstSeenDescriptor.delete(oldest);
+            }
+          }
+        }
+        knownLog = { rows: [], mtimeMs };
       }
       const boardReport = child.origin === "swarm" ? findBoardReport(boardPosts, child.role) : null;
       const boardBrief = child.origin === "swarm" ? findBoardBrief(boardPosts, child.role) : null;
       const planTask = child.origin === "swarm" && child.role ? (planTasks.get(child.role) ?? null) : null;
       const reported = boardReport ?? inbox.get(child.id);
-      const summary = await this.summarize(child, conversationId, depth, reported, boardBrief, planTask, parentClosed);
-      const nested = await this.collect(child.id, depth + 1, parentClosed || summary.state === "stopped");
+      const summary = await this.summarize(
+        child,
+        conversationId,
+        depth,
+        reported,
+        boardBrief,
+        planTask,
+        parentClosed,
+        knownLog,
+        skipCost,
+      );
+      const nested = await this.collect(child.id, depth + 1, parentClosed || summary.state === "stopped", skipCost);
       nodes.push({ summary, descendants: nested.summaries, index });
     }
 
@@ -1148,21 +1282,41 @@ export class SubagentReader {
     return { summaries, swarmTitle };
   }
 
-  async list(paseo: PaseoApi, agentId: string): Promise<SubagentList> {
-    const cached = this.listCache.get(agentId);
-    if (cached && Date.now() - cached.at < 1500) return cached.value;
+  async list(
+    paseo: PaseoApi,
+    agentId: string,
+    options?: ScanBudget | { budget?: ScanBudget; expectedConversationId?: string; skipCost?: boolean },
+  ): Promise<SubagentList> {
+    const { budget, expectedConversationId, skipCost = false } =
+      options && "dirsLeft" in options ? { budget: options } : options ?? {};
     const info = await this.agents.conversationOf(paseo, agentId);
-    const value: SubagentList = {
-      conversationId: info?.conversationId ?? null,
-      swarmTitle: null,
-      subagents: [],
-    };
-    if (info?.conversationId) {
-      const collected = await this.collect(info.conversationId, 1, info.closed);
+    const conversationId = info?.conversationId ?? null;
+    if (expectedConversationId && expectedConversationId !== conversationId) {
+      return { conversationId, swarmTitle: null, subagents: [] };
+    }
+    const cached = this.listCache.get(agentId);
+    if (
+      cached &&
+      cached.value.conversationId === conversationId &&
+      Date.now() - cached.at < 2500 &&
+      (skipCost || cached.hasCost)
+    ) {
+      this.rememberList(agentId, cached);
+      return cached.value;
+    }
+    if (cached && (!skipCost || Date.now() - cached.at >= 2500)) this.listCache.delete(agentId);
+    const value: SubagentList = { conversationId, swarmTitle: null, subagents: [] };
+    if (conversationId) {
+      const collected = await this.collect(conversationId, 1, info?.closed ?? false, skipCost);
       value.subagents = collected.summaries;
       value.swarmTitle = collected.swarmTitle;
     }
-    this.listCache.set(agentId, { at: Date.now(), value });
+    if (!budget) {
+      const currentCached = this.listCache.get(agentId);
+      if (!skipCost || !currentCached?.hasCost || Date.now() - currentCached.at >= 2500) {
+        this.rememberList(agentId, { at: Date.now(), hasCost: !skipCost, value });
+      }
+    }
     return value;
   }
 
@@ -1181,7 +1335,7 @@ export class SubagentReader {
     > = {};
     await Promise.all(
       [...new Set(agentIds)].map(async (agentId) => {
-        const list = await this.list(paseo, agentId).catch(() => null);
+        const list = await this.list(paseo, agentId, { skipCost: true }).catch(() => null);
         if (!list) return;
         const settled = list.subagents.filter((subagent) => subagent.state !== "running");
         const failed = settled.filter((subagent) => subagent.state === "failed");
@@ -1197,11 +1351,22 @@ export class SubagentReader {
     return result;
   }
 
-  async detail(paseo: PaseoApi, agentId: string, subagentId: string): Promise<SubagentDetail> {
+  async detail(
+    paseo: PaseoApi,
+    agentId: string,
+    subagentId: string,
+    options?: { full?: boolean },
+  ): Promise<SubagentDetail> {
     const list = await this.list(paseo, agentId);
     const summary = list.subagents.find((subagent) => subagent.id === subagentId) ?? null;
     // Only conversations this agent created can be read through it.
-    if (!summary) return { summary: null, entries: [], report: null, artifacts: [], truncated: false };
+    if (
+      !summary ||
+      !list.conversationId ||
+      !(await this.isVerifiedChild(paseo, agentId, subagentId, undefined, list.conversationId, list))
+    ) {
+      return { summary: null, entries: [], report: null, artifacts: [], truncated: false, totalEntries: 0 };
+    }
     const [log, inbox, artifacts, boardPosts] = await Promise.all([
       this.rows(subagentId),
       this.reports(summary.parentId),
@@ -1274,70 +1439,93 @@ export class SubagentReader {
     }
     const boardReport = summary.origin === "swarm" ? findBoardReport(boardPosts, summary.role)?.content ?? null : null;
     const inboxReport = inbox.get(subagentId)?.content ?? null;
-    const truncated = entries.length > MAX_ENTRIES;
+    const limit = options?.full ? 5000 : MAX_ENTRIES;
+    const truncated = entries.length > limit;
     const task = entries[0]?.kind === "task" ? entries[0] : null;
     return {
       summary,
       // Keep the task when only the latest steps fit.
-      entries: truncated ? [...(task ? [task] : []), ...entries.slice(-(MAX_ENTRIES - 1))] : entries,
+      entries: truncated ? [...(task ? [task] : []), ...entries.slice(-(limit - 1))] : entries,
       report: boardReport ?? inboxReport ?? sendMessageReport ?? postMessageReport,
       artifacts,
       truncated,
+      totalEntries: entries.length,
     };
   }
 
-  /** Reads a text artifact written by a subagent inside its own brain folder (never follows symlinks). */
+  /** Reads an artifact written by a subagent inside its own brain folder (never follows symlinks). */
   async artifact(
     paseo: PaseoApi,
     agentId: string,
     subagentId: string,
     relativePath: string,
-  ): Promise<{ path: string; content: string; truncated: boolean; isMarkdown: boolean }> {
+  ): Promise<{
+    path: string;
+    content: string;
+    truncated: boolean;
+    isMarkdown: boolean;
+    kind: ArtifactKind;
+    size: number;
+    dataUri: string | null;
+    tooLarge: boolean;
+  }> {
+    if (!UUID.test(subagentId)) throw new Error("Invalid subagent id.");
     const list = await this.list(paseo, agentId);
     if (!list.subagents.some((subagent) => subagent.id === subagentId)) {
       throw new Error("That subagent does not belong to this agent.");
     }
     const root = brainDir(this.cliDir, subagentId);
-    const rootStat = await fs.lstat(root).catch(() => null);
-    if (!rootStat?.isDirectory()) throw new Error("Artifact could not be read.");
-    const cleaned = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
-    const parts = cleaned.split("/");
-    if (!cleaned || parts.some((part) => !part || part === "." || part === ".." || part.startsWith("."))) {
-      throw new Error("Invalid artifact path.");
-    }
-    const target = path.resolve(root, cleaned);
-    if (!target.startsWith(root + path.sep)) throw new Error("Invalid artifact path.");
-    // Verify every segment from root to target is a real directory or file, never a symlink.
-    let current = root;
-    for (let i = 0; i < parts.length; i += 1) {
-      current = path.join(current, parts[i]!);
-      const entryStat = await fs.lstat(current).catch(() => null);
-      if (!entryStat || entryStat.isSymbolicLink()) throw new Error("Artifact could not be read.");
-      if (i < parts.length - 1 ? !entryStat.isDirectory() : !entryStat.isFile()) {
-        throw new Error(i < parts.length - 1 ? "Artifact could not be read." : "Artifact is not a file.");
+    const { cleaned, segments } = splitArtifactPath(relativePath);
+    const kind = classifyArtifactKind(cleaned);
+    const limit = kind === "image" ? MAX_IMAGE_BYTES : kind === "binary" ? 0 : MAX_ARTIFACT_BYTES;
+    const result = await readSafeRelativeFile(root, segments, limit, { rejectIfTooLarge: kind === "image" });
+    if (kind === "image") {
+      if (result.tooLarge) {
+        return {
+          path: cleaned,
+          content: "",
+          truncated: false,
+          isMarkdown: false,
+          kind,
+          size: result.size,
+          dataUri: null,
+          tooLarge: true,
+        };
       }
-    }
-    const handle = await fs.open(target, "r");
-    try {
-      const stat = await handle.stat();
-      if (!stat.isFile()) throw new Error("Artifact is not a file.");
-      const toRead = Math.min(stat.size, MAX_ARTIFACT_BYTES);
-      const buffer = Buffer.alloc(toRead);
-      let filled = 0;
-      while (filled < toRead) {
-        const { bytesRead } = await handle.read(buffer, filled, toRead - filled, filled);
-        if (bytesRead <= 0) break;
-        filled += bytesRead;
-      }
+      const mime = IMAGE_MIME[path.extname(cleaned).toLowerCase()] ?? "image/png";
       return {
         path: cleaned,
-        content: buffer.subarray(0, filled).toString("utf8"),
-        truncated: stat.size > MAX_ARTIFACT_BYTES,
-        isMarkdown: /\.(md|markdown)$/i.test(cleaned),
+        content: "",
+        truncated: false,
+        isMarkdown: false,
+        kind,
+        size: result.size,
+        dataUri: `data:${mime};base64,${result.buffer.toString("base64")}`,
+        tooLarge: false,
       };
-    } finally {
-      await handle.close().catch(() => undefined);
     }
+    if (kind === "binary") {
+      return {
+        path: cleaned,
+        content: "",
+        truncated: false,
+        isMarkdown: false,
+        kind,
+        size: result.size,
+        dataUri: null,
+        tooLarge: false,
+      };
+    }
+    return {
+      path: cleaned,
+      content: decodeTextPrefix(result),
+      truncated: result.truncated,
+      isMarkdown: kind === "markdown",
+      kind,
+      size: result.size,
+      dataUri: null,
+      tooLarge: false,
+    };
   }
 
   /**
@@ -1388,19 +1576,41 @@ export class SubagentReader {
     paseo: PaseoApi,
     agentId: string,
     childConversationId: string,
+    _budget?: ScanBudget,
     expectedConversationId?: string,
     prelisted?: SubagentList,
   ): Promise<boolean> {
+    const rootId = (await this.agents.conversationOf(paseo, agentId))?.conversationId;
+    if (!rootId || childConversationId.toLowerCase() === rootId.toLowerCase()) return false;
+    if (expectedConversationId && expectedConversationId.toLowerCase() !== rootId.toLowerCase()) return false;
     const listed = prelisted ?? (await this.list(paseo, agentId));
-    if (expectedConversationId && listed.conversationId !== expectedConversationId) return false;
-    return listed.subagents.some((entry) => entry.id === childConversationId);
+    if (!listed.conversationId || listed.conversationId.toLowerCase() !== rootId.toLowerCase()) return false;
+    const rootLower = rootId.toLowerCase();
+    const byId = new Map(listed.subagents.map((entry) => [entry.id.toLowerCase(), entry]));
+    let cursor = childConversationId.toLowerCase();
+    const chain: SubagentSummary[] = [];
+    while (cursor !== rootLower) {
+      if (chain.length >= MAX_DEPTH) return false;
+      const entry = byId.get(cursor);
+      if (!entry) return false;
+      chain.push(entry);
+      cursor = entry.parentId.toLowerCase();
+    }
+    return (await this.agents.conversationOf(paseo, agentId))?.conversationId?.toLowerCase() === rootLower;
   }
 
   forget(agentId: string): void {
     const cached = this.listCache.get(agentId);
     if (cached) {
-      if (cached.value.conversationId) this.logs.delete(logPath(this.cliDir, cached.value.conversationId));
-      for (const subagent of cached.value.subagents) this.logs.delete(logPath(this.cliDir, subagent.id));
+      if (cached.value.conversationId) {
+        this.logs.delete(logPath(this.cliDir, cached.value.conversationId));
+        this.inboxCache.delete(cached.value.conversationId);
+      }
+      for (const subagent of cached.value.subagents) {
+        this.logs.delete(logPath(this.cliDir, subagent.id));
+        this.inboxCache.delete(subagent.id);
+        this.firstSeenDescriptor.delete(subagent.id.toLowerCase());
+      }
     }
     this.listCache.delete(agentId);
   }

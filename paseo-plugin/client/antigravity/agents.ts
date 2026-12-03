@@ -12,10 +12,12 @@ import { createElement, useEffect, type ComponentType } from "react";
 import {
   SYSTEM_ACCOUNT_ID,
   accountIdFromMetadata,
+  cancelPendingSwitchRpc,
   getOrchestratorRpc,
   isAntigravityProvider,
   isOrchestratorModel,
   listAccountsRpc,
+  pendingAccountIdFromMetadata,
   setOrchestratorRpc,
   subagentCountsRpc,
   switchAgentAccountRpc,
@@ -63,6 +65,7 @@ export interface ObservedAgent {
   id: string;
   workspace: string | null;
   account: string;
+  pendingAccount?: string | null;
   running: boolean;
   model: string | null;
   title: string | null;
@@ -346,6 +349,10 @@ export function observeAgents(
     }
     try {
       const result = await client.rpc(switchAgentAccountRpc, { agentId, accountId: account.id, when });
+      if (result.result === "scheduled") scheduledSwitches.set(agentId, account.id);
+      else scheduledSwitches.delete(agentId);
+      const tracked = agents.get(agentId);
+      if (tracked) renderAccountPill(tracked);
       const variant = result.result === "unchanged" ? "info" : "success";
       notify(translateAntigravity(result.result, { label: nameOf(result.accountLabel, account.kind) }), {
         toast,
@@ -356,15 +363,45 @@ export function observeAgents(
     }
   }
 
+  async function cancelScheduledSwitch(agentId: string, toast?: ToastApi) {
+    try {
+      const result = await client.rpc(cancelPendingSwitchRpc, { agentId });
+      scheduledSwitches.delete(agentId);
+      const tracked = agents.get(agentId);
+      if (tracked) {
+        tracked.pendingAccount = null;
+        renderAccountPill(tracked);
+      }
+      if (result.cancelled) {
+        notify(translateAntigravity("pendingSwitchCancelled"), { toast, options: { variant: "info" } });
+      }
+      emit();
+    } catch (error) {
+      notify(errorMessage(error), { toast, isError: true });
+    }
+  }
+
+  const scheduledSwitches = new Map<string, string>();
+  const seenRecoveries = new Set<string>();
+  const lastRecoveryToastByAccount = new Map<string, number>();
+  let seededRecoveries = false;
+
   // ---- Account pill -------------------------------------------------------------------------
 
   function renderAccountPill(agent: ObservedAgent) {
     if (!agent.workspace) return;
-    const current = accounts?.accounts.find((account) => account.id === agent.account);
+    const list = accounts?.accounts ?? [];
+    const current = list.find((account) => account.id === agent.account);
     const healthy = !current || (current.usable && current.status !== "signed-out");
+    const scheduledTarget = agent.pendingAccount ?? scheduledSwitches.get(agent.id) ?? null;
+    const scheduledAccount = scheduledTarget ? list.find((account) => account.id === scheduledTarget) : undefined;
     const icon: "UserRound" | "UserX" = healthy ? "UserRound" : "UserX";
     const title = healthy ? translateAntigravity("pill") : translateAntigravity("pillSignedOut");
-    const label = current ? nameOf(current.label, current.kind) : agent.account;
+    const baseLabel = current ? nameOf(current.label, current.kind) : agent.account;
+    const label =
+      scheduledTarget && scheduledTarget !== agent.account
+        ? `${baseLabel} → ${scheduledAccount ? nameOf(scheduledAccount.label, scheduledAccount.kind) : scheduledTarget}`
+        : baseLabel;
     const entry = accountPills.get(agent.id);
     if (entry) {
       if (entry.icon === icon && entry.title === title && entry.label === label) {
@@ -394,6 +431,7 @@ export function observeAgents(
               return {
                 accounts: accounts?.accounts ?? [],
                 currentAccountId: live?.account ?? agent.account,
+                pendingAccountId: live?.pendingAccount ?? scheduledSwitches.get(agentId) ?? null,
                 running: live?.running ?? false,
               };
             },
@@ -405,6 +443,9 @@ export function observeAgents(
             },
             onSwitch: (targetAccount, when, toast) => {
               void switchTo(agentId, targetAccount, when, toast);
+            },
+            onCancelPending: (toast) => {
+              void cancelScheduledSwitch(agentId, toast);
             },
             onManage: openAntigravityConsole,
           }),
@@ -566,6 +607,7 @@ export function observeAgents(
   // ---- Orchestrator pill --------------------------------------------------------------------
 
   function accountCatalogKnown(accountId: string, state: OrchestratorState): boolean {
+    if (state.accountVariants?.[accountId]) return true;
     if (
       state.planners.some((family) => family.accounts.includes(accountId)) ||
       state.executors.some((family) => family.accounts.includes(accountId))
@@ -578,24 +620,27 @@ export function observeAgents(
 
   function effectiveOrchestrator(agent: ObservedAgent, state: OrchestratorState) {
     const override = agent.account !== SYSTEM_ACCOUNT_ID ? state.overrides[agent.account] : undefined;
-    const savedPlanner = override ? override.planner : state.planner;
-    const savedExecutor = override ? override.executor : state.executor;
+    const savedPlanner: string | null =
+      override && override.planner !== undefined ? override.planner : state.planner;
+    const savedExecutor: string | null =
+      override && override.executor !== undefined ? override.executor : state.executor;
     const catalogKnown = accountCatalogKnown(agent.account, state);
-    const plannerFamily = state.planners.find((family) => family.variants.some((variant) => variant.label === savedPlanner));
-    const executorFamily = state.executors.find((family) => family.variants.some((variant) => variant.label === savedExecutor));
+    const exactVariants = state.accountVariants?.[agent.account];
+    const supportsLabel = (label: string | null, families: readonly ModelFamily[]) => {
+      if (!label) return false;
+      if (!catalogKnown) return true;
+      if (exactVariants) return exactVariants.includes(label);
+      const family = families.find((entry) => entry.variants.some((variant) => variant.label === label));
+      return Boolean(family?.accounts.includes(agent.account));
+    };
     return {
       isOverride: Boolean(override),
       catalogKnown,
+      exactVariants,
       savedPlanner,
       savedExecutor,
-      effectivePlanner:
-        savedPlanner && (!catalogKnown || Boolean(plannerFamily?.accounts.includes(agent.account)))
-          ? savedPlanner
-          : null,
-      effectiveExecutor:
-        savedExecutor && (!catalogKnown || Boolean(executorFamily?.accounts.includes(agent.account)))
-          ? savedExecutor
-          : null,
+      effectivePlanner: supportsLabel(savedPlanner, state.planners) ? savedPlanner : null,
+      effectiveExecutor: supportsLabel(savedExecutor, state.executors) ? savedExecutor : null,
     };
   }
 
@@ -619,6 +664,7 @@ export function observeAgents(
     families: readonly ModelFamily[],
     saved: string | null,
     catalogKnown: boolean,
+    exactVariants: readonly string[] | undefined,
     overrideAccountId?: string,
   ): PluginButtonMenuEntry<PluginText>[] {
     const scope = overrideAccountId ? { accountId: overrideAccountId } : {};
@@ -628,7 +674,10 @@ export function observeAgents(
         onPress: () => chooseOrchestrator(agent, { ...scope, [role]: label }),
       });
       const chosen = family.variants.some((variant) => variant.label === saved);
-      const missing = catalogKnown && !family.accounts.includes(agent.account);
+      const allowedVariants = exactVariants
+        ? family.variants.filter((variant) => exactVariants.includes(variant.label))
+        : family.variants;
+      const missing = catalogKnown && (!family.accounts.includes(agent.account) || allowedVariants.length === 0);
       if (family.variants.length === 1) {
         const only = family.variants[0]!;
         return {
@@ -648,11 +697,12 @@ export function observeAgents(
         disabled: missing,
         behavior: {
           kind: "menu",
-          items: family.variants.map((variant) => ({
+          items: (allowedVariants.length ? allowedVariants : family.variants).map((variant) => ({
             kind: "item" as const,
             id: variant.id,
             title: variant.effort || variant.label,
             icon: variant.label === saved ? "Check" : BLANK_ICON,
+            disabled: Boolean(exactVariants && !exactVariants.includes(variant.label)),
             behavior: choose(variant.label),
           })),
         },
@@ -676,7 +726,7 @@ export function observeAgents(
       return;
     }
     const state = orchestrator;
-    const { isOverride, catalogKnown, savedPlanner, savedExecutor, effectivePlanner, effectiveExecutor } =
+    const { isOverride, catalogKnown, exactVariants, savedPlanner, savedExecutor, effectivePlanner, effectiveExecutor } =
       effectiveOrchestrator(agent, state);
     const overrideAccountId = isOverride ? agent.account : undefined;
     let label: PluginText;
@@ -698,7 +748,7 @@ export function observeAgents(
         icon: "Sparkles",
         behavior: {
           kind: "menu",
-          items: roleMenu(agent, "planner", state.planners, savedPlanner, catalogKnown, overrideAccountId),
+          items: roleMenu(agent, "planner", state.planners, savedPlanner, catalogKnown, exactVariants, overrideAccountId),
         },
       },
       {
@@ -708,7 +758,7 @@ export function observeAgents(
         icon: "Cpu",
         behavior: {
           kind: "menu",
-          items: roleMenu(agent, "executor", state.executors, savedExecutor, catalogKnown, overrideAccountId),
+          items: roleMenu(agent, "executor", state.executors, savedExecutor, catalogKnown, exactVariants, overrideAccountId),
         },
       },
       { kind: "separator", id: "separator" },
@@ -806,6 +856,34 @@ export function observeAgents(
   function applyAccounts(next: AccountsState) {
     if (lifetime.signal.aborted || (accounts && accounts.revision > next.revision)) return;
     accounts = next;
+    for (const [agentId, targetId] of scheduledSwitches) {
+      const target = next.accounts.find((entry) => entry.id === targetId);
+      if (!target || !target.usable || target.status === "signed-out") scheduledSwitches.delete(agentId);
+    }
+    const recoveries = next.recentRecoveries ?? [];
+    if (!seededRecoveries) {
+      seededRecoveries = true;
+      for (const item of recoveries) seenRecoveries.add(`${item.accountId}:${item.pool}:${item.recoveredAt}`);
+    } else {
+      for (const item of recoveries) {
+        const recKey = `${item.accountId}:${item.pool}:${item.recoveredAt}`;
+        if (seenRecoveries.has(recKey)) continue;
+        seenRecoveries.add(recKey);
+        const nowMs = Date.now();
+        const dedupeKey = `${item.accountId}:${item.pool === "argon" ? "gemini" : item.pool}`;
+        const prevToast = lastRecoveryToastByAccount.get(dedupeKey) ?? 0;
+        if (nowMs - prevToast < 60_000) continue;
+        lastRecoveryToastByAccount.set(dedupeKey, nowMs);
+        const account = next.accounts.find((entry) => entry.id === item.accountId);
+        notify(
+          translateAntigravity("quotaRecovered", {
+            label: nameOf(item.label, account?.kind),
+            pool: translateAntigravity(`cooldownPool.${item.pool}`),
+          }),
+          { options: { variant: "success" } },
+        );
+      }
+    }
     agents.forEach(renderAccountPill);
     agents.forEach(renderOrchestratorPill);
     emit();
@@ -879,6 +957,7 @@ export function observeAgents(
     orchestratorPills.get(id)?.remove();
     orchestratorPills.delete(id);
     subagentCounts.delete(id);
+    scheduledSwitches.delete(id);
     lastPolledAt.delete(id);
     steps?.store.deleteAgent(id);
     archiveStore.deleteAgent(id);
@@ -893,10 +972,14 @@ export function observeAgents(
       id: row.id,
       workspace: row.workspaceId ?? null,
       account: accountIdFromMetadata(row.metadata),
+      pendingAccount: pendingAccountIdFromMetadata(row.metadata),
       running: row.status === "running" || row.status === "initializing",
       model: row.model ?? null,
       title: row.title ?? null,
     };
+    if (!member.pendingAccount || member.pendingAccount === member.account) {
+      scheduledSwitches.delete(row.id);
+    }
     const old = agents.get(row.id);
     // A status change usually means a turn started or ended: subagent counts and task checklists may change then.
     if (!old || old.running !== member.running) {
@@ -908,6 +991,7 @@ export function observeAgents(
       old &&
       old.workspace === member.workspace &&
       old.account === member.account &&
+      old.pendingAccount === member.pendingAccount &&
       old.running === member.running &&
       old.model === member.model &&
       old.title === member.title
