@@ -50,6 +50,25 @@ function serviceWorkspaceDefault(service: AccountService, workspaceId: string | 
   return typeof service.workspaceDefaultFor === "function" ? service.workspaceDefaultFor(workspaceId) : null;
 }
 
+/**
+ * Extracts the model from a live agent snapshot only when it belongs to Antigravity (or omits
+ * `provider`, for legacy/test stubs). During a mid-chat provider switch into Antigravity (Paseo
+ * 0.19+), `agent.open.before` fires before `registerSession` updates the live agent, so
+ * `current()` / `refresh()` still reports the previous provider and its model (e.g. `claude` or
+ * `deepseek-harness-native`). Returning `null` explicitly signals a foreign provider so the caller
+ * neither routes on the stale model nor persists it into `CREATED_MODEL_METADATA_KEY`.
+ */
+function modelFromAntigravitySnapshot(
+  agent: { provider?: string | null; model?: string | null } | null | undefined,
+): string | null | undefined {
+  if (!agent) return undefined;
+  if (typeof agent.provider === "string" && agent.provider.length > 0 && !isAntigravityProvider(agent.provider)) {
+    return null;
+  }
+  const model = typeof agent.model === "string" ? agent.model.trim() : "";
+  return model.length > 0 ? model : undefined;
+}
+
 /** True while an agent has a turn running (or a turn record that has not settled yet). */
 function turnInProgress(agent: AgentSnapshot): boolean {
   return (
@@ -718,12 +737,16 @@ export function registerHooks(
         let model = createdModel;
         if (needsDefaultAssignment || needsAuto || needsFallback) {
           const ref = paseo.agents.ref(request.agentId);
-          const currentModel = typeof ref.current === "function" ? ref.current()?.model : undefined;
-          if (currentModel) {
+          const current = typeof ref.current === "function" ? ref.current() : undefined;
+          const currentModel = modelFromAntigravitySnapshot(current);
+          if (typeof currentModel === "string") {
             model = currentModel;
-          } else {
+          } else if (currentModel === undefined) {
             const snapshot = await ref.refresh().catch(() => null);
-            model = snapshot?.agent.model ?? createdModel;
+            const refreshedModel = modelFromAntigravitySnapshot(snapshot?.agent);
+            if (typeof refreshedModel === "string") {
+              model = refreshedModel;
+            }
           }
         }
         if (needsDefaultAssignment) {

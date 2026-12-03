@@ -6768,4 +6768,144 @@ test("agent.open.before appends Chinese ask_question recommended prefix guidance
   }
 });
 
+test("mid-chat provider switch into Antigravity ignores foreign provider model from live snapshot (Paseo 0.19+)", async () => {
+  const { registerHooks, PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const {
+    ACCOUNT_METADATA_KEY,
+    AUTO_ACCOUNT_ID,
+    CREATED_MODEL_METADATA_KEY,
+  } = require("../shared/antigravity/contracts.ts");
+  const { profileCliDir } = require("../server/antigravity/paths.ts");
+
+  const hooks = [];
+  const fakeServer = {
+    addHook: (name, handler) => {
+      hooks.push({ name, handler });
+      return () => {};
+    },
+  };
+  const fakeService = {
+    init: async () => {},
+    state: () => ({ defaultAccountId: AUTO_ACCOUNT_ID }),
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "quota", preemptiveThreshold: 0 }),
+    store: { get: (id) => (id === "acct-a" ? { id: "acct-a", label: "A" } : null) },
+    ensureAccountProfile: async () => {},
+  };
+  const pickedModels = [];
+  const fakeFallback = {
+    pickBest: async (model) => {
+      pickedModels.push(model);
+      return "acct-a";
+    },
+    healthOf: async () => null,
+  };
+  const removers = registerHooks(fakeServer, fakeService, new PendingSwitches(), fakeFallback, {
+    registerOpenBefore: true,
+  });
+
+  try {
+    const openBefore = hooks.find((h) => h.name === "agent.open.before");
+    assert.ok(openBefore);
+
+    const makePaseo = ({ currentAgent, refreshedAgent }) => {
+      const writes = [];
+      let refreshCalls = 0;
+      return {
+        writes,
+        get refreshCalls() {
+          return refreshCalls;
+        },
+        paseo: {
+          agents: {
+            ref: () => ({
+              current: () => currentAgent,
+              refresh: async () => {
+                refreshCalls += 1;
+                return refreshedAgent ? { agent: refreshedAgent } : null;
+              },
+              setMetadata: async (patch) => {
+                writes.push(patch);
+              },
+            }),
+          },
+        },
+      };
+    };
+
+    // 1) Switching from Claude to Antigravity: current() still reports Claude + claude-sonnet-4-6.
+    const fromClaude = makePaseo({
+      currentAgent: { id: "ag-sw-1", provider: "claude", model: "claude-sonnet-4-6" },
+      refreshedAgent: { id: "ag-sw-1", provider: "claude", model: "claude-sonnet-4-6" },
+    });
+    const res1 = await openBefore.handler(
+      {
+        request: {
+          agentId: "ag-sw-1",
+          provider: "antigravity",
+          purpose: "interactive",
+          metadata: {},
+          workspaceId: "wks-1",
+          env: {},
+        },
+      },
+      { paseo: fromClaude.paseo },
+    );
+    assert.equal(res1.env.ANTIGRAVITY_HOME, profileCliDir("acct-a"));
+    assert.equal(fromClaude.refreshCalls, 0);
+    assert.deepEqual(pickedModels, [null]);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fromClaude.writes.length, 1);
+    assert.equal(fromClaude.writes[0][ACCOUNT_METADATA_KEY], "acct-a");
+    assert.equal(Object.prototype.hasOwnProperty.call(fromClaude.writes[0], CREATED_MODEL_METADATA_KEY), false);
+
+    // 2) Cache miss (current() undefined) + refresh() returns DSH model: still ignored.
+    const fromDsh = makePaseo({
+      currentAgent: undefined,
+      refreshedAgent: { id: "ag-sw-2", provider: "deepseek-harness-native", model: "deepseek-reasoner" },
+    });
+    await openBefore.handler(
+      {
+        request: {
+          agentId: "ag-sw-2",
+          provider: "antigravity",
+          purpose: "interactive",
+          metadata: {},
+          workspaceId: "wks-1",
+          env: {},
+        },
+      },
+      { paseo: fromDsh.paseo },
+    );
+    assert.equal(fromDsh.refreshCalls, 1);
+    assert.deepEqual(pickedModels, [null, null]);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fromDsh.writes.length, 1);
+    assert.equal(Object.prototype.hasOwnProperty.call(fromDsh.writes[0], CREATED_MODEL_METADATA_KEY), false);
+
+    // 3) Native Antigravity snapshot: model is preserved for pool routing and persisted.
+    const nativeAgy = makePaseo({
+      currentAgent: { id: "ag-sw-3", provider: "antigravity", model: "gemini-4-neon" },
+    });
+    await openBefore.handler(
+      {
+        request: {
+          agentId: "ag-sw-3",
+          provider: "antigravity",
+          purpose: "interactive",
+          metadata: {},
+          workspaceId: "wks-1",
+          env: {},
+        },
+      },
+      { paseo: nativeAgy.paseo },
+    );
+    assert.deepEqual(pickedModels, [null, null, "gemini-4-neon"]);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(nativeAgy.writes.length, 1);
+    assert.equal(nativeAgy.writes[0][CREATED_MODEL_METADATA_KEY], "gemini-4-neon");
+  } finally {
+    for (const remove of removers) remove();
+  }
+});
+
 
