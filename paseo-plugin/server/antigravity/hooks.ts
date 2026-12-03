@@ -370,6 +370,47 @@ export interface HookObservers {
   onContext?: (ctx: PluginHandlerContext) => void;
 }
 
+async function resolveInitialAccount(
+  service: AccountService,
+  fallback: OpenFallback | undefined,
+  model: string | null,
+  explicit: string | null,
+): Promise<{ accountId: string; autoCreated: boolean }> {
+  const state = await service.state();
+  if (explicit === AUTO_ACCOUNT_ID || state.defaultAccountId === AUTO_ACCOUNT_ID) {
+    const picked = (await fallback?.pickBest?.(model)) ?? state.resolvedDefaultAccountId ?? SYSTEM_ACCOUNT_ID;
+    return { accountId: picked, autoCreated: true };
+  }
+  let chosen: string = state.defaultAccountId;
+  const fallbackSettings = service.fallbackSettings();
+  if (fallbackSettings.enabled && fallback) {
+    const problem = await fallback.healthOf(chosen, model);
+    if (problem) {
+      const better = await fallback.pickNext(chosen, new Set([chosen]), model);
+      if (better) chosen = better;
+    } else if (model && fallback.lowQuotaTarget) {
+      const preemptive = await fallback.lowQuotaTarget(chosen, model);
+      if (preemptive) chosen = preemptive;
+    }
+  }
+  if (chosen === SYSTEM_ACCOUNT_ID) {
+    return { accountId: SYSTEM_ACCOUNT_ID, autoCreated: false };
+  }
+  const account = service.store.get(chosen);
+  if (
+    !account ||
+    account.unsafeDetail ||
+    service.knownStatus(account.id) === "signed-out" ||
+    (typeof service.hasSignInFile === "function" && !(await service.hasSignInFile(account.id)))
+  ) {
+    console.warn(
+      `dsh-paseo/antigravity: default account ${chosen} cannot run; agent stays on the system sign-in`,
+    );
+    return { accountId: SYSTEM_ACCOUNT_ID, autoCreated: false };
+  }
+  return { accountId: chosen, autoCreated: false };
+}
+
 export function registerHooks(
   server: PluginServerContext,
   service: AccountService,
@@ -395,48 +436,14 @@ export function registerHooks(
       if (explicit && explicit !== AUTO_ACCOUNT_ID) {
         return model ? { ...request, metadata: baseMetadata } : undefined;
       }
-      const state = await service.state();
-      if (explicit === AUTO_ACCOUNT_ID || state.defaultAccountId === AUTO_ACCOUNT_ID) {
-        const picked = (await fallback?.pickBest?.(model)) ?? state.resolvedDefaultAccountId ?? SYSTEM_ACCOUNT_ID;
-        return {
-          ...request,
-          metadata: {
-            ...baseMetadata,
-            [ACCOUNT_METADATA_KEY]: picked,
-            [CREATED_AUTO_METADATA_KEY]: true,
-          },
-        };
-      }
-      let chosen: string = state.defaultAccountId;
-      const fallbackSettings = service.fallbackSettings();
-      if (fallbackSettings.enabled && fallback) {
-        const problem = await fallback.healthOf(chosen, model);
-        if (problem) {
-          const better = await fallback.pickNext(chosen, new Set([chosen]), model);
-          if (better) chosen = better;
-        } else if (model && fallback.lowQuotaTarget) {
-          const preemptive = await fallback.lowQuotaTarget(chosen, model);
-          if (preemptive) chosen = preemptive;
-        }
-      }
-      if (chosen === SYSTEM_ACCOUNT_ID) {
-        return model ? { ...request, metadata: baseMetadata } : undefined;
-      }
-      const account = service.store.get(chosen);
-      if (
-        !account ||
-        account.unsafeDetail ||
-        service.knownStatus(account.id) === "signed-out" ||
-        (typeof service.hasSignInFile === "function" && !(await service.hasSignInFile(account.id)))
-      ) {
-        console.warn(
-          `dsh-paseo/antigravity: default account ${chosen} cannot run; new agent stays on the system sign-in`,
-        );
-        return model ? { ...request, metadata: baseMetadata } : undefined;
-      }
+      const resolved = await resolveInitialAccount(service, fallback, model, explicit);
       return {
         ...request,
-        metadata: { ...baseMetadata, [ACCOUNT_METADATA_KEY]: chosen },
+        metadata: {
+          ...baseMetadata,
+          [ACCOUNT_METADATA_KEY]: resolved.accountId,
+          ...(resolved.autoCreated ? { [CREATED_AUTO_METADATA_KEY]: true } : {}),
+        },
       };
     }),
   );
@@ -451,19 +458,29 @@ export function registerHooks(
         const { paseo } = ctx;
         if (!isAntigravityProvider(request.provider)) return undefined;
         await service.init();
-        let accountId = accountIdFromMetadata(request.metadata);
+        const rawSelected = request.metadata?.[ACCOUNT_METADATA_KEY];
+        const hasAssignedAccount = typeof rawSelected === "string" && rawSelected.length > 0;
         const createdModel =
           typeof request.metadata?.[CREATED_MODEL_METADATA_KEY] === "string"
             ? (request.metadata[CREATED_MODEL_METADATA_KEY] as string)
             : null;
-        const needsAuto = accountId === AUTO_ACCOUNT_ID;
+        // Mid-chat provider switches (Paseo 0.19+) enter `agent.open.before` without firing
+        // `agent.create.before`, leaving both ACCOUNT_METADATA_KEY and CREATED_MODEL_METADATA_KEY unset.
+        const needsDefaultAssignment =
+          !hasAssignedAccount &&
+          !createdModel &&
+          request.purpose !== "history" &&
+          typeof service.state === "function";
+        let accountId = accountIdFromMetadata(request.metadata);
+        const needsAuto = !needsDefaultAssignment && accountId === AUTO_ACCOUNT_ID;
         const needsFallback =
+          !needsDefaultAssignment &&
           request.purpose !== "history" &&
           service.fallbackSettings().enabled &&
           Boolean(fallback) &&
           !pending.isManual(request.agentId);
         let model = createdModel;
-        if (needsAuto || needsFallback) {
+        if (needsDefaultAssignment || needsAuto || needsFallback) {
           const ref = paseo.agents.ref(request.agentId);
           const currentModel = typeof ref.current === "function" ? ref.current()?.model : undefined;
           if (currentModel) {
@@ -471,6 +488,19 @@ export function registerHooks(
           } else {
             const snapshot = await ref.refresh().catch(() => null);
             model = snapshot?.agent.model ?? createdModel;
+          }
+        }
+        if (needsDefaultAssignment) {
+          const resolved = await resolveInitialAccount(service, fallback, model, null);
+          accountId = resolved.accountId;
+          const ref = paseo.agents.ref(request.agentId);
+          if (typeof ref.setMetadata === "function") {
+            const assignedPatch: Record<string, string | boolean> = {
+              [ACCOUNT_METADATA_KEY]: accountId,
+              ...(resolved.autoCreated ? { [CREATED_AUTO_METADATA_KEY]: true } : {}),
+              ...(model ? { [CREATED_MODEL_METADATA_KEY]: model } : {}),
+            };
+            void ref.setMetadata(assignedPatch).catch(() => undefined);
           }
         }
         if (needsAuto) {

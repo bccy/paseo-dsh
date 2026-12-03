@@ -73,6 +73,8 @@ export function createUsageSource(service: AccountService): UsageSourceRegistrat
     id: "dsh-paseo-antigravity-accounts",
     label: "Antigravity accounts",
     icon: "antigravity-icon.svg",
+    providers: ["antigravity"],
+    refresh: "manual",
     input,
     async discover(scope: UsageScope) {
       if (scope.kind !== "global") return [];

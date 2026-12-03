@@ -240,9 +240,15 @@ export class RewindLiveMonitor {
     const candidates: WatchCandidate[] = [];
     for (const entry of entries) {
       const agent = entry.agent;
-      if (agent.provider !== PROVIDER_ID || agent.internal === true) continue;
-      if (agent.archivedAt !== null && agent.archivedAt !== undefined) continue;
-      if (agent.status === "closed") continue;
+      if (
+        agent.provider !== PROVIDER_ID ||
+        agent.internal === true ||
+        (agent.archivedAt !== null && agent.archivedAt !== undefined) ||
+        agent.status === "closed"
+      ) {
+        this.#unwatch(agent.id);
+        continue;
+      }
       const updatedAt = Date.parse(agent.updatedAt);
       if (!Number.isFinite(updatedAt) || this.#now() - updatedAt > WATCH_RECENT_MS) continue;
       candidates.push({ id: agent.id, updatedAt });

@@ -285,7 +285,13 @@ export function contributeAntigravityClient(
           title,
           icon: "FileStack",
           context: "agent",
-          onSelect: ({ openPanel }) => openPanel(ARTIFACTS_PANEL_ID),
+          onSelect: ({ agent, workspaceLayout, openPanel }) => {
+            if (typeof workspaceLayout?.open === "function") {
+              workspaceLayout.open({ panelId: ARTIFACTS_PANEL_ID, params: { agentId: agent.id } });
+              return;
+            }
+            openPanel(ARTIFACTS_PANEL_ID);
+          },
         }),
     ),
     ...(typeof client.addAttachmentSource === "function"

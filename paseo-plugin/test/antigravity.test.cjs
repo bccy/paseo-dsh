@@ -5554,3 +5554,190 @@ test("ask_question tool_call maps to structured Q&A summary and fields in dsh-to
   assert.equal(skipped.fields?.receipt, "已跳过");
   assert.equal(skipped.fields?.args[1]?.value, "文本输入");
 });
+
+test("Antigravity UsageSource declares manual refresh, providers hint, and split manifest requirements (Paseo 0.19.0)", () => {
+  const { createUsageSource } = require("../server/antigravity/usage.ts");
+  const source = createUsageSource({});
+  assert.equal(source.refresh, "manual");
+  assert.deepEqual(source.providers, ["antigravity"]);
+
+  const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, "..", "paseo-plugin.json"), "utf8"));
+  assert.equal(manifest.requirements.paseo, ">=0.19.0");
+  assert.equal(manifest.requirements.app, ">=0.18.2");
+});
+
+test("agent.open.before routes mid-chat provider switches through default profile and Auto routing (Paseo 0.19.0)", async () => {
+  const { registerHooks, PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const { profileCliDir } = require("../server/antigravity/paths.ts");
+
+  const runCase = async ({ defaultAccountId, requestMetadata, purpose = "interactive", pickBestResult = null }) => {
+    const hooks = [];
+    const fakeServer = {
+      addHook: (name, handler) => {
+        hooks.push({ name, handler });
+        return () => {};
+      },
+    };
+    const ensured = [];
+    const accounts = new Map([
+      ["acct-p1", { id: "acct-p1", label: "P1", unsafeDetail: null }],
+      ["acct-p2", { id: "acct-p2", label: "P2", unsafeDetail: null }],
+    ]);
+    const fakeService = {
+      init: async () => {},
+      state: async () => ({
+        defaultAccountId,
+        resolvedDefaultAccountId: defaultAccountId === agContracts.AUTO_ACCOUNT_ID ? "acct-p1" : defaultAccountId,
+      }),
+      fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "order", preemptiveThreshold: 0 }),
+      knownStatus: () => "signed-in",
+      hasSignInFile: async () => true,
+      store: { get: (id) => accounts.get(id) ?? null },
+      ensureAccountProfile: async (id) => {
+        ensured.push(id);
+      },
+    };
+    const fakeFallback = {
+      healthOf: async () => null,
+      redirectForOpen: async () => null,
+      pickNext: async () => null,
+      pickBest: async () => pickBestResult,
+    };
+    const metadataWrites = [];
+    const fakePaseo = {
+      agents: {
+        ref: () => ({
+          current: () => ({ id: "ag-switch", model: "gemini-3-pro" }),
+          refresh: async () => ({ agent: { id: "ag-switch", model: "gemini-3-pro" } }),
+          setMetadata: async (patch) => {
+            metadataWrites.push(patch);
+          },
+        }),
+      },
+    };
+    const unregister = registerHooks(fakeServer, fakeService, new PendingSwitches(), fakeFallback, {
+      registerOpenBefore: true,
+    });
+    try {
+      const openBefore = hooks.find((h) => h.name === "agent.open.before");
+      assert.ok(openBefore, "expected agent.open.before hook");
+      const result = await openBefore.handler(
+        {
+          request: {
+            agentId: "ag-switch",
+            provider: "antigravity",
+            purpose,
+            metadata: requestMetadata,
+            env: {},
+          },
+        },
+        { paseo: fakePaseo },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      return { result, metadataWrites, ensured };
+    } finally {
+      for (const remove of unregister) remove();
+    }
+  };
+
+  // Case A: Mid-chat switch into Antigravity with default profile account
+  const profileSwitch = await runCase({
+    defaultAccountId: "acct-p1",
+    requestMetadata: {},
+  });
+  assert.equal(profileSwitch.result.env.ANTIGRAVITY_HOME, profileCliDir("acct-p1"));
+  assert.deepEqual(profileSwitch.ensured, ["acct-p1"]);
+  assert.equal(profileSwitch.metadataWrites.length, 1);
+  assert.equal(profileSwitch.metadataWrites[0][agContracts.ACCOUNT_METADATA_KEY], "acct-p1");
+  assert.equal(profileSwitch.metadataWrites[0][agContracts.CREATED_MODEL_METADATA_KEY], "gemini-3-pro");
+
+  // Case B: Mid-chat switch into Antigravity with Auto default routing
+  const autoSwitch = await runCase({
+    defaultAccountId: agContracts.AUTO_ACCOUNT_ID,
+    requestMetadata: {},
+    pickBestResult: "acct-p2",
+  });
+  assert.equal(autoSwitch.result.env.ANTIGRAVITY_HOME, profileCliDir("acct-p2"));
+  assert.deepEqual(autoSwitch.ensured, ["acct-p2"]);
+  assert.equal(autoSwitch.metadataWrites.length, 1);
+  assert.equal(autoSwitch.metadataWrites[0][agContracts.ACCOUNT_METADATA_KEY], "acct-p2");
+  assert.equal(autoSwitch.metadataWrites[0][agContracts.CREATED_AUTO_METADATA_KEY], true);
+
+  // Case C: Legacy system agent (has CREATED_MODEL_METADATA_KEY) must stay on system and not overwrite metadata
+  const legacySystem = await runCase({
+    defaultAccountId: "acct-p1",
+    requestMetadata: { [agContracts.CREATED_MODEL_METADATA_KEY]: "gemini-3-pro" },
+  });
+  assert.equal(legacySystem.result.env.ANTIGRAVITY_HOME, undefined);
+  assert.deepEqual(legacySystem.ensured, []);
+  assert.equal(legacySystem.metadataWrites.length, 0);
+
+  // Case D: History-only open without metadata must not reroute or persist metadata
+  const historyOpen = await runCase({
+    defaultAccountId: "acct-p1",
+    requestMetadata: {},
+    purpose: "history",
+  });
+  assert.equal(historyOpen.result.env.ANTIGRAVITY_HOME, undefined);
+  assert.equal(historyOpen.metadataWrites.length, 0);
+});
+
+test("open-artifacts command prefers workspaceLayout.open and falls back to openPanel on 0.18 apps (Paseo 0.19.0)", () => {
+  const { contributeAntigravityClient } = require("../client/antigravity/index.ts");
+  const commands = [];
+  const noop = () => {};
+  const fakeClient = {
+    paseo: {
+      agents: {
+        list: async () => ({
+          entries: [],
+          subscription: { subscribe: () => noop, release: async () => {} },
+        }),
+      },
+    },
+    rpc: async () => ({}),
+    subscribe: () => ({ ready: Promise.resolve(), close: noop, unsubscribe: noop }),
+    addComposerPill: () => ({ update: noop, remove: noop }),
+    addComposerItem: () => noop,
+    addSettingsScreen: () => noop,
+    addScreen: () => noop,
+    addSidebarFooterItem: () => noop,
+    addWorkspaceRowBadgeItem: () => noop,
+    addSlashCommand: () => noop,
+    addCommandCenterItem: (spec) => {
+      commands.push(spec);
+      return noop;
+    },
+    addTimelineTransformer: () => noop,
+    addTimelineRenderer: () => noop,
+    addAgentPanel: () => noop,
+    addAttachmentSource: () => noop,
+    openScreen: noop,
+    openAgentPanel: noop,
+  };
+  const handle = contributeAntigravityClient(fakeClient, { consoleScreenId: "dsh-console" });
+  try {
+    const openArtifacts = commands.find((cmd) => cmd.id === "open-artifacts");
+    assert.ok(openArtifacts, "expected open-artifacts command");
+
+    const layoutCalls = [];
+    const legacyCalls = [];
+    openArtifacts.onSelect({
+      agent: { id: "ag-42" },
+      workspaceLayout: {
+        open: (target) => layoutCalls.push(target),
+      },
+      openPanel: (id) => legacyCalls.push(id),
+    });
+    assert.deepEqual(layoutCalls, [{ panelId: "artifacts", params: { agentId: "ag-42" } }]);
+    assert.deepEqual(legacyCalls, []);
+
+    openArtifacts.onSelect({
+      agent: { id: "ag-42" },
+      openPanel: (id) => legacyCalls.push(id),
+    });
+    assert.deepEqual(legacyCalls, ["artifacts"]);
+  } finally {
+    handle.dispose();
+  }
+});

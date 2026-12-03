@@ -776,6 +776,40 @@ async function main() {
       monitor.watchedAgents().includes("recent-dsh") === false,
       JSON.stringify(monitor.watchedAgents()),
     );
+    // Mid-chat provider switch (Paseo 0.19.0): switching a watched DSH agent to another provider
+    // must immediately release its timeline subscription so slots do not leak.
+    const switchedId = "many-0";
+    check(
+      "a recent DSH agent from snapshot is watched before provider switch",
+      monitor.watchedAgents().includes(switchedId) === true,
+      JSON.stringify(monitor.watchedAgents()),
+    );
+    fake.directory.handlers?.update({
+      type: "agent_update",
+      payload: {
+        kind: "upsert",
+        agent: agentEntry(switchedId, { updatedAt: recent, provider: "antigravity" }).agent,
+      },
+    });
+    check(
+      "an agent switched to another provider mid-chat is immediately unwatched",
+      monitor.watchedAgents().includes(switchedId) === false,
+      JSON.stringify(monitor.watchedAgents()),
+    );
+    // Closing or archiving a watched DSH agent must also unwatch immediately.
+    const closedId = "many-1";
+    fake.directory.handlers?.update({
+      type: "agent_update",
+      payload: {
+        kind: "upsert",
+        agent: agentEntry(closedId, { updatedAt: recent, status: "closed" }).agent,
+      },
+    });
+    check(
+      "a closed DSH agent is immediately unwatched",
+      monitor.watchedAgents().includes(closedId) === false,
+      JSON.stringify(monitor.watchedAgents()),
+    );
     monitor.dispose();
     await settle();
     check("dispose releases the directory observation", fake.directory.released === true);
