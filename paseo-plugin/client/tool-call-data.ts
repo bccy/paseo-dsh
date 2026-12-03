@@ -3028,6 +3028,7 @@ const PASEO_MCP_ICONS: Record<string, string> = {
   list_workspaces: "FolderOpen",
   archive_workspace: "FolderOpen",
   rename_workspace: "FolderOpen",
+  update_workspace: "FolderOpen",
   create_agent: "Bot",
   send_agent_prompt: "Bot",
   get_agent_status: "Bot",

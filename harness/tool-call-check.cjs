@@ -4036,9 +4036,22 @@ console.log("runtime component checks (expandedMaxHeight, Read/HighlightedLine a
       react: () => reactStub,
       "react/jsx-runtime": () => jsxRuntimeStub,
       "react-native": () => rnStub,
-      "@getpaseo/plugin": () => ({ defineSettings: (config) => config }),
+      "@getpaseo/plugin": () => ({
+        defineSettings: (config) => config,
+        defineRpc: (config) => config,
+      }),
       "@getpaseo/plugin/client": () => ({
         useSettings: () => ({ status: "ready", values: currentStyleSettings }),
+        useAgent: () => undefined,
+        useRpc: () => async () => ({
+          dataUri: null,
+          mime: null,
+          errorCode: "unreadable",
+          errorDetail: null,
+          bytes: null,
+          limit: null,
+          tooLarge: false,
+        }),
       }),
       "@getpaseo/plugin/client/react-native": () => ({
         Icon: "Icon",

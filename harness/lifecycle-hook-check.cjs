@@ -43,10 +43,10 @@ const expectedCaptureHooks = [
   'agent.permission.before', 'agent.permission.after', 'agent.archive.after',
 ];
 // Full allowlist of hooks registered on a pure-DSH host (no `agent.open.before`):
-// 6 DSH capture hooks + 4 Antigravity lifecycle hooks + 3 fallback hooks + 2 orchestrator hooks.
+// 6 DSH capture hooks + 5 Antigravity lifecycle hooks + 3 fallback hooks + 2 orchestrator hooks.
 const expectedPureDshHooks = [
   ...expectedCaptureHooks,
-  'agent.create.before', 'agent.turn.after', 'agent.turn.after', 'agent.archive.after',
+  'agent.create.before', 'agent.turn.before', 'agent.turn.after', 'agent.turn.after', 'agent.archive.after',
   'agent.turn.before', 'agent.archive.after', 'agent.turn.after',
   'agent.turn.after', 'agent.archive.after',
 ];

@@ -207,10 +207,22 @@ try {
   applyError = error;
 }
 check('the real bridge entry loads and registers its hooks', applyError === undefined, applyError?.message);
+const expectedIdentityVars = [
+  'DSH_PASEO_AGENT_ID',
+  'DSH_PASEO_AGENT_CWD',
+  'DSH_PASEO_WORKSPACE_ID',
+  'DSH_PASEO_AGENT_PROVIDER',
+  'DSH_PASEO_AGENT_MODE',
+  'DSH_PASEO_HUB_CONFIG_JSON',
+].sort();
+const actualIdentityVars = shellResolvers[0]?.variables
+  ? Object.keys(shellResolvers[0].variables).sort()
+  : [];
 check('the bridge registers its per-execution identity resolver',
   shellResolvers.length === 1 && shellResolvers[0].name === 'paseo-identity'
     && typeof shellResolvers[0].resolve === 'function'
-    && Object.keys(shellResolvers[0].variables).length === 3);
+    && JSON.stringify(actualIdentityVars) === JSON.stringify(expectedIdentityVars),
+  actualIdentityVars.join(', ') || '(none)');
 
 const fsHandlers = scopes.get('fs');
 const toolsHandlers = scopes.get('tools');
