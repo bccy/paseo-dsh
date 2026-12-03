@@ -23,32 +23,49 @@ import { join } from "node:path";
 import { dshHome } from "./bootstrap";
 
 /**
- * The three Paseo identity values of one agent, as Paseo hands them over.
+ * The per-session Paseo identity and Hub metadata of one agent, as Paseo hands
+ * them over.
  *
  * Every field is optional: the workspace id is absent for an agent that belongs
- * to no workspace, and a session opened without a Paseo agent identity has none
- * of them. Missing is "unknown", never "reuse another session's value".
+ * to no workspace, the provider/mode/Hub config fields are present only for Hub
+ * or launchEnv-configured runs, and a session opened without Paseo metadata has
+ * none of them. Missing is "unknown", never "reuse another session's value".
  */
 export interface PaseoAgentIdentity {
   agentId?: string;
   agentCwd?: string;
   workspaceId?: string;
+  agentProvider?: string;
+  agentMode?: string;
+  hubConfigJson?: string;
 }
 
-/** Env var names the daemon uses for that identity. */
+/** Env var names the daemon / Paseo Hub uses for per-session metadata. */
 const ENV_KEYS = {
   agentId: "PASEO_AGENT_ID",
   agentCwd: "PASEO_AGENT_CWD",
   workspaceId: "PASEO_WORKSPACE_ID",
+  agentProvider: "PASEO_AGENT_PROVIDER",
+  agentMode: "PASEO_AGENT_MODE",
+  hubConfigJson: "PASEO_HUB_CONFIG_JSON",
 } as const;
 
+const IDENTITY_FIELDS = [
+  "agentId",
+  "agentCwd",
+  "workspaceId",
+  "agentProvider",
+  "agentMode",
+  "hubConfigJson",
+] as const;
+
 /**
- * Extract the identity a session open asked for.
+ * Extract the per-session Paseo metadata a session open asked for.
  *
  * Values are trimmed and empty strings are dropped: a daemon that injects the
- * key with an empty value means "no identity", not "empty agent id". Returns
- * `undefined` when the env carries none of the three keys, so callers can omit
- * the frame field entirely instead of sending an empty object.
+ * key with an empty value means "no value", not "empty id". Returns `undefined`
+ * when the env carries none of the known keys, so callers can omit the frame
+ * field entirely instead of sending an empty object.
  *
  * @param env - the session's `config.env`, as received from Paseo.
  */
@@ -57,7 +74,7 @@ export function paseoIdentityFromEnv(
 ): PaseoAgentIdentity | undefined {
   if (env === undefined) return undefined;
   const identity: PaseoAgentIdentity = {};
-  for (const field of ["agentId", "agentCwd", "workspaceId"] as const) {
+  for (const field of IDENTITY_FIELDS) {
     const raw = env[ENV_KEYS[field]];
     if (typeof raw !== "string") continue;
     const value = raw.trim();
@@ -94,6 +111,9 @@ export function buildIdentityBashEnvScript(originalBashEnv: string | undefined):
     'if [ -n "${DSH_PASEO_AGENT_ID-}" ]; then export PASEO_AGENT_ID="$DSH_PASEO_AGENT_ID"; fi',
     'if [ -n "${DSH_PASEO_AGENT_CWD-}" ]; then export PASEO_AGENT_CWD="$DSH_PASEO_AGENT_CWD"; fi',
     'if [ -n "${DSH_PASEO_WORKSPACE_ID-}" ]; then export PASEO_WORKSPACE_ID="$DSH_PASEO_WORKSPACE_ID"; fi',
+    'if [ -n "${DSH_PASEO_AGENT_PROVIDER-}" ]; then export PASEO_AGENT_PROVIDER="$DSH_PASEO_AGENT_PROVIDER"; fi',
+    'if [ -n "${DSH_PASEO_AGENT_MODE-}" ]; then export PASEO_AGENT_MODE="$DSH_PASEO_AGENT_MODE"; fi',
+    'if [ -n "${DSH_PASEO_HUB_CONFIG_JSON-}" ]; then export PASEO_HUB_CONFIG_JSON="$DSH_PASEO_HUB_CONFIG_JSON"; fi',
   ];
   if (originalBashEnv !== undefined) {
     lines.push(

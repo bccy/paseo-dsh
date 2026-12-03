@@ -922,6 +922,9 @@ console.log("\na per-session env the shared process cannot apply");
   process.env.DSH_PASEO_AGENT_ID = "outer-agent-id";
   process.env.DSH_PASEO_AGENT_CWD = process.cwd();
   process.env.DSH_PASEO_WORKSPACE_ID = "outer-workspace-id";
+  process.env.DSH_PASEO_AGENT_PROVIDER = "outer-provider";
+  process.env.DSH_PASEO_AGENT_MODE = "outer-mode";
+  process.env.DSH_PASEO_HUB_CONFIG_JSON = '{"outer":true}';
   const envConn = await registration.connect({ capabilities: ["prompt.message"] });
   const envEvents = [];
   envConn.onEvent((event) => envEvents.push(event));
@@ -961,11 +964,16 @@ console.log("\na per-session env the shared process cannot apply");
   const appliedValue = "applied-by-first-session";
 
   // The first open of this connection defines the spawn env, exactly as the first
-  // session of a real connection does.
+  // session of a real connection does — including Paseo Hub's per-execution
+  // launchEnv keys, which must not leak into the shared child or trigger env
+  // warnings for later ordinary sessions.
   const first = await openWith("env-first", cwdA, {
     PASEO_AGENT_ID: "agent-first",
     PASEO_AGENT_CWD: cwdA,
     PASEO_WORKSPACE_ID: "workspace-first",
+    PASEO_AGENT_PROVIDER: "deepseek-harness-native",
+    PASEO_AGENT_MODE: "build",
+    PASEO_HUB_CONFIG_JSON: '{"triggers":[{"name":"first-hub-run"}]}',
     [appliedKey]: appliedValue,
   });
   check(
@@ -1024,7 +1032,14 @@ console.log("\na per-session env the shared process cannot apply");
   // The point of this section: none of the daemon's per-agent identity keys may
   // ride into a process serving several agents. Restoring any one of them (a
   // mutation) turns exactly that key's check red.
-  for (const identityKey of ["PASEO_AGENT_ID", "PASEO_AGENT_CWD", "PASEO_WORKSPACE_ID"]) {
+  for (const identityKey of [
+    "PASEO_AGENT_ID",
+    "PASEO_AGENT_CWD",
+    "PASEO_WORKSPACE_ID",
+    "PASEO_AGENT_PROVIDER",
+    "PASEO_AGENT_MODE",
+    "PASEO_HUB_CONFIG_JSON",
+  ]) {
     check(
       `…but not ${identityKey}: the shared child cannot honour a per-session identity`,
       childSpawnEnv !== undefined && !(identityKey in childSpawnEnv.env),
@@ -1035,8 +1050,15 @@ console.log("\na per-session env the shared process cannot apply");
   // carries, and the child gets a `BASH_ENV` (so its bash tools see their own
   // session's identity) — that script re-exports `PASEO_*` from `DSH_PASEO_*` the
   // moment any bash starts, so keeping them leaks the OUTER agent's identity past
-  // the removal of the three `PASEO_*` keys.
-  for (const outerKey of ["DSH_PASEO_AGENT_ID", "DSH_PASEO_AGENT_CWD", "DSH_PASEO_WORKSPACE_ID"]) {
+  // the removal of the `PASEO_*` keys.
+  for (const outerKey of [
+    "DSH_PASEO_AGENT_ID",
+    "DSH_PASEO_AGENT_CWD",
+    "DSH_PASEO_WORKSPACE_ID",
+    "DSH_PASEO_AGENT_PROVIDER",
+    "DSH_PASEO_AGENT_MODE",
+    "DSH_PASEO_HUB_CONFIG_JSON",
+  ]) {
     check(
       `…and not ${outerKey} either: BASH_ENV would re-export it as ${outerKey.slice(4)}`,
       childSpawnEnv !== undefined && !(outerKey in childSpawnEnv.env),
@@ -1111,11 +1133,14 @@ console.log("\na per-session env the shared process cannot apply");
   // session sets none at all), so a warning that listed them would be listing
   // exactly the noise the exemption removes.
   check(
-    "…and not the keys the daemon injects per agent",
+    "…and not the keys the daemon or Paseo Hub injects per session",
     text !== ""
       && !text.includes("PASEO_AGENT_ID")
       && !text.includes("PASEO_AGENT_CWD")
-      && !text.includes("PASEO_WORKSPACE_ID"),
+      && !text.includes("PASEO_WORKSPACE_ID")
+      && !text.includes("PASEO_AGENT_PROVIDER")
+      && !text.includes("PASEO_AGENT_MODE")
+      && !text.includes("PASEO_HUB_CONFIG_JSON"),
     JSON.stringify(warnings[0]?.notice?.description ?? ""),
   );
 

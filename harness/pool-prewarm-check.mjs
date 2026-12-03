@@ -472,6 +472,9 @@ console.log("\na first session whose env carries only the identity keys keeps th
     PASEO_AGENT_ID: "agent-identity-only",
     PASEO_AGENT_CWD: PRIMED_WORKSPACE,
     PASEO_WORKSPACE_ID: "workspace-identity-only",
+    PASEO_AGENT_PROVIDER: "deepseek-harness-native",
+    PASEO_AGENT_MODE: "build",
+    PASEO_HUB_CONFIG_JSON: '{"triggers":[{"name":"prewarm-hub-check"}]}',
   });
   check("…its session opened", opened.ready === true, opened.ready ? "ready" : (opened.error ?? "no error"));
   check(
@@ -582,6 +585,47 @@ console.log("\na first session with a non-identity env key retires the unused pr
       && retireLine.includes(`pid ${String(oldPid)}`)
       && retireLine.includes(APPLIED_ENV_KEY),
     retireLine ?? "(nothing logged)",
+  );
+
+  // After that custom-env session closes and the shared child becomes idle
+  // (zero active claims), a later ordinary session must retire that idle child
+  // instead of inheriting its custom env and emitting a warning forever.
+  await retireConn.send({
+    type: "session.close",
+    requestId: "close-env-retires-prewarm",
+    sessionId: "env-retires-prewarm",
+  });
+  await sleep(150);
+  const idleStderrMark = stderrChunks.length;
+  const ordinary = await openSession(retireConn, retireEvents, "ordinary-after-idle-custom-env", {
+    PASEO_AGENT_ID: "agent-ordinary",
+    PASEO_AGENT_CWD: PRIMED_WORKSPACE,
+  });
+  const afterIdleSpawns = spawns().slice(spawnMark);
+  const cleanPid = afterIdleSpawns.at(-1)?.pid;
+  check(
+    "after the custom-env session closes, a later ordinary session gets no env warning",
+    ordinary.ready === true
+      && ordinary.events.every((event) => event.notice?.title !== "会话环境变量未生效"),
+    ordinary.ready
+      ? `ready; notices ${ordinary.events.filter((event) => event.type === "session.notice").map((event) => String(event.notice?.title)).join(",") || "(none)"}`
+      : (ordinary.error ?? "no error"),
+  );
+  check(
+    "…by retiring the idle custom-env child and spawning a clean one without the earlier custom key",
+    cleanPid !== undefined && cleanPid !== newPid
+      && !(APPLIED_ENV_KEY in (spawnEnvs().get(cleanPid) ?? {})),
+    `old=${String(newPid)} clean=${String(cleanPid)} hasKey=${String(APPLIED_ENV_KEY in (spawnEnvs().get(cleanPid ?? 0) ?? {}))}`,
+  );
+  const idleRetireLine = stderrChunks.slice(idleStderrMark).join("")
+    .split("\n")
+    .find((line) => line.includes("idle shared dsh") && line.includes("retiring it"));
+  check(
+    "…and the idle retirement is reported on stderr, naming the retired pid and differing key",
+    newPid !== undefined && idleRetireLine !== undefined
+      && idleRetireLine.includes(`pid ${String(newPid)}`)
+      && idleRetireLine.includes(APPLIED_ENV_KEY),
+    idleRetireLine ?? "(nothing logged)",
   );
   await retireConn.close();
 }

@@ -110,7 +110,14 @@ const executionFor = (sessionId) => ({
   agent: { session: { header: { id: sessionId } } },
 });
 
-const agentA = { agentId: "agent-a", agentCwd: "/workspace/a", workspaceId: "wks-a" };
+const agentA = {
+  agentId: "agent-a",
+  agentCwd: "/workspace/a",
+  workspaceId: "wks-a",
+  agentProvider: "deepseek-harness-native",
+  agentMode: "build",
+  hubConfigJson: '{"triggers":[{"name":"auto-evolve","prompt":"$HOME `id`"}]}',
+};
 const agentB = { agentId: "agent-b", agentCwd: "/workspace/b", workspaceId: "wks-b" };
 
 console.log("\nper-session identity table (bridge side)\n");
@@ -122,13 +129,19 @@ console.log("\nper-session identity table (bridge side)\n");
   const envA = server.identityEnvForExecution(executionFor("sess-a"));
   const envB = server.identityEnvForExecution(executionFor("sess-b"));
   check(
-    "two sessions get their own agent id / cwd / workspace id",
+    "two sessions get their own agent id / cwd / workspace id and Hub metadata",
     envA.DSH_PASEO_AGENT_ID === "agent-a"
       && envA.DSH_PASEO_AGENT_CWD === "/workspace/a"
       && envA.DSH_PASEO_WORKSPACE_ID === "wks-a"
+      && envA.DSH_PASEO_AGENT_PROVIDER === "deepseek-harness-native"
+      && envA.DSH_PASEO_AGENT_MODE === "build"
+      && envA.DSH_PASEO_HUB_CONFIG_JSON === agentA.hubConfigJson
       && envB.DSH_PASEO_AGENT_ID === "agent-b"
       && envB.DSH_PASEO_AGENT_CWD === "/workspace/b"
-      && envB.DSH_PASEO_WORKSPACE_ID === "wks-b",
+      && envB.DSH_PASEO_WORKSPACE_ID === "wks-b"
+      && !("DSH_PASEO_AGENT_PROVIDER" in envB)
+      && !("DSH_PASEO_AGENT_MODE" in envB)
+      && !("DSH_PASEO_HUB_CONFIG_JSON" in envB),
     `A=${JSON.stringify(envA)} B=${JSON.stringify(envB)}`,
   );
   check(
@@ -221,34 +234,41 @@ console.log("\nBASH_ENV hook (plugin side)\n");
       env: { PATH: process.env.PATH, BASH_ENV: script, ...env },
     });
 
-    const noIdentity = runHook({}, 'printf "%s|%s|%s" "${PASEO_AGENT_ID-<unset>}" "${PASEO_AGENT_CWD-<unset>}" "${PASEO_WORKSPACE_ID-<unset>}"');
+    const noIdentity = runHook(
+      {},
+      'printf "%s|%s|%s|%s|%s|%s" "${PASEO_AGENT_ID-<unset>}" "${PASEO_AGENT_CWD-<unset>}" "${PASEO_WORKSPACE_ID-<unset>}" "${PASEO_AGENT_PROVIDER-<unset>}" "${PASEO_AGENT_MODE-<unset>}" "${PASEO_HUB_CONFIG_JSON-<unset>}"',
+    );
     check(
       "with no DSH_PASEO_* the hook exports NOTHING (unset, not empty)",
-      noIdentity.status === 0 && noIdentity.stdout === "<unset>|<unset>|<unset>",
+      noIdentity.status === 0 && noIdentity.stdout === "<unset>|<unset>|<unset>|<unset>|<unset>|<unset>",
       `status=${String(noIdentity.status)} stdout=${JSON.stringify(noIdentity.stdout)}`,
     );
 
     const partial = runHook(
       { DSH_PASEO_AGENT_ID: "agent-a" },
-      'printf "%s|%s|%s" "${PASEO_AGENT_ID-<unset>}" "${PASEO_AGENT_CWD-<unset>}" "${PASEO_WORKSPACE_ID-<unset>}"',
+      'printf "%s|%s|%s|%s|%s|%s" "${PASEO_AGENT_ID-<unset>}" "${PASEO_AGENT_CWD-<unset>}" "${PASEO_WORKSPACE_ID-<unset>}" "${PASEO_AGENT_PROVIDER-<unset>}" "${PASEO_AGENT_MODE-<unset>}" "${PASEO_HUB_CONFIG_JSON-<unset>}"',
     );
     check(
       "only the identity fields that are present are exported",
-      partial.status === 0 && partial.stdout === "agent-a|<unset>|<unset>",
+      partial.status === 0 && partial.stdout === "agent-a|<unset>|<unset>|<unset>|<unset>|<unset>",
       `status=${String(partial.status)} stdout=${JSON.stringify(partial.stdout)}`,
     );
 
+    const hubJson = '{"triggers":[{"name":"auto-evolve","prompt":"$HOME `id`"}]}';
     const full = runHook(
       {
         DSH_PASEO_AGENT_ID: "agent-a",
         DSH_PASEO_AGENT_CWD: "/workspace/a",
         DSH_PASEO_WORKSPACE_ID: "wks-a",
+        DSH_PASEO_AGENT_PROVIDER: "deepseek-harness-native",
+        DSH_PASEO_AGENT_MODE: "build",
+        DSH_PASEO_HUB_CONFIG_JSON: hubJson,
       },
-      'printf "%s|%s|%s" "$PASEO_AGENT_ID" "$PASEO_AGENT_CWD" "$PASEO_WORKSPACE_ID"',
+      'printf "%s|%s|%s|%s|%s|%s" "$PASEO_AGENT_ID" "$PASEO_AGENT_CWD" "$PASEO_WORKSPACE_ID" "$PASEO_AGENT_PROVIDER" "$PASEO_AGENT_MODE" "$PASEO_HUB_CONFIG_JSON"',
     );
     check(
-      "a full identity maps to the real PASEO_* names",
-      full.status === 0 && full.stdout === "agent-a|/workspace/a|wks-a",
+      "a full identity (including Hub launchEnv fields) maps literally to PASEO_* names",
+      full.status === 0 && full.stdout === `agent-a|/workspace/a|wks-a|deepseek-harness-native|build|${hubJson}`,
       `status=${String(full.status)} stdout=${JSON.stringify(full.stdout)}`,
     );
 

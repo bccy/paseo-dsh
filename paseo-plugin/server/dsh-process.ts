@@ -32,50 +32,53 @@ import { createFrameReader, splitFrames, type FrameReader } from "./frame-reader
 export type { JsonValue } from "./json-value";
 
 /**
- * Environment keys Paseo's daemon injects into **every agent open**.
+ * Environment keys Paseo's daemon or Paseo Hub injects **per session**.
  *
- * Host 0.16 spells them out in `agentIdentityEnv` (`agent-manager.js` under the
- * package's `dist/server/server/agent/`): `PASEO_AGENT_ID`, the agent's own cwd
- * as `PASEO_AGENT_CWD`, and — only when the agent belongs to a workspace —
- * `PASEO_WORKSPACE_ID`. The workspace id cannot be derived from the cwd because
- * several workspaces can share one directory.
+ * Host 0.16 spells out the daemon identity keys in `agentIdentityEnv`
+ * (`agent-manager.js` under the package's `dist/server/server/agent/`):
+ * `PASEO_AGENT_ID`, the agent's own cwd as `PASEO_AGENT_CWD`, and — only when
+ * the agent belongs to a workspace — `PASEO_WORKSPACE_ID`. The workspace id
+ * cannot be derived from the cwd because several workspaces can share one
+ * directory.
  *
- * All three are **per agent** by design: two sessions of one connection always
- * differ on them, so their divergence is not evidence of a process environment
- * that failed to apply. `#warnEnvDiffers` in `provider.ts` exempts this whole
- * list for exactly that reason.
+ * Paseo Hub triggers additionally inject per-execution metadata in `launchEnv`:
+ * `PASEO_AGENT_PROVIDER`, `PASEO_AGENT_MODE`, and `PASEO_HUB_CONFIG_JSON`.
+ * Ordinary interactive sessions carry none of those three, and different Hub
+ * executions carry different `PASEO_HUB_CONFIG_JSON` payloads.
+ *
+ * All six are **per agent / per execution** by design: two sessions of one
+ * connection routinely differ on them, so their divergence is not evidence of a
+ * process environment that failed to apply. `#warnEnvDiffers` in `provider.ts`
+ * exempts this whole list for exactly that reason.
  *
  * They must also never be handed to the **shared** child ({@link
  * DshProcess.start} drops every one of them), for two reasons:
  *
  * - A process-wide environment can only hold the first session's values, and a
- *   wrong identity is worse than none. The `paseo` CLI in a shell reads them:
- *   `utils/caller-agent.js` takes `PASEO_AGENT_ID` as the calling agent (the
- *   parent of heartbeat/send/run), and `commands/agent/run.js` uses
- *   `PASEO_WORKSPACE_ID` as the default workspace. A later session would file
- *   heartbeats and child agents under the **first** session's agent and create
- *   workspaces in its workspace. Absent, the CLI simply has **no caller**:
- *   `heartbeat` refuses to run outside an agent, `agent send` sends without a
- *   sender (and defaults to interrupt instead of steer), and `agent run`
- *   creates a top-level agent / a new workspace.
- * - Paseo's own OpenCode v2 adapter solves the same problem the same way: its
- *   `V2_SESSION_ENV_KEYS` (`providers/opencode/v2/configuration.js`) names
- *   exactly these three as the keys applied **per session** through
- *   `session.environment`, and every other env key forces a dedicated process
- *   (`providers/opencode/v2/runtime.js` throws when a shared service would need
- *   a process-level override). DSH has no per-session *process* env channel for
- *   these names (its `ctx.shellEnv` only serves `DSH_*`), so the equivalent is
- *   "not in the shared process env at all" plus a per-execution delivery: the
- *   plugin sends the identity on the session's `initialize`, the bridge stores
- *   it per DSH session and republishes it as `DSH_PASEO_*`, and the `BASH_ENV`
- *   hook maps those to the real names for every non-interactive `bash -c`
- *   (model bash, background jobs, sandbox). Persistent shells, the sidebar
- *   terminal and `run_code`'s `process.env` have no such channel.
+ *   wrong identity or Hub trigger config is worse than none. The `paseo` CLI in
+ *   a shell reads `PASEO_AGENT_ID` (`utils/caller-agent.js`) and
+ *   `PASEO_WORKSPACE_ID` (`commands/agent/run.js`), while Hub executions carry
+ *   trigger-specific `PASEO_HUB_CONFIG_JSON` that must neither leak into
+ *   unrelated interactive sessions nor pin the shared child to a finished Hub
+ *   run. Absent from the process env, the CLI simply has **no caller** instead
+ *   of impersonating the first session.
+ * - Paseo's own OpenCode v2 adapter solves the same problem per session. DSH
+ *   has no per-session *process* env channel for these names (its `ctx.shellEnv`
+ *   only serves `DSH_*`), so the equivalent is "not in the shared process env
+ *   at all" plus a per-execution delivery: the plugin sends these fields on the
+ *   session's `initialize`, the bridge stores them per DSH session and
+ *   republishes them as `DSH_PASEO_*`, and the `BASH_ENV` hook maps those to
+ *   the real names for every non-interactive `bash -c` (model bash, background
+ *   jobs, sandbox). Persistent shells, the sidebar terminal and `run_code`'s
+ *   `process.env` have no such channel.
  */
 export const AGENT_IDENTITY_ENV_KEYS: readonly string[] = [
   "PASEO_AGENT_ID",
   "PASEO_AGENT_CWD",
   "PASEO_WORKSPACE_ID",
+  "PASEO_AGENT_PROVIDER",
+  "PASEO_AGENT_MODE",
+  "PASEO_HUB_CONFIG_JSON",
 ];
 
 /**

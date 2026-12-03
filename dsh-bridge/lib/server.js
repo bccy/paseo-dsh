@@ -133,7 +133,7 @@ function normalizePaseoIdentity(value) {
     throw new TypeError('initialize identity must be an object');
   }
   const identity = {};
-  for (const field of ['agentId', 'agentCwd', 'workspaceId']) {
+  for (const field of ['agentId', 'agentCwd', 'workspaceId', 'agentProvider', 'agentMode', 'hubConfigJson']) {
     const raw = value[field];
     if (raw === undefined || raw === null) continue;
     if (typeof raw !== 'string') throw new TypeError(`initialize identity ${field} must be a string`);
@@ -1492,6 +1492,9 @@ export class PaseoHarnessServer {
       ...(identity.agentId === undefined ? {} : { DSH_PASEO_AGENT_ID: identity.agentId }),
       ...(identity.agentCwd === undefined ? {} : { DSH_PASEO_AGENT_CWD: identity.agentCwd }),
       ...(identity.workspaceId === undefined ? {} : { DSH_PASEO_WORKSPACE_ID: identity.workspaceId }),
+      ...(identity.agentProvider === undefined ? {} : { DSH_PASEO_AGENT_PROVIDER: identity.agentProvider }),
+      ...(identity.agentMode === undefined ? {} : { DSH_PASEO_AGENT_MODE: identity.agentMode }),
+      ...(identity.hubConfigJson === undefined ? {} : { DSH_PASEO_HUB_CONFIG_JSON: identity.hubConfigJson }),
     };
   }
 

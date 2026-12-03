@@ -82,6 +82,9 @@ function startBridge(ctx, config = {}) {
         DSH_PASEO_AGENT_ID: { description: 'Paseo agent id of the session this shell runs for (per agent).' },
         DSH_PASEO_AGENT_CWD: { description: 'Paseo agent working directory of the session this shell runs for.' },
         DSH_PASEO_WORKSPACE_ID: { description: 'Paseo workspace id of the session this shell runs for, when it belongs to one.' },
+        DSH_PASEO_AGENT_PROVIDER: { description: 'Paseo provider id injected per session (e.g. by Paseo Hub).' },
+        DSH_PASEO_AGENT_MODE: { description: 'Paseo agent mode injected per session (e.g. by Paseo Hub).' },
+        DSH_PASEO_HUB_CONFIG_JSON: { description: 'Paseo Hub trigger/environment configuration JSON for this execution.' },
       },
       resolve: (execution) => server.identityEnvForExecution(execution),
     });

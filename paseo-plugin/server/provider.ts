@@ -154,6 +154,11 @@ const CAPABILITIES = [
   // never `request.completed`, and every failure keeps the runtime.
   "session.can_stop_runtime",
   "permission",
+  // Paseo 0.18+ Hub triggers pass `config.toolPolicy.preapproved` for exact MCP
+  // tools such as `finish_execution`. Declaring the capability lets Paseo open
+  // the session and lets `DshSession.#onPermission` auto-allow only exact
+  // `mcp__<server>__<tool>` matches without relaxing any other tool approval.
+  "permission.tool_policy",
   // Paseo 0.18+ sends `request.cancel` when the host stops waiting for a slow
   // request such as a catalog refresh or session listing; declaring it lets
   // this connection abort the in-flight probe cleanly instead of wasting work.
@@ -1618,6 +1623,7 @@ class DshConnection implements ProviderConnection {
     // first open's environment deterministic (FIELD-NOTES 34, verify round 2).
     if (this.#prewarmSpawn) await this.#awaitPoolSpawn();
     await this.#retireUnusedPrewarmFor(options.env);
+    await this.#retireIdleEnvMismatch(options.env);
     await this.#retireIdleStalePool();
     const { process, reused } = await this.#ensurePoolProcess(options);
     // Claim in the same synchronous tick as `#ensurePoolProcess` settles so no
@@ -1672,6 +1678,32 @@ class DshConnection implements ProviderConnection {
     process.stderr.write(
       `[${PROVIDER_ID}] the prewarmed shared dsh (pid ${String(pooled.pid)}) was spawned before this session existed, and this `
         + `session's env sets ${differing.join(", ")}: retiring it so the session's environment applies to the child it gets\n`,
+    );
+    await this.#shutdownPool();
+  }
+
+  /**
+   * Retire an idle shared child (zero active sessions) whose spawn environment
+   * disagrees with the opening session's requested environment.
+   *
+   * Never touches a child that still serves active sessions (`#claimsOf > 0`):
+   * killing it would tear down live conversations (those sessions receive the
+   * `#warnEnvDiffers` timeline notice instead). When the child is idle, keeping
+   * a finished session's custom `launchEnv` pinned to the shared process would
+   * warn and leak those keys into every later ordinary session for the rest of
+   * the connection's lifetime.
+   *
+   * @param env - the opening session's `config.env`.
+   */
+  async #retireIdleEnvMismatch(env: Record<string, string>): Promise<void> {
+    const pooled = this.#livePoolProcess();
+    if (pooled === undefined || this.#claimsOf(pooled) > 0) return;
+    const differing = this.#envDifference(env);
+    if (differing.length === 0) return;
+    process.stderr.write(
+      `[${PROVIDER_ID}] the idle shared dsh (pid ${String(pooled.pid)}) was spawned with a different `
+        + `environment (${differing.join(", ")}): retiring it before opening the next session so the session's `
+        + "environment applies without carrying over an earlier session's keys\n",
     );
     await this.#shutdownPool();
   }
@@ -2833,11 +2865,12 @@ class DshConnection implements ProviderConnection {
         // take the native-tools path opencode uses). Dropping this map is what
         // left the model with no `mcp__paseo__*` tools while nothing errored.
         //
-        // `config.toolPolicy.preapproved` is intentionally not forwarded: it asks
-        // the runtime to pre-approve named MCP tools, and DSH has no such concept
-        // — its own permission preset decides. Inventing an equivalent here would
-        // be exactly the self-invented protocol shape this repo forbids.
+        // `config.toolPolicy` is forwarded to `DshSession`, which checks exact
+        // `mcp__<server>__<tool>` matches in `#onPermission` so Paseo Hub
+        // triggers can auto-approve scoped MCP tools without inventing a custom
+        // DSH protocol field.
         mcpServers: config.mcpServers,
+        ...(config.toolPolicy === undefined ? {} : { toolPolicy: config.toolPolicy }),
         route,
         mode: config.mode ?? "build",
         // The catalog's mode list is the single capability source: it was already

@@ -19,6 +19,7 @@ import type {
   ProviderPrompt,
   ProviderThinkingOption,
   ProviderTimelineItem,
+  ProviderToolPolicy,
   ProviderUsage,
 } from "@getpaseo/plugin/server/provider";
 import type { DshCommand, JsonValue } from "./dsh-process";
@@ -431,6 +432,8 @@ export interface DshSessionOptions {
    * point DSH accepts them.
    */
   mcpServers?: Readonly<Record<string, DshMcpServer>>;
+  /** Exact MCP tool preapprovals negotiated via `permission.tool_policy`. */
+  toolPolicy?: ProviderToolPolicy;
   route: DshRoute;
   mode: string;
   /**
@@ -4230,6 +4233,10 @@ export class DshSession {
 
   async #onPermission(request: DshApprovalRequest, sessionId: string, signal: DshApprovalSignal): Promise<DshApprovalAnswer> {
     if (sessionId !== this.#dshSessionId || this.#closed) throw new Error("tool approval has no live owning session");
+    if (signal.aborted) return { outcome: "cancelled" };
+    if (isPreapprovedMcpTool(request.toolName, this.#options.toolPolicy)) {
+      return { outcome: "allowed-once" };
+    }
     if (this.#options.permission === false) throw new Error("tool approval requires the negotiated permission capability");
     const permissionId = `${this.id}:approval:${request.requestId}`;
     const cancel = () => {
@@ -4237,7 +4244,6 @@ export class DshSession {
       if (signal.approvalTimedOut) this.#options.emit({ type: "session.notice", sessionId: this.id,
         notice: { id: `${permissionId}:timeout`, severity: "warning", title: "Tool approval timed out", description: "The operation was not approved." } });
     };
-    if (signal.aborted) return { outcome: "cancelled" };
     signal.addEventListener("abort", cancel, { once: true });
     try {
       const response = await this.#openCard(this.id, {
@@ -4335,6 +4341,33 @@ interface DshChildSessionOptions {
  * label) or reordered by a DSH upgrade — a reused child's second turn then ran
  * with no running state and no log line. See `#announceTurnStarted`.
  */
+/**
+ * Returns true only when `toolName` exactly matches a `kind: "mcp"` preapproval
+ * grant (`mcp__<server>__<tool>`) in `toolPolicy.preapproved`.
+ */
+export function isPreapprovedMcpTool(
+  toolName: string,
+  toolPolicy?: ProviderToolPolicy,
+): boolean {
+  if (!toolName || !toolPolicy || !Array.isArray(toolPolicy.preapproved)) {
+    return false;
+  }
+  for (const grant of toolPolicy.preapproved) {
+    if (
+      grant &&
+      grant.kind === "mcp" &&
+      typeof grant.server === "string" &&
+      grant.server.length > 0 &&
+      typeof grant.tool === "string" &&
+      grant.tool.length > 0 &&
+      toolName === `mcp__${grant.server}__${grant.tool}`
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export class DshChildSession {
   readonly id: string;
   readonly nativeId: string;
