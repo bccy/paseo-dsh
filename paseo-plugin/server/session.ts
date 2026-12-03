@@ -11,6 +11,7 @@ import type {
   ProviderConfigState,
   ProviderContent,
   ProviderEvent,
+  ProviderMetric,
   ProviderMode,
   ProviderModel,
   ProviderOptionControl,
@@ -53,6 +54,12 @@ import { paseoIdentityFromEnv } from "./identity-env";
 import { ASSISTANT_DELTA_EVENT, TimelineBuilder } from "./timeline";
 import { isGoalRoundSource } from "./activity-timeline";
 import { assistantStreamFirstTokenTime } from "./first-token";
+import {
+  buildSessionMetrics,
+  DshTurnMeter,
+  measuredTokensFromUsage,
+  type MeasuredTokens,
+} from "./metrics";
 import {
   extractSubagentTelemetryFromEvents,
   formatSubagentModel,
@@ -458,6 +465,12 @@ export interface DshSessionOptions {
    */
   subsession: boolean;
   /**
+   * Whether Paseo negotiated `session.metrics` for this connection. When false
+   * the session omits `session.metrics` events and `session.turn` `metrics` so
+   * older hosts never reject them.
+   */
+  metrics?: boolean;
+  /**
    * ID of the plugin that registered the provider; Paseo accepts this session's
    * plugin timeline items only under it. Defaults to `dsh-paseo`.
    */
@@ -743,6 +756,8 @@ export class DshSession {
   #subagentCallTurns = new Map<string, string>();
   /** Whether Paseo negotiated `session.subsession`; gates every child emission. */
   readonly #subsession: boolean;
+  /** Whether Paseo negotiated `session.metrics`; gates native turn/session metrics. */
+  readonly #metricsEnabled: boolean;
   /** Set once the root has emitted `session.ready`; children are gated on it. */
   #rootReady = false;
   /** Child opened notices held until the root is ready or their parent appears. */
@@ -781,6 +796,12 @@ export class DshSession {
   #totals = { input: 0, cache: 0, cacheWrite: 0, output: 0 };
   #seenTurns = new Set<number>();
   #seenSteps = new Set<string>();
+  /** Most recent reply's token buckets, for `Cache (last reply)` in session metrics. */
+  #lastReplyTokens: MeasuredTokens | null = null;
+  /** Last serialized `session.metrics` payload, to avoid redundant emissions. */
+  #lastSessionMetricsKey = "[]";
+  /** Per-turn native Paseo metrics accumulator for the active foreground turn. */
+  #turnMeter = new DshTurnMeter();
   /** Tool call start times and the current turn's tool total. */
   #toolStarts = new Map<string, number>();
   #turnTool = { count: 0, ms: 0 };
@@ -882,6 +903,7 @@ export class DshSession {
     this.#mode = options.mode === "plan" && this.#planAdvertised ? "plan" : "build";
     this.#thinkingOption = options.route.reasoningEffort;
     this.#subsession = options.subsession === true;
+    this.#metricsEnabled = options.metrics === true;
   }
 
   /**
@@ -1944,6 +1966,7 @@ export class DshSession {
     // announced once the turn actually produces a row, and a turn that never
     // does emits no `session.turn` at all.
     let replayTurnStarted = false;
+    const replayMeter = new DshTurnMeter();
     /** Announce the open turn's `started` if its first row is about to go out. */
     const startReplayTurn = (): void => {
       if (!replayTurnOpen || replayTurnStarted || replayTurnId === undefined) return;
@@ -1955,8 +1978,42 @@ export class DshSession {
       const seq = typeof event.seq === "number" ? event.seq : this.#replaySeq++;
       const timestamp = replayTimestamp(event);
       if (timestamp !== undefined) lastTimestamp = timestamp;
+      const eventTime = typeof event.time === "number" && Number.isFinite(event.time) ? event.time : null;
       // Seed the session totals so a resumed agent keeps its 轮/步/token line.
-      if (event.type === "assistant/message") this.#accumulateTotals(data);
+      if (event.type === "assistant/message") {
+        this.#accumulateTotals(data);
+        if (replayTurnOpen) {
+          const tokens = measuredTokensFromUsage(isRecord(data.usage) ? data.usage : undefined);
+          const firstTokenAt = assistantStreamFirstTokenTime(data.stream);
+          const decodeMs =
+            firstTokenAt !== undefined && eventTime !== null && eventTime >= firstTokenAt
+              ? eventTime - firstTokenAt
+              : null;
+          const stepModel =
+            typeof data.model === "string" && data.model.trim().length > 0 ? data.model.trim() : null;
+          replayMeter.recordStep({
+            model: stepModel,
+            tokens,
+            modelMs: null,
+            ttftMs: null,
+            decodeMs,
+          });
+        }
+      }
+      if (event.type === "tool/call" && replayTurnOpen) {
+        const callId = typeof data.callId === "string" ? data.callId : undefined;
+        if (callId !== undefined) replayMeter.toolStarted(callId, eventTime);
+      }
+      if (event.type === "tool/result" && replayTurnOpen) {
+        const message = isRecord(data.message) ? data.message : undefined;
+        const callId =
+          typeof data.toolCallId === "string"
+            ? data.toolCallId
+            : typeof message?.toolCallId === "string"
+              ? message.toolCallId
+              : undefined;
+        if (callId !== undefined) replayMeter.toolEnded(callId, eventTime);
+      }
       if (event.type === "turn/start") {
         // Two open turns in a row cannot come from a healthy log, but a truncated
         // one can end up shaped that way. Close the earlier turn rather than leave
@@ -1965,6 +2022,7 @@ export class DshSession {
         if (replayTurnOpen && replayTurnStarted && replayTurnId !== undefined) {
           this.#emitReplayTurn(replayTurnId, "canceled");
         }
+        replayMeter.begin(eventTime);
         replayTurnId = historyTurnId(data.turn, seq);
         replayTurnOpen = true;
         replayTurnStarted = false;
@@ -2052,8 +2110,13 @@ export class DshSession {
       // bracket that carries their turn id.
       if (event.type === "turn/end") {
         if (replayTurnOpen && replayTurnStarted && replayTurnId !== undefined) {
-          this.#emitReplayTurn(replayTurnId, childTurnState(data.reason));
+          const state = childTurnState(data.reason);
+          const turnMetrics =
+            state === "completed" && this.#metricsEnabled ? replayMeter.finish(eventTime, null) : [];
+          if (state !== "completed" || !this.#metricsEnabled) replayMeter.reset();
+          this.#emitReplayTurn(replayTurnId, state, turnMetrics);
         } else if (replayTurnOpen) {
+          replayMeter.reset();
           // A turn whose rows were all withdrawn (a rewind) still has its
           // log-only `turn/end` in the visible log. There is nothing to bracket,
           // and an unpaired terminal would announce a turn nothing opened.
@@ -2061,6 +2124,7 @@ export class DshSession {
             `replay: turn ${String(replayTurnId)} produced no rows; emitting no session.turn for it`,
           );
         } else {
+          replayMeter.reset();
           // A terminal whose start was never replayed cannot be attributed, and
           // emitting a lone terminal would announce a turn nothing opened.
           this.#options.log(
@@ -2140,6 +2204,7 @@ export class DshSession {
     this.#timeline.mergeSubagentState(builder.subagentStateSnapshot());
     this.#syncChildRosters();
     this.#publishSubagentSnapshot();
+    this.#emitSessionMetrics();
   }
 
   /**
@@ -2218,8 +2283,20 @@ export class DshSession {
   }
 
   /** Emit one replayed root turn boundary (started or a terminal state). */
-  #emitReplayTurn(turnId: string, state: "started" | "completed" | "canceled" | "failed"): void {
-    this.#options.emit({ type: "session.turn", sessionId: this.id, turnId, state });
+  #emitReplayTurn(
+    turnId: string,
+    state: "started" | "completed" | "canceled" | "failed",
+    metrics?: readonly ProviderMetric[],
+  ): void {
+    this.#options.emit({
+      type: "session.turn",
+      sessionId: this.id,
+      turnId,
+      state,
+      ...(state === "completed" && this.#metricsEnabled && metrics && metrics.length > 0
+        ? { metrics }
+        : {}),
+    });
   }
 
   /**
@@ -3225,6 +3302,7 @@ export class DshSession {
         this.#toolStarts.clear();
         this.#subagentCallTurns.clear();
         this.#turnTool = { count: 0, ms: 0 };
+        this.#turnMeter.begin(Date.now());
         // A later usage refresh must not rewrite the previous turn's row.
         this.#lastStats = undefined;
         // A live window left un-consumed by a cancelled step belongs to the
@@ -3262,6 +3340,7 @@ export class DshSession {
     this.#turnId = null;
     this.#turnEndState = null;
     this.#turnStarted = false;
+    this.#turnMeter.reset();
     this.#options.emit({ type: "session.turn", sessionId: this.id, turnId, state: "canceled" });
     return true;
   }
@@ -3285,6 +3364,11 @@ export class DshSession {
       const turnId = this.#turnId;
       const ended = this.#turnEndState;
       const state = ended?.state ?? "completed";
+      const turnMetrics =
+        state === "completed" && this.#metricsEnabled
+          ? this.#turnMeter.finish(Date.now(), this.#route.model)
+          : [];
+      if (state !== "completed" || !this.#metricsEnabled) this.#turnMeter.reset();
       this.#turnId = null;
       this.#turnEndState = null;
       this.#turnStarted = false;
@@ -3294,7 +3378,9 @@ export class DshSession {
         turnId,
         state,
         ...(ended?.error === undefined ? {} : { error: { message: ended.error } }),
+        ...(state === "completed" && turnMetrics.length > 0 ? { metrics: turnMetrics } : {}),
       });
+      this.#emitSessionMetrics();
       // The turn's request reported fresh provider usage; refresh the occupancy
       // now so the readout is current even when no further turn arrives.
       void this.refreshUsage();
@@ -3801,12 +3887,16 @@ export class DshSession {
     }
     if (event.type === "assistant/message") {
       const data = isRecord(event.data) ? event.data : {};
+      const liveStreamStats = this.#streamStats;
+      const completedAt = typeof event.time === "number" ? event.time : undefined;
       this.#accumulateTotals(data);
+      this.#recordLiveTurnStep(data, completedAt, liveStreamStats);
+      this.#emitSessionMetrics();
       // DSH's own settlement timestamp closes the decode window. It rides the
       // event envelope (`{type, seq, time, data}`), which the bridge forwards
       // verbatim on the live channel, so no extra field has to be plumbed through
       // the transient delta payload.
-      this.#emitStreamStats(data, typeof event.time === "number" ? event.time : undefined);
+      this.#emitStreamStats(data, completedAt);
     }
     if (event.type === "turn/end" && this.#turnId !== null && this.#lastStats !== undefined) {
       // Republish the turn's tool totals on the last *measured* row. A step that
@@ -3903,10 +3993,68 @@ export class DshSession {
     if (turn !== undefined && step !== undefined) this.#seenSteps.add(`${turn}:${step}`);
     const usage = isRecord(data.usage) ? data.usage : undefined;
     if (usage === undefined) return;
+    const parsed = measuredTokensFromUsage(usage);
+    if (parsed !== null) this.#lastReplyTokens = parsed;
     if (typeof usage.inputTokens === "number") this.#totals.input += usage.inputTokens;
     if (typeof usage.cacheReadTokens === "number") this.#totals.cache += usage.cacheReadTokens;
     if (typeof usage.cacheWriteTokens === "number") this.#totals.cacheWrite += usage.cacheWriteTokens;
     if (typeof usage.outputTokens === "number") this.#totals.output += usage.outputTokens;
+  }
+
+  /** Record one live assistant step into the active turn's native metrics meter. */
+  #recordLiveTurnStep(
+    data: Record<string, unknown>,
+    completedAt: number | undefined,
+    liveStreamStats: { turn: number; step: number; startedAt: number; firstTokenAt?: number } | undefined,
+  ): void {
+    const usage = isRecord(data.usage) ? data.usage : undefined;
+    const tokens = measuredTokensFromUsage(usage);
+    const firstTokenAt = assistantStreamFirstTokenTime(data.stream) ?? liveStreamStats?.firstTokenAt;
+    const ttftMs =
+      liveStreamStats !== undefined && firstTokenAt !== undefined
+        ? Math.max(0, firstTokenAt - liveStreamStats.startedAt)
+        : null;
+    const decodeMs =
+      firstTokenAt !== undefined && completedAt !== undefined && completedAt >= firstTokenAt
+        ? completedAt - firstTokenAt
+        : null;
+    const modelMs =
+      liveStreamStats !== undefined && completedAt !== undefined && completedAt >= liveStreamStats.startedAt
+        ? completedAt - liveStreamStats.startedAt
+        : null;
+    const stepModel =
+      typeof data.model === "string" && data.model.trim().length > 0 ? data.model.trim() : this.#route.model;
+    this.#turnMeter.recordStep({
+      model: stepModel,
+      tokens,
+      modelMs,
+      ttftMs,
+      decodeMs,
+    });
+  }
+
+  /** Emit deduplicated native `session.metrics` when Paseo negotiated the capability. */
+  #emitSessionMetrics(): void {
+    if (!this.#metricsEnabled || this.#closed) return;
+    const metrics = buildSessionMetrics(
+      {
+        input: this.#totals.input,
+        output: this.#totals.output,
+        cache: this.#totals.cache,
+        cacheWrite: this.#totals.cacheWrite,
+        turns: this.#seenTurns.size,
+        steps: this.#seenSteps.size,
+      },
+      this.#lastReplyTokens,
+    );
+    const key = JSON.stringify(metrics);
+    if (key === this.#lastSessionMetricsKey) return;
+    this.#lastSessionMetricsKey = key;
+    this.#options.emit({
+      type: "session.metrics",
+      sessionId: this.id,
+      metrics,
+    });
   }
 
   /**
@@ -3958,7 +4106,11 @@ export class DshSession {
     const data = isRecord(event.data) ? event.data : {};
     if (event.type === "tool/call") {
       const callId = typeof data.callId === "string" ? data.callId : undefined;
-      if (callId !== undefined) this.#toolStarts.set(callId, Date.now());
+      if (callId !== undefined) {
+        const now = Date.now();
+        this.#toolStarts.set(callId, now);
+        this.#turnMeter.toolStarted(callId, now);
+      }
       return;
     }
     const message = isRecord(data.message) ? data.message : undefined;
@@ -3969,11 +4121,13 @@ export class DshSession {
           ? message.toolCallId
           : undefined;
     if (callId === undefined) return;
+    const now = Date.now();
+    this.#turnMeter.toolEnded(callId, now);
     const startedAt = this.#toolStarts.get(callId);
     if (startedAt === undefined) return;
     this.#toolStarts.delete(callId);
     this.#turnTool.count += 1;
-    this.#turnTool.ms += Math.max(0, Date.now() - startedAt);
+    this.#turnTool.ms += Math.max(0, now - startedAt);
   }
 
   /** Publish one timeline item for this session. */

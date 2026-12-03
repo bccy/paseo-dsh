@@ -1,0 +1,307 @@
+/**
+ * Native Paseo 0.19 turn and session metrics for the DSH provider.
+ *
+ * Formatting mirrors Paseo's built-in adapters (`providers/metrics.ts` and
+ * `providers/turn-metrics.ts`) so DSH turn/session stats match Claude, OMP,
+ * Pi, and OpenCode verbatim in the Turn stats sheet and Context Window card.
+ * Unmeasured quantities are omitted rather than guessed.
+ *
+ * @module dsh-paseo/server/metrics
+ */
+import type { ProviderMetric } from "@getpaseo/plugin/server/provider";
+
+const MAX_PLAUSIBLE_TOKENS_PER_SECOND = 3000;
+const MIN_SPEED_DECODE_MS = 50;
+const CACHE_HIT_OK_PERCENT = 50;
+
+export type TimeInterval = readonly [start: number, end: number];
+
+export interface MeasuredTokens {
+  /** Uncached prompt tokens. */
+  input: number;
+  /** Generated tokens, reasoning included. */
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface MeasuredStep {
+  model: string | null;
+  tokens: MeasuredTokens | null;
+  /** Full model request window (`completedAt - startedAt`) when observed live. */
+  modelMs: number | null;
+  /** First-token wait (`firstTokenAt - startedAt`) when observed live. */
+  ttftMs: number | null;
+  /** Decode window (`completedAt - firstTokenAt`), used for tok/s. */
+  decodeMs: number | null;
+}
+
+export interface SessionMetricTotals {
+  input: number;
+  output: number;
+  cache: number;
+  cacheWrite: number;
+  turns: number;
+  steps: number;
+}
+
+function nonNegative(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/** Extract DSH's per-step token buckets from an `assistant/message` usage record. */
+export function measuredTokensFromUsage(usage: Record<string, unknown> | undefined): MeasuredTokens | null {
+  if (!usage) return null;
+  const input = nonNegative(usage.inputTokens);
+  const output = nonNegative(usage.outputTokens);
+  const cacheRead = nonNegative(usage.cacheReadTokens);
+  const cacheWrite = nonNegative(usage.cacheWriteTokens);
+  if (input === null && output === null && cacheRead === null && cacheWrite === null) return null;
+  return {
+    input: input ?? 0,
+    output: output ?? 0,
+    cacheRead: cacheRead ?? 0,
+    cacheWrite: cacheWrite ?? 0,
+  };
+}
+
+export function formatMetricDuration(ms: number): string | null {
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  if (ms > 0 && ms < 50) return "<0.1s";
+  const tenths = Math.round(ms / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+export function formatMetricTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  const count = Math.round(tokens);
+  if (count < 1000) return String(count);
+  const tenthsOfThousands = Math.round(count / 100);
+  if (tenthsOfThousands < 10_000) return `${(tenthsOfThousands / 10).toFixed(1)}K`;
+  return `${(Math.round(count / 100_000) / 10).toFixed(1)}M`;
+}
+
+export function formatTokenPair(input: number, output: number): string {
+  return `${formatMetricTokens(input)} ↑ · ${formatMetricTokens(output)} ↓`;
+}
+
+export function formatMetricRate(tokensPerSecond: number): string | null {
+  if (!Number.isFinite(tokensPerSecond) || tokensPerSecond > MAX_PLAUSIBLE_TOKENS_PER_SECOND) {
+    return null;
+  }
+  const rounded = Math.round(tokensPerSecond);
+  return rounded > 0 ? `~${rounded} tok/s` : null;
+}
+
+export function computeCacheHitPercent(tokens: {
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+}): number | null {
+  const counts = [tokens.input, tokens.cacheRead, tokens.cacheWrite];
+  if (counts.some((count) => !Number.isFinite(count) || count < 0)) return null;
+  const prompt = tokens.input + tokens.cacheRead + tokens.cacheWrite;
+  return prompt > 0 ? Math.round((tokens.cacheRead / prompt) * 100) : null;
+}
+
+export function mergeTimeIntervals(intervals: readonly TimeInterval[]): [number, number][] {
+  const ordered = intervals
+    .filter(([start, end]) => Number.isFinite(start) && Number.isFinite(end) && end >= start)
+    .slice()
+    .sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+  for (const [start, end] of ordered) {
+    const current = merged[merged.length - 1];
+    if (current && start <= current[1]) {
+      current[1] = Math.max(current[1], end);
+    } else {
+      merged.push([start, end]);
+    }
+  }
+  return merged;
+}
+
+function metric(label: string, value: string | null): ProviderMetric[] {
+  return value ? [{ label, value }] : [];
+}
+
+function durationMetric(label: string, ms: number | null): ProviderMetric[] {
+  return metric(label, ms === null ? null : formatMetricDuration(ms));
+}
+
+function tokensMetric(tokens: { input: number; output: number }): ProviderMetric[] {
+  if (tokens.input + tokens.output <= 0) return [];
+  return [{ label: "Tokens", value: formatTokenPair(tokens.input, tokens.output) }];
+}
+
+function cacheMetric(
+  tokens: { input: number; cacheRead: number; cacheWrite: number },
+  label: string,
+): ProviderMetric[] {
+  const percent = computeCacheHitPercent(tokens);
+  if (percent === null) return [];
+  return [
+    {
+      label,
+      value: `${percent}%`,
+      ...(percent >= CACHE_HIT_OK_PERCENT ? { tone: "ok" as const } : {}),
+    },
+  ];
+}
+
+function sumAll(values: readonly (number | null)[]): number | null {
+  if (values.length === 0) return null;
+  let total = 0;
+  for (const value of values) {
+    if (value === null || !Number.isFinite(value) || value < 0) return null;
+    total += value;
+  }
+  return total;
+}
+
+function sumTokens(steps: readonly MeasuredStep[]): MeasuredTokens | null {
+  const withUsage = steps.filter((step): step is MeasuredStep & { tokens: MeasuredTokens } => step.tokens !== null);
+  if (withUsage.length === 0) return null;
+  const total: MeasuredTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  for (const step of withUsage) {
+    total.input += step.tokens.input;
+    total.output += step.tokens.output;
+    total.cacheRead += step.tokens.cacheRead;
+    total.cacheWrite += step.tokens.cacheWrite;
+  }
+  return total;
+}
+
+function averageSpeed(steps: readonly MeasuredStep[]): string | null {
+  let outputTokens = 0;
+  let decodeMs = 0;
+  for (const step of steps) {
+    if (
+      step.tokens &&
+      step.tokens.output > 0 &&
+      step.decodeMs !== null &&
+      step.decodeMs >= MIN_SPEED_DECODE_MS
+    ) {
+      outputTokens += step.tokens.output;
+      decodeMs += step.decodeMs;
+    }
+  }
+  if (outputTokens <= 0 || decodeMs < MIN_SPEED_DECODE_MS) return null;
+  return formatMetricRate(outputTokens / (decodeMs / 1000));
+}
+
+/**
+ * Measures one DSH turn — either live (using wall-clock ms for turn/tool spans)
+ * or during transcript replay (using DSH's durable `event.time` timestamps).
+ */
+export class DshTurnMeter {
+  #startedAt: number | null = null;
+  #steps: MeasuredStep[] = [];
+  #toolStarts = new Map<string, number>();
+  #toolIntervals: TimeInterval[] = [];
+  #toolCalls = 0;
+
+  begin(startedAt: number | null): void {
+    this.reset();
+    this.#startedAt = startedAt !== null && Number.isFinite(startedAt) ? startedAt : null;
+  }
+
+  reset(): void {
+    this.#startedAt = null;
+    this.#steps = [];
+    this.#toolStarts.clear();
+    this.#toolIntervals = [];
+    this.#toolCalls = 0;
+  }
+
+  recordStep(step: MeasuredStep): void {
+    this.#steps.push(step);
+  }
+
+  toolStarted(callId: string, at: number | null): void {
+    if (at !== null && Number.isFinite(at)) {
+      this.#toolStarts.set(callId, at);
+    }
+  }
+
+  toolEnded(callId: string, at: number | null): void {
+    this.#toolCalls += 1;
+    const started = this.#toolStarts.get(callId);
+    if (started === undefined) return;
+    this.#toolStarts.delete(callId);
+    if (at !== null && Number.isFinite(at) && at >= started) {
+      this.#toolIntervals.push([started, at]);
+    }
+  }
+
+  /**
+   * Build the completed turn's `ProviderMetric[]` list and clear the meter.
+   *
+   * `fallbackModel` should be passed for live turns (current route model) and
+   * omitted/`null` for replayed turns so historical turns never borrow a newer
+   * session model.
+   */
+  finish(endedAt: number | null, fallbackModel: string | null = null): ProviderMetric[] {
+    const steps = this.#steps;
+    const startedAt = this.#startedAt;
+    const toolCalls = this.#toolCalls;
+    const toolMs =
+      this.#toolIntervals.length === 0
+        ? null
+        : mergeTimeIntervals(this.#toolIntervals).reduce((sum, [s, e]) => sum + (e - s), 0);
+    this.reset();
+
+    if (steps.length === 0 && toolCalls === 0) return [];
+
+    const lastModel = [...steps].reverse().find((s) => s.model)?.model ?? fallbackModel;
+    const tokens = sumTokens(steps);
+    const modelMs = sumAll(steps.map((s) => s.modelMs));
+    const ttftTotal = sumAll(steps.map((s) => s.ttftMs));
+    const elapsedMs =
+      startedAt !== null && endedAt !== null && Number.isFinite(endedAt) && endedAt >= startedAt
+        ? endedAt - startedAt
+        : null;
+
+    return [
+      ...metric("Model", lastModel),
+      ...metric("Speed", averageSpeed(steps)),
+      ...durationMetric("Elapsed", elapsedMs),
+      ...durationMetric("Model time", modelMs),
+      ...(toolMs !== null && toolMs > 0 ? durationMetric("Tool time", toolMs) : []),
+      ...durationMetric(
+        steps.length === 1 ? "TTFT" : "Average TTFT",
+        ttftTotal === null ? null : ttftTotal / steps.length,
+      ),
+      ...(steps.length > 1 ? [{ label: "Steps", value: String(steps.length) }] : []),
+      ...(toolCalls > 0 ? [{ label: "Tool calls", value: String(toolCalls) }] : []),
+      ...(tokens ? [...tokensMetric(tokens), ...cacheMetric(tokens, "Cache")] : []),
+    ];
+  }
+}
+
+/**
+ * Build session-level metrics shown in Paseo's Context Window details card.
+ *
+ * Uses `Cache (last reply)` when a recent reply had prompt tokens, matching
+ * Paseo's built-in OMP/Pi convention (a session-wide ratio blends prompts from
+ * before and after compactions), and falls back to session totals otherwise.
+ */
+export function buildSessionMetrics(
+  totals: SessionMetricTotals,
+  lastReplyTokens: MeasuredTokens | null,
+): ProviderMetric[] {
+  const cache = lastReplyTokens
+    ? cacheMetric(lastReplyTokens, "Cache (last reply)")
+    : cacheMetric(
+        { input: totals.input, cacheRead: totals.cache, cacheWrite: totals.cacheWrite },
+        "Cache",
+      );
+  return [
+    ...tokensMetric({ input: totals.input, output: totals.output }),
+    ...cache,
+    ...(totals.turns > 0 ? [{ label: "Turns", value: String(totals.turns) }] : []),
+    ...(totals.steps > 0 ? [{ label: "Steps", value: String(totals.steps) }] : []),
+  ];
+}

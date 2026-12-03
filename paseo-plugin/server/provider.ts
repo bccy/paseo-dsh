@@ -112,6 +112,9 @@ const CAPABILITIES = [
   "prompt.command",
   "prompt.steer",
   "session.configure",
+  // Native turn and session metrics (Paseo 0.19+): feeds the Turn stats sheet
+  // (`session.turn` `metrics`) and the Context Window details card (`session.metrics`).
+  "session.metrics",
   // Without a persistence handle Paseo falls back to a raw session id that its
   // own decoder rejects on reopen, so a session orphaned by a plugin reload or
   // daemon restart can never be resumed ("Invalid plugin provider persistence
@@ -2885,6 +2888,9 @@ class DshConnection implements ProviderConnection {
         // it did not, the host cannot accept a child and the session must stay
         // root-only rather than fail the whole connection.
         subsession: this.capabilities.includes("session.subsession"),
+        // Only emit `session.metrics` and turn `metrics` when Paseo negotiated
+        // `session.metrics`; older hosts reject the `session.metrics` event.
+        metrics: this.capabilities.includes("session.metrics"),
         pluginId: this.#pluginId,
         emit: (event) => this.#emit(event),
         log: (line) => {
