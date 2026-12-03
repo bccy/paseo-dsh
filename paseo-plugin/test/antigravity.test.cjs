@@ -6664,4 +6664,108 @@ test("v0.4.0 client accountQuota handles expired reset buckets, probe-timeout ex
   assert.equal(compactQuotaSummary(healthy, "gemini-4-neon-high", "en", now), "5h 50%");
 });
 
+test("agent.open.before appends Chinese ask_question recommended prefix guidance on interactive open only", async () => {
+  const { registerHooks, PendingSwitches, QUESTION_RECOMMENDED_PROMPT } = require("../server/antigravity/hooks.ts");
+  const { toolCallData } = require("../client/tool-call-data.ts");
+  const hooks = [];
+  const fakeServer = {
+    addHook: (name, handler) => {
+      hooks.push({ name, handler });
+      return () => {};
+    },
+  };
+  const fakeService = {
+    init: async () => {},
+    fallbackSettings: () => ({ enabled: false, retries: 0, strategy: "order", preemptiveThreshold: 0 }),
+    store: { get: () => null },
+    ensureAccountProfile: async () => {},
+  };
+  const fakePaseo = {
+    agents: {
+      ref: () => ({
+        current: () => ({ id: "ag-q", model: "gemini-4-neon" }),
+        refresh: async () => ({ agent: { id: "ag-q", model: "gemini-4-neon" } }),
+      }),
+    },
+  };
+  const removers = registerHooks(fakeServer, fakeService, new PendingSwitches(), undefined, {
+    registerOpenBefore: true,
+  });
+  try {
+    const openBefore = hooks.find((h) => h.name === "agent.open.before");
+    assert.ok(openBefore, "expected agent.open.before hook");
+
+    const interactiveRes = await openBefore.handler(
+      {
+        request: {
+          agentId: "ag-q",
+          provider: "antigravity",
+          purpose: "interactive",
+          metadata: { [agContracts.ACCOUNT_METADATA_KEY]: agContracts.SYSTEM_ACCOUNT_ID },
+          appendSystemPrompt: ["Existing host note"],
+          env: {},
+        },
+      },
+      { paseo: fakePaseo },
+    );
+    assert.deepEqual(interactiveRes.appendSystemPrompt, ["Existing host note", QUESTION_RECOMMENDED_PROMPT]);
+
+    const dedupedRes = await openBefore.handler(
+      {
+        request: {
+          agentId: "ag-q",
+          provider: "antigravity",
+          purpose: "interactive",
+          metadata: { [agContracts.ACCOUNT_METADATA_KEY]: agContracts.SYSTEM_ACCOUNT_ID },
+          appendSystemPrompt: [QUESTION_RECOMMENDED_PROMPT],
+          env: {},
+        },
+      },
+      { paseo: fakePaseo },
+    );
+    assert.deepEqual(dedupedRes.appendSystemPrompt, [QUESTION_RECOMMENDED_PROMPT]);
+
+    const historyRes = await openBefore.handler(
+      {
+        request: {
+          agentId: "ag-q",
+          provider: "antigravity",
+          purpose: "history",
+          metadata: { [agContracts.ACCOUNT_METADATA_KEY]: agContracts.SYSTEM_ACCOUNT_ID },
+          env: {},
+        },
+      },
+      { paseo: fakePaseo },
+    );
+    assert.equal(historyRes.appendSystemPrompt, undefined);
+
+    const cnCard = toolCallData(
+      {
+        type: "tool_call",
+        callId: "call-q-cn-rec",
+        name: "ask_question",
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: {
+            questions: [
+              {
+                question: "选择发布方式？",
+                is_multi_select: false,
+                options: ["（推荐）方案 A", "方案 B"],
+              },
+            ],
+          },
+          output: "A1: 1",
+        },
+      },
+      "complete",
+    );
+    assert.match(cnCard.fields?.args[3]?.value ?? "", /1\. \[推荐\] 方案 A/);
+    assert.equal(cnCard.fields?.result[0]?.value, "方案 A");
+  } finally {
+    for (const remove of removers) remove();
+  }
+});
+
 

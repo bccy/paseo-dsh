@@ -24,6 +24,14 @@ import type { PaseoApi } from "./types";
 
 const DEFERRED_TURN_WINDOW_MS = 10_000;
 
+/**
+ * Appended to Antigravity interactive sessions so native Paseo question cards display
+ * a localized Chinese prefix ("（推荐）") instead of the raw English "(Recommended)"
+ * when conversing in Chinese, matching `tool-call-data.ts` option parsing.
+ */
+export const QUESTION_RECOMMENDED_PROMPT =
+  "When calling `ask_question` while communicating in Chinese, put the recommended option first and prefix it with `（推荐）` instead of `(Recommended)` (e.g., `（推荐）方案 A`). Do not include the English `(Recommended)` text in Chinese options.";
+
 type AgentSnapshot = NonNullable<Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>>["agent"];
 
 /**
@@ -804,8 +812,14 @@ export function registerHooks(
           }
         }
         if (accountId !== SYSTEM_ACCOUNT_ID) await service.ensureAccountProfile(accountId);
+        const existingPrompt = Array.isArray(request.appendSystemPrompt) ? request.appendSystemPrompt : [];
+        const appendSystemPrompt =
+          request.purpose !== "history" && !existingPrompt.includes(QUESTION_RECOMMENDED_PROMPT)
+            ? [...existingPrompt, QUESTION_RECOMMENDED_PROMPT]
+            : request.appendSystemPrompt;
         return {
           ...request,
+          ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
           env: { ...request.env, ...sessionEnv(accountId, request.env) },
         };
       }),
