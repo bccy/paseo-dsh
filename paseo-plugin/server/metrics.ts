@@ -9,6 +9,7 @@
  * @module dsh-paseo/server/metrics
  */
 import type { ProviderMetric } from "@getpaseo/plugin/server/provider";
+import { LOCALE, metricsLabels, type Locale, type MetricsCopy } from "./locale";
 
 const MAX_PLAUSIBLE_TOKENS_PER_SECOND = 3000;
 const MIN_SPEED_DECODE_MS = 50;
@@ -131,9 +132,9 @@ function durationMetric(label: string, ms: number | null): ProviderMetric[] {
   return metric(label, ms === null ? null : formatMetricDuration(ms));
 }
 
-function tokensMetric(tokens: { input: number; output: number }): ProviderMetric[] {
+function tokensMetric(tokens: { input: number; output: number }, label: string): ProviderMetric[] {
   if (tokens.input + tokens.output <= 0) return [];
-  return [{ label: "Tokens", value: formatTokenPair(tokens.input, tokens.output) }];
+  return [{ label, value: formatTokenPair(tokens.input, tokens.output) }];
 }
 
 function cacheMetric(
@@ -243,7 +244,11 @@ export class DshTurnMeter {
    * omitted/`null` for replayed turns so historical turns never borrow a newer
    * session model.
    */
-  finish(endedAt: number | null, fallbackModel: string | null = null): ProviderMetric[] {
+  finish(
+    endedAt: number | null,
+    fallbackModel: string | null = null,
+    locale: Locale = LOCALE,
+  ): ProviderMetric[] {
     const steps = this.#steps;
     const startedAt = this.#startedAt;
     const toolCalls = this.#toolCalls;
@@ -255,6 +260,7 @@ export class DshTurnMeter {
 
     if (steps.length === 0 && toolCalls === 0) return [];
 
+    const labels: MetricsCopy = metricsLabels(locale);
     const lastModel = [...steps].reverse().find((s) => s.model)?.model ?? fallbackModel;
     const tokens = sumTokens(steps);
     const modelMs = sumAll(steps.map((s) => s.modelMs));
@@ -265,18 +271,18 @@ export class DshTurnMeter {
         : null;
 
     return [
-      ...metric("Model", lastModel),
-      ...metric("Speed", averageSpeed(steps)),
-      ...durationMetric("Elapsed", elapsedMs),
-      ...durationMetric("Model time", modelMs),
-      ...(toolMs !== null && toolMs > 0 ? durationMetric("Tool time", toolMs) : []),
+      ...metric(labels.model, lastModel),
+      ...metric(labels.speed, averageSpeed(steps)),
+      ...durationMetric(labels.elapsed, elapsedMs),
+      ...durationMetric(labels.modelTime, modelMs),
+      ...(toolMs !== null && toolMs > 0 ? durationMetric(labels.toolTime, toolMs) : []),
       ...durationMetric(
-        steps.length === 1 ? "TTFT" : "Average TTFT",
+        steps.length === 1 ? labels.ttft : labels.averageTtft,
         ttftTotal === null ? null : ttftTotal / steps.length,
       ),
-      ...(steps.length > 1 ? [{ label: "Steps", value: String(steps.length) }] : []),
-      ...(toolCalls > 0 ? [{ label: "Tool calls", value: String(toolCalls) }] : []),
-      ...(tokens ? [...tokensMetric(tokens), ...cacheMetric(tokens, "Cache")] : []),
+      ...(steps.length > 1 ? [{ label: labels.steps, value: String(steps.length) }] : []),
+      ...(toolCalls > 0 ? [{ label: labels.toolCalls, value: String(toolCalls) }] : []),
+      ...(tokens ? [...tokensMetric(tokens, labels.tokens), ...cacheMetric(tokens, labels.cache)] : []),
     ];
   }
 }
@@ -291,17 +297,19 @@ export class DshTurnMeter {
 export function buildSessionMetrics(
   totals: SessionMetricTotals,
   lastReplyTokens: MeasuredTokens | null,
+  locale: Locale = LOCALE,
 ): ProviderMetric[] {
+  const labels = metricsLabels(locale);
   const cache = lastReplyTokens
-    ? cacheMetric(lastReplyTokens, "Cache (last reply)")
+    ? cacheMetric(lastReplyTokens, labels.cacheLastReply)
     : cacheMetric(
         { input: totals.input, cacheRead: totals.cache, cacheWrite: totals.cacheWrite },
-        "Cache",
+        labels.cache,
       );
   return [
-    ...tokensMetric({ input: totals.input, output: totals.output }),
+    ...tokensMetric({ input: totals.input, output: totals.output }, labels.tokens),
     ...cache,
-    ...(totals.turns > 0 ? [{ label: "Turns", value: String(totals.turns) }] : []),
-    ...(totals.steps > 0 ? [{ label: "Steps", value: String(totals.steps) }] : []),
+    ...(totals.turns > 0 ? [{ label: labels.turns, value: String(totals.turns) }] : []),
+    ...(totals.steps > 0 ? [{ label: labels.steps, value: String(totals.steps) }] : []),
   ];
 }

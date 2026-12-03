@@ -151,6 +151,30 @@ export interface UiCopy {
    * the row's wording and the recognition of that row from drifting.
    */
   rewind: RewindCopy;
+  /**
+   * Labels for native Paseo 0.19 turn and session metrics.
+   *
+   * `model` stays `"Model"` in every locale: Paseo's `withModelMetric` checks
+   * `metric.label.toLowerCase() === "model"` and prepends an extra English
+   * `"Model"` row whenever it is missing, which would render two model rows.
+   */
+  metrics: MetricsCopy;
+}
+
+export interface MetricsCopy {
+  model: string;
+  speed: string;
+  elapsed: string;
+  modelTime: string;
+  toolTime: string;
+  ttft: string;
+  averageTtft: string;
+  steps: string;
+  toolCalls: string;
+  tokens: string;
+  cache: string;
+  cacheLastReply: string;
+  turns: string;
 }
 
 const UI_COPY: Record<Locale, UiCopy> = {
@@ -204,6 +228,21 @@ const UI_COPY: Record<Locale, UiCopy> = {
     },
     goalRound: (round) => String(round),
     rewind: REWIND_COPY.en,
+    metrics: {
+      model: "Model",
+      speed: "Speed",
+      elapsed: "Elapsed",
+      modelTime: "Model time",
+      toolTime: "Tool time",
+      ttft: "TTFT",
+      averageTtft: "Average TTFT",
+      steps: "Steps",
+      toolCalls: "Tool calls",
+      tokens: "Tokens",
+      cache: "Cache",
+      cacheLastReply: "Cache (last reply)",
+      turns: "Turns",
+    },
   },
   "zh-CN": {
     modes: [
@@ -249,8 +288,28 @@ const UI_COPY: Record<Locale, UiCopy> = {
     },
     goalRound: (round) => `第 ${round} 轮`,
     rewind: REWIND_COPY["zh-CN"],
+    metrics: {
+      model: "Model",
+      speed: "速度",
+      elapsed: "总耗时",
+      modelTime: "模型耗时",
+      toolTime: "工具耗时",
+      ttft: "首字延迟",
+      averageTtft: "平均首字",
+      steps: "步数",
+      toolCalls: "工具调用",
+      tokens: "Tokens",
+      cache: "缓存命中",
+      cacheLastReply: "缓存命中（上次回复）",
+      turns: "轮数",
+    },
   },
 };
+
+/** Metrics labels for one locale (defaults to the process locale). */
+export function metricsLabels(locale: Locale = LOCALE): MetricsCopy {
+  return UI_COPY[locale].metrics;
+}
 
 /** The copy for the resolved locale. */
 export const UI: UiCopy = UI_COPY[LOCALE];

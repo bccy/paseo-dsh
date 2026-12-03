@@ -6,6 +6,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { ProviderEventSchema, PROVIDER_CAPABILITIES } = require("@getpaseo/plugin/server/provider");
 const { createDshProvider } = require("../server/provider.ts");
+const { LOCALE, metricsLabels } = require("../server/locale.ts");
 const {
   buildSessionMetrics,
   computeCacheHitPercent,
@@ -76,7 +77,7 @@ test("DshTurnMeter merges overlapping tool intervals, omits unmeasured timing, a
     decodeMs: 1_500,
   });
 
-  const metrics = metricMap(meter.finish(6_000, "fallback-model"));
+  const metrics = metricMap(meter.finish(6_000, "fallback-model", "en"));
   assert.equal(metrics.Model.value, "fixture-model");
   assert.equal(metrics.Speed.value, "~120 tok/s");
   assert.equal(metrics.Elapsed.value, "5.0s");
@@ -90,6 +91,26 @@ test("DshTurnMeter merges overlapping tool intervals, omits unmeasured timing, a
   assert.equal(metrics.Cache.value, "80%");
   assert.equal(metrics.Cache.tone, "ok");
 
+  // Chinese locale keeps Model/Tokens intact (avoiding host duplicate Model row) and localizes the rest.
+  const zhMeter = new DshTurnMeter();
+  zhMeter.begin(1_000);
+  zhMeter.recordStep({
+    model: "deepseek-flash",
+    tokens: { input: 72, output: 77, cacheRead: 1_000, cacheWrite: 0 },
+    modelMs: 1_700,
+    ttftMs: 1_500,
+    decodeMs: 200,
+  });
+  const zhMetrics = metricMap(zhMeter.finish(3_900, "deepseek-flash", "zh-CN"));
+  assert.equal(zhMetrics.Model.value, "deepseek-flash");
+  assert.equal(zhMetrics["速度"].value, "~385 tok/s");
+  assert.equal(zhMetrics["总耗时"].value, "2.9s");
+  assert.equal(zhMetrics["模型耗时"].value, "1.7s");
+  assert.equal(zhMetrics["首字延迟"].value, "1.5s");
+  assert.equal(zhMetrics.Tokens.value, "72 ↑ · 77 ↓");
+  assert.equal(zhMetrics["缓存命中"].value, "93%");
+  assert.equal(zhMetrics["缓存命中"].tone, "ok");
+
   // Single-step replay with no live TTFT/modelMs and no fallback model.
   const replay = new DshTurnMeter();
   replay.begin(10_000);
@@ -100,7 +121,7 @@ test("DshTurnMeter merges overlapping tool intervals, omits unmeasured timing, a
     ttftMs: null,
     decodeMs: 1_000,
   });
-  const replayed = metricMap(replay.finish(12_000, null));
+  const replayed = metricMap(replay.finish(12_000, null, "en"));
   assert.equal(replayed.Model, undefined);
   assert.equal(replayed["Model time"], undefined);
   assert.equal(replayed.TTFT, undefined);
@@ -115,6 +136,7 @@ test("DshTurnMeter merges overlapping tool intervals, omits unmeasured timing, a
     buildSessionMetrics(
       { input: 1_200, output: 450, cache: 3_000, cacheWrite: 0, turns: 2, steps: 3 },
       { input: 300, output: 200, cacheRead: 1_700, cacheWrite: 0 },
+      "en",
     ),
   );
   assert.equal(sessionMetrics.Tokens.value, "1.2K ↑ · 450 ↓");
@@ -122,6 +144,19 @@ test("DshTurnMeter merges overlapping tool intervals, omits unmeasured timing, a
   assert.equal(sessionMetrics["Cache (last reply)"].tone, "ok");
   assert.equal(sessionMetrics.Turns.value, "2");
   assert.equal(sessionMetrics.Steps.value, "3");
+
+  const zhSession = metricMap(
+    buildSessionMetrics(
+      { input: 1_200, output: 450, cache: 3_000, cacheWrite: 0, turns: 2, steps: 3 },
+      { input: 300, output: 200, cacheRead: 1_700, cacheWrite: 0 },
+      "zh-CN",
+    ),
+  );
+  assert.equal(zhSession.Tokens.value, "1.2K ↑ · 450 ↓");
+  assert.equal(zhSession["缓存命中（上次回复）"].value, "85%");
+  assert.equal(zhSession["缓存命中（上次回复）"].tone, "ok");
+  assert.equal(zhSession["轮数"].value, "2");
+  assert.equal(zhSession["步数"].value, "3");
 });
 
 async function waitForEvent(events, predicate, label, timeoutMs = 5_000) {
@@ -322,25 +357,26 @@ test("dsh provider negotiates session.metrics and emits valid live turn and sess
     "session.turn:completed",
   );
   assert.ok(Array.isArray(completedTurn.metrics), "completed turn should carry native metrics");
+  const L = metricsLabels(LOCALE);
   const turnMap = metricMap(completedTurn.metrics);
-  assert.equal(turnMap.Model.value, "fixture-model");
-  assert.equal(turnMap.Speed.value, "~150 tok/s");
-  assert.equal(turnMap["Model time"].value, "2.3s");
-  assert.equal(turnMap["Average TTFT"].value, "0.2s");
-  assert.equal(turnMap.Steps.value, "2");
-  assert.equal(turnMap["Tool calls"].value, "1");
-  assert.equal(turnMap.Tokens.value, "500 ↑ · 300 ↓");
-  assert.equal(turnMap.Cache.value, "84%");
-  assert.equal(turnMap.Cache.tone, "ok");
+  assert.equal(turnMap[L.model].value, "fixture-model");
+  assert.equal(turnMap[L.speed].value, "~150 tok/s");
+  assert.equal(turnMap[L.modelTime].value, "2.3s");
+  assert.equal(turnMap[L.averageTtft].value, "0.2s");
+  assert.equal(turnMap[L.steps].value, "2");
+  assert.equal(turnMap[L.toolCalls].value, "1");
+  assert.equal(turnMap[L.tokens].value, "500 ↑ · 300 ↓");
+  assert.equal(turnMap[L.cache].value, "84%");
+  assert.equal(turnMap[L.cache].tone, "ok");
 
   const sessionMetricsEvents = events.filter((e) => e.type === "session.metrics");
   assert.ok(sessionMetricsEvents.length >= 1, "expected session.metrics emission");
   const latestSession = metricMap(sessionMetricsEvents.at(-1).metrics);
-  assert.equal(latestSession.Tokens.value, "500 ↑ · 300 ↓");
-  assert.equal(latestSession["Cache (last reply)"].value, "90%");
-  assert.equal(latestSession["Cache (last reply)"].tone, "ok");
-  assert.equal(latestSession.Turns.value, "1");
-  assert.equal(latestSession.Steps.value, "2");
+  assert.equal(latestSession[L.tokens].value, "500 ↑ · 300 ↓");
+  assert.equal(latestSession[L.cacheLastReply].value, "90%");
+  assert.equal(latestSession[L.cacheLastReply].tone, "ok");
+  assert.equal(latestSession[L.turns].value, "1");
+  assert.equal(latestSession[L.steps].value, "2");
 });
 
 test("dsh provider replays turn metrics for completed historical turns and emits session.metrics once", async (t) => {
@@ -411,22 +447,23 @@ test("dsh provider replays turn metrics for completed historical turns and emits
   assert.ok(canceled);
   assert.equal(canceled.metrics, undefined);
 
+  const L = metricsLabels(LOCALE);
   const map = metricMap(completed.metrics);
-  assert.equal(map.Model, undefined, "replayed turn without recorded model must not guess current model");
-  assert.equal(map.Elapsed.value, "4.2s");
-  assert.equal(map.Speed.value, "~150 tok/s");
-  assert.equal(map["Tool time"].value, "0.6s");
-  assert.equal(map.Steps.value, "2");
-  assert.equal(map["Tool calls"].value, "1");
-  assert.equal(map.Tokens.value, "1.5K ↑ · 300 ↓");
-  assert.equal(map.Cache.value, "83%");
-  assert.equal(map.Cache.tone, "ok");
+  assert.equal(map[L.model], undefined, "replayed turn without recorded model must not guess current model");
+  assert.equal(map[L.elapsed].value, "4.2s");
+  assert.equal(map[L.speed].value, "~150 tok/s");
+  assert.equal(map[L.toolTime].value, "0.6s");
+  assert.equal(map[L.steps].value, "2");
+  assert.equal(map[L.toolCalls].value, "1");
+  assert.equal(map[L.tokens].value, "1.5K ↑ · 300 ↓");
+  assert.equal(map[L.cache].value, "83%");
+  assert.equal(map[L.cache].tone, "ok");
 
   const sessionMetricsEvents = events.filter((e) => e.type === "session.metrics");
   assert.equal(sessionMetricsEvents.length, 1, "replay should publish session.metrics once after folding history");
   const sMap = metricMap(sessionMetricsEvents[0].metrics);
-  assert.equal(sMap.Tokens.value, "1.5K ↑ · 300 ↓");
-  assert.equal(sMap["Cache (last reply)"].value, "90%");
+  assert.equal(sMap[L.tokens].value, "1.5K ↑ · 300 ↓");
+  assert.equal(sMap[L.cacheLastReply].value, "90%");
 });
 
 test("dsh provider omits session.metrics and turn metrics when host did not negotiate session.metrics", async (t) => {
