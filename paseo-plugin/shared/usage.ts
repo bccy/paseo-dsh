@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { weeklyWindowSchema } from "./antigravity/contracts";
 
 /**
  * Shared wire contracts, schemas, and pure aggregation helpers for DSH usage
@@ -22,7 +23,7 @@ export const USAGE_MAX_TPS = 3000;
 /** Fallback USD -> CNY exchange rate when no pricer config overrides it. */
 export const DEFAULT_USD_TO_CNY_RATE = 7.2;
 
-export const USAGE_RANGES = ["today", "7d", "30d"] as const;
+export const USAGE_RANGES = ["today", "weekly", "7d", "30d"] as const;
 export const usageRangeSchema = z.enum(USAGE_RANGES);
 export type UsageRange = z.infer<typeof usageRangeSchema>;
 
@@ -146,13 +147,17 @@ export const usageTopConversationSchema = usageTotalsSchema.extend({
   workspaceName: z.string().nullable(),
   accountId: z.string().nullable(),
   accountLabel: z.string().nullable(),
+  /** Every Antigravity account identity attributed to this conversation (single or multiple), when known. */
+  accounts: z.array(z.string()).optional(),
   lastAt: z.string(),
 });
 export type UsageTopConversation = z.infer<typeof usageTopConversationSchema>;
 
 /**
  * Accept legacy `"24h"` on RPC input during live plugin reload transitions and
- * normalize it to `"today"`, while keeping `UsageRange` strictly `"today" | "7d" | "30d"`.
+ * normalize it to `"today"`, while keeping `UsageRange` strictly
+ * `"today" | "weekly" | "7d" | "30d"`. `"weekly"` is a rolling window anchored at
+ * the Antigravity weekly quota reset (falling back to the last 7 days).
  */
 const usageStatsRangeInputSchema = z.preprocess(
   (value) => (value === "24h" ? "today" : value),
@@ -165,7 +170,8 @@ export const usageStatsInputSchema = z
     scope: usageScopeSchema.optional(),
     source: usageSourceSchema.optional(),
     provider: z.string().min(1).max(120).optional(),
-    account: z.string().min(1).max(160).optional(),
+    /** Account id or Google email; email identities can be up to 254 characters. */
+    account: z.string().min(1).max(254).optional(),
     model: z.string().min(1).max(240).optional(),
     currency: usageCurrencySchema.optional(),
   })
@@ -179,6 +185,10 @@ export const usageStatsSchema = z.object({
   source: usageSourceSchema.optional(),
   /** Sources currently attached/available on the server. */
   availableSources: z.array(z.enum(["dsh", "antigravity"])).optional(),
+  /** Antigravity weekly quota window of the active/selected identity; attached for `range: "weekly"`. */
+  weeklyWindow: weeklyWindowSchema.nullable().optional(),
+  /** Google email agy is currently signed in with, when known. */
+  activeAccountEmail: z.string().nullable().optional(),
   /** Nominal bin duration in ms (DST days can be 23h or 25h; each bin carries exact start/end). */
   binMs: z.number().int().positive(),
   /** Time-bucketed full-metric series for the interactive chart and hover tooltips. */
@@ -244,7 +254,8 @@ export const usageDailyInputSchema = z
     scope: usageScopeSchema.optional(),
     source: usageSourceSchema.optional(),
     provider: z.string().min(1).max(120).optional(),
-    account: z.string().min(1).max(160).optional(),
+    /** Account id or Google email; email identities can be up to 254 characters. */
+    account: z.string().min(1).max(254).optional(),
     model: z.string().min(1).max(240).optional(),
     currency: usageCurrencySchema.optional(),
   })
@@ -270,7 +281,7 @@ export const usageDailySchema = z.object({
 });
 export type UsageDaily = z.infer<typeof usageDailySchema>;
 
-/** Time-windowed usage analytics RPC (`today` / `7d` / `30d`). */
+/** Time-windowed usage analytics RPC (`today` / `weekly` / `7d` / `30d`). */
 export const usageStatsRpc = defineRpc({
   name: "dsh.usage.stats",
   input: usageStatsInputSchema,

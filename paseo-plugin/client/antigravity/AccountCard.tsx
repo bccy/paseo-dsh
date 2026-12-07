@@ -256,6 +256,7 @@ export function AccountCard({
   const tone = statusTone(account);
   const statusLabel = account.usable ? t(`status.${account.status}`) : t("callout.unusableTitle");
   const name = displayLabel(account.label, t, account.kind);
+  const systemEmail = !isProfile && account.status !== "signed-out" ? account.email : null;
   const justChecked = account.checkedAt !== null && now - Date.parse(account.checkedAt) < 45_000;
   const activeCooldowns = account.cooldowns.filter((item) => Date.parse(item.until) > now);
   const isBusy = busy !== null;
@@ -308,14 +309,16 @@ export function AccountCard({
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, height: 24 }}>
               <Text numberOfLines={1} style={{ ...font.heading, color: colors.foreground, flexShrink: 1 }}>
-                {name}
+                {systemEmail ?? name}
               </Text>
               {account.isDefaultForNewAgents ? (
                 <Badge colors={colors} label={t("badgeDefault")} tone="accent" icon="Star" />
               ) : null}
             </View>
             <Text numberOfLines={1} selectable style={{ ...font.small, color: colors.foregroundMuted }}>
-              {(isProfile && account.status === "signed-out" ? null : account.email) ?? t(`kind.${account.kind}`)}
+              {systemEmail
+                ? name
+                : (isProfile && account.status === "signed-out" ? null : account.email) ?? t(`kind.${account.kind}`)}
             </Text>
           </View>
           <IconButton

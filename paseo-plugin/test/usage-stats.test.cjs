@@ -1320,3 +1320,368 @@ test("stats-bins preserves local calendar alignment across DST spring-forward an
     stdio: "pipe",
   });
 });
+
+// ---- [v0.4.2] unified usage engine: weekly quota window + Google email identities ----
+
+const {
+  usageRangeSchema,
+  usageDailyInputSchema,
+} = require("../shared/usage.ts");
+
+/** Build one normalized Antigravity usage record consumed through a fake `AntigravityStatsAdapter`. */
+function makeAgUsageRecord({
+  at,
+  conversationId,
+  accountId = null,
+  isSubagent = false,
+  title = null,
+  workspaceName = null,
+  modelId = "gemini-pro",
+  label = "Gemini Pro",
+  pricingKey = "gemini-pro",
+  input = 1_000,
+  cached = 0,
+  output = 100,
+  firstToken = 1,
+  generation = 2,
+}) {
+  return {
+    at,
+    conversationId,
+    isSubagent,
+    accountId,
+    title,
+    workspaceName,
+    modelId,
+    label,
+    pricingKey,
+    input,
+    cached,
+    output,
+    firstToken,
+    generation,
+  };
+}
+
+/** Build a handcrafted WeeklyWindow matching `weeklyWindowSchema` from shared/antigravity/contracts. */
+function makeWeeklyWindowFixture({ accountId, windowStart, windowEnd }) {
+  const end = windowEnd ?? windowStart + 7 * 86_400_000;
+  return {
+    accountId,
+    status: "active",
+    windowStart,
+    windowEnd: end,
+    resetAt: end,
+    pools: [
+      { key: "gemini", label: "Gemini", status: "active", start: windowStart, resetAt: end },
+      { key: "third-party", label: "Third-party", status: "unstarted", start: windowStart, resetAt: null },
+    ],
+  };
+}
+
+/** Fake `AntigravityStatsAdapter` that records every optional-method call the engine makes. */
+function makeFakeAgAdapter({ records, calls, weekly, activeEmail, labels }) {
+  const derivedLabels = {};
+  for (const record of records) {
+    if (record.accountId && !derivedLabels[record.accountId]) {
+      derivedLabels[record.accountId] = record.accountId.split("@")[0];
+    }
+  }
+  const adapter = {
+    async allRecords() {
+      calls.records += 1;
+      return records;
+    },
+    accountLabels() {
+      return labels ?? derivedLabels;
+    },
+  };
+  if (weekly !== undefined) {
+    adapter.weeklyWindow = (account, model, now) => {
+      calls.weekly.push({ account, model, now });
+      return weekly;
+    };
+  }
+  if (activeEmail !== undefined) {
+    adapter.activeAccountEmail = () => {
+      calls.activeEmail += 1;
+      return activeEmail;
+    };
+  }
+  return adapter;
+}
+
+function makeAgAdapterCalls() {
+  return { records: 0, weekly: [], activeEmail: 0 };
+}
+
+test("[v0.4.2] usage contracts accept the weekly range and email-length account identities", () => {
+  assert.equal(usageRangeSchema.parse("weekly"), "weekly");
+  assert.throws(() => usageRangeSchema.parse("48h"));
+
+  // Longest legal identity: exactly 254 characters (`usageIdentitySchema` max).
+  const maxEmail = "a" + "x".repeat(240) + "@example.test";
+  assert.equal(maxEmail.length, 254);
+  const parsedWeekly = usageStatsInputSchema.parse({ range: "weekly", account: maxEmail });
+  assert.equal(parsedWeekly.range, "weekly");
+  assert.equal(parsedWeekly.account, maxEmail);
+
+  // 255 characters and empty identities are rejected.
+  const tooLong = "a" + "x".repeat(241) + "@example.test";
+  assert.equal(tooLong.length, 255);
+  assert.throws(() => usageStatsInputSchema.parse({ range: "weekly", account: tooLong }));
+  assert.throws(() => usageStatsInputSchema.parse({ range: "weekly", account: "" }));
+
+  // `usageDailyInputSchema` widens `account` to the same email capability.
+  const parsedDaily = usageDailyInputSchema.parse({ account: maxEmail });
+  assert.equal(parsedDaily.account, maxEmail);
+  assert.throws(() => usageDailyInputSchema.parse({ account: tooLong }));
+});
+
+test("[v0.4.2] unified engine weekly range follows the adapter quota window and bins inside it", async () => {
+  const dir = makeTempDir("paseo-usage-weekly-");
+  try {
+    const fixedNow = new Date(2026, 11, 8, 12, 0, 0, 0).getTime();
+    // 69.5h span -> 12 six-hour bins, so the trailing bucket is deliberately short.
+    const windowStart = fixedNow - 3 * 86_400_000 + 90 * 60_000;
+    const accountEmail = "alice@example.test";
+    const handcraftedWindow = makeWeeklyWindowFixture({ accountId: accountEmail, windowStart });
+    const inside = [
+      makeAgUsageRecord({ at: windowStart, conversationId: "conv-weekly-a", accountId: accountEmail, input: 1_000, output: 100 }),
+      makeAgUsageRecord({ at: windowStart + 2 * 3_600_000, conversationId: "conv-weekly-a", accountId: accountEmail, input: 2_000, output: 200 }),
+      makeAgUsageRecord({ at: fixedNow - 3_600_000, conversationId: "conv-weekly-b", accountId: accountEmail, input: 3_000, output: 300 }),
+    ];
+    const outside = [
+      makeAgUsageRecord({ at: windowStart - 1, conversationId: "conv-weekly-old", accountId: accountEmail, input: 900_000, output: 90_000 }),
+      makeAgUsageRecord({ at: fixedNow + 1, conversationId: "conv-weekly-future", accountId: accountEmail, input: 800_000, output: 80_000 }),
+    ];
+    const calls = makeAgAdapterCalls();
+    const adapter = makeFakeAgAdapter({ records: [...inside, ...outside], calls, weekly: handcraftedWindow, activeEmail: accountEmail });
+    const engine = new UsageStatsEngine({ dshHome: dir, antigravityStats: adapter, now: () => fixedNow });
+    try {
+      const result = await engine.stats({ range: "weekly", source: "antigravity" });
+      usageStatsSchema.parse(result);
+
+      // Quota window + active identity pass through unchanged, with the injected clock forwarded.
+      assert.deepEqual(result.weeklyWindow, handcraftedWindow);
+      assert.equal(result.activeAccountEmail, accountEmail);
+      assert.equal(calls.weekly.length, 1);
+      assert.equal(calls.weekly[0].now, fixedNow);
+      assert.equal(calls.activeEmail, 1);
+
+      // The rolling axis is anchored at the quota window start and ends at `now`.
+      assert.equal(result.range, "weekly");
+      assert.ok(result.binMs > 0);
+      assert.ok(result.bins.length > 0 && result.bins.length <= 33);
+      assert.equal(result.bins[0].start, windowStart);
+      assert.equal(result.bins[result.bins.length - 1].end, fixedNow);
+      for (let i = 1; i < result.bins.length; i += 1) {
+        assert.equal(result.bins[i].start, result.bins[i - 1].end, `weekly bin ${i} must be contiguous`);
+      }
+
+      // Only records inside [windowStart, now] count; both ends are inclusive.
+      assert.equal(result.totals.requests, 3);
+      assert.equal(result.totals.input, 6_000);
+      assert.equal(result.totals.output, 600);
+      assert.equal(result.sessions, 2);
+      assert.deepEqual(result.accounts.map((account) => account.id), [accountEmail]);
+      assert.equal(result.bins.reduce((sum, bin) => sum + bin.requests, 0), 3);
+      assert.equal(result.bins[0].requests, 2);
+      assert.equal(result.bins[result.bins.length - 1].requests, 1);
+      assert.deepEqual(result.topConversations.map((conv) => conv.id).sort(), ["conv-weekly-a", "conv-weekly-b"]);
+      assert.ok(result.topConversations.every((conv) => conv.accounts !== undefined));
+    } finally {
+      engine.dispose();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[v0.4.2] unified engine weekly range falls back to the trailing 7 days without a quota window", async () => {
+  const dir = makeTempDir("paseo-usage-weekly-fallback-");
+  try {
+    const fixedNow = new Date(2026, 11, 8, 12, 0, 0, 0).getTime();
+    const accountEmail = "bob@example.test";
+    const records = [
+      makeAgUsageRecord({ at: fixedNow - 3_600_000, conversationId: "conv-fallback-recent", accountId: accountEmail }),
+      makeAgUsageRecord({ at: fixedNow - 6 * 86_400_000, conversationId: "conv-fallback-six-days", accountId: accountEmail }),
+      makeAgUsageRecord({ at: fixedNow - 8 * 86_400_000, conversationId: "conv-fallback-too-old", accountId: accountEmail }),
+    ];
+    const calls = makeAgAdapterCalls();
+    // No weeklyWindow / activeAccountEmail: the engine must degrade gracefully.
+    const adapter = makeFakeAgAdapter({ records, calls });
+    const engine = new UsageStatsEngine({ dshHome: dir, antigravityStats: adapter, now: () => fixedNow });
+    try {
+      const result = await engine.stats({ range: "weekly", source: "antigravity" });
+      usageStatsSchema.parse(result);
+
+      const fallbackStart = fixedNow - 7 * 86_400_000;
+      assert.ok(Math.abs(result.bins[0].start - fallbackStart) <= result.binMs, "fallback window must start about 7 days back");
+      assert.equal(result.bins[result.bins.length - 1].end, fixedNow);
+      assert.ok(result.bins.length > 0 && result.bins.length <= 33);
+      assert.equal(result.weeklyWindow, null);
+      assert.equal(result.activeAccountEmail, undefined);
+
+      // The 8-day-old record falls outside the fallback window.
+      assert.equal(result.totals.requests, 2);
+      assert.deepEqual(
+        result.topConversations.map((conv) => conv.id).sort(),
+        ["conv-fallback-recent", "conv-fallback-six-days"],
+      );
+    } finally {
+      engine.dispose();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[v0.4.2] unified engine filters antigravity rows by account email and reports conversation identities", async () => {
+  const dir = makeTempDir("paseo-usage-ag-accounts-");
+  try {
+    const fixedNow = new Date(2026, 11, 8, 12, 0, 0, 0).getTime();
+    const emailA = "alice@example.test";
+    const emailB = "bob@example.test";
+    const records = [
+      makeAgUsageRecord({ at: fixedNow - 3_600_000, conversationId: "conv-a", accountId: emailA, input: 1_000, output: 100 }),
+      makeAgUsageRecord({ at: fixedNow - 2 * 3_600_000, conversationId: "conv-shared", accountId: emailA, input: 2_000, output: 200 }),
+      makeAgUsageRecord({ at: fixedNow - 3 * 3_600_000, conversationId: "conv-b", accountId: emailB, input: 3_000, output: 300 }),
+      makeAgUsageRecord({ at: fixedNow - 4 * 3_600_000, conversationId: "conv-shared", accountId: emailB, input: 4_000, output: 400 }),
+    ];
+    const calls = makeAgAdapterCalls();
+    const adapter = makeFakeAgAdapter({
+      records,
+      calls,
+      labels: { [emailA]: "Alice", [emailB]: "Bob" },
+    });
+    const engine = new UsageStatsEngine({ dshHome: dir, antigravityStats: adapter, now: () => fixedNow });
+    try {
+      const filtered = await engine.stats({ range: "7d", account: emailA, source: "antigravity" });
+      usageStatsSchema.parse(filtered);
+
+      // Only alice's calls contribute to the filtered totals.
+      assert.equal(filtered.totals.requests, 2);
+      assert.equal(filtered.totals.input, 3_000);
+      assert.equal(filtered.totals.output, 300);
+      assert.equal(filtered.sessions, 2);
+
+      // Account chips are built before the account filter, so both identities stay switchable.
+      assert.deepEqual(filtered.accounts.map((account) => account.id).sort(), [emailA, emailB]);
+      assert.equal(filtered.accounts.find((account) => account.id === emailA).label, "Alice");
+
+      // Conversations that no longer contribute are dropped...
+      assert.deepEqual(filtered.topConversations.map((conv) => conv.id).sort(), ["conv-a", "conv-shared"]);
+      // ...but a conversation that ran under both identities reports both (sorted, stable).
+      const shared = filtered.topConversations.find((conv) => conv.id === "conv-shared");
+      assert.deepEqual(shared.accounts, [emailA, emailB]);
+      assert.deepEqual(shared.accounts, [...shared.accounts].sort());
+      const solo = filtered.topConversations.find((conv) => conv.id === "conv-a");
+      assert.deepEqual(solo.accounts, [emailA]);
+
+      // Unfiltered stats keep every record and the same multi-identity attribution.
+      const all = await engine.stats({ range: "7d", source: "antigravity" });
+      usageStatsSchema.parse(all);
+      assert.equal(all.totals.requests, 4);
+      assert.equal(all.sessions, 3);
+      assert.deepEqual(
+        all.topConversations.find((conv) => conv.id === "conv-shared").accounts,
+        [emailA, emailB],
+      );
+    } finally {
+      engine.dispose();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[v0.4.2] usageDaily filters antigravity records by account email", async () => {
+  const dir = makeTempDir("paseo-usage-ag-daily-");
+  try {
+    const fixedNow = new Date(2026, 11, 8, 12, 0, 0, 0).getTime();
+    const emailA = "alice@example.test";
+    const emailB = "bob@example.test";
+    const records = [
+      makeAgUsageRecord({ at: fixedNow - 3_600_000, conversationId: "conv-daily-a1", accountId: emailA, input: 1_000, output: 100 }),
+      makeAgUsageRecord({ at: fixedNow - 2 * 3_600_000, conversationId: "conv-daily-a2", accountId: emailA, input: 2_000, output: 200 }),
+      makeAgUsageRecord({ at: fixedNow - 3 * 3_600_000, conversationId: "conv-daily-b1", accountId: emailB, input: 9_000, output: 900 }),
+    ];
+    const calls = makeAgAdapterCalls();
+    const adapter = makeFakeAgAdapter({ records, calls });
+    const engine = new UsageStatsEngine({ dshHome: dir, antigravityStats: adapter, now: () => fixedNow });
+    try {
+      const filtered = await engine.daily({ source: "antigravity", account: emailA });
+      usageDailySchema.parse(filtered);
+      assert.equal(filtered.summary.totalRequests, 2);
+      assert.equal(filtered.summary.totalTokens, 1_100 + 2_200);
+      assert.equal(filtered.summary.activeDays, 1);
+      assert.deepEqual(filtered.days.map((day) => day.date), [localDayKey(fixedNow)]);
+      assert.equal(filtered.days[0].requests, 2);
+      assert.equal(filtered.days[0].input, 3_000);
+      assert.equal(filtered.days[0].output, 300);
+
+      // Control: without the account filter every record is aggregated.
+      const all = await engine.daily({ source: "antigravity" });
+      usageDailySchema.parse(all);
+      assert.equal(all.summary.totalRequests, 3);
+      assert.equal(all.summary.totalTokens, 3_300 + 9_900);
+
+      // Unknown identities yield an empty (but schema-valid) rollup.
+      const unknown = await engine.daily({ source: "antigravity", account: "nobody@example.test" });
+      usageDailySchema.parse(unknown);
+      assert.equal(unknown.summary.totalRequests, 0);
+      assert.deepEqual(unknown.days, []);
+    } finally {
+      engine.dispose();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[v0.4.2] top conversation attribution ignores filtered-out accounts for accountId and lastAt", async () => {
+  const dir = makeTempDir("paseo-usage-ag-top-attribution-");
+  try {
+    const fixedNow = new Date(2026, 11, 8, 12, 0, 0, 0).getTime();
+    const emailA = "alice@example.test";
+    const emailB = "bob@example.test";
+    const t1 = fixedNow - 2 * 3_600_000; // A record: earlier, smaller token count.
+    const t2 = fixedNow - 3_600_000; // B record: later, larger token count.
+    const records = [
+      makeAgUsageRecord({ at: t1, conversationId: "conv-shared", accountId: emailA, input: 1_000, output: 100 }),
+      makeAgUsageRecord({ at: t2, conversationId: "conv-shared", accountId: emailB, input: 9_000, output: 900 }),
+      makeAgUsageRecord({ at: fixedNow - 4 * 3_600_000, conversationId: "conv-a-only", accountId: emailA, input: 2_000, output: 200 }),
+    ];
+    const calls = makeAgAdapterCalls();
+    const adapter = makeFakeAgAdapter({ records, calls, labels: { [emailA]: emailA, [emailB]: emailB } });
+    const engine = new UsageStatsEngine({ dshHome: dir, antigravityStats: adapter, now: () => fixedNow });
+    try {
+      // Filtered to alice: bob's later record must not leak its accountId or advance `lastAt`.
+      const filtered = await engine.stats({ range: "7d", source: "antigravity", account: emailA });
+      usageStatsSchema.parse(filtered);
+      assert.equal(filtered.totals.requests, 2);
+      const sharedFiltered = filtered.topConversations.find((conv) => conv.id === "conv-shared");
+      assert.equal(sharedFiltered.accountId, emailA);
+      assert.equal(sharedFiltered.accountLabel, emailA);
+      assert.equal(sharedFiltered.lastAt, new Date(t1).toISOString());
+      assert.deepEqual(sharedFiltered.accounts, [emailA, emailB]);
+      assert.equal(sharedFiltered.requests, 1);
+
+      // Unfiltered: the first passing record wins the identity, the latest record advances `lastAt`.
+      const all = await engine.stats({ range: "7d", source: "antigravity" });
+      usageStatsSchema.parse(all);
+      assert.equal(all.totals.requests, 3);
+      const sharedAll = all.topConversations.find((conv) => conv.id === "conv-shared");
+      assert.equal(sharedAll.accountId, emailA);
+      assert.equal(sharedAll.accountLabel, emailA);
+      assert.equal(sharedAll.lastAt, new Date(t2).toISOString());
+      assert.deepEqual(sharedAll.accounts, [emailA, emailB]);
+      assert.equal(sharedAll.requests, 2);
+    } finally {
+      engine.dispose();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

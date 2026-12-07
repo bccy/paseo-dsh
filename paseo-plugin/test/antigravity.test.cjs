@@ -6909,3 +6909,875 @@ test("mid-chat provider switch into Antigravity ignores foreign provider model f
 });
 
 
+// ---------------------------------------------------------------------------
+// [v0.4.2] 邮箱归因 / 周额度 / 打开门控回归（单元 H）
+// 夹具全部使用 os.tmpdir() 临时目录；需要数据目录的模块显式注入路径或临时
+// PASEO_HOME（结束恢复），不读写真实 ~/.paseo、~/.gemini 或系统 keyring。
+// ---------------------------------------------------------------------------
+
+const v042Hour = 3_600_000;
+const v042Week = 7 * 24 * v042Hour;
+const v042Alpha = "alpha@example.test";
+const v042Beta = "beta@example.test";
+const v042Gamma = "gamma@example.test";
+const v042Profile = "a12345678";
+
+/** 与本地 QuotaSnapshot 同形的配额快照。 */
+function v042Snapshot(quota, checkedAt, plan = "Test plan") {
+  return { quota, checkedAt, plan };
+}
+
+/** 上游测试 fixture 的本地等价：start 是窗口起点，resetTime = start + 7 天。 */
+function v042QuotaGroup(name, start, fraction = 0.5) {
+  return {
+    name,
+    buckets: [
+      {
+        id: `${name}-weekly`,
+        name,
+        window: "weekly",
+        disabled: false,
+        remainingFraction: fraction,
+        resetTime: start === null ? null : new Date(start + v042Week).toISOString(),
+      },
+    ],
+  };
+}
+
+/** 写一个假 agy：向 --log-file 追加已登录行并输出 usage JSON；email/reset 从同目录 sample.json 读取。 */
+function v042FakeAgyCode(sampleFile = "sample.json") {
+  return [
+    `#!${process.execPath}`,
+    `const fs = require("node:fs");`,
+    `const path = require("node:path");`,
+    `const sample = JSON.parse(fs.readFileSync(path.join(__dirname, ${JSON.stringify(sampleFile)}), "utf8"));`,
+    `const logIndex = process.argv.indexOf("--log-file");`,
+    `if (logIndex >= 0 && process.argv[logIndex + 1]) {`,
+    `  fs.appendFileSync(process.argv[logIndex + 1], "authenticated successfully as " + sample.email + "\\n");`,
+    `}`,
+    `process.stdout.write(JSON.stringify({`,
+    `  status: "SUCCESS",`,
+    `  command: { name: "usage", data: { groups: [{ name: "Gemini Models", buckets: [{ id: "gemini-weekly", name: "Weekly", window: "weekly", remaining_fraction: 0.5, reset_time: sample.reset }] }] } },`,
+    `}));`,
+  ].join("\n");
+}
+
+test("[v0.4.2] activeEmail: normalizeEmail bounds and extractCredentialEmail erase direct/nested/invalid buffers", () => {
+  const { normalizeEmail, extractCredentialEmail } = require("../server/antigravity/activeEmail.ts");
+
+  assert.equal(normalizeEmail(" Alpha@Example.Test "), v042Alpha);
+  assert.equal(normalizeEmail("USER@example.test"), "user@example.test");
+  const longest = `${"a".repeat(254 - "@example.test".length)}@example.test`;
+  assert.equal(longest.length, 254);
+  assert.equal(normalizeEmail(longest), longest, "254 characters is still a valid address");
+  for (const bad of [
+    undefined,
+    null,
+    42,
+    {},
+    "",
+    "no-at.example.test",
+    "a@localhost",
+    "two@@example.test",
+    'a"b@example.test',
+    "a b@example.test",
+    `${longest}a`,
+  ]) {
+    assert.equal(normalizeEmail(bad), null, `expected invalid: ${String(bad).slice(0, 40)}`);
+  }
+
+  const direct = Buffer.from(JSON.stringify({ id_token_email: " Alpha@Example.Test " }));
+  assert.equal(extractCredentialEmail(direct), v042Alpha);
+  assert.ok(direct.every((byte) => byte === 0), "direct credential buffer must be erased");
+
+  const token = Buffer.from(JSON.stringify({ id_token_email: v042Alpha.toUpperCase() }));
+  const wrapped = Buffer.from(JSON.stringify({ token: token.toString("base64") }));
+  assert.equal(extractCredentialEmail(wrapped), v042Alpha);
+  assert.ok(wrapped.every((byte) => byte === 0), "nested credential buffer must be erased");
+
+  for (const bytes of [Buffer.from("{"), Buffer.from('{"id_token_email":"invalid"}'), Buffer.alloc(65_537, 1)]) {
+    assert.equal(extractCredentialEmail(bytes), null);
+    assert.ok(bytes.every((byte) => byte === 0), "invalid credential buffer must be erased too");
+  }
+});
+
+test("[v0.4.2] activeEmail: reader shares one sample inside 3s, resamples after and degrades to null", async () => {
+  const { ActiveEmailReader } = require("../server/antigravity/activeEmail.ts");
+
+  let reads = 0;
+  const values = [v042Alpha, v042Beta];
+  const reader = new ActiveEmailReader(async () => {
+    const value = values[Math.min(reads, values.length - 1)];
+    reads += 1;
+    return value;
+  });
+  assert.deepEqual(await Promise.all([reader.observe(1_000), reader.observe(2_999)]), [
+    { email: v042Alpha, sinceMs: 1_000 },
+    { email: v042Alpha, sinceMs: 1_000 },
+  ]);
+  assert.equal(reads, 1, "observes inside one window must share a single in-flight sample");
+  assert.deepEqual(await reader.observe(4_000), { email: v042Beta, sinceMs: 4_000 });
+  assert.equal(reads, 2, "a sample 3s after the window start must re-read");
+  assert.deepEqual(await reader.observe(4_500), { email: v042Beta, sinceMs: 4_000 });
+  assert.equal(reads, 2, "later observes inside the new window share it");
+
+  const failed = new ActiveEmailReader(async () => {
+    throw new Error("keyring unavailable");
+  });
+  assert.deepEqual(await failed.observe(20_000), { email: null, sinceMs: 20_000 }, "a read failure degrades to null");
+
+  const messy = new ActiveEmailReader(async () => "  User@Example.TEST ");
+  assert.equal((await messy.observe(30_000)).email, "user@example.test", "reader output is normalized");
+
+  const empty = new ActiveEmailReader(async () => null);
+  assert.deepEqual(await empty.observe(40_000), { email: null, sinceMs: 40_000 });
+});
+
+test("[v0.4.2] accountHistory: backfill, real switches, slots and spans stay time-correct", (t) => {
+  const { AccountHistory } = require("../server/antigravity/accountHistory.ts");
+  const dir = makeTempDir(t, "paseo-ag-history-");
+  const file = path.join(dir, "timeline.json");
+  const history = new AccountHistory(file, []);
+
+  // A profile slot observation before any system login is only visible through that slot.
+  history.record(v042Profile, v042Alpha, 80);
+  assert.equal(history.emailAt(50), null);
+
+  // The single system login backfills the whole timeline until a second email is observed.
+  history.record("default", " Alpha@Example.Test ", 100, v042Snapshot([v042QuotaGroup("Gemini", 90_000)], 100));
+  assert.equal(history.emailAt(1), v042Alpha, "a sole observed login backfills earlier times");
+  assert.equal(history.forSlot(v042Profile, 1), v042Alpha, "forSlot backfills a profile's first email");
+
+  // A second system email ends the backfill and splits the timeline at the switch.
+  history.record("default", v042Beta, 200);
+  assert.equal(history.emailAt(99), null);
+  assert.equal(history.emailAt(100), v042Alpha);
+  assert.equal(history.emailAt(199), v042Alpha);
+  assert.equal(history.emailAt(200), v042Beta);
+  assert.equal(history.observedForSlot("default", 199), v042Alpha);
+  assert.equal(history.observedForSlot("default", 99), null);
+
+  // includeSpans pins a profile identity; observedForSlot stays exact while forSlot backfills.
+  history.includeSpans([{ accountId: v042Profile, since: 300, email: v042Beta.toUpperCase() }]);
+  assert.equal(history.forSlot(v042Profile, 350), v042Beta);
+  assert.equal(history.forSlot(v042Profile, 299), v042Alpha);
+  assert.equal(history.observedForSlot(v042Profile, 350), v042Beta);
+  assert.equal(history.observedForSlot(v042Profile, 50), null);
+
+  // A span in the system slot is a running session, not a global switch: it only teaches known emails.
+  const before = history.emailAt(250);
+  history.includeSpans([{ accountId: "default", since: 400, email: v042Gamma }]);
+  history.refresh();
+  assert.equal(history.emailAt(250), before, "a system span must not rewrite the global timeline");
+  assert.ok([...history.knownEmails()].includes(v042Gamma), "span emails still become known identities");
+
+  // Quota snapshots are keyed by email; later empty snapshots only refresh the plan.
+  assert.equal(history.quotaFor(v042Alpha)?.quota[0]?.buckets[0]?.id, "Gemini-weekly");
+  assert.equal(history.quotaFor(v042Alpha)?.plan, "Test plan");
+  assert.equal(history.quotaFor(v042Gamma), null);
+  history.record("default", v042Alpha, 500, v042Snapshot([], 500, "Other plan"));
+  assert.equal(history.quotaFor(v042Alpha)?.plan, "Other plan");
+  assert.equal(history.quotaFor(v042Alpha)?.quota.length, 1, "an empty later snapshot keeps the last quota");
+});
+
+test("[v0.4.2] accountHistory: 0o600 persistence restores across restart and corrupt/newer files are never overwritten", (t) => {
+  const { AccountHistory } = require("../server/antigravity/accountHistory.ts");
+  const dir = makeTempDir(t, "paseo-ag-history-file-");
+  const file = path.join(dir, "nested", "account-timeline.json");
+  const history = new AccountHistory(file, []);
+  history.record("default", v042Alpha, 100);
+  history.record("default", v042Beta, 200);
+  assert.equal(fs.existsSync(file), true, "recording must flush the timeline to disk");
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600, "the timeline file must be owner-only");
+  assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700, "the data directory must be owner-only");
+
+  const restored = new AccountHistory(file, []);
+  restored.refresh();
+  assert.equal(restored.emailAt(199), v042Alpha);
+  assert.equal(restored.emailAt(200), v042Beta);
+
+  // Corrupt local history: writable stays off so a real user file is never clobbered.
+  const corrupt = path.join(dir, "corrupt.json");
+  fs.writeFileSync(corrupt, "{not json");
+  const corruptHistory = new AccountHistory(corrupt, []);
+  corruptHistory.refresh();
+  corruptHistory.record("default", v042Alpha, 300);
+  assert.equal(fs.readFileSync(corrupt, "utf8"), "{not json", "a corrupt file must not be overwritten");
+  assert.equal(corruptHistory.emailAt(300), v042Alpha, "in-memory recording still works");
+
+  // A newer format is likewise preserved rather than rewritten.
+  const newer = path.join(dir, "newer.json");
+  fs.writeFileSync(newer, JSON.stringify({ version: 2, slots: {}, accounts: {} }));
+  const newerHistory = new AccountHistory(newer, []);
+  newerHistory.refresh();
+  newerHistory.record("default", v042Beta, 400);
+  assert.equal(JSON.parse(fs.readFileSync(newer, "utf8")).version, 2, "a newer schema is never downgraded");
+});
+
+test("[v0.4.2] weeklyQuota: four states, pool ownership and completion-time billing boundaries", () => {
+  const { resolveWeeklyQuotaWindow, weeklyBillingTime } = require("../server/antigravity/weeklyQuota.ts");
+  const now = 1_800_000_000_000;
+  const gemini = v042QuotaGroup("Gemini", now - 5 * v042Hour);
+  const unused = v042QuotaGroup("Unused", now - v042Week);
+  unused.buckets[0].disabled = true;
+  const other = v042QuotaGroup("Short", now - v042Week);
+  other.buckets[0].window = "5h";
+  other.buckets[0].id = "5h";
+  const weekly = resolveWeeklyQuotaWindow(
+    v042Alpha,
+    v042Snapshot(
+      [
+        gemini,
+        v042QuotaGroup("Claude / GPT", now - v042Hour),
+        v042QuotaGroup("Gemini Argon", now - 3 * v042Hour),
+        unused,
+        other,
+      ],
+      now - 1000,
+    ),
+    now,
+  );
+  assert.equal(weekly.status, "active");
+  assert.equal(weekly.accountId, v042Alpha);
+  assert.equal(weekly.windowStart, now - 5 * v042Hour);
+  assert.equal(weekly.windowEnd, now);
+  assert.equal(weekly.resetAt, now - 5 * v042Hour + v042Week);
+  assert.equal(weekly.pools.length, 3, "disabled and non-weekly buckets are not pools");
+  assert.deepEqual(weekly.pools.map((pool) => pool.key).sort(), ["argon", "gemini", "third-party"]);
+  assert.deepEqual(
+    Object.fromEntries(weekly.pools.map((pool) => [pool.key, [pool.status, pool.start, pool.label]])),
+    {
+      gemini: ["active", now - 5 * v042Hour, "Gemini"],
+      argon: ["active", now - 3 * v042Hour, "Argon"],
+      "third-party": ["active", now - v042Hour, "Claude / GPT"],
+    },
+  );
+  assert.equal(weeklyBillingTime(weekly, now - 4 * v042Hour, 0, "Gemini Carbon"), now - 4 * v042Hour);
+  assert.equal(
+    weeklyBillingTime(weekly, now - 2 * v042Hour, 0, "Orchestrator (Claude Opus)"),
+    null,
+    "the third-party pool starts later than this call",
+  );
+  assert.equal(weeklyBillingTime(weekly, now - v042Hour - 1000, 1, "GPT"), now - v042Hour);
+  assert.equal(weeklyBillingTime(weekly, now - v042Hour - 1001, 1, "GPT"), null);
+  assert.equal(weeklyBillingTime(weekly, now - 4 * v042Hour, 0, "Gemini Argon"), null, "the argon pool starts later");
+  assert.equal(weeklyBillingTime(weekly, now - 1000, 1, "Gemini"), now);
+  assert.equal(weeklyBillingTime(weekly, now, 1, "Gemini"), null, "a completion after windowEnd is unbillable");
+
+  const poolAliases = resolveWeeklyQuotaWindow(
+    v042Alpha,
+    v042Snapshot([v042QuotaGroup("Third Party Models", now - v042Hour), v042QuotaGroup("Orchestrator", now - 2 * v042Hour)], now - 1000),
+    now,
+  );
+  assert.deepEqual(poolAliases.pools.map((pool) => pool.key).sort(), ["gemini", "third-party"]);
+
+  const noArgon = resolveWeeklyQuotaWindow(v042Alpha, v042Snapshot([gemini], now - 1000), now);
+  assert.equal(
+    weeklyBillingTime(noArgon, now - 4 * v042Hour, 0, "Argon"),
+    now - 4 * v042Hour,
+    "an absent argon pool falls back to gemini",
+  );
+
+  const untouched = resolveWeeklyQuotaWindow(v042Alpha, v042Snapshot([v042QuotaGroup("Gemini", null, 1)], now - v042Hour), now);
+  assert.equal(untouched.status, "unstarted");
+  assert.equal(untouched.pools[0].start, now - v042Hour);
+  assert.equal(untouched.resetAt, null);
+  assert.equal(weeklyBillingTime(untouched, now - v042Hour - 1, 0, "Gemini"), null);
+  assert.equal(weeklyBillingTime(untouched, now - v042Hour, 0, "Gemini"), now - v042Hour);
+
+  const expired = resolveWeeklyQuotaWindow(
+    v042Alpha,
+    v042Snapshot([v042QuotaGroup("Gemini", now - v042Week - v042Hour)], now - 1000),
+    now,
+  );
+  assert.equal(expired.status, "expired");
+  assert.equal(expired.pools[0].resetAt, now - v042Hour);
+  assert.equal(weeklyBillingTime(expired, now - v042Hour - 1000, 0, "Gemini"), null);
+  assert.equal(weeklyBillingTime(expired, now - v042Hour, 0, "Gemini"), now - v042Hour);
+
+  for (const quota of [
+    null,
+    v042Snapshot([v042QuotaGroup("Gemini", null)], now - 1000),
+    v042Snapshot([v042QuotaGroup("Gemini", now - 2 * v042Week - 1000)], now - 1000),
+    v042Snapshot([v042QuotaGroup("Gemini", null, 1)], now - 2 * v042Week),
+  ]) {
+    const period = resolveWeeklyQuotaWindow(null, quota, now);
+    assert.equal(period.status, "unavailable");
+    assert.equal(period.accountId, null);
+    assert.equal(period.windowStart, now - v042Week);
+    assert.equal(period.resetAt, null);
+  }
+});
+
+test("[v0.4.2] agy: loginObservation resolves New Year timestamps and plain lines fall back to mtime", () => {
+  const { loginObservation, lastLogEmail } = require("../server/antigravity/agy.ts");
+  const mtime = +new Date(2026, 0, 1, 9, 0, 0);
+  assert.deepEqual(
+    loginObservation(`I1231 23:59:58.123456 source.go:7] authenticated successfully as ${v042Alpha}`, mtime),
+    { email: v042Alpha, sinceMs: +new Date(2025, 11, 31, 23, 59, 58, 123) },
+    "a December line in a January file belongs to the previous year",
+  );
+  assert.deepEqual(
+    loginObservation(`authenticated successfully as ${v042Beta}`, mtime),
+    { email: v042Beta, sinceMs: mtime },
+    "a line without a timestamp uses the log mtime",
+  );
+  assert.deepEqual(
+    loginObservation(
+      `W1231 23:59:59.5 x.go:1] authenticated successfully as ${v042Alpha}\n` +
+        `I1231 23:59:58.9 y.go:2] authenticated successfully as ${v042Beta}`,
+      mtime,
+    ),
+    { email: v042Beta, sinceMs: +new Date(2025, 11, 31, 23, 59, 58, 900) },
+    "the last login line wins",
+  );
+  assert.equal(loginObservation("authenticated successfully as not-an-email", mtime), null);
+  assert.equal(lastLogEmail(`authenticated successfully as ${v042Alpha}.`), v042Alpha, "trailing punctuation is stripped");
+});
+
+test("[v0.4.2] agy: probeAccount extracts each probe's own incremental log email", async (t) => {
+  const { probeAccount } = require("../server/antigravity/agy.ts");
+  const root = makeTempDir(t, "paseo-ag-probe-email-");
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = path.join(root, "paseo-home");
+  try {
+    const fakeAgy = makeExecutable(path.join(root, "fake-agy.js"), v042FakeAgyCode());
+    const sampleFile = path.join(root, "sample.json");
+
+    writeJson(sampleFile, { email: v042Alpha, reset: new Date(Date.now() + v042Hour).toISOString() });
+    const first = await probeAccount(fakeAgy, "default", 15_000);
+    assert.equal(first.kind, "signed-in");
+    assert.equal(first.email, v042Alpha);
+    assert.equal(first.quota[0].name, "Gemini Models");
+
+    writeJson(sampleFile, { email: v042Beta, reset: new Date(Date.now() + 2 * v042Hour).toISOString() });
+    const second = await probeAccount(fakeAgy, "default", 15_000);
+    assert.equal(second.kind, "signed-in");
+    assert.equal(second.email, v042Beta, "each probe reads only the bytes it appended");
+    assert.notEqual(first.email, second.email);
+
+    const logFile = path.join(
+      process.env.PASEO_HOME,
+      "plugin-data",
+      "dsh-paseo",
+      "antigravity",
+      "probe-logs",
+      "default.log",
+    );
+    const log = fs.readFileSync(logFile, "utf8");
+    assert.ok(log.includes(v042Alpha) && log.includes(v042Beta), "both sign-ins stay in the append-only probe log");
+  } finally {
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+  }
+});
+
+test("[v0.4.2] hooks: blocksOpenWithoutHealthyAccount blocks only creates and auth failures", () => {
+  const { blocksOpenWithoutHealthyAccount } = require("../server/antigravity/hooks.ts");
+  for (const problem of ["quota", "low-quota", "transient", "error"]) {
+    assert.equal(blocksOpenWithoutHealthyAccount("create", problem), true, `create/${problem}`);
+    for (const reason of ["resume", "refresh", "import"]) {
+      assert.equal(blocksOpenWithoutHealthyAccount(reason, problem), false, `${reason}/${problem}`);
+    }
+  }
+  for (const reason of ["create", "resume", "refresh", "import"]) {
+    assert.equal(blocksOpenWithoutHealthyAccount(reason, "auth"), true, reason);
+  }
+});
+
+test("[v0.4.2] hooks: agent.turn.before samples usage identity before attribution only for antigravity turns", async () => {
+  const { PendingSwitches, registerHooks } = require("../server/antigravity/hooks.ts");
+  const { server, hooks } = createFakeServer();
+  const events = [];
+  const sampled = [];
+  const fakeService = { init: async () => {} };
+  const conversationId = "12345678-1234-4234-8234-123456789abc";
+  const fakePaseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { persistence: { conversationId } } }),
+        setMetadata: async () => {},
+      }),
+    },
+  };
+  const removers = registerHooks(server, fakeService, new PendingSwitches(), undefined, {
+    registerOpenBefore: false,
+    onTurnStart: async (at) => {
+      sampled.push(at);
+      events.push("identity:start");
+      await new Promise((resolve) => setImmediate(resolve));
+      events.push("identity:end");
+    },
+    onConversationAccount: (id, accountId) => {
+      events.push(`attribution:${id}:${accountId}`);
+    },
+  });
+  try {
+    const turnBefore = hooks.find((hook) => hook.name === "agent.turn.before");
+    assert.ok(turnBefore, "expected agent.turn.before hook");
+    const before = Date.now();
+    await turnBefore.handler(
+      { agent: { id: "ag-turn", provider: "antigravity", metadata: { [agContracts.ACCOUNT_METADATA_KEY]: "acct-a" } } },
+      { paseo: fakePaseo },
+    );
+    await waitForV040(() => events.some((event) => event.startsWith("attribution:")), 2_000, "attribution callback");
+    assert.equal(sampled.length, 1, "an antigravity turn must sample usage identity");
+    assert.ok(sampled[0] >= before, "the sample timestamp is taken at turn start");
+    assert.ok(events.indexOf("identity:end") < events.findIndex((event) => event.startsWith("attribution:")),
+      "identity sampling completes before attribution is recorded");
+    assert.deepEqual(events.find((event) => event.startsWith("attribution:")), `attribution:${conversationId}:acct-a`);
+
+    await turnBefore.handler(
+      { agent: { id: "ag-other", provider: "deepseek-harness-native", metadata: {} } },
+      { paseo: fakePaseo },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(sampled.length, 1, "non-antigravity turns must not sample the Antigravity login");
+  } finally {
+    for (const remove of removers) remove();
+  }
+});
+
+/**
+ * 用真实 registerHooks 搭一个可定制的 open 场景：fake service / fallback / paseo。
+ * options.health / next / redirect 控制 fallback 行为；accounts 控制 store 可见账号。
+ */
+function v042CreateOpenHarness(options = {}) {
+  const { PendingSwitches, registerHooks } = require("../server/antigravity/hooks.ts");
+  const hooks = [];
+  const server = {
+    addHook(name, handler) {
+      hooks.push({ name, handler });
+      return () => {};
+    },
+  };
+  const accounts = new Map(
+    Object.entries(
+      options.accounts ?? {
+        "acct-a": { id: "acct-a", label: "Account A", unsafeDetail: null, fallbackEnabled: true },
+      },
+    ),
+  );
+  const calls = [];
+  const fakeService = {
+    init: async () => {},
+    state: async () => ({
+      defaultAccountId: options.defaultAccountId ?? "acct-a",
+      resolvedDefaultAccountId: options.defaultAccountId ?? "acct-a",
+      accounts: [],
+    }),
+    fallbackSettings: () => options.fallbackSettings ?? { enabled: true, retries: 0, strategy: "order", preemptiveThreshold: 0 },
+    store: { get: (id) => accounts.get(id) ?? null },
+    knownStatus: () => options.knownStatus ?? "signed-in",
+    hasSignInFile: async () => options.hasSignInFile ?? true,
+    isRemoving: () => false,
+    isUnsafe: () => false,
+    ensureAccountProfile: async () => {},
+    labelOf: (id) => accounts.get(id)?.label ?? id,
+  };
+  const fakeFallback = {
+    healthOf: async (accountId, model) => {
+      calls.push(["healthOf", accountId, model ?? null]);
+      return options.health ?? null;
+    },
+    pickNext: async (accountId) => {
+      calls.push(["pickNext", accountId]);
+      return options.next ?? null;
+    },
+    redirectForOpen: async (paseo, agentId, accountId, reason) => {
+      calls.push(["redirectForOpen", accountId, reason]);
+      return options.redirect ?? null;
+    },
+    pickBest: async () => options.pickBest ?? null,
+    lowQuotaTarget: null,
+  };
+  const currentAgent = options.current ?? { id: "ag-open", provider: "antigravity", model: "gemini-4-neon" };
+  const fakePaseo = {
+    agents: {
+      ref: () => ({
+        current: () => currentAgent,
+        refresh: async () => ({ agent: currentAgent }),
+        setMetadata: async (patch) => {
+          calls.push(["setMetadata", patch]);
+        },
+      }),
+    },
+  };
+  const removers = registerHooks(server, fakeService, new PendingSwitches(), fakeFallback, {
+    registerOpenBefore: true,
+  });
+  return {
+    calls,
+    open(request) {
+      const hook = hooks.find((entry) => entry.name === "agent.open.before");
+      return hook.handler({ request }, { paseo: fakePaseo });
+    },
+    cleanup() {
+      for (const remove of removers) remove();
+    },
+  };
+}
+
+test("[v0.4.2] hooks: unhealthy existing agents still open while new agents fail fast without a healthy alternative", async () => {
+  const { profileCliDir } = require("../server/antigravity/paths.ts");
+  const { ACCOUNT_METADATA_KEY } = agContracts;
+
+  const existingHarness = v042CreateOpenHarness({ health: "quota", next: null });
+  try {
+    const result = await existingHarness.open({
+      agentId: "ag-open",
+      provider: "antigravity",
+      purpose: "interactive",
+      metadata: { [ACCOUNT_METADATA_KEY]: "acct-a" },
+      env: {},
+    });
+    assert.ok(result, "an existing agent on an out-of-quota account must still open");
+    assert.equal(result.env.ANTIGRAVITY_HOME, profileCliDir("acct-a"));
+    const healthCall = existingHarness.calls.find(([kind]) => kind === "healthOf");
+    assert.deepEqual(healthCall, ["healthOf", "acct-a", "gemini-4-neon"]);
+    assert.ok(
+      existingHarness.calls.some(([kind, accountId]) => kind === "redirectForOpen" && accountId === "acct-a"),
+      "the existing-agent path still tries fallback routing",
+    );
+  } finally {
+    existingHarness.cleanup();
+  }
+
+  const createHarness = v042CreateOpenHarness({ health: "quota", next: null });
+  try {
+    await assert.rejects(
+      () =>
+        createHarness.open({
+          agentId: "ag-new",
+          provider: "antigravity",
+          purpose: "interactive",
+          metadata: {},
+          env: {},
+        }),
+      /No healthy account is available for this agent\. Retry after account availability changes\./,
+      "a new agent must fail fast when the only account is unhealthy",
+    );
+  } finally {
+    createHarness.cleanup();
+  }
+});
+
+test("[v0.4.2] hooks: removed and signed-out existing accounts still fail the open", async () => {
+  const { ACCOUNT_METADATA_KEY } = agContracts;
+  const request = {
+    agentId: "ag-gone",
+    provider: "antigravity",
+    purpose: "interactive",
+    metadata: { [ACCOUNT_METADATA_KEY]: "acct-a" },
+    env: {},
+  };
+
+  const removedHarness = v042CreateOpenHarness({ accounts: {}, health: null });
+  try {
+    await assert.rejects(() => removedHarness.open({ ...request }), /has been removed/);
+  } finally {
+    removedHarness.cleanup();
+  }
+
+  const signedOutHarness = v042CreateOpenHarness({ hasSignInFile: false, health: null });
+  try {
+    await assert.rejects(() => signedOutHarness.open({ ...request }), /no independent sign-in/i);
+  } finally {
+    signedOutHarness.cleanup();
+  }
+});
+
+// 与既有 writePb helper 同形的 sqlite protobuf 夹具（只在本组用例内使用）。
+function v042PbVarint(value) {
+  const out = [];
+  let rest = BigInt(value);
+  do {
+    let byte = Number(rest & 0x7fn);
+    rest >>= 7n;
+    if (rest > 0n) byte |= 0x80;
+    out.push(byte);
+  } while (rest > 0n);
+  return Buffer.from(out);
+}
+
+function v042PbField(field, value) {
+  if (typeof value === "number") return Buffer.concat([v042PbVarint((field << 3) | 0), v042PbVarint(value)]);
+  const raw = typeof value === "string" ? Buffer.from(value, "utf8") : value;
+  return Buffer.concat([v042PbVarint((field << 3) | 2), v042PbVarint(raw.length), raw]);
+}
+
+function v042WriteStatsDb(cliDir, conversationId, calls) {
+  const { DatabaseSync } = require("node:sqlite");
+  const dir = path.join(cliDir, "conversations");
+  fs.mkdirSync(dir, { recursive: true });
+  const db = new DatabaseSync(path.join(dir, `${conversationId}.db`));
+  try {
+    db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);");
+    db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);");
+    const insertGen = db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)");
+    const insertStep = db.prepare("INSERT INTO steps (idx, metadata) VALUES (?, ?)");
+    calls.forEach((call, index) => {
+      const responseId = call.responseId ?? `resp-${index}`;
+      const usage = Buffer.concat([
+        v042PbField(2, call.input ?? 10),
+        v042PbField(3, call.output ?? 5),
+        v042PbField(7, responseId),
+      ]);
+      const payload = Buffer.concat([
+        v042PbField(4, usage),
+        v042PbField(19, call.modelId ?? "gemini-3-pro"),
+        v042PbField(21, call.modelLabel ?? "Gemini 3 Pro"),
+      ]);
+      insertGen.run(index, v042PbField(1, payload));
+      const timestamp = Buffer.concat([
+        v042PbField(1, Math.floor(call.at / 1000)),
+        v042PbField(2, (call.at % 1000) * 1e6),
+      ]);
+      insertStep.run(index, Buffer.concat([v042PbField(1, timestamp), v042PbField(9, v042PbField(7, responseId))]));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+test("[v0.4.2] stats: allRecords attributes emails from the timeline, explicit spans and fallbacks", async (t) => {
+  const { UsageStatsReader } = require("../server/antigravity/stats.ts");
+  const { AccountHistory } = require("../server/antigravity/accountHistory.ts");
+  const root = makeTempDir(t, "paseo-ag-stats-email-");
+  const cliDir = path.join(root, "cli");
+  const history = new AccountHistory(path.join(root, "account-timeline.json"), []);
+  const base = 1_800_000_000_000;
+  const switchAt = base + 2 * v042Hour;
+  history.record("default", v042Alpha, base);
+  history.record("default", v042Beta, switchAt);
+
+  const reader = new UsageStatsReader({
+    cliDir,
+    attributionPath: path.join(root, "conversation-accounts.json"),
+    accountHistory: history,
+    now: () => base + 6 * v042Hour,
+  });
+  try {
+    const convLegacy = "11111111-1111-4111-8111-111111111111";
+    const convSpans = "22222222-2222-4222-8222-222222222222";
+    const convBackfill = "33333333-3333-4333-8333-333333333333";
+    const convProfile = "44444444-4444-4444-8444-444444444444";
+    const convOrphan = "55555555-5555-4555-8555-555555555555";
+    v042WriteStatsDb(cliDir, convLegacy, [
+      { at: base + 60_000, responseId: "legacy-a" },
+      { at: switchAt + 60_000, responseId: "legacy-b" },
+    ]);
+    v042WriteStatsDb(cliDir, convSpans, [
+      { at: switchAt + 120_000, responseId: "span-a" },
+      { at: switchAt + 2 * v042Hour + 60_000, responseId: "span-b" },
+    ]);
+    v042WriteStatsDb(cliDir, convBackfill, [{ at: base + 30 * 60_000, responseId: "backfill" }]);
+    v042WriteStatsDb(cliDir, convProfile, [{ at: base + 4 * v042Hour, responseId: "profile" }]);
+    v042WriteStatsDb(cliDir, convOrphan, [{ at: base - v042Hour, responseId: "orphan" }]);
+
+    // 显式 email（第 5 参）钉住区间；后一个 email 从切换点起另起 span。
+    reader.recordConversationAccount(convSpans, "default", switchAt + 100_000, "System", v042Alpha.toUpperCase());
+    reader.recordConversationAccount(convSpans, "default", switchAt + 2 * v042Hour, "System", v042Beta);
+    // 不传 email：取该时刻 slot 上已观测到的身份。
+    reader.recordConversationAccount(convBackfill, "default", base + 30 * 60_000);
+    // profile slot 没有邮箱历史时保留 profileId。
+    reader.recordConversationAccount(convProfile, v042Profile, base + 4 * v042Hour, "Work");
+
+    const records = await reader.allRecords();
+    const byId = new Map(records.map((record) => [record.responseId, record]));
+    assert.equal(records.length, 7);
+    assert.equal(byId.get("legacy-a").accountId, v042Alpha, "the timeline email at call time");
+    assert.equal(byId.get("legacy-b").accountId, v042Beta, "the switch splits calls by email");
+    assert.equal(byId.get("span-a").accountId, v042Alpha, "the explicit span email");
+    assert.equal(byId.get("span-b").accountId, v042Beta, "a later span email");
+    assert.equal(byId.get("backfill").accountId, v042Alpha, "observed identity fills a span without explicit email");
+    assert.equal(byId.get("profile").accountId, v042Profile, "an email-less profile slot keeps the profile id");
+    assert.equal(byId.get("orphan").accountId, null, "no attribution at all stays null");
+    assert.equal(reader.accountLabels()[v042Alpha], v042Alpha, "an email is its own display label");
+  } finally {
+    reader.dispose();
+  }
+});
+
+test("[v0.4.2] stats: weeklyWindow and activeAccountEmail follow injected identity and quota snapshots", async (t) => {
+  const { UsageStatsReader } = require("../server/antigravity/stats.ts");
+  const { AccountHistory } = require("../server/antigravity/accountHistory.ts");
+  const root = makeTempDir(t, "paseo-ag-stats-week-");
+  const now = 1_800_000_000_000;
+  const history = new AccountHistory(path.join(root, "account-timeline.json"), []);
+  history.record(
+    "default",
+    v042Alpha,
+    now - 8 * v042Hour,
+    v042Snapshot([v042QuotaGroup("Gemini", now - 5 * v042Hour)], now - v042Hour),
+  );
+  const reader = new UsageStatsReader({
+    cliDir: path.join(root, "cli"),
+    attributionPath: path.join(root, "attribution.json"),
+    accountHistory: history,
+    now: () => now,
+    getActiveEmail: (at) => (at === now ? v042Alpha : null),
+  });
+  try {
+    const period = await reader.weeklyWindow();
+    assert.equal(period.accountId, v042Alpha);
+    assert.equal(period.status, "active");
+    assert.equal(period.windowStart, now - 5 * v042Hour);
+    assert.equal(period.resetAt, now - 5 * v042Hour + v042Week);
+    assert.equal(period.windowEnd, now);
+    const byEmail = await reader.weeklyWindow(v042Alpha);
+    assert.equal(byEmail.accountId, v042Alpha, "an email identity is echoed back into the window");
+    assert.equal(byEmail.status, "active");
+    const unknown = await reader.weeklyWindow(v042Gamma);
+    assert.equal(unknown.accountId, v042Gamma);
+    assert.equal(unknown.status, "unavailable");
+    assert.equal(unknown.resetAt, null);
+    assert.equal(unknown.windowStart, now - v042Week);
+    assert.equal(reader.activeAccountEmail(), v042Alpha, "the live lookup wins");
+  } finally {
+    reader.dispose();
+  }
+
+  history.record("default", v042Gamma, now - v042Hour);
+  const timelineOnly = new UsageStatsReader({
+    cliDir: path.join(root, "cli-empty"),
+    attributionPath: path.join(root, "empty.json"),
+    accountHistory: history,
+    now: () => now,
+  });
+  try {
+    assert.equal(timelineOnly.activeAccountEmail(), v042Gamma, "the timeline email is the fallback");
+    assert.equal(timelineOnly.activeAccountEmail(now - 9 * v042Hour), null, "two known emails disable the sole backfill");
+  } finally {
+    timelineOnly.dispose();
+  }
+
+  // 系统账号已登出时，注入的 quota 身份接管周窗口。
+  const profileHistory = new AccountHistory(path.join(root, "profile-timeline.json"), []);
+  profileHistory.record(
+    v042Profile,
+    v042Beta,
+    now - 10 * v042Hour,
+    v042Snapshot([v042QuotaGroup("Gemini", now - 2 * v042Hour)], now - 2 * v042Hour),
+  );
+  const signedOut = new UsageStatsReader({
+    cliDir: path.join(root, "cli-profile"),
+    attributionPath: path.join(root, "profile.json"),
+    accountHistory: profileHistory,
+    now: () => now,
+    getAccountQuota: () => ({ activeEmail: null, quotaEmail: v042Beta }),
+  });
+  try {
+    const viaSystem = await signedOut.weeklyWindow("default");
+    assert.equal(viaSystem.accountId, v042Beta);
+    assert.equal(viaSystem.status, "active");
+    assert.equal(viaSystem.windowStart, now - 2 * v042Hour);
+    assert.equal(viaSystem.resetAt, now - 2 * v042Hour + v042Week);
+    const viaAll = await signedOut.weeklyWindow();
+    assert.equal(viaAll.accountId, v042Beta, "All uses the injected quota identity when the system is signed out");
+  } finally {
+    signedOut.dispose();
+  }
+});
+
+test("[v0.4.2] accounts: syncUsageIdentity records login switches and probes bind snapshots to the probe email", async (t) => {
+  const { AccountHistory } = require("../server/antigravity/accountHistory.ts");
+  const { ActiveEmailReader } = require("../server/antigravity/activeEmail.ts");
+  const { AccountService } = require("../server/antigravity/accounts.ts");
+  const root = makeTempDir(t, "paseo-ag-identity-");
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = path.join(root, "paseo-home");
+  const history = new AccountHistory(path.join(root, "timeline.json"), []);
+  let current = v042Alpha;
+  const service = new AccountService(history, new ActiveEmailReader(async () => current));
+  try {
+    await service.init();
+    const fakeAgy = makeExecutable(path.join(root, "fake-agy.js"), v042FakeAgyCode());
+    const sampleFile = path.join(root, "sample.json");
+    service.agy = async () => fakeAgy;
+
+    const firstAt = Date.now();
+    await service.syncUsageIdentity(firstAt);
+    assert.equal(history.emailAt(firstAt), v042Alpha);
+
+    // 第一次探测：agy 日志行报告 alpha，快照按 alpha 绑定。
+    const firstReset = new Date(firstAt + v042Hour).toISOString();
+    writeJson(sampleFile, { email: v042Alpha, reset: firstReset });
+    await service.refreshOne("default", { skipPlan: true });
+    assert.equal(history.quotaFor(v042Alpha)?.quota[0]?.buckets[0]?.resetTime, firstReset);
+    assert.equal(service.store.readonlyData().systemEmail, v042Alpha);
+
+    // 真实登录切换：3 秒观察窗口外的下一次采样看到 beta。
+    current = v042Beta;
+    const switchAt = firstAt + 4_000;
+    await service.syncUsageIdentity(switchAt);
+    assert.equal(history.emailAt(firstAt), v042Alpha);
+    assert.equal(history.emailAt(switchAt), v042Beta);
+    assert.equal(history.emailAt(firstAt - 1), null, "two known emails disable the single-account backfill");
+    assert.equal(history.quotaFor(v042Beta), null);
+
+    // 第二次探测：日志增量与实时身份都是 beta，快照绑定 beta，且不改动 alpha 的旧快照。
+    const secondReset = new Date(firstAt + 2 * v042Hour).toISOString();
+    writeJson(sampleFile, { email: v042Beta, reset: secondReset });
+    await service.refreshOne("default", { skipPlan: true });
+    assert.equal(service.store.readonlyData().systemEmail, v042Beta);
+    assert.equal(history.quotaFor(v042Alpha)?.quota[0]?.buckets[0]?.resetTime, firstReset);
+    assert.equal(history.quotaFor(v042Beta)?.quota[0]?.buckets[0]?.resetTime, secondReset);
+  } finally {
+    await service.dispose().catch(() => undefined);
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+  }
+});
+
+test("[v0.4.2] stats: beforeRead syncs identity before reads, runs once per read and swallows failures (P2-2)", async (t) => {
+  const { UsageStatsReader } = require("../server/antigravity/stats.ts");
+  const { AccountHistory } = require("../server/antigravity/accountHistory.ts");
+  const root = makeTempDir(t, "paseo-ag-stats-before-read-");
+  const cliDir = path.join(root, "cli");
+  const attributionPath = path.join(root, "conversation-accounts.json");
+  const history = new AccountHistory(path.join(root, "account-timeline.json"), []);
+  let calls = 0;
+  const reader = new UsageStatsReader({
+    cliDir,
+    attributionPath,
+    accountHistory: history,
+    getActiveEmail: (at) => history.emailAt(at),
+    beforeRead: async () => {
+      calls += 1;
+      // 身份是异步落库的：读取方必须等它完成，而不是拿旧值。
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      history.record("default", "sync@example.test", Date.now());
+    },
+  });
+  const failing = new UsageStatsReader({
+    cliDir,
+    attributionPath,
+    accountHistory: history,
+    beforeRead: async () => {
+      throw new Error("identity sync unavailable");
+    },
+  });
+  const legacy = new UsageStatsReader({ cliDir, attributionPath });
+  try {
+    assert.equal(await reader.activeAccountEmail(), "sync@example.test", "activeAccountEmail must await the injected identity sync");
+    assert.equal(calls, 1, "activeAccountEmail triggers exactly one sync");
+    assert.deepEqual(await reader.allRecords(), []);
+    assert.equal(calls, 2, "allRecords syncs identity before reading");
+    const window = await reader.weeklyWindow();
+    assert.equal(window.accountId, "sync@example.test");
+    assert.equal(calls, 3, "weeklyWindow syncs identity before reading");
+
+    assert.deepEqual(await failing.allRecords(), [], "a failing beforeRead must not fail the read");
+    assert.equal(await failing.activeAccountEmail(), "sync@example.test", "the failure is swallowed for identity reads too");
+
+    const legacyValue = legacy.activeAccountEmail();
+    assert.equal(legacyValue, null, "without beforeRead the old reader has no identity to report");
+    assert.equal(legacyValue instanceof Promise, false, "without beforeRead activeAccountEmail stays synchronous");
+    assert.equal(typeof legacyValue?.then, "undefined", "the legacy return value is not thenable");
+  } finally {
+    reader.dispose();
+    failing.dispose();
+    legacy.dispose();
+  }
+});

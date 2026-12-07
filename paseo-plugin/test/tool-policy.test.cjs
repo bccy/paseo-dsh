@@ -3,7 +3,13 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { PROVIDER_CAPABILITIES } = require("@getpaseo/plugin/server/provider");
 const { createDshProvider } = require("../server/provider.ts");
-const { isPreapprovedMcpTool } = require("../server/session.ts");
+const { isPreapprovedMcpTool, modes } = require("../server/session.ts");
+
+test("dsh modes declare explicit Paseo 0.20 permissionTier", () => {
+  const byId = Object.fromEntries(modes().map((mode) => [mode.id, mode]));
+  assert.equal(byId.plan?.permissionTier, "planning");
+  assert.equal(byId.build?.permissionTier, "moderate");
+});
 
 test("dsh provider negotiates permission.tool_policy capability", async () => {
   assert.ok(PROVIDER_CAPABILITIES.includes("permission.tool_policy"));

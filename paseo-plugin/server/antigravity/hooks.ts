@@ -586,6 +586,8 @@ export interface OpenFallback {
 }
 
 export interface HookObservers {
+  /** Samples usage identity when a turn starts (before attribution), so spans see the account in use. */
+  onTurnStart?: (at: number) => Promise<void>;
   onConversationAccount?: (conversationId: string, accountId: string, at?: number) => void;
   onAgentArchived?: (agentId: string) => void;
   /** Only register `agent.open.before` when true, preserving pure-DSH zero-invalidation guarantee. */
@@ -594,34 +596,61 @@ export interface HookObservers {
   onContext?: (ctx: PluginHandlerContext) => void;
 }
 
+/**
+ * Whether opening an agent must fail when its account is unhealthy and no other account can take
+ * it. A new agent fails fast, and so does a signed-out or removed account. An existing agent whose
+ * account is only out of quota or cooling down still opens there: Paseo opens agents to show the
+ * chat and list commands, so failing would hide the conversation, while its next turn reports the
+ * real error and fallback can still move it once another account recovers.
+ */
+export function blocksOpenWithoutHealthyAccount(
+  reason: "create" | "resume" | "refresh" | "import",
+  problem: FallbackEvent["reason"],
+): boolean {
+  return reason === "create" || problem === "auth";
+}
+
 async function resolveInitialAccount(
   service: AccountService,
   fallback: OpenFallback | undefined,
   model: string | null,
   explicit: string | null,
   workspaceDefault: string | null = null,
-): Promise<{ accountId: string; autoCreated: boolean }> {
+): Promise<{
+  accountId: string;
+  autoCreated: boolean;
+  /** Why the resolved account cannot serve, from the one health probe this function runs. */
+  healthProblem: FallbackEvent["reason"] | null;
+  /** True when there is no healthy alternative to an unhealthy resolved account. */
+  healthyAlternative: boolean;
+}> {
   const state = await service.state();
   // A per-workspace default outranks the global default for both create and mid-chat provider switches.
   const effectiveDefault = workspaceDefault ?? state.defaultAccountId;
   if (explicit === AUTO_ACCOUNT_ID || effectiveDefault === AUTO_ACCOUNT_ID) {
     const picked = (await fallback?.pickBest?.(model)) ?? state.resolvedDefaultAccountId ?? SYSTEM_ACCOUNT_ID;
-    return { accountId: picked, autoCreated: true };
+    return { accountId: picked, autoCreated: true, healthProblem: null, healthyAlternative: true };
   }
   let chosen: string = effectiveDefault;
+  let healthProblem: FallbackEvent["reason"] | null = null;
+  let healthyAlternative = true;
   const fallbackSettings = service.fallbackSettings();
   if (fallbackSettings.enabled && fallback) {
     const problem = await fallback.healthOf(chosen, model);
     if (problem) {
       const better = await fallback.pickNext(chosen, new Set([chosen]), model);
       if (better) chosen = better;
+      else {
+        healthProblem = problem;
+        healthyAlternative = false;
+      }
     } else if (model && fallback.lowQuotaTarget) {
       const preemptive = await fallback.lowQuotaTarget(chosen, model);
       if (preemptive) chosen = preemptive;
     }
   }
   if (chosen === SYSTEM_ACCOUNT_ID) {
-    return { accountId: SYSTEM_ACCOUNT_ID, autoCreated: false };
+    return { accountId: SYSTEM_ACCOUNT_ID, autoCreated: false, healthProblem, healthyAlternative };
   }
   const account = service.store.get(chosen);
   if (
@@ -635,9 +664,11 @@ async function resolveInitialAccount(
     console.warn(
       `dsh-paseo/antigravity: default account ${chosen} cannot run; agent stays on the system sign-in`,
     );
-    return { accountId: SYSTEM_ACCOUNT_ID, autoCreated: false };
+    // The system sign-in is not the account probed above, so its health is unknown here: do not
+    // carry the abandoned account's problem over to a usable system sign-in.
+    return { accountId: SYSTEM_ACCOUNT_ID, autoCreated: false, healthProblem: null, healthyAlternative: true };
   }
-  return { accountId: chosen, autoCreated: false };
+  return { accountId: chosen, autoCreated: false, healthProblem, healthyAlternative };
 }
 
 export function registerHooks(
@@ -752,6 +783,20 @@ export function registerHooks(
         if (needsDefaultAssignment) {
           const resolved = await resolveInitialAccount(service, fallback, model, null, workspaceDefault);
           accountId = resolved.accountId;
+          // v0.4.1: a brand-new agent must not open on an unhealthy account that has no alternative.
+          // Reuse the health probe `resolveInitialAccount` just ran instead of probing again, so the
+          // open never pays a second fallback-probe budget. This gate is limited to the create path:
+          // an existing agent (`needsFallback` below) whose account is only out of quota/cooling down
+          // keeps opening so its chat stays visible, and its next turn reports the real error.
+          if (
+            resolved.healthProblem &&
+            !resolved.healthyAlternative &&
+            blocksOpenWithoutHealthyAccount("create", resolved.healthProblem)
+          ) {
+            throw new Error(
+              "No healthy account is available for this agent. Retry after account availability changes.",
+            );
+          }
           const ref = paseo.agents.ref(request.agentId);
           if (typeof ref.setMetadata === "function") {
             const assignedPatch: Record<string, string | boolean | null> = {
@@ -853,15 +898,18 @@ export function registerHooks(
   removers.push(
     server.addHook("agent.turn.before", async ({ agent }, ctx) => {
       observers?.onContext?.(ctx);
-      if (!isAntigravityProvider(agent.provider) || !observers?.onConversationAccount) return;
+      if (!isAntigravityProvider(agent.provider)) return;
       const at = Date.now();
+      // Sample usage identity even when attribution is not registered; awaiting it before the
+      // attribution callback keeps the account span in place before the turn is recorded.
+      const identity = observers?.onTurnStart?.(at)?.catch(() => undefined);
+      if (!observers?.onConversationAccount) return;
       await service.init();
       const accountId = accountIdFromMetadata(agent.metadata);
       if (accountId === AUTO_ACCOUNT_ID) return;
-      void ctx.paseo.agents
-        .ref(agent.id)
-        .refresh()
-        .then((snapshot) => {
+      const conversation = ctx.paseo.agents.ref(agent.id).refresh().catch(() => null);
+      void Promise.all([conversation, identity])
+        .then(([snapshot]) => {
           const conversationId = conversationIdFrom(snapshot?.agent.persistence);
           if (conversationId) observers.onConversationAccount?.(conversationId, accountId, at);
         })

@@ -143,8 +143,10 @@ export interface ConsoleTabRenderContext {
 }
 
 export interface DshConsoleScreenProps
-  extends Omit<PluginScreenProps, "params">,
+  extends Omit<PluginScreenProps, "params" | "openScreen">,
     ConsoleSettingsEnvironmentProps {
+  /** Optional screen opener supplied by `addScreen` (Paseo 0.20+); absent in `addSettingsScreen`. */
+  readonly openScreen?: PluginScreenProps["openScreen"];
   /** Plugin client context used by Usage analytics, Pricing dialog, and Tab 4 pricing prefs. */
   readonly client?: PluginClientContext;
   /** Live host CLI/data capability snapshot driving tab visibility and usage source defaults. */

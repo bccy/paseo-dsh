@@ -19,7 +19,7 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
-import { UNATTRIBUTED_ACCOUNT_ID } from "../shared/antigravity/contracts";
+import { UNATTRIBUTED_ACCOUNT_ID, type WeeklyWindow } from "../shared/antigravity/contracts";
 import { pricingUpdateRpc } from "../shared/pricing";
 import type { CapabilitiesSnapshot } from "../shared/capabilities";
 import {
@@ -95,6 +95,8 @@ interface UsageCopy {
   sourceAntigravity: string;
   sourceAntigravityShort: string;
   rangeToday: string;
+  rangeWeekly: string;
+  rangeWeeklyShort: string;
   range7d: string;
   range30d: string;
   allProviders: string;
@@ -109,6 +111,16 @@ interface UsageCopy {
   emptyRange: string;
   emptyFiltered: string;
   windowSince(start: string): string;
+  weeklyAnchor(email: string): string;
+  weeklyActive(start: string, reset: string): string;
+  weeklyUnstarted(start: string): string;
+  weeklyExpired(start: string): string;
+  weeklyUnavailable(start: string): string;
+  poolResets(pool: string, reset: string): string;
+  poolUnstarted(pool: string): string;
+  poolExpired(pool: string, reset: string): string;
+  poolUnavailable(pool: string): string;
+  perMinutes(minutes: number): string;
   perHour: string;
   perSixHours: string;
   perDay: string;
@@ -155,6 +167,8 @@ const COPY_EN: UsageCopy = {
   sourceAntigravity: "Antigravity",
   sourceAntigravityShort: "AGY",
   rangeToday: "Today",
+  rangeWeekly: "Weekly quota",
+  rangeWeeklyShort: "Weekly",
   range7d: "7d",
   range30d: "30d",
   allProviders: "All providers",
@@ -169,6 +183,16 @@ const COPY_EN: UsageCopy = {
   emptyRange: "No usage recorded in this window.",
   emptyFiltered: "No usage matches the active filters in this window.",
   windowSince: (start) => `${start} – now`,
+  weeklyAnchor: (email) => `Quota window for ${email}`,
+  weeklyActive: (start, reset) => `${start} – now (resets ${reset})`,
+  weeklyUnstarted: (start) => `${start} – now · weekly quota unstarted at last check`,
+  weeklyExpired: (start) => `${start} – now · previous window reset, awaiting sync`,
+  weeklyUnavailable: (start) => `${start} – now · last 7 days (no reset time yet)`,
+  poolResets: (pool, reset) => `${pool} · resets ${reset}`,
+  poolUnstarted: (pool) => `${pool} · unstarted`,
+  poolExpired: (pool, reset) => `${pool} · reset ${reset}`,
+  poolUnavailable: (pool) => `${pool} · no reset time`,
+  perMinutes: (minutes) => (minutes <= 1 ? "per minute" : `per ${minutes}m`),
   perHour: "per hour",
   perSixHours: "per 6 hours",
   perDay: "per day",
@@ -231,6 +255,8 @@ const COPY_ZH: UsageCopy = {
   sourceAntigravity: "Antigravity",
   sourceAntigravityShort: "AGY",
   rangeToday: "今天",
+  rangeWeekly: "本轮周限额",
+  rangeWeeklyShort: "周限额",
   range7d: "7天",
   range30d: "30天",
   allProviders: "全部路由",
@@ -245,6 +271,16 @@ const COPY_ZH: UsageCopy = {
   emptyRange: "当前时间范围内暂无用量记录。",
   emptyFiltered: "当前筛选条件下暂无用量记录。",
   windowSince: (start) => `${start} – 现在`,
+  weeklyAnchor: (email) => `按 ${email} 的额度周期`,
+  weeklyActive: (start, reset) => `${start} – 现在（${reset} 重置）`,
+  weeklyUnstarted: (start) => `${start} – 现在 · 上次检查时尚未开始消耗`,
+  weeklyExpired: (start) => `${start} – 现在 · 上轮已重置，待同步`,
+  weeklyUnavailable: (start) => `${start} – 现在 · 最近 7 天（暂无重置时间）`,
+  poolResets: (pool, reset) => `${pool} · ${reset} 重置`,
+  poolUnstarted: (pool) => `${pool} · 尚未消耗`,
+  poolExpired: (pool, reset) => `${pool} · 已于 ${reset} 重置`,
+  poolUnavailable: (pool) => `${pool} · 暂无重置时间`,
+  perMinutes: (minutes) => (minutes <= 1 ? "每分钟" : `每 ${minutes} 分钟`),
   perHour: "按小时",
   perSixHours: "按 6 小时",
   perDay: "按天",
@@ -458,14 +494,98 @@ function shouldShowTick(start: number, binMs: number, index: number, total: numb
   return date.getHours() % 6 === 0;
 }
 
+function formatShortDateTime(ms: number, locale: string): string {
+  return `${dayLabel(new Date(ms), locale)} ${clockTime(ms, locale)}`;
+}
+
 function windowLabel(stats: UsageStats, locale: string, copy: UsageCopy): string {
+  if (stats.range === "weekly" && stats.weeklyWindow) {
+    const ww = stats.weeklyWindow;
+    const start = formatShortDateTime(ww.windowStart, locale);
+    if (ww.status === "active" && ww.resetAt !== null) {
+      return copy.weeklyActive(start, formatShortDateTime(ww.resetAt, locale));
+    }
+    if (ww.status === "unstarted") return copy.weeklyUnstarted(start);
+    if (ww.status === "expired") return copy.weeklyExpired(start);
+    return copy.weeklyUnavailable(start);
+  }
   const first = stats.bins[0];
   const last = stats.bins[stats.bins.length - 1];
   if (!first || !last) return "";
   if (stats.binMs >= 86_400_000) {
     return `${dayLabel(new Date(first.start), locale)} – ${dayLabel(new Date(last.end - 1), locale)}`;
   }
-  return copy.windowSince(`${dayLabel(new Date(first.start), locale)} ${clockTime(first.start, locale)}`);
+  return copy.windowSince(formatShortDateTime(first.start, locale));
+}
+
+function WeeklyWindowBanner({
+  colors,
+  weeklyWindow,
+  locale,
+  copy,
+}: {
+  colors: Colors;
+  weeklyWindow: WeeklyWindow;
+  locale: string;
+  copy: UsageCopy;
+}) {
+  if (!weeklyWindow.accountId && weeklyWindow.pools.length === 0) return null;
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        gap: space.xs + 2,
+        paddingHorizontal: space.md,
+        paddingVertical: space.xs + 2,
+        borderRadius: radius.md,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface1,
+      }}
+    >
+      {weeklyWindow.accountId ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+          <Icon name="Clock" size={12} color={colors.accent} />
+          <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "500", color: colors.foreground }}>
+            {copy.weeklyAnchor(weeklyWindow.accountId)}
+          </Text>
+        </View>
+      ) : null}
+      {weeklyWindow.pools.map((pool) => {
+        const text =
+          pool.status === "active" && pool.resetAt !== null
+            ? copy.poolResets(pool.label, formatShortDateTime(pool.resetAt, locale))
+            : pool.status === "expired" && pool.resetAt !== null
+              ? copy.poolExpired(pool.label, formatShortDateTime(pool.resetAt, locale))
+              : pool.status === "unstarted"
+                ? copy.poolUnstarted(pool.label)
+                : copy.poolUnavailable(pool.label);
+        const toneColor =
+          pool.status === "active"
+            ? colors.foregroundMuted
+            : pool.status === "expired"
+              ? colors.statusWarning
+              : colors.foregroundMuted;
+        return (
+          <View
+            key={pool.key}
+            style={{
+              paddingHorizontal: space.sm,
+              paddingVertical: 2,
+              borderRadius: radius.pill,
+              backgroundColor: tint(colors.foreground, 0.05),
+            }}
+          >
+            <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: toneColor }}>
+              {text}
+            </Text>
+          </View>
+        );
+      })}
+    </View>
+  );
 }
 
 function activeIndexingOf(
@@ -676,7 +796,9 @@ function MetricChart({
       ? copy.perDay
       : stats.binMs >= 6 * 3_600_000
         ? copy.perSixHours
-        : copy.perHour;
+        : stats.binMs >= 3_600_000
+          ? copy.perHour
+          : copy.perMinutes(Math.max(1, Math.round(stats.binMs / 60_000)));
 
   const columnWidth = bins.length > 0 && plotWidth > 0 ? plotWidth / bins.length : 0;
   const tooltipBin =
@@ -1644,7 +1766,7 @@ type AccountSortKey = "tokens" | "cost" | "requests" | "sessions";
 
 function displayAccountName(id: string, label: string, isZh: boolean): string {
   if (id === UNATTRIBUTED_ACCOUNT_ID || label === UNATTRIBUTED_ACCOUNT_ID) {
-    return isZh ? "未归因" : "Unattributed";
+    return isZh ? "历史未归属" : "Unattributed history";
   }
   return label;
 }
@@ -1879,10 +2001,14 @@ function TopConversationsTable({
       {conversations.map((conv, index) => {
         const matchedAgentId = activeAgentByConversation.get(conv.id);
         const clickable = Boolean(matchedAgentId && onOpenAgent);
+        const accountsText =
+          conv.accounts && conv.accounts.length > 1
+            ? conv.accounts.map((id) => displayAccountName(id, id, isZh)).join(", ")
+            : conv.accountLabel;
         const subtitleParts = [
           conv.source === "antigravity" ? "Antigravity" : "DSH",
           conv.workspaceName,
-          conv.accountLabel,
+          accountsText,
         ].filter(Boolean);
         return (
           <Pressable
@@ -1987,6 +2113,9 @@ export function ConsoleUsageTab({
       prevSourceRef.current = effectiveSource;
       setSelectedProvider(null);
       setSelectedAccount(null);
+      if (effectiveSource === "dsh") {
+        setRange((current) => (current === "weekly" ? "7d" : current));
+      }
       setSelectedModel(null);
     }
   }, [effectiveSource]);
@@ -2625,6 +2754,9 @@ export function ConsoleUsageTab({
 
       {accountRows.map((row) => {
         const active = selectedAccount === row.id;
+        const isCurrentLogin =
+          Boolean(stats?.activeAccountEmail) &&
+          row.id.toLowerCase() === stats!.activeAccountEmail!.toLowerCase();
         const costText =
           row.pricedRequests > 0
             ? ` · ${money(row.cost, effectiveCurrency, locale)}`
@@ -2641,6 +2773,7 @@ export function ConsoleUsageTab({
             style={(state) => ({
               flexDirection: "row",
               alignItems: "center",
+              gap: space.xs,
               paddingHorizontal: space.sm + 2,
               height: 28,
               borderRadius: radius.pill,
@@ -2650,6 +2783,16 @@ export function ConsoleUsageTab({
               opacity: (state as PressState).pressed ? 0.75 : 1,
             })}
           >
+            {isCurrentLogin ? (
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: colors.statusSuccess,
+                }}
+              />
+            ) : null}
             <Text
               numberOfLines={1}
               style={{
@@ -2948,16 +3091,36 @@ export function ConsoleUsageTab({
         </Text>
         <SegmentedControl<UsageRange>
           colors={colors}
-          value={range}
+          value={
+            effectiveSource === "dsh" && range === "weekly" ? "7d" : range
+          }
           size="sm"
-          options={[
-            { value: "today", label: copy.rangeToday },
-            { value: "7d", label: copy.range7d },
-            { value: "30d", label: copy.range30d },
-          ]}
+          options={
+            effectiveSource !== "dsh" && (antigravityVisible || Boolean(stats?.availableSources?.includes("antigravity")))
+              ? [
+                  { value: "today", label: copy.rangeToday },
+                  { value: "weekly", label: isNarrow ? copy.rangeWeeklyShort : copy.rangeWeekly },
+                  { value: "7d", label: copy.range7d },
+                  { value: "30d", label: copy.range30d },
+                ]
+              : [
+                  { value: "today", label: copy.rangeToday },
+                  { value: "7d", label: copy.range7d },
+                  { value: "30d", label: copy.range30d },
+                ]
+          }
           onChange={setRange}
         />
       </View>
+
+      {effectiveSource !== "dsh" && range === "weekly" && stats?.weeklyWindow ? (
+        <WeeklyWindowBanner
+          colors={colors}
+          weeklyWindow={stats.weeklyWindow}
+          locale={locale}
+          copy={copy}
+        />
+      ) : null}
 
       {statsError && stats ? (
         <Text style={{ ...font.caption, color: colors.statusDanger }}>{statsError}</Text>

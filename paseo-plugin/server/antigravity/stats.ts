@@ -1,7 +1,11 @@
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { SYSTEM_ACCOUNT_ID, UNATTRIBUTED_ACCOUNT_ID } from "../../shared/antigravity/contracts";
+import {
+  SYSTEM_ACCOUNT_ID,
+  UNATTRIBUTED_ACCOUNT_ID,
+  type WeeklyWindow,
+} from "../../shared/antigravity/contracts";
 import { resolvePricingKey } from "../../shared/antigravity/pricing-defaults";
 import { DAILY_HISTORY_DAYS } from "../../shared/usage";
 import {
@@ -11,8 +15,11 @@ import {
   localDayKey as dayKey,
 } from "../stats-bins";
 import { REAL_CLI_DIR, SHARED_CLI_DIRS, dataDir } from "./paths";
+import type { AccountHistory } from "./accountHistory";
+import { normalizeEmail } from "./activeEmail";
 import { decode, int, message, seconds, text } from "./protobuf";
 import { readTranscriptHead } from "./transcriptHead";
+import { resolveWeeklyQuotaWindow } from "./weeklyQuota";
 
 export { buildCalendarBins };
 
@@ -176,6 +183,21 @@ export interface UsageStatsReaderOptions {
   attributionPath?: string;
   /** Live lookup for all known Antigravity account labels (from AccountService). */
   getAccountLabels?: () => Record<string, string>;
+  /**
+   * Persisted email/slot/quota timeline. Only injected by the real integration: tests that do not
+   * pass one keep the legacy profileId-only attribution and never read or write the user's data dir.
+   */
+  accountHistory?: AccountHistory;
+  /** Live Google email of the signed-in system account at `at` (from AccountService). */
+  getActiveEmail?: (at: number) => string | null;
+  /** Quota identity for the current default account when the system is signed out. */
+  getAccountQuota?: (at: number) => { activeEmail: string | null; quotaEmail: string | null };
+  /**
+   * Awaited before every public usage read (identity sync such as `service.syncUsageIdentity`), so
+   * an external Google account switch is observed even when no agent turn happened in between.
+   * Failures are swallowed: identity sampling must never break a usage read.
+   */
+  beforeRead?: () => Promise<void>;
   /** Injectable wall clock for tests (defaults to `Date.now`). */
   now?: () => number;
 }
@@ -499,6 +521,8 @@ function add(
 interface AccountSpan {
   accountId: string;
   since: number;
+  /** Google email identity observed for the account at `since`, when known. */
+  email?: string;
 }
 
 interface LineageCacheEntry {
@@ -514,6 +538,12 @@ export class UsageStatsReader {
   private readonly cliDir: string;
   private readonly attributionPathOverride: string | null;
   private readonly getAccountLabels?: () => Record<string, string>;
+  /** Null unless the integration injects one: tests must never touch the real user data dir. */
+  private readonly history: AccountHistory | null;
+  private readonly getActiveEmail?: (at: number) => string | null;
+  private readonly getAccountQuota?: (at: number) => { activeEmail: string | null; quotaEmail: string | null };
+  /** Awaited at the start of every public read; failures are swallowed (see the option's docs). */
+  private readonly beforeRead?: () => Promise<void>;
   private readonly now: () => number;
 
   private readonly files = new Map<string, FileCache>();
@@ -535,6 +565,10 @@ export class UsageStatsReader {
     this.cliDir = options?.cliDir ?? REAL_CLI_DIR;
     this.attributionPathOverride = options?.attributionPath ?? null;
     this.getAccountLabels = options?.getAccountLabels;
+    this.history = options?.accountHistory ?? null;
+    this.getActiveEmail = options?.getActiveEmail;
+    this.getAccountQuota = options?.getAccountQuota;
+    this.beforeRead = options?.beforeRead;
     this.now = options?.now ?? Date.now;
   }
 
@@ -578,54 +612,81 @@ export class UsageStatsReader {
           }
         }
       }
+      // Replay the persisted span emails into the account timeline so slot queries and quota
+      // windows agree with what the conversations already attributed.
+      for (const { spans } of this.conversationAccounts.values()) this.history?.includeSpans(spans);
     } catch {
       // No attribution file yet.
     }
   }
 
-  /** Resolves the account active for `conversationId` at timestamp `at`. */
-  private accountForCall(conversationId: string, at: number): string | null {
+  /** Span active for `conversationId` at `at`; falls back to the first span during hook-delivery skew. */
+  private spanAt(conversationId: string, at: number): AccountSpan | null {
     const spans = this.conversationAccounts.get(conversationId)?.spans;
     if (!spans || spans.length === 0) return null;
-    let chosen: string | null = null;
-    for (const span of spans) {
-      if (span.since <= at) chosen = span.accountId;
-      else break;
+    let lo = 0;
+    let hi = spans.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (spans[mid]!.since <= at) lo = mid + 1;
+      else hi = mid;
     }
-    if (chosen !== null) return chosen || null;
+    if (lo) return spans[lo - 1]!;
     const first = spans[0]!;
-    if (first.accountId && first.since - TURN_START_SKEW_MS <= at) return first.accountId;
+    if (first.accountId && first.since - TURN_START_SKEW_MS <= at && !normalizeEmail(first.accountId)) {
+      // Hook delivery can lag the first step. Borrow the slot, never a later login's email.
+      return { accountId: first.accountId, since: first.since };
+    }
     return null;
   }
 
-  /** Resolves the account for a call, walking up subagent / swarm parent chains (up to 8 hops). */
+  /** Google identity carried by a span: the stored email, or a legacy email-shaped account id. */
+  private emailOf(span: AccountSpan | null): string | null {
+    return normalizeEmail(span?.email) ?? normalizeEmail(span?.accountId);
+  }
+
+  /**
+   * Resolves the account for a call, walking up subagent / swarm parent chains (up to 8 hops).
+   * Email identities win; spans without one keep the profile slot (resolved through the timeline
+   * when it knows the email), and a conversation with no spans at all falls back to the global
+   * active email. Unattributed calls stay `null` so the unified engine owns the placeholder.
+   */
   private accountForConversationCall(
     conversationId: string,
     at: number,
     parentById: ReadonlyMap<string, string>,
     fallbackAt?: number,
   ): string | null {
-    const own = this.accountForCall(conversationId, at);
-    if (own) return own;
-    const visited = new Set<string>([conversationId.toLowerCase()]);
-    let current = parentById.get(conversationId.toLowerCase());
-    for (let depth = 0; depth < 8 && current; depth += 1) {
+    let slot: string | null = null;
+    let truncated = false;
+    const visited = new Set<string>();
+    let current: string | null = conversationId;
+    for (let depth = 0; depth <= 8; depth += 1) {
+      if (!current) break;
       const key = current.toLowerCase();
       if (visited.has(key)) break;
       visited.add(key);
-      const exact = this.accountForCall(current, at);
-      if (exact) return exact;
-      if (fallbackAt !== undefined) {
-        const atSpawn = this.accountForCall(current, fallbackAt);
-        if (atSpawn) return atSpawn;
-      }
-      current = parentById.get(key);
+      // A delayed subagent call may land after the parent's turn: the parent span at spawn time is the evidence.
+      const span = this.spanAt(current, at) ?? (depth > 0 && fallbackAt !== undefined ? this.spanAt(current, fallbackAt) : null);
+      const email = this.emailOf(span);
+      if (email) return email;
+      if (span?.accountId === "") truncated = true;
+      if (!slot && span?.accountId && span.accountId !== SYSTEM_ACCOUNT_ID) slot = span.accountId;
+      current = parentById.get(key) ?? null;
     }
-    return null;
+    if (slot) return this.history?.forSlot(slot, at) ?? slot;
+    // The truncated marker means "unknown", not "whatever account is active now": no global fallback.
+    return truncated ? null : (this.history?.emailAt(at) ?? null);
   }
 
   /** Records the account running a conversation from `at` onward without rewriting earlier turns. */
-  recordConversationAccount(conversationId: string, accountId: string, at = this.now(), accountLabel?: string): void {
+  recordConversationAccount(
+    conversationId: string,
+    accountId: string,
+    at = this.now(),
+    accountLabel?: string,
+    email = this.history?.observedForSlot(accountId, at),
+  ): void {
     if (this.disposed || !conversationId || !accountId || !Number.isFinite(at) || at < 0) return;
     this.loadAttribution();
     if (accountLabel && accountLabel.trim()) {
@@ -639,7 +700,11 @@ export class UsageStatsReader {
     const next = observations.findIndex((point) => point.since >= at);
     const index = next < 0 ? observations.length : next;
     const replace = observations[index]?.since === at;
-    if (replace && observations[index]?.accountId === accountId) {
+    const previous = observations[index];
+    // A later login must not rewrite an email we already pinned for this slot at `at`.
+    const identity = normalizeEmail(email) ?? (replace && previous?.accountId === accountId ? previous.email : undefined);
+    if (identity) this.history?.includeSpans([{ accountId, email: identity, since: at }]);
+    if (replace && previous?.accountId === accountId && previous.email === identity) {
       // Refresh LRU recency even when the span didn't change.
       if (history) {
         this.conversationAccounts.delete(conversationId);
@@ -647,11 +712,17 @@ export class UsageStatsReader {
       }
       return;
     }
-    observations.splice(index, replace ? 1 : 0, { accountId, since: at });
+    observations.splice(index, replace ? 1 : 0, { accountId, since: at, email: identity });
     // A delayed batch may be replaying older event times. Keep its reorder window too.
     const cutoff = Math.min(at, this.now()) - 10 * 60_000;
     const retained = observations.filter((point, i) => {
-      if (point.since >= cutoff || observations[i - 1]?.accountId !== point.accountId) return true;
+      if (
+        point.since >= cutoff ||
+        observations[i - 1]?.accountId !== point.accountId ||
+        observations[i - 1]?.email !== point.email
+      ) {
+        return true;
+      }
       watermark = Math.max(watermark, point.since);
       return false;
     });
@@ -995,6 +1066,8 @@ export class UsageStatsReader {
   }
 
   private resolveAccountLabel(accountId: string, labelOf: (id: string) => string): string {
+    // Email identities are already human-readable: never replace them with a profile label.
+    if (normalizeEmail(accountId) || accountId === UNATTRIBUTED_ACCOUNT_ID) return accountId;
     const live = labelOf(accountId);
     if (live && live !== accountId) {
       this.rememberedAccountLabels.set(accountId, live);
@@ -1003,8 +1076,20 @@ export class UsageStatsReader {
     return this.rememberedAccountLabels.get(accountId) ?? live;
   }
 
+  /** Maps a selected account filter (email, profile id, or system) to the identity used by records. */
+  private filterIdentity(id: string | undefined, now: number): string | undefined {
+    if (!id) return undefined;
+    return (
+      normalizeEmail(id) ??
+      this.history?.forSlot(id, now) ??
+      (id === SYSTEM_ACCOUNT_ID ? UNATTRIBUTED_ACCOUNT_ID : id)
+    );
+  }
+
   /** Normalized per-call records across all local Antigravity conversation databases. */
   async allRecords(): Promise<AntigravityCallRecord[]> {
+    await this.beforeRead?.().catch(() => undefined);
+    this.history?.refresh();
     const { records, parentById } = await this.snapshot();
     return records.map((record) => {
       const { subagentSpawnAt, ...rest } = record;
@@ -1028,6 +1113,9 @@ export class UsageStatsReader {
         if (span.accountId && !(span.accountId in labels)) {
           labels[span.accountId] = span.accountId;
         }
+        // Email identities are their own display label; profile labels above stay untouched.
+        const email = this.emailOf(span);
+        if (email && !(email in labels)) labels[email] = email;
       }
     }
     return labels;
@@ -1093,9 +1181,12 @@ export class UsageStatsReader {
     pricer?: AntigravityPricerCallback,
     labelOf?: (accountId: string) => string,
   ): Promise<AntigravityUsageSummary> {
-    const { range, scope = "all", accountId, model } = filter;
+    await this.beforeRead?.().catch(() => undefined);
+    this.history?.refresh();
+    const { range, scope = "all", model } = filter;
     const { binMs } = RANGES[range];
     const now = this.now();
+    const accountId = this.filterIdentity(filter.accountId, now);
     const windows = buildCalendarBins(now, range);
     const firstStart = windows[0]!.start;
     const windowEnd = windows[windows.length - 1]!.end;
@@ -1146,11 +1237,8 @@ export class UsageStatsReader {
         entry.conversations.add(record.conversationId);
       }
 
-      if (accountId) {
-        const matchesAccount =
-          accountId === UNATTRIBUTED_ACCOUNT_ID ? recordAccountId === null : recordAccountId === accountId;
-        if (!matchesAccount) continue;
-      }
+      // The account rows above still bucket unattributed calls under their placeholder id.
+      if (accountId && (recordAccountId ?? UNATTRIBUTED_ACCOUNT_ID) !== accountId) continue;
 
       // Track main vs subagent split within the selected range & account.
       add(record.isSubagent ? breakdown.subagent : breakdown.main, record, priced);
@@ -1204,8 +1292,11 @@ export class UsageStatsReader {
     filter: AntigravityDailyFilter = {},
     pricer?: AntigravityPricerCallback,
   ): Promise<AntigravityUsageDaily> {
-    const { scope = "all", accountId, model } = filter;
+    await this.beforeRead?.().catch(() => undefined);
+    this.history?.refresh();
+    const { scope = "all", model } = filter;
     const now = this.now();
+    const accountId = this.filterIdentity(filter.accountId, now);
     const anchor = new Date(now);
     const firstStart = new Date(
       anchor.getFullYear(),
@@ -1228,9 +1319,7 @@ export class UsageStatsReader {
           parentById,
           record.subagentSpawnAt,
         );
-        const matchesAccount =
-          accountId === UNATTRIBUTED_ACCOUNT_ID ? recordAccountId === null : recordAccountId === accountId;
-        if (!matchesAccount) continue;
+        if ((recordAccountId ?? UNATTRIBUTED_ACCOUNT_ID) !== accountId) continue;
       }
       if (scope === "main" && record.isSubagent) continue;
       if (scope === "subagent" && !record.isSubagent) continue;
@@ -1254,6 +1343,41 @@ export class UsageStatsReader {
         .map(([date, totals]) => ({ date, ...totals })),
       generatedAt: new Date(now).toISOString(),
     };
+  }
+
+  /**
+   * Google email of the signed-in system account at `now` (a live lookup wins over the timeline).
+   * Without an injected `beforeRead` this stays synchronous for existing callers; with one it returns
+   * a Promise so the read waits for the identity sync (whose own failures are swallowed below).
+   */
+  activeAccountEmail(now = this.now()): string | null | Promise<string | null> {
+    const resolve = (): string | null => {
+      this.history?.refresh();
+      return this.getActiveEmail?.(now) ?? this.history?.emailAt(now) ?? null;
+    };
+    if (!this.beforeRead) return resolve();
+    return this.beforeRead()
+      .catch(() => undefined)
+      .then(resolve);
+  }
+
+  /**
+   * Weekly quota window for `accountId` (an email identity when one is known), from the persisted
+   * quota snapshots. `model` is accepted for the unified usage adapter but does not narrow the
+   * window: agy reports quota pools across every model and per-pool keys live in `weeklyQuota`.
+   */
+  async weeklyWindow(accountId?: string, model?: string, now = this.now()): Promise<WeeklyWindow> {
+    void model;
+    await this.beforeRead?.().catch(() => undefined);
+    this.history?.refresh();
+    // A selected profile slot resolves to the email that slot ran as; the system slot needs the
+    // live quota identity because the signed-out default still owns the charts.
+    const identity = accountId
+      ? normalizeEmail(accountId) ??
+        this.history?.forSlot(accountId, now) ??
+        (accountId === SYSTEM_ACCOUNT_ID ? this.getAccountQuota?.(now)?.quotaEmail ?? null : accountId)
+      : this.getAccountQuota?.(now)?.quotaEmail ?? this.getActiveEmail?.(now) ?? this.history?.emailAt(now) ?? null;
+    return resolveWeeklyQuotaWindow(identity, identity ? this.history?.quotaFor(identity) ?? null : null, now);
   }
 
   dispose(): void {

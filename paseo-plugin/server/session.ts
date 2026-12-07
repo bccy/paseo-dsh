@@ -316,7 +316,13 @@ const PRESET_UNAVAILABLE_MARK = LOCALE === "zh-CN" ? "（不可用）" : " (unav
  * description are localized.
  */
 export function modes(): ProviderMode[] {
-  return UI.modes.map((mode) => ({ id: mode.id, label: mode.label, description: mode.description }));
+  return UI.modes.map((mode) => ({
+    id: mode.id,
+    label: mode.label,
+    description: mode.description,
+    // Paseo 0.20+ MCP mode-ceiling checks read `permissionTier` directly instead of guessing from display color.
+    permissionTier: mode.id === "plan" ? "planning" : "moderate",
+  }));
 }
 
 /** Bounded cap on child notices held until the root is ready or their parent appears. */

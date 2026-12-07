@@ -674,8 +674,33 @@ export const watchAccountsSubscription = defineSubscription({
   event: z.object({ revision: z.number().int().nonnegative() }),
 });
 
-export const statsRangeSchema = z.enum(["24h", "7d", "30d"]);
+export const statsRangeSchema = z.enum(["weekly", "24h", "7d", "30d"]);
 export type StatsRange = z.infer<typeof statsRangeSchema>;
+
+/** Usage identity for attribution: a normalized Google email, or an existing account/profile id. */
+const usageIdentitySchema = z.string().trim().min(1).max(254);
+
+/** State of the weekly quota window agy reports for one account. */
+const weeklyStateSchema = z.enum(["active", "unstarted", "expired", "unavailable"]);
+
+/** Weekly quota window and its per-pool breakdown, shared by server stats and the client usage screen. */
+export const weeklyWindowSchema = z.object({
+  accountId: usageIdentitySchema.nullable(),
+  status: weeklyStateSchema,
+  windowStart: z.number(),
+  windowEnd: z.number(),
+  resetAt: z.number().nullable(),
+  pools: z.array(
+    z.object({
+      key: z.string(),
+      label: z.string(),
+      status: weeklyStateSchema,
+      start: z.number(),
+      resetAt: z.number().nullable(),
+    }),
+  ),
+});
+export type WeeklyWindow = z.infer<typeof weeklyWindowSchema>;
 
 export const statsScopeSchema = z.enum(["all", "main", "subagent"]);
 export type StatsScope = z.infer<typeof statsScopeSchema>;
@@ -720,6 +745,12 @@ export const usageStatsSchema = z.object({
   }),
   /** Per model label as agy shows it, most requests first. */
   models: z.array(usageTotalsSchema.extend({ label: z.string(), pricingKey: z.string() })),
+  /** Filter choices cover all known identities, including requests outside the selected range. */
+  availableAccounts: z.array(z.object({ accountId: z.string(), label: z.string() })).optional(),
+  /** Google email agy is currently signed in with, when known. */
+  activeEmail: z.string().nullable().optional(),
+  /** Weekly quota window for the reported usage identity, when the caller asked for `weekly`. */
+  weeklyWindow: weeklyWindowSchema.nullable().optional(),
   /** Per attributed account (only conversations launched while this plugin observed them carry an account id). */
   accounts: z.array(usageAccountBreakdownSchema),
   conversations: z.number().int().nonnegative(),
@@ -762,6 +793,9 @@ export const conversationUsageDetailRpc = defineRpc({
   input: z
     .object({
       conversationId: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i),
+      accountId: usageIdentitySchema.optional(),
+      range: statsRangeSchema.optional(),
+      model: z.string().min(1).max(120).optional(),
     })
     .strict(),
   output: conversationUsageDetailSchema,
@@ -774,7 +808,7 @@ export const usageStatsRpc = defineRpc({
     .object({
       range: statsRangeSchema,
       scope: statsScopeSchema.optional(),
-      accountId: z.string().min(1).max(40).optional(),
+      accountId: usageIdentitySchema.optional(),
       model: z.string().min(1).max(120).optional(),
     })
     .strict(),
@@ -804,7 +838,7 @@ export const usageDailyRpc = defineRpc({
   input: z
     .object({
       scope: statsScopeSchema.optional(),
-      accountId: z.string().min(1).max(40).optional(),
+      accountId: usageIdentitySchema.optional(),
       model: z.string().min(1).max(120).optional(),
     })
     .strict(),

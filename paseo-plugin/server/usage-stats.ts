@@ -18,7 +18,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { UNATTRIBUTED_ACCOUNT_ID } from "../shared/antigravity/contracts";
+import { UNATTRIBUTED_ACCOUNT_ID, type WeeklyWindow } from "../shared/antigravity/contracts";
 import {
   DAILY_HISTORY_DAYS,
   DEFAULT_USD_TO_CNY_RATE,
@@ -140,6 +140,15 @@ export interface AntigravityStatsAdapter {
   allRecords(): Promise<readonly AntigravityUsageRecord[]>;
   seenPricingModels?(): Promise<ReadonlyMap<string, string>>;
   accountLabels?(): Promise<Readonly<Record<string, string>>> | Readonly<Record<string, string>>;
+  /**
+   * Weekly quota window of the selected identity (or the active identity when
+   * `account` is omitted). Optional: adapters without a quota timeline make
+   * `range: "weekly"` fall back to the trailing 7 days. `model` is accepted for
+   * forward compatibility (quota pools are model-family scoped, not per model).
+   */
+  weeklyWindow?(account?: string, model?: string, now?: number): Promise<WeeklyWindow> | WeeklyWindow;
+  /** Google email `agy` is currently signed in with, or `null` when not observable. */
+  activeAccountEmail?(): Promise<string | null> | string | null;
 }
 
 export interface UsageStatsEngineOptions {
@@ -1223,7 +1232,11 @@ export class UsageStatsEngine {
       (effectiveSource === "antigravity" || effectiveSource === "all") &&
       this.antigravityStats !== null;
 
-    const [, agRecords, accountLabels, pricerSnapshot] = await Promise.all([
+    const range: UsageRange = (input.range as string) === "24h" ? "today" : input.range;
+    const isWeekly = range === "weekly";
+    const now = this.now();
+
+    const [, agRecords, accountLabels, pricerSnapshot, agWeekly, agActiveEmail] = await Promise.all([
       includeDsh ? this.prepareSnapshot(options) : Promise.resolve(),
       includeAntigravity
         ? effectiveSource === "all"
@@ -1239,6 +1252,14 @@ export class UsageStatsEngine {
         : Promise.resolve([] as readonly AntigravityUsageRecord[]),
       includeAntigravity ? this.loadAntigravityAccountLabels() : Promise.resolve({} as Readonly<Record<string, string>>),
       resolvePricer(this.pricer),
+      // The rolling weekly axis is anchored at the Antigravity quota window when the
+      // adapter can observe one; adapters without a quota timeline leave this `null`.
+      includeAntigravity && this.antigravityStats?.weeklyWindow
+        ? Promise.resolve(this.antigravityStats.weeklyWindow(input.account, input.model, now)).catch(() => null)
+        : null,
+      includeAntigravity && this.antigravityStats?.activeAccountEmail
+        ? Promise.resolve(this.antigravityStats.activeAccountEmail()).catch(() => null)
+        : null,
     ]);
 
     const displayCurrency: UsageCurrency = input.currency ?? pricerSnapshot.displayCurrency;
@@ -1247,17 +1268,44 @@ export class UsageStatsEngine {
         ? pricerSnapshot.usdToCnyRate
         : DEFAULT_USD_TO_CNY_RATE;
 
-    const range: UsageRange = (input.range as string) === "24h" ? "today" : input.range;
     const scope: UsageScope = input.scope ?? "all";
     const filterProvider = input.provider;
     const filterAccount = input.account;
     const filterModel = input.model;
-    const { binMs } = RANGES[range];
-    const now = this.now();
-    const windows = buildCalendarBins(now, range);
-    const firstStart = windows[0]!.start;
-    const windowEnd = windows[windows.length - 1]!.end;
-    const lastEnd = Math.max(windowEnd, now + 60_000);
+
+    // `range: "weekly"` is a rolling window: it starts at the Antigravity quota reset
+    // (or 7 days back when no quota timeline is available) and ends at `now`. Bins use
+    // the coarsest step that keeps the bucket count <= 32, with a short trailing bucket.
+    const weeklyStart = agWeekly?.windowStart ?? now - 7 * DAY_MS;
+    const weeklyEnd = now;
+    let binMs: number;
+    let windows: Array<{ start: number; end: number }>;
+    let firstStart: number;
+    let windowEnd: number;
+    let lastEnd: number;
+    if (range === "weekly") {
+      binMs =
+        [60_000, 300_000, 900_000, 3_600_000, 21_600_000].find(
+          (step) => (weeklyEnd - weeklyStart) / step <= 32,
+        ) ?? 21_600_000;
+      const weeklyBins: Array<{ start: number; end: number }> = [];
+      let from = weeklyStart;
+      do {
+        const end = Math.min(from + binMs, weeklyEnd);
+        weeklyBins.push({ start: from, end });
+        from = end;
+      } while (from < weeklyEnd);
+      windows = weeklyBins;
+      firstStart = weeklyStart;
+      windowEnd = weeklyEnd;
+      lastEnd = Math.max(weeklyEnd, now + 60_000);
+    } else {
+      binMs = RANGES[range].binMs;
+      windows = buildCalendarBins(now, range);
+      firstStart = windows[0]!.start;
+      windowEnd = windows[windows.length - 1]!.end;
+      lastEnd = Math.max(windowEnd, now + 60_000);
+    }
 
     // Also inspect the 371-day window for `hasSubagents` so the scope switcher stays visible
     // when subagent activity appears in the 53-week heatmap even if today's window is quiet.
@@ -1300,6 +1348,14 @@ export class UsageStatsEngine {
         lastAt: number;
       }
     >();
+    /**
+     * Antigravity account identities each conversation ran under, registered BEFORE the
+     * provider/account/model/scope filters narrow the rows so the Top Conversations chips
+     * can show multi-account attribution. Kept outside `conversationMap`: only records that
+     * pass every filter create/update a Top row, so a filtered-out account never leaks its
+     * accountId or lastAt into the row.
+     */
+    const conversationAccounts = new Map<string, Set<string>>();
     let hasSubagents = false;
 
     const recordConversationUsage = (
@@ -1333,8 +1389,10 @@ export class UsageStatsEngine {
       accumulateCall(conv.totals, call, callCost);
     };
 
-    const inRange = (at: number): boolean =>
-      range === "today" ? at >= firstStart && at < windowEnd : at >= firstStart && at <= lastEnd;
+    const inRange = (at: number): boolean => {
+      if (range === "weekly") return at >= weeklyStart && at <= weeklyEnd;
+      return range === "today" ? at >= firstStart && at < windowEnd : at >= firstStart && at <= lastEnd;
+    };
 
     if (includeDsh) {
       for (const [sessionKey, entry] of this.entries) {
@@ -1429,6 +1487,17 @@ export class UsageStatsEngine {
         const pricingKey = resolvedKey || record.pricingKey || normalizeUsagePricingKey(call.model);
         const sessionKey = `ag:${record.conversationId}`;
         const effectiveAccountId = record.accountId ?? UNATTRIBUTED_ACCOUNT_ID;
+
+        // Register multi-account attribution BEFORE the provider/account/model/scope
+        // filters narrow the rows so the Top Conversations chips still show every identity
+        // the conversation ran under. The Top row itself is only created/updated by records
+        // that pass every filter (see `recordConversationUsage`).
+        let convAccounts = conversationAccounts.get(sessionKey);
+        if (!convAccounts) {
+          convAccounts = new Set<string>();
+          conversationAccounts.set(sessionKey, convAccounts);
+        }
+        convAccounts.add(effectiveAccountId);
 
         // Account chips & breakdown: scoped by range + scope, BEFORE account/model filters so users can switch freely.
         if (
@@ -1571,17 +1640,21 @@ export class UsageStatsEngine {
         return b.totalTokens - a.totalTokens || b.requests - a.requests || a.label.localeCompare(b.label);
       });
 
-    const topConversations: UsageTopConversation[] = [...conversationMap.values()]
-      .map((conv) => ({
-        id: conv.id,
-        source: conv.source,
-        title: conv.title,
-        workspaceName: conv.workspaceName,
-        accountId: conv.accountId,
-        accountLabel: conv.accountId ? (accountLabels[conv.accountId] ?? conv.accountId) : null,
-        lastAt: new Date(conv.lastAt).toISOString(),
-        ...conv.totals,
-      }))
+    const topConversations: UsageTopConversation[] = [...conversationMap.entries()]
+      .map(([convKey, conv]) => {
+        const convAccounts = conversationAccounts.get(convKey);
+        return {
+          id: conv.id,
+          source: conv.source,
+          title: conv.title,
+          workspaceName: conv.workspaceName,
+          accountId: conv.accountId,
+          accountLabel: conv.accountId ? (accountLabels[conv.accountId] ?? conv.accountId) : null,
+          accounts: convAccounts && convAccounts.size > 0 ? [...convAccounts].sort() : undefined,
+          lastAt: new Date(conv.lastAt).toISOString(),
+          ...conv.totals,
+        };
+      })
       .sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0) || b.totalTokens - a.totalTokens || b.requests - a.requests)
       .slice(0, 10);
 
@@ -1605,6 +1678,10 @@ export class UsageStatsEngine {
       usdToCnyRate,
       hasCustomPricing: pricerSnapshot.hasCustomPricing,
       indexing: includeDsh ? this.getIndexingStatus() : { active: false, done: 0, total: 0 },
+      // The weekly quota window is only meaningful for the rolling `range: "weekly"` axis.
+      ...(isWeekly ? { weeklyWindow: agWeekly ?? null } : {}),
+      // Only advertise the active identity when the adapter can observe one.
+      ...(includeAntigravity && this.antigravityStats?.activeAccountEmail ? { activeAccountEmail: agActiveEmail } : {}),
       generatedAt: new Date(now).toISOString(),
     };
   }

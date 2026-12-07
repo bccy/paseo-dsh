@@ -38,6 +38,7 @@ import {
   toolSummariesRpc,
   watchAccountsSubscription,
 } from "../../shared/antigravity/contracts";
+import { AccountHistory } from "./accountHistory";
 import { AccountService } from "./accounts";
 import { ArtifactReader } from "./artifacts";
 import { ContextReader } from "./context";
@@ -88,12 +89,36 @@ export function registerAntigravityServer(
   opts: RegisterAntigravityServerOptions = {},
 ): AntigravityServerHandle {
   const onContext = opts.onContext;
-  const service = new AccountService();
+  const history = new AccountHistory();
+  const service = new AccountService(history);
   const pending = new PendingSwitches();
   const context = new ContextReader();
   const stats = new UsageStatsReader({
     getAccountLabels: () => service.accountLabels(),
+    accountHistory: history,
+    getActiveEmail: (at) => history.emailAt(at),
+    getAccountQuota: (at) => service.currentUsageAccounts(at),
+    // Refresh the identity timeline before every stats read so usage queries see the live account.
+    beforeRead: () => service.syncUsageIdentity(),
   });
+
+  // The sidebar must reflect the Google account that actually served usage: the persisted timeline
+  // knows the active identity and its quota even before the system account cache is refreshed.
+  const accountState = async () => {
+    const state = await service.state();
+    const system = state.accounts.find((account) => account.kind === "system");
+    const active = history.emailAt(Date.now());
+    if (system && system.status !== "signed-out" && active && active !== system.email?.toLowerCase()) {
+      const snapshot = history.quotaFor(active);
+      Object.assign(system, {
+        email: active,
+        quota: snapshot?.quota ?? null,
+        plan: snapshot?.plan ?? null,
+        checkedAt: snapshot ? new Date(snapshot.checkedAt).toISOString() : null,
+      });
+    }
+    return state;
+  };
   const subagents = new SubagentReader(context);
   const artifacts = new ArtifactReader(context, subagents);
   const orchestrator = new OrchestratorSettings(service);
@@ -157,8 +182,16 @@ export function registerAntigravityServer(
       ...registerHooks(server, service, pending, fallback, {
         registerOpenBefore,
         onContext,
-        onConversationAccount: (conversationId, accountId, at) =>
-          stats.recordConversationAccount(conversationId, accountId, at),
+        onTurnStart: (at) => service.syncUsageIdentity(at),
+        onConversationAccount: (conversationId, accountId, at = Date.now()) => {
+          // Attribute immediately with the best label we have, then re-attribute once the identity
+          // sample resolves so a mid-conversation account switch carries its Google email.
+          const label = service.labelOf(accountId);
+          stats.recordConversationAccount(conversationId, accountId, at, label);
+          void service.syncUsageIdentity().catch(() => undefined).then(() => {
+            stats.recordConversationAccount(conversationId, accountId, at, label);
+          });
+        },
         onAgentArchived: (agentId) => {
           context.forget(agentId);
           subagents.forget(agentId);
@@ -175,7 +208,7 @@ export function registerAntigravityServer(
       onContext?.(ctx);
       await ready;
       if (refresh) await service.refreshAll({ forcePlan: true });
-      return service.state();
+      return accountState();
     });
 
     server.handle(refreshAccountsRpc, async ({ accountId, async: runAsync }, ctx) => {
@@ -194,42 +227,42 @@ export function registerAntigravityServer(
       } else {
         await service.refreshAll({ forcePlan: true });
       }
-      return service.state();
+      return accountState();
     });
 
     server.handle(setWorkspaceDefaultAccountRpc, async ({ workspaceId, accountId }, ctx) => {
       onContext?.(ctx);
       await ready;
       await service.setWorkspaceDefault(workspaceId, accountId);
-      return service.state();
+      return accountState();
     });
 
     server.handle(createAccountRpc, async ({ label }, ctx) => {
       onContext?.(ctx);
       await ready;
       const account = await service.create(label);
-      return { account, state: await service.state() };
+      return { account, state: await accountState() };
     });
 
     server.handle(renameAccountRpc, async ({ accountId, label }, ctx) => {
       onContext?.(ctx);
       await ready;
       await service.rename(accountId, label);
-      return service.state();
+      return accountState();
     });
 
     server.handle(moveAccountRpc, async ({ accountId, direction }, ctx) => {
       onContext?.(ctx);
       await ready;
       await service.move(accountId, direction);
-      return service.state();
+      return accountState();
     });
 
     server.handle(setAccountOptionsRpc, async ({ accountId, fallbackEnabled, note, orchestratorOverride }, ctx) => {
       onContext?.(ctx);
       await ready;
       await service.setAccountOptions(accountId, { fallbackEnabled, note, orchestratorOverride });
-      return service.state();
+      return accountState();
     });
 
     server.handle(clearCooldownRpc, async ({ accountId }, ctx) => {
@@ -237,7 +270,7 @@ export function registerAntigravityServer(
       await ready;
       if (accountId) service.requireAccount(accountId);
       fallback.clearCooldown(accountId);
-      return service.state();
+      return accountState();
     });
 
     server.handle(setFallbackRpc, async (patch, ctx) => {
@@ -245,7 +278,7 @@ export function registerAntigravityServer(
       await ready;
       await service.setFallback(patch);
       if (patch.enabled === false) fallback.cancelAllRetries();
-      return service.state();
+      return accountState();
     });
 
     server.handle(setBackgroundRefreshRpc, async ({ mode }, ctx) => {
@@ -253,7 +286,7 @@ export function registerAntigravityServer(
       await ready;
       const prev = service.backgroundRefreshMode();
       const changed = await service.setBackgroundRefresh(mode);
-      const state = await service.state();
+      const state = await accountState();
       if (changed && mode !== "manual") {
         if (mode === "all") {
           void service
@@ -274,7 +307,7 @@ export function registerAntigravityServer(
       onContext?.(ctx);
       await ready;
       await service.setDefault(accountId);
-      return service.state();
+      return accountState();
     });
 
     server.handle(savedFilesRpc, async ({ accountId }, ctx) => {
@@ -305,7 +338,7 @@ export function registerAntigravityServer(
         force,
         checkActiveAgents: force ? undefined : () => countActiveAgentsOnAccount(ctx.paseo, pending, accountId),
       });
-      return { state: await service.state(), moved };
+      return { state: await accountState(), moved };
     });
 
     server.handle(signOutAccountRpc, async ({ accountId }, ctx) => {
@@ -314,7 +347,7 @@ export function registerAntigravityServer(
       fallback.clearCooldown(accountId);
       orchestrator.invalidateAccount(accountId);
       await service.signOut(accountId);
-      return service.state();
+      return accountState();
     });
 
     server.handle(startSignInRpc, async ({ accountId }, ctx) => {
@@ -332,7 +365,7 @@ export function registerAntigravityServer(
         fallback.clearCooldown(accountId);
         orchestrator.invalidateAccount(accountId);
       }
-      return service.state();
+      return accountState();
     });
 
     server.handle(startSignInAsyncRpc, async ({ accountId }, ctx) => {
@@ -476,7 +509,7 @@ export function registerAntigravityServer(
             const mode = service.backgroundRefreshMode();
             if (mode === "manual") return;
             if (mode === "active") {
-              const state = await service.state();
+              const state = await accountState();
               const target = activeRefreshTarget(state);
               if (target) await service.refreshOne(target);
               await orchestrator.state(false, { background: true }).catch(() => undefined);
@@ -497,7 +530,7 @@ export function registerAntigravityServer(
           .then(async () => {
             const mode = service.backgroundRefreshMode();
             if (mode === "manual") return;
-            const state = await service.state();
+            const state = await accountState();
             const now = Date.now();
             const due = new Set<string>();
             const target = activeRefreshTarget(state);
