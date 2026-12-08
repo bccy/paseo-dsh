@@ -46,7 +46,14 @@ export type { JsonValue } from "./json-value";
  * Ordinary interactive sessions carry none of those three, and different Hub
  * executions carry different `PASEO_HUB_CONFIG_JSON` payloads.
  *
- * All six are **per agent / per execution** by design: two sessions of one
+ * Paseo plugins (such as `paseo-plugin-genui`) additionally inject per-session
+ * thread storage directories: `BB_THREAD_STORAGE` and `PASEO_THREAD_STORAGE`.
+ * Every agent gets its own directory path, so leaving them outside this list
+ * causes `#retireUnusedPrewarmFor` / `#retireIdleEnvMismatch` to kill and cold-
+ * respawn the shared `dsh` process on every open after idle, and leaks the first
+ * session's storage directory into concurrent sessions.
+ *
+ * All eight are **per agent / per execution** by design: two sessions of one
  * connection routinely differ on them, so their divergence is not evidence of a
  * process environment that failed to apply. `#warnEnvDiffers` in `provider.ts`
  * exempts this whole list for exactly that reason.
@@ -79,6 +86,8 @@ export const AGENT_IDENTITY_ENV_KEYS: readonly string[] = [
   "PASEO_AGENT_PROVIDER",
   "PASEO_AGENT_MODE",
   "PASEO_HUB_CONFIG_JSON",
+  "BB_THREAD_STORAGE",
+  "PASEO_THREAD_STORAGE",
 ];
 
 /**

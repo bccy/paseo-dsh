@@ -85,6 +85,8 @@ function startBridge(ctx, config = {}) {
         DSH_PASEO_AGENT_PROVIDER: { description: 'Paseo provider id injected per session (e.g. by Paseo Hub).' },
         DSH_PASEO_AGENT_MODE: { description: 'Paseo agent mode injected per session (e.g. by Paseo Hub).' },
         DSH_PASEO_HUB_CONFIG_JSON: { description: 'Paseo Hub trigger/environment configuration JSON for this execution.' },
+        DSH_BB_THREAD_STORAGE: { description: 'Per-session thread storage directory injected by Paseo plugins (e.g. genui).' },
+        DSH_PASEO_THREAD_STORAGE: { description: 'Per-session Paseo thread storage directory injected by Paseo plugins (e.g. genui).' },
       },
       resolve: (execution) => server.identityEnvForExecution(execution),
     });

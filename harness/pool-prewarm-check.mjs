@@ -475,6 +475,8 @@ console.log("\na first session whose env carries only the identity keys keeps th
     PASEO_AGENT_PROVIDER: "deepseek-harness-native",
     PASEO_AGENT_MODE: "build",
     PASEO_HUB_CONFIG_JSON: '{"triggers":[{"name":"prewarm-hub-check"}]}',
+    BB_THREAD_STORAGE: "/tmp/paseo-thread-storage/prewarm",
+    PASEO_THREAD_STORAGE: "/tmp/paseo-thread-storage/prewarm",
   });
   check("…its session opened", opened.ready === true, opened.ready ? "ready" : (opened.error ?? "no error"));
   check(

@@ -214,6 +214,8 @@ const expectedIdentityVars = [
   'DSH_PASEO_AGENT_PROVIDER',
   'DSH_PASEO_AGENT_MODE',
   'DSH_PASEO_HUB_CONFIG_JSON',
+  'DSH_BB_THREAD_STORAGE',
+  'DSH_PASEO_THREAD_STORAGE',
 ].sort();
 const actualIdentityVars = shellResolvers[0]?.variables
   ? Object.keys(shellResolvers[0].variables).sort()

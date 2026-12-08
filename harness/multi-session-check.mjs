@@ -925,6 +925,8 @@ console.log("\na per-session env the shared process cannot apply");
   process.env.DSH_PASEO_AGENT_PROVIDER = "outer-provider";
   process.env.DSH_PASEO_AGENT_MODE = "outer-mode";
   process.env.DSH_PASEO_HUB_CONFIG_JSON = '{"outer":true}';
+  process.env.DSH_BB_THREAD_STORAGE = "/tmp/outer-thread-storage";
+  process.env.DSH_PASEO_THREAD_STORAGE = "/tmp/outer-thread-storage";
   const envConn = await registration.connect({ capabilities: ["prompt.message"] });
   const envEvents = [];
   envConn.onEvent((event) => envEvents.push(event));
@@ -974,6 +976,8 @@ console.log("\na per-session env the shared process cannot apply");
     PASEO_AGENT_PROVIDER: "deepseek-harness-native",
     PASEO_AGENT_MODE: "build",
     PASEO_HUB_CONFIG_JSON: '{"triggers":[{"name":"first-hub-run"}]}',
+    BB_THREAD_STORAGE: "/tmp/paseo-thread-storage/first",
+    PASEO_THREAD_STORAGE: "/tmp/paseo-thread-storage/first",
     [appliedKey]: appliedValue,
   });
   check(
@@ -1039,6 +1043,8 @@ console.log("\na per-session env the shared process cannot apply");
     "PASEO_AGENT_PROVIDER",
     "PASEO_AGENT_MODE",
     "PASEO_HUB_CONFIG_JSON",
+    "BB_THREAD_STORAGE",
+    "PASEO_THREAD_STORAGE",
   ]) {
     check(
       `…but not ${identityKey}: the shared child cannot honour a per-session identity`,
@@ -1058,6 +1064,8 @@ console.log("\na per-session env the shared process cannot apply");
     "DSH_PASEO_AGENT_PROVIDER",
     "DSH_PASEO_AGENT_MODE",
     "DSH_PASEO_HUB_CONFIG_JSON",
+    "DSH_BB_THREAD_STORAGE",
+    "DSH_PASEO_THREAD_STORAGE",
   ]) {
     check(
       `…and not ${outerKey} either: BASH_ENV would re-export it as ${outerKey.slice(4)}`,
@@ -1073,6 +1081,8 @@ console.log("\na per-session env the shared process cannot apply");
     PASEO_AGENT_ID: "agent-second",
     PASEO_AGENT_CWD: cwdB,
     PASEO_WORKSPACE_ID: "workspace-second",
+    BB_THREAD_STORAGE: "/tmp/paseo-thread-storage/second",
+    PASEO_THREAD_STORAGE: "/tmp/paseo-thread-storage/second",
     [appliedKey]: appliedValue,
   });
   check(
@@ -1140,7 +1150,9 @@ console.log("\na per-session env the shared process cannot apply");
       && !text.includes("PASEO_WORKSPACE_ID")
       && !text.includes("PASEO_AGENT_PROVIDER")
       && !text.includes("PASEO_AGENT_MODE")
-      && !text.includes("PASEO_HUB_CONFIG_JSON"),
+      && !text.includes("PASEO_HUB_CONFIG_JSON")
+      && !text.includes("BB_THREAD_STORAGE")
+      && !text.includes("PASEO_THREAD_STORAGE"),
     JSON.stringify(warnings[0]?.notice?.description ?? ""),
   );
 

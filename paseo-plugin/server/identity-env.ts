@@ -38,9 +38,11 @@ export interface PaseoAgentIdentity {
   agentProvider?: string;
   agentMode?: string;
   hubConfigJson?: string;
+  bbThreadStorage?: string;
+  paseoThreadStorage?: string;
 }
 
-/** Env var names the daemon / Paseo Hub uses for per-session metadata. */
+/** Env var names the daemon / Paseo Hub / plugins use for per-session metadata. */
 const ENV_KEYS = {
   agentId: "PASEO_AGENT_ID",
   agentCwd: "PASEO_AGENT_CWD",
@@ -48,6 +50,8 @@ const ENV_KEYS = {
   agentProvider: "PASEO_AGENT_PROVIDER",
   agentMode: "PASEO_AGENT_MODE",
   hubConfigJson: "PASEO_HUB_CONFIG_JSON",
+  bbThreadStorage: "BB_THREAD_STORAGE",
+  paseoThreadStorage: "PASEO_THREAD_STORAGE",
 } as const;
 
 const IDENTITY_FIELDS = [
@@ -57,6 +61,8 @@ const IDENTITY_FIELDS = [
   "agentProvider",
   "agentMode",
   "hubConfigJson",
+  "bbThreadStorage",
+  "paseoThreadStorage",
 ] as const;
 
 /**
@@ -114,6 +120,8 @@ export function buildIdentityBashEnvScript(originalBashEnv: string | undefined):
     'if [ -n "${DSH_PASEO_AGENT_PROVIDER-}" ]; then export PASEO_AGENT_PROVIDER="$DSH_PASEO_AGENT_PROVIDER"; fi',
     'if [ -n "${DSH_PASEO_AGENT_MODE-}" ]; then export PASEO_AGENT_MODE="$DSH_PASEO_AGENT_MODE"; fi',
     'if [ -n "${DSH_PASEO_HUB_CONFIG_JSON-}" ]; then export PASEO_HUB_CONFIG_JSON="$DSH_PASEO_HUB_CONFIG_JSON"; fi',
+    'if [ -n "${DSH_BB_THREAD_STORAGE-}" ]; then export BB_THREAD_STORAGE="$DSH_BB_THREAD_STORAGE"; fi',
+    'if [ -n "${DSH_PASEO_THREAD_STORAGE-}" ]; then export PASEO_THREAD_STORAGE="$DSH_PASEO_THREAD_STORAGE"; fi',
   ];
   if (originalBashEnv !== undefined) {
     lines.push(
