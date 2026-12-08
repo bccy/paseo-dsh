@@ -197,7 +197,7 @@ module.exports = function register({ test, assert }) {
     assert.equal(paths.resolveAgySync(base), systemAgy);
   });
 
-  test("resolveAgySync keeps POSIX behavior when no platform is passed", (t) => {
+  test("resolveAgySync keeps POSIX behavior on POSIX hosts and under explicit linux platform", (t) => {
     const root = fixture(t);
     const paseoHomeDir = path.join(root, "paseo-home");
     const homeDir = path.join(root, "home");
@@ -206,18 +206,39 @@ module.exports = function register({ test, assert }) {
     const bin = path.join(root, "posix-bin");
     const agyPath = makeExecutable(path.join(bin, "agy"));
 
-    const options = {
+    const posixOptions = {
       paseoHome: paseoHomeDir,
       homeDir,
       pathEnv: bin,
       systemCandidates: [],
+      platform: "linux",
     };
-    assert.equal(paths.resolveAgySync(options), agyPath);
+    assert.equal(paths.resolveAgySync(posixOptions), agyPath);
+    if (process.platform !== "win32") {
+      const defaultOptions = {
+        paseoHome: paseoHomeDir,
+        homeDir,
+        pathEnv: bin,
+        systemCandidates: [],
+      };
+      assert.equal(paths.resolveAgySync(defaultOptions), agyPath);
+    }
 
     // A win32-only agy.exe must not be discovered on POSIX.
     fs.rmSync(agyPath);
     makeExecutable(path.join(bin, "agy.exe"));
-    assert.equal(paths.resolveAgySync(options), null);
+    assert.equal(paths.resolveAgySync(posixOptions), null);
+    if (process.platform !== "win32") {
+      assert.equal(
+        paths.resolveAgySync({
+          paseoHome: paseoHomeDir,
+          homeDir,
+          pathEnv: bin,
+          systemCandidates: [],
+        }),
+        null,
+      );
+    }
   });
 
   // -------------------------------------------------------------------------

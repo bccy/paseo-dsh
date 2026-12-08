@@ -65,9 +65,8 @@ import { SubagentCard, SubagentStatusChips } from "./subagent-card";
 import { TeamBlockView } from "./team-card";
 import { TextShimmer } from "./text-shimmer";
 import {
-  agyFastToolLabel,
   blockCopy,
-  paseoMcpLabel,
+  resolveRowDisplayLabel,
   type GoalBlockData,
   type ReadBlockData,
   type SearchBlockData,
@@ -1664,14 +1663,7 @@ export function InlineToolCall({
   // Subscribe via `useLocaleText()` so language changes immediately re-render
   // this row (including tool labels and all nested block views reading `blockCopy()`).
   const text = useLocaleText();
-  const displayLabel =
-    normalizedName === "mcp_call_tool" || normalizedName === "agent_message"
-      ? data.label
-      : Object.prototype.hasOwnProperty.call(text.toolLabels, data.name)
-        ? text.toolLabels[data.name]
-        : Object.prototype.hasOwnProperty.call(text.toolLabels, normalizedName)
-          ? text.toolLabels[normalizedName]
-          : (paseoMcpLabel(data.name) ?? agyFastToolLabel(data.name) ?? data.label);
+  const displayLabel = resolveRowDisplayLabel(data);
 
   const TOOL_BLOOM_TRAIL_WIDTH = 9;
   const stream = useInkStreamReveal({

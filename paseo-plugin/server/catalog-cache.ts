@@ -41,6 +41,7 @@ import { realpathSync } from "node:fs";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import { BRIDGE_PACKAGE_NAME } from "./bridge-assets";
 import { resolveDshCommand } from "./dsh-command.mjs";
+import { resolveLocale } from "./locale";
 
 /** Format version of the on-disk entry; another version is read as "no cache". */
 const ENTRY_VERSION = 1;
@@ -60,7 +61,7 @@ export const CATALOG_DISK_TTL_MS = 24 * 60 * 60 * 1000;
  * Bumping this invalidates older disk entries without changing `ENTRY_VERSION`
  * (existing harnesses construct `version: 1` fixtures directly).
  */
-const FINGERPRINT_SCHEMA = "v2";
+const FINGERPRINT_SCHEMA = "v3";
 
 /** Credential files: adding or rotating a provider key changes the model list. */
 const CREDENTIAL_FILES = [".credentials.yaml", ".credentials.yml", "credentials.json"];
@@ -368,6 +369,7 @@ export function catalogFingerprint(options: {
   };
 
   feed("schema", FINGERPRINT_SCHEMA);
+  feed("locale", resolveLocale(env));
   feed("home", options.home);
   feed("profile", options.profile);
   feed("binary", options.binary);

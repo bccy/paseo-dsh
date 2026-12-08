@@ -373,8 +373,16 @@ test("doctor detects npm DSH and treats an unavailable Windows Paseo CLI as opti
   mkdirSync(join(f.dir, "profiles", "paseo", "node_modules", "dsh-paseo-bridge", "lib"), { recursive: true });
   writeFileSync(join(f.dir, "profiles", "paseo", "node_modules", "dsh-paseo-bridge", "lib", "server.js"), "");
   writeFileSync(join(f.dir, "profiles", "paseo", "cordis.patch.yml"), "[]\n");
+  // Isolate from a real desktop Paseo install on the test host so this case
+  // exercises the "no Windows Paseo CLI found" warning path deterministically.
+  const isolatedEnv = {};
+  for (const [key, value] of Object.entries(f.env)) {
+    const lower = key.toLowerCase();
+    if (lower === "programfiles" || lower === "localappdata") continue;
+    isolatedEnv[key] = value;
+  }
   const result = spawnSync(process.execPath, [resolve(__dirname, "../bin/paseo-dsh.mjs"), "doctor"], {
-    env: { ...f.env, DSH_HOME: f.dir, DSH_PASEO_PROFILE: "paseo", PASEO_CLI: "missing-paseo" },
+    env: { ...isolatedEnv, DSH_HOME: f.dir, DSH_PASEO_PROFILE: "paseo", PASEO_CLI: "missing-paseo" },
     encoding: "utf8",
     timeout: 15000,
   });

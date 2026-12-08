@@ -3598,12 +3598,14 @@ console.log("the renderer reads the state the data layer now carries");
     diffHighlightEls.map((e) => `tokens={${attributeOf(e, "tokens").value}}`).join(" | ") ||
       "DiffRows does not pass row.text === \"\" ? undefined : tokenLines?.[index] to HighlightedLine",
   );
+  const dataPath = findRepoFile("client/tool-call-data.ts");
+  const dataSource = dataPath === undefined ? "" : codeOnly(fs.readFileSync(dataPath, "utf8"));
   check(
-    "displayLabel guards toolLabels with hasOwnProperty, normalizes exclusions, and syncs paseoMcpLabel",
-    /Object\.prototype\.hasOwnProperty\.call\(\s*text\.toolLabels\s*,\s*data\.name\s*\)/.test(component) &&
-      mentions(component, "paseoMcpLabel") &&
-      /data\.name\.trim\(\)\.toLowerCase\(\)/.test(component),
-    "displayLabel missing hasOwnProperty guard, normalized exclusion, or paseoMcpLabel",
+    "displayLabel delegates to resolveRowDisplayLabel (guarded toolLabels + proxied MCP sync)",
+    /const\s+displayLabel\s*=\s*resolveRowDisplayLabel\(\s*data\s*\)/.test(component) &&
+      /Object\.prototype\.hasOwnProperty\.call\(\s*text\.toolLabels\s*,\s*data\.name\s*\)/.test(dataSource) &&
+      /normalizedName\s*===\s*"mcp_call_tool"\s*\|\|\s*normalizedName\s*===\s*"call_mcp_tool"/.test(dataSource),
+    "displayLabel must delegate to resolveRowDisplayLabel with hasOwnProperty guard and mcp_call_tool/call_mcp_tool proxy sync",
   );
   const errorTextEl = elementsWithAttributes(component, ["style"]).find(
     (element) => element.tag === "Text" && mentions(attributeOf(element, "style").value, "errorText"),

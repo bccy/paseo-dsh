@@ -3192,9 +3192,22 @@ export function paseoMcpIcon(name: string): string | undefined {
  * Target server/tool carried by Antigravity's lazy-loaded `call_mcp_tool`.
  *
  * Paseo's ACP adapter emits two shapes depending on host/version:
- * - `detail.type === "shell"` with `command: "MCP Tool <toolName>"` (current ACP path);
+ * - `detail.type === "shell"` with `command: "MCP Tool <toolName>"` (or qualified
+ *   `server/tool`, `server.tool`, `server:tool`, `mcp__paseo__<tool>`);
  * - `detail.type === "unknown"` with `input: { ServerName, ToolName, Arguments }` (or lowercase).
  */
+function parseQualifiedMcpTarget(raw: string): { server: string; tool: string } | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  const paseoBare = paseoMcpName(trimmed);
+  if (paseoBare !== undefined) return { server: "paseo", tool: paseoBare };
+  const match = /^([a-z0-9_.-]+)[/:.]([a-z0-9_-]+)$/i.exec(trimmed);
+  if (match !== null) {
+    return { server: match[1]!.toLowerCase(), tool: match[2]! };
+  }
+  return { server: "", tool: trimmed };
+}
+
 function antigravityMcpTarget(
   name: string,
   detail: ToolDetail | undefined,
@@ -3204,7 +3217,7 @@ function antigravityMcpTarget(
     const command = typeof detail.command === "string" ? detail.command.trim() : "";
     const match = /^MCP Tool\s+(\S+)$/i.exec(command);
     if (match === null) return undefined;
-    return { server: "", tool: match[1]! };
+    return parseQualifiedMcpTarget(match[1]!);
   }
   if (detail.type === "unknown" && isRecord(detail.input)) {
     const rawTool = typeof detail.input.ToolName === "string"
@@ -3222,6 +3235,43 @@ function antigravityMcpTarget(
     return { server: rawServer.trim().toLowerCase(), tool };
   }
   return undefined;
+}
+
+/**
+ * Resolve the localized head label for an already-transformed `ToolCallData`
+ * row under the live client locale (`useLocaleText()`).
+ *
+ * Keeps proxied MCP rows (`mcp_call_tool` and Antigravity's `call_mcp_tool`)
+ * showing the underlying Paseo / `agy-fast` tool's real localized action label
+ * (e.g. `查看智能体状态`, `查看智能体活动`) instead of overwriting it with the
+ * generic meta-tool label (`调用 MCP 工具`), while still reacting to live
+ * language toggles.
+ */
+export function resolveRowDisplayLabel(
+  data: Pick<ToolCallData, "name" | "label" | "headline" | "summary">,
+): string {
+  const text = localeText();
+  const normalizedName = data.name.trim().toLowerCase();
+  if (normalizedName === "agent_message") return data.label;
+  if (normalizedName === "mcp_call_tool" || normalizedName === "call_mcp_tool") {
+    const target = parseQualifiedMcpTarget(data.headline || data.summary);
+    if (target !== undefined) {
+      if (target.server === "" || target.server === "paseo" || target.server.startsWith("paseo_")) {
+        const paseo = paseoMcpLabel(`mcp__paseo__${target.tool}`);
+        if (paseo !== undefined) return paseo;
+      }
+      const fast = agyFastToolLabel(target.tool);
+      if (fast !== undefined) return fast;
+    }
+    return text.toolLabels[normalizedName] ?? data.label;
+  }
+  if (Object.prototype.hasOwnProperty.call(text.toolLabels, data.name)) {
+    return text.toolLabels[data.name];
+  }
+  if (Object.prototype.hasOwnProperty.call(text.toolLabels, normalizedName)) {
+    return text.toolLabels[normalizedName];
+  }
+  return paseoMcpLabel(data.name) ?? agyFastToolLabel(data.name) ?? data.label;
 }
 
 function gatewayPaseoTool(name: string, detail: ToolDetail | undefined): string | undefined {

@@ -72,7 +72,14 @@ const {
   resolveLocale,
   setLocale,
 } = require("./client/locale.js");
-const { TOOL_ICON_NAMES, UNNAMED_TOOL, toolCallData, toolIcon, toolLabel } = require("./client/tool-call-data.js");
+const {
+  TOOL_ICON_NAMES,
+  UNNAMED_TOOL,
+  resolveRowDisplayLabel,
+  toolCallData,
+  toolIcon,
+  toolLabel,
+} = require("./client/tool-call-data.js");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -1568,18 +1575,36 @@ console.log("row copy follows the locale, not the import");
   equal("call_mcp_tool keeps raw tool name in expanded headline", statusRowZh.headline, "get_agent_status");
   equal("call_mcp_tool uses Paseo tool icon instead of SquareTerminal", statusRowZh.icon, "Bot");
   equal("call_mcp_tool uses generic block instead of terminal", statusRowZh.kind, "generic");
-  equal("call_mcp_tool proxies get_agent_activity label in Chinese", toolCallData(agyPaseoActivity, "complete").label, "查看智能体活动");
+  equal("resolveRowDisplayLabel keeps proxied get_agent_status label in Chinese", resolveRowDisplayLabel(statusRowZh), "查看智能体状态");
+
+  const activityRowZh = toolCallData(agyPaseoActivity, "complete");
+  equal("call_mcp_tool proxies get_agent_activity label in Chinese", activityRowZh.label, "查看智能体活动");
+  equal("resolveRowDisplayLabel keeps proxied get_agent_activity label in Chinese", resolveRowDisplayLabel(activityRowZh), "查看智能体活动");
+
+  const qualifiedRowZh = toolCallData({
+    name: "call_mcp_tool",
+    status: "completed",
+    detail: { type: "shell", command: "MCP Tool paseo/send_agent_prompt", output: "{}" },
+  }, "complete");
+  equal("call_mcp_tool proxies qualified server/tool in Chinese", qualifiedRowZh.label, "发送消息");
+  equal("resolveRowDisplayLabel keeps qualified server/tool label in Chinese", resolveRowDisplayLabel(qualifiedRowZh), "发送消息");
 
   const thirdPartyRowZh = toolCallData(agyThirdParty, "complete");
   equal("call_mcp_tool unknown third-party tool gets Chinese fallback label", thirdPartyRowZh.label, "调用 MCP 工具");
   equal("call_mcp_tool strips MCP Tool prefix for third-party summary", thirdPartyRowZh.summary, "custom_lookup");
   equal("call_mcp_tool third-party tool uses Play icon", thirdPartyRowZh.icon, "Play");
+  equal("resolveRowDisplayLabel keeps generic fallback for third-party call_mcp_tool", resolveRowDisplayLabel(thirdPartyRowZh), "调用 MCP 工具");
 
   const unknownShapeZh = toolCallData(agyUnknownShape, "complete");
   equal("call_mcp_tool unknown input shape proxies list_hosts in Chinese", unknownShapeZh.label, "列出主机");
   equal("call_mcp_tool unknown input shape formats server/tool summary", unknownShapeZh.summary, "paseo/list_hosts");
+  equal("resolveRowDisplayLabel keeps structured call_mcp_tool Paseo label in Chinese", resolveRowDisplayLabel(unknownShapeZh), "列出主机");
 
   setLocale("en");
+  equal("resolveRowDisplayLabel switches statusRowZh live to English", resolveRowDisplayLabel(statusRowZh), "Check agent");
+  equal("resolveRowDisplayLabel switches activityRowZh live to English", resolveRowDisplayLabel(activityRowZh), "Read agent activity");
+  equal("resolveRowDisplayLabel switches unknownShapeZh live to English", resolveRowDisplayLabel(unknownShapeZh), "List hosts");
+  equal("resolveRowDisplayLabel switches thirdPartyRowZh live to English", resolveRowDisplayLabel(thirdPartyRowZh), "Call MCP tool");
   equal("call_mcp_tool proxies get_agent_status label in English", toolCallData(agyPaseoStatus, "complete").label, "Check agent");
   equal("call_mcp_tool proxies get_agent_activity label in English", toolCallData(agyPaseoActivity, "complete").label, "Read agent activity");
   equal("call_mcp_tool unknown third-party tool gets English fallback label", toolCallData(agyThirdParty, "complete").label, "Call MCP tool");
