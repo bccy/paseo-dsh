@@ -3274,6 +3274,164 @@ export function resolveRowDisplayLabel(
   return paseoMcpLabel(data.name) ?? agyFastToolLabel(data.name) ?? data.label;
 }
 
+/**
+ * Extract the trailing/embedded JSON object from an MCP tool's text output.
+ *
+ * Several Paseo MCP tools (e.g. `inspect_provider`, `list_profiles`) prefix
+ * their JSON body with `key=value` summary lines before a blank line and `{…}`.
+ */
+function parseEmbeddedJsonRecord(output: string): Record<string, unknown> | undefined {
+  const trimmed = output.trim();
+  if (trimmed === "") return undefined;
+  const tryParse = (candidate: string): Record<string, unknown> | undefined => {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      return isRecord(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  if (trimmed.startsWith("{")) {
+    const direct = tryParse(trimmed);
+    if (direct !== undefined) return direct;
+  }
+  const objectStart = trimmed.search(/(?:^|\n)\{/);
+  if (objectStart >= 0) {
+    const start = trimmed[objectStart] === "{" ? objectStart : objectStart + 1;
+    const end = trimmed.lastIndexOf("}");
+    if (end > start) {
+      const embedded = tryParse(trimmed.slice(start, end + 1));
+      if (embedded !== undefined) return embedded;
+    }
+  }
+  return undefined;
+}
+
+/** Parse leading `key=value` header lines before any blank line / JSON body. */
+function parseHeaderKeyValues(output: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("{") || line.startsWith("[")) break;
+    const match = /^([a-z0-9_]+)=(.+)$/i.exec(line);
+    if (match !== null) headers[match[1]!.toLowerCase()] = match[2]!.trim();
+  }
+  return headers;
+}
+
+function nonEmptyField(record: Record<string, unknown> | undefined, key: string): string {
+  if (record === undefined) return "";
+  const value = record[key];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function shortId(id: string): string {
+  const trimmed = id.trim();
+  if (trimmed.length <= 12) return trimmed;
+  return trimmed.slice(0, 8);
+}
+
+/**
+ * Derive a concise single-line head summary from an Antigravity `call_mcp_tool`
+ * shell row's `output` (since ACP does not forward `rawInput` on `execute` rows).
+ */
+function antigravityMcpOutputSummary(tool: string, output: string): string {
+  const trimmed = output.trim();
+  if (trimmed === "") return "";
+  const isZh = currentLocale() === "zh-CN";
+  const bare = tool.trim().toLowerCase();
+  const json = parseEmbeddedJsonRecord(trimmed);
+  const headers = parseHeaderKeyValues(trimmed);
+
+  if (bare === "inspect_provider" && json !== undefined) {
+    const label = nonEmptyField(json, "label");
+    const provider = nonEmptyField(json, "provider") || nonEmptyField(json, "id");
+    if (label !== "" && provider !== "" && label !== provider) return `${label} (${provider})`;
+    return label || provider;
+  }
+
+  if (
+    bare === "get_agent_status" ||
+    bare === "create_agent" ||
+    bare === "update_agent" ||
+    bare === "set_agent_mode" ||
+    bare === "cancel_agent" ||
+    bare === "archive_agent" ||
+    bare === "kill_agent"
+  ) {
+    const snapshot = json !== undefined && isRecord(json.snapshot) ? json.snapshot : undefined;
+    const title = nonEmptyField(snapshot, "title") || nonEmptyField(json, "title");
+    const id = nonEmptyField(snapshot, "id") || nonEmptyField(json, "agentId") || nonEmptyField(json, "id");
+    const status = nonEmptyField(json, "status") || nonEmptyField(snapshot, "status");
+    const subject = title !== "" ? title : id !== "" ? shortId(id) : "";
+    if (subject !== "" && status !== "" && bare === "get_agent_status") {
+      return `${subject} · ${status}`;
+    }
+    if (subject !== "") return subject;
+    if (status !== "") return status;
+  }
+
+  if (bare === "get_agent_activity" && json !== undefined) {
+    const id = nonEmptyField(json, "agentId");
+    const count = typeof json.updateCount === "number" ? json.updateCount : undefined;
+    if (id !== "" && count !== undefined) {
+      return isZh ? `${shortId(id)} · ${count} 条` : `${shortId(id)} · ${count}`;
+    }
+    if (id !== "") return shortId(id);
+  }
+
+  if (bare === "send_agent_prompt" && json !== undefined) {
+    const title = nonEmptyField(json, "title") || nonEmptyField(json, "agentTitle");
+    if (title !== "") return title;
+    const id = nonEmptyField(json, "agentId");
+    const delivery = nonEmptyField(json, "deliveryStatus");
+    const status = nonEmptyField(json, "status");
+    let receipt = "";
+    if (delivery === "steered") receipt = isZh ? "已插话" : "Steered";
+    else if (delivery === "queued" && status === "idle") receipt = isZh ? "已送达" : "Delivered";
+    else if (delivery === "queued") receipt = isZh ? "已排队" : "Queued";
+    else if (delivery !== "") receipt = delivery;
+    else if (status !== "") receipt = status;
+    if (id !== "" && receipt !== "") return `${shortId(id)} · ${receipt}`;
+    return id !== "" ? shortId(id) : receipt;
+  }
+
+  if (bare.startsWith("list_") || bare === "browser_list_hosts" || bare === "browser_list_tabs") {
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.endsWith("_count") && /^\d+$/.test(value)) {
+        return isZh ? `${value} 项` : value;
+      }
+    }
+    if (json !== undefined) {
+      for (const value of Object.values(json)) {
+        if (Array.isArray(value)) {
+          return isZh ? `${value.length} 项` : String(value.length);
+        }
+      }
+    }
+  }
+
+  if (bare.startsWith("browser_") && json !== undefined) {
+    const title = nonEmptyField(json, "title");
+    const url = nonEmptyField(json, "url");
+    if (title !== "") return title;
+    if (url !== "") return url;
+  }
+
+  if (json !== undefined) {
+    const nested =
+      (isRecord(json.workspace) ? json.workspace : undefined) ??
+      (isRecord(json.schedule) ? json.schedule : undefined) ??
+      (isRecord(json.snapshot) ? json.snapshot : undefined);
+    for (const key of ["title", "name", "label", "provider", "url", "path", "filePath"]) {
+      const value = nonEmptyField(nested, key) || nonEmptyField(json, key);
+      if (value !== "") return value;
+    }
+  }
+
+  return "";
+}
+
 function gatewayPaseoTool(name: string, detail: ToolDetail | undefined): string | undefined {
   const normalized = name.trim().toLowerCase();
   if (normalized === "call_mcp_tool") {
@@ -3530,9 +3688,9 @@ export function toolCallData(
         const proxiedKnown =
           gatewayPaseoTool(item.name, detail) !== undefined ||
           agyFastToolLabel(agyMcp.tool) !== undefined;
-        primary = proxiedKnown ? "" : agyMcp.tool;
-        detailHeadline = agyMcp.tool;
         body = str(detail, "output");
+        primary = proxiedKnown ? antigravityMcpOutputSummary(agyMcp.tool, body) : agyMcp.tool;
+        detailHeadline = agyMcp.tool;
         bodyLabel = copy.bodyLabels.result;
         code = true;
       } else {

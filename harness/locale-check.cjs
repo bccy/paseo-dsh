@@ -1546,12 +1546,43 @@ console.log("row copy follows the locale, not the import");
   const agyPaseoStatus = {
     name: "call_mcp_tool",
     status: "completed",
-    detail: { type: "shell", command: "MCP Tool get_agent_status", output: "{\"status\":\"idle\"}" },
+    detail: {
+      type: "shell",
+      command: "MCP Tool get_agent_status",
+      output: "{\"status\":\"running\",\"snapshot\":{\"id\":\"35c94813-2d71-4b53-b807-19f010bd39e3\",\"title\":\"本机的dsh没接入到paseo吗\"}}",
+    },
   };
   const agyPaseoActivity = {
     name: "call_mcp_tool",
-    status: "completed",
+    status: "running",
     detail: { type: "shell", command: "MCP Tool get_agent_activity" },
+  };
+  const agyInspectProvider = {
+    name: "call_mcp_tool",
+    status: "completed",
+    detail: {
+      type: "shell",
+      command: "MCP Tool inspect_provider",
+      output: "modes_count=2\nmodes_ids=build,plan\n\n{\"provider\":\"deepseek-harness-native\",\"label\":\"DeepSeek Harness\"}",
+    },
+  };
+  const agySendPrompt = {
+    name: "call_mcp_tool",
+    status: "completed",
+    detail: {
+      type: "shell",
+      command: "MCP Tool send_agent_prompt",
+      output: "{\"success\":true,\"deliveryStatus\":\"queued\",\"status\":\"idle\"}",
+    },
+  };
+  const agyListProfiles = {
+    name: "call_mcp_tool",
+    status: "completed",
+    detail: {
+      type: "shell",
+      command: "MCP Tool list_profiles",
+      output: "profiles_count=5\nprofiles_ids=a,b,c,d,e",
+    },
   };
   const agyThirdParty = {
     name: "call_mcp_tool",
@@ -1571,15 +1602,27 @@ console.log("row copy follows the locale, not the import");
   setLocale("zh-CN");
   const statusRowZh = toolCallData(agyPaseoStatus, "complete");
   equal("call_mcp_tool proxies get_agent_status label in Chinese", statusRowZh.label, "查看智能体状态");
-  equal("call_mcp_tool drops redundant MCP Tool summary for known Paseo tool", statusRowZh.summary, "");
+  equal("call_mcp_tool extracts agent title + status summary from output", statusRowZh.summary, "本机的dsh没接入到paseo吗 · running");
   equal("call_mcp_tool keeps raw tool name in expanded headline", statusRowZh.headline, "get_agent_status");
   equal("call_mcp_tool uses Paseo tool icon instead of SquareTerminal", statusRowZh.icon, "Bot");
   equal("call_mcp_tool uses generic block instead of terminal", statusRowZh.kind, "generic");
   equal("resolveRowDisplayLabel keeps proxied get_agent_status label in Chinese", resolveRowDisplayLabel(statusRowZh), "查看智能体状态");
 
-  const activityRowZh = toolCallData(agyPaseoActivity, "complete");
+  const activityRowZh = toolCallData(agyPaseoActivity, "running");
   equal("call_mcp_tool proxies get_agent_activity label in Chinese", activityRowZh.label, "查看智能体活动");
+  equal("call_mcp_tool drops redundant MCP Tool summary while output is empty", activityRowZh.summary, "");
   equal("resolveRowDisplayLabel keeps proxied get_agent_activity label in Chinese", resolveRowDisplayLabel(activityRowZh), "查看智能体活动");
+
+  const providerRowZh = toolCallData(agyInspectProvider, "complete");
+  equal("call_mcp_tool proxies inspect_provider label in Chinese", providerRowZh.label, "查看提供方");
+  equal("call_mcp_tool extracts provider label + id summary from prefixed JSON output", providerRowZh.summary, "DeepSeek Harness (deepseek-harness-native)");
+
+  const sendPromptRowZh = toolCallData(agySendPrompt, "complete");
+  equal("call_mcp_tool proxies send_agent_prompt label in Chinese", sendPromptRowZh.label, "发送消息");
+  equal("call_mcp_tool summarizes send_agent_prompt delivery receipt in Chinese", sendPromptRowZh.summary, "已送达");
+
+  const listProfilesRowZh = toolCallData(agyListProfiles, "complete");
+  equal("call_mcp_tool summarizes list_profiles count in Chinese", listProfilesRowZh.summary, "5 项");
 
   const qualifiedRowZh = toolCallData({
     name: "call_mcp_tool",
