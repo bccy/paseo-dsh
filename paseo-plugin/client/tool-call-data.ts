@@ -1201,6 +1201,11 @@ const TOOL_NAME_ICONS: Record<string, string> = {
   read_slices: "Eye",
   quick_outline: "FileCode",
   run_checks: "SquareTerminal",
+  // Paseo 0.20 agent-to-agent notification tool rows (`envelope.js`).
+  agent_finished: "Bot",
+  agent_errored: "Bot",
+  agent_needs_permission: "Bot",
+  agent_closed: "Bot",
 };
 
 /**

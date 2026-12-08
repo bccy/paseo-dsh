@@ -1189,6 +1189,11 @@ const TEXT: Record<Locale, UiText> = {
       read_slices: "Read slices",
       quick_outline: "Quick outline",
       run_checks: "Run checks",
+      // Paseo 0.20 agent-to-agent notification tool rows (`envelope.js`).
+      agent_finished: "Agent finished",
+      agent_errored: "Agent errored",
+      agent_needs_permission: "Agent needs permission",
+      agent_closed: "Agent closed",
       // The placeholder a tool row carries when the wire never named its tool.
       // The server no longer invents such a row (`server/timeline.ts` skips a
       // name-less call and drops a result with no call), so this only catches a
@@ -1985,6 +1990,11 @@ const TEXT: Record<Locale, UiText> = {
       read_slices: "分段读取",
       quick_outline: "代码大纲",
       run_checks: "并行检查",
+      // Paseo 0.20 跨智能体通知工具行（`envelope.js`）。
+      agent_finished: "智能体已完成",
+      agent_errored: "智能体出错",
+      agent_needs_permission: "智能体需要授权",
+      agent_closed: "智能体已关闭",
       // 工具行在 wire 上没拿到名字时的占位名。服务端已不再造这种行
       //（`server/timeline.ts` 跳过无名调用、丢弃没有调用的结果），这里只为
       // 旧版本/其它生产者发来的行兜底：可读标签胜过把字面量 `tool` 摆在扳手旁。

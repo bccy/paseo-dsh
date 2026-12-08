@@ -1652,6 +1652,16 @@ console.log("row copy follows the locale, not the import");
   equal("call_mcp_tool proxies get_agent_activity label in English", toolCallData(agyPaseoActivity, "complete").label, "Read agent activity");
   equal("call_mcp_tool unknown third-party tool gets English fallback label", toolCallData(agyThirdParty, "complete").label, "Call MCP tool");
 
+  // Paseo 0.20 splits agent notifications into dedicated tool names.
+  setLocale("zh-CN");
+  equal("agent_finished renders localized Chinese label", toolCallData({ name: "agent_finished", status: "completed", detail: { type: "plain_text", icon: "bot", label: "本机的dsh没接入到paseo吗", text: "done" } }, "complete").label, "智能体已完成");
+  equal("agent_errored renders localized Chinese label", toolLabel("agent_errored"), "智能体出错");
+  equal("agent_needs_permission renders localized Chinese label", toolLabel("agent_needs_permission"), "智能体需要授权");
+  equal("agent_closed renders localized Chinese label", toolLabel("agent_closed"), "智能体已关闭");
+  setLocale("en");
+  equal("agent_finished renders English label", toolLabel("agent_finished"), "Agent finished");
+  equal("agent_needs_permission renders English label", toolLabel("agent_needs_permission"), "Agent needs permission");
+
   setLocale(undefined);
 }
 
