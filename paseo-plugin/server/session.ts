@@ -182,21 +182,26 @@ export function dshSettingLabel(
 }
 
 /**
- * One select option's label: just the localized on/off word.
+ * One select option's label: `<switchLabel>：开启` / `<switchLabel>：关闭`
+ * (`<switchLabel>: On` / `<switchLabel>: Off` in English), or the bare
+ * localized on/off word when no switch name is given.
  *
- * The option labels used to repeat the switch's name ("破限模式：开启"), which
- * the user saw as duplication against the menu/row that already carries the
- * name — the option now reads only `开启`/`关闭` (`On`/`Off`). On the wide
- * desktop toolbar the select trigger therefore shows the word alone; the
- * switch's name is still the row's `label`, which the tooltip and the
- * condensed/tight Settings panel render.
+ * Paseo 0.20's composer toolbar renders a select trigger using only the
+ * selected choice's `label` (without `control.label`), and the dropdown menu
+ * lists only the choice labels with no title header. Bare `开启` / `关闭`
+ * therefore displayed `[⚙ 关闭]` on the toolbar with no hint of which switch it
+ * controlled; prefixing the switch's localized name keeps both the toolbar
+ * button and the dropdown self-explanatory.
  *
  * @param value - the option's boolean state.
+ * @param switchLabel - localized display name of the switch (from {@link dshSettingLabel}).
  * @returns the localized option label.
  */
-export function dshSettingOptionLabel(value: boolean): string {
+export function dshSettingOptionLabel(value: boolean, switchLabel?: string): string {
   const copy = UI.settings.dshToggle;
-  return value ? copy.on : copy.off;
+  const state = value ? copy.on : copy.off;
+  const name = switchLabel?.trim();
+  return name ? `${name}${copy.failureLabelSeparator}${state}` : state;
 }
 
 /**
@@ -1123,14 +1128,15 @@ export class DshSession {
     // the plain on/off words; the row's `label` carries the switch's name (see
     // {@link dshSettingOptionLabel} for why the name is not repeated there).
     for (const item of this.#dshSettings) {
+      const label = dshSettingLabel(item);
       controls.push({
         type: "select",
         key: dshSettingId(item),
-        label: dshSettingLabel(item),
+        label,
         description: UI.settings.dshToggle.description,
         choices: [
-          { label: dshSettingOptionLabel(true), value: dshSettingSelectValue(true) },
-          { label: dshSettingOptionLabel(false), value: dshSettingSelectValue(false) },
+          { label: dshSettingOptionLabel(true, label), value: dshSettingSelectValue(true) },
+          { label: dshSettingOptionLabel(false, label), value: dshSettingSelectValue(false) },
         ],
       });
       providerOptions[dshSettingId(item)] = dshSettingSelectValue(item.field.value);
