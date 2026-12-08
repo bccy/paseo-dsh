@@ -375,12 +375,13 @@ test("doctor detects npm DSH and treats an unavailable Windows Paseo CLI as opti
   writeFileSync(join(f.dir, "profiles", "paseo", "cordis.patch.yml"), "[]\n");
   // Isolate from a real desktop Paseo install on the test host so this case
   // exercises the "no Windows Paseo CLI found" warning path deterministically.
-  // Override rather than delete: libuv/Windows re-injects `ProgramFiles` when
-  // the variable is absent from a spawned process's environment block.
+  // Strip `ProgramW6432` as well as overriding `ProgramFiles`/`LOCALAPPDATA`:
+  // on 64-bit Windows, CreateProcess re-derives `ProgramFiles` from
+  // `ProgramW6432` if `ProgramW6432` stays in the child environment block.
   const isolatedEnv = {};
   for (const [key, value] of Object.entries(f.env)) {
     const lower = key.toLowerCase();
-    if (lower === "programfiles" || lower === "localappdata") continue;
+    if (lower === "programfiles" || lower === "programw6432" || lower === "localappdata") continue;
     isolatedEnv[key] = value;
   }
   const result = spawnSync(process.execPath, [resolve(__dirname, "../bin/paseo-dsh.mjs"), "doctor"], {
