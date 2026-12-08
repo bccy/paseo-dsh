@@ -33,8 +33,8 @@
  *   corner (offset -5, 14px frame, row-colour knockout), exactly as the host's
  *   `StatusIcon` overlays a provider icon.
  *
- * The panel root cancels `PluginPopoverContent`'s 12px padding with a -12 margin
- * (`popoverRootBox`), which is what lets rows sit on the host's 4px rail; the
+ * The panel root uses `popoverRootBox()` so rows sit on the host's 4px rail
+ * with the same 4px vertical inset as native track panels; the
  * old panel kept that padding and read as inset content rather than rows.
  *
  * @module dsh-paseo/client/goal-popover
@@ -338,7 +338,7 @@ function GoalClearConfirm({ goal, text, theme, compact, busy, error, onConfirmCl
   const live = armed && !busy;
   const web = Platform.OS === "web";
   return (
-    <View style={{ ...popoverRootBox(), margin: -12 }}>
+    <View style={popoverRootBox()}>
       <View style={row}>
         <View
           accessible
@@ -515,7 +515,7 @@ export function GoalPopoverBody({
     // clear. The hint points at the model's closing message: DSH has no
     // summary field to show instead.
     return (
-      <View style={{ ...root, margin: -12 }}>
+      <View style={root}>
         <View
           accessible
           accessibilityLabel={text.rowLabel(stateName, goal.objective)}
@@ -560,7 +560,7 @@ export function GoalPopoverBody({
   const currentTaskLabel = text.currentTaskPrefix.replace(/[：:]\s*$/, "");
 
   return (
-    <View style={{ ...root, margin: -12 }}>
+    <View style={root}>
       {/* The whole row is the edit target. The two buttons stop their own press.
           Its name speaks the state first: the pill's own name is only 「目标」. */}
       <Pressable

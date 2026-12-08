@@ -55,9 +55,9 @@ const EXPECTED = {
   FACTS_FONT_SIZE: 12,
   PAGE_PADDING_VERTICAL: 4,
   PAGE_GAP: 0,
-  POPOVER_HOST_PADDING: 12,
-  POPOVER_CANCEL_MARGIN: -12,
-  POPOVER_PAGE_PADDING_VERTICAL: 0,
+  POPOVER_HOST_PADDING: 0,
+  POPOVER_CANCEL_MARGIN: 0,
+  POPOVER_PAGE_PADDING_VERTICAL: 4,
   // The folded section's disclosure row, and the rule above it.
   CHEVRON_BOX: 14,
   CHEVRON_ROTATION_EXPANDED: "90deg",
@@ -93,24 +93,24 @@ assert("rowTextColumn() declares no gap", !("gap" in column), Object.keys(column
 console.log("\ncomposed inset");
 
 const root = layout.popoverRootBox();
-check("popoverRootBox().margin cancels the host's padding", root.margin, -12);
-check("popoverRootBox().paddingVertical", root.paddingVertical, 0);
+check("popoverRootBox().margin stays flush inside Paseo 0.20 raw surface", root.margin, 0);
+check("popoverRootBox().paddingVertical supplies the page's vertical inset", root.paddingVertical, 4);
 
 const composedLeading =
   layout.POPOVER_HOST_PADDING + root.margin + layout.ROW_MARGIN_HORIZONTAL + layout.ROW_PADDING_HORIZONTAL;
 const composedTop =
-  layout.POPOVER_HOST_PADDING + root.margin + layout.PAGE_PADDING_VERTICAL + root.paddingVertical;
+  layout.POPOVER_HOST_PADDING + root.margin + root.paddingVertical;
 const subagentLeading = layout.ROW_MARGIN_HORIZONTAL + layout.ROW_PADDING_HORIZONTAL;
 
 check("a subagent row's mark sits 12 from the content edge", subagentLeading, 12);
 check("the popover composes to the subagent panel's indent", composedLeading, subagentLeading);
-check("composed indent is 12 + (-12) + 4 + 8", composedLeading, 12 - 12 + 4 + 8);
+check("composed indent is 0 + 0 + 4 + 8", composedLeading, 0 + 0 + 4 + 8);
 check("the first row starts 4 from the top, as the subagent panel's does", composedTop, 4);
-check("composed top is host 12 + cancel -12 + MenuPage 4 + body 0", composedTop, 12 - 12 + 4 + 0);
+check("composed top is host 0 + margin 0 + body 4", composedTop, 0 + 0 + 4);
 assert(
-  "the body does not add the page's vertical padding a second time",
+  "the body supplies MenuPage's vertical padding once (host rawPage adds none)",
   composedTop === layout.PAGE_PADDING_VERTICAL,
-  `top ${composedTop} vs MenuPage's ${layout.PAGE_PADDING_VERTICAL} — the body is padding again`,
+  `top ${composedTop} vs MenuPage's ${layout.PAGE_PADDING_VERTICAL}`,
 );
 
 console.log("\nstatus → mark");
@@ -813,18 +813,17 @@ if (hostApp === undefined || hostApp === "") {
 
   const popover = read("packages/app/src/plugins/popover.tsx");
   assert(
-    "PluginPopoverContent still pads by spacing[3]",
-    /content: \{ padding: theme\.spacing\[3\], gap: theme\.spacing\[2\] \}/.test(popover),
+    "PluginPopoverContent is a raw PluginSurfaceScope without extra padding (Paseo 0.20+)",
+    !/padding:\s*theme\.spacing\[3\]/.test(popover) && /PluginSurfaceScope/.test(popover),
   );
   assert(
-    "the plugin popover surface is still scrollable",
+    "the plugin popover surface bounds height at 440 and passes scrollable",
     shape.jsxElements(popover).some((element) => element.tag === "MenuSurface" &&
       attr(element, "maxHeight").trim() === "440" && shape.hasAttribute(element, "scrollable")),
   );
   assert(
-    "MenuSurface still wraps its children in <MenuPage depth={0}>",
-    (read("packages/app/src/components/ui/menu/menu-surface.tsx").match(/<MenuPage depth=\{0\}>\{children\}<\/MenuPage>/g) ?? [])
-      .length >= 2,
+    "MenuSurface renders MenuPage at depth 0",
+    /MenuPage\s+depth=\{0\}/.test(read("packages/app/src/components/ui/menu/menu-surface.tsx")),
   );
   const buttonsView = read("packages/app/src/plugins/buttons/view.tsx");
   assert(

@@ -966,7 +966,9 @@ function parseDiffBlock(
 function blockKind(type: string, toolName: string): ToolBlockKind {
   switch (type) {
     case "shell":
-      return "terminal";
+      // Antigravity's lazy MCP meta-tool (`call_mcp_tool`) arrives from ACP as a
+      // `shell` detail (`command: "MCP Tool <name>"`), not a real shell command.
+      return toolName.trim().toLowerCase() === "call_mcp_tool" ? "generic" : "terminal";
     case "read":
       return "read";
     case "write":
@@ -1192,6 +1194,7 @@ const TOOL_NAME_ICONS: Record<string, string> = {
   swarm_wait: "Hourglass",
   list_resources: "Server",
   read_resource: "FileText",
+  call_mcp_tool: "Play",
   // agy-fast MCP batch accelerator tools.
   batch_search: "Search",
   apply_edits: "Pencil",
@@ -1248,6 +1251,11 @@ export function toolLabel(name: string, detail?: ToolDetail): string {
   if (gateway !== undefined) {
     const label = paseoMcpLabel(gateway);
     if (label !== undefined) return label;
+  }
+  const agyMcp = antigravityMcpTarget(name, detail);
+  if (agyMcp !== undefined) {
+    const fastLabel = agyFastToolLabel(agyMcp.tool);
+    if (fastLabel !== undefined) return fastLabel;
   }
   return localeText().toolLabels[name] ?? paseoMcpLabel(name) ?? agyFastToolLabel(name) ?? name;
 }
@@ -1329,19 +1337,28 @@ export function toolIcon(name: string, detail: ToolDetail | undefined): string {
   // carries a better icon than the tool's name would suggest. A gateway
   // meta-call borrows the proxied Paseo tool's icon when its input names one.
   const gateway = gatewayPaseoTool(name, detail);
-  const agyFastBare = agyFastBareName(normalized);
+  const agyMcp = antigravityMcpTarget(name, detail);
+  const agyFastBare = agyFastBareName(agyMcp !== undefined ? agyMcp.tool : normalized);
   const named = (gateway === undefined ? undefined : paseoMcpIcon(gateway))
-    ?? TOOL_NAME_ICONS[normalized]
     ?? (agyFastBare === undefined ? undefined : TOOL_NAME_ICONS[agyFastBare])
+    ?? TOOL_NAME_ICONS[normalized]
     ?? paseoMcpIcon(name);
   // A `plain_text` row that names no protocol icon key is the second gap the name
   // map fills: the two goal timeline rows (`server/activity-timeline.ts`) are
   // exactly that shape, so they draw the goal tools' Target — the same glyph as
   // the composer's goal pill — instead of the generic wrench. Every other
   // `plain_text` producer sends an icon key and returns above, untouched.
+  // `call_mcp_tool` from Antigravity ACP arrives as `shell` (`MCP Tool <name>`);
+  // treat it like a named MCP call rather than a terminal command.
   const iconlessPlainText =
     detail !== undefined && detail.type === "plain_text" && typeof detail.icon !== "string";
-  if (named !== undefined && (detail === undefined || detail.type === "unknown" || iconlessPlainText)) {
+  if (
+    named !== undefined &&
+    (detail === undefined ||
+      detail.type === "unknown" ||
+      iconlessPlainText ||
+      normalized === "call_mcp_tool")
+  ) {
     return named;
   }
   if (detail !== undefined && typeof detail.type === "string") {
@@ -1967,10 +1984,18 @@ function jobKillCard(input: unknown, output: unknown, failed: boolean): ToolMapp
  */
 function mcpCallToolCard(input: unknown, failed: boolean): ToolMapping | null {
   if (failed || !isRecord(input)) return null;
-  const server = input.server;
-  const tool = input.tool;
-  if (typeof server !== "string" || server === "" || typeof tool !== "string" || tool === "") return null;
-  const argsValue = input.arguments;
+  const server = typeof input.server === "string" && input.server !== ""
+    ? input.server
+    : typeof input.ServerName === "string" && input.ServerName !== ""
+      ? input.ServerName
+      : "";
+  const tool = typeof input.tool === "string" && input.tool !== ""
+    ? input.tool
+    : typeof input.ToolName === "string" && input.ToolName !== ""
+      ? input.ToolName
+      : "";
+  if (server === "" || tool === "") return null;
+  const argsValue = input.arguments !== undefined ? input.arguments : input.Arguments;
   if (argsValue !== undefined && !isRecord(argsValue)) return null;
   return {
     summary: `${server}/${tool}`,
@@ -2959,6 +2984,7 @@ function toolMapping(
     case "job_kill":
       return jobKillCard(input, output, failed);
     case "mcp_call_tool":
+    case "call_mcp_tool":
       return mcpCallToolCard(input, failed);
     case "read_image":
       return readImageCard(input, failed);
@@ -3162,8 +3188,54 @@ export function paseoMcpIcon(name: string): string | undefined {
  * A missing `server` means the single server Paseo injected ("paseo"); any other
  * server keeps the generic row, because its tools are not in our tables.
  */
+/**
+ * Target server/tool carried by Antigravity's lazy-loaded `call_mcp_tool`.
+ *
+ * Paseo's ACP adapter emits two shapes depending on host/version:
+ * - `detail.type === "shell"` with `command: "MCP Tool <toolName>"` (current ACP path);
+ * - `detail.type === "unknown"` with `input: { ServerName, ToolName, Arguments }` (or lowercase).
+ */
+function antigravityMcpTarget(
+  name: string,
+  detail: ToolDetail | undefined,
+): { server: string; tool: string } | undefined {
+  if (name.trim().toLowerCase() !== "call_mcp_tool" || detail === undefined) return undefined;
+  if (detail.type === "shell") {
+    const command = typeof detail.command === "string" ? detail.command.trim() : "";
+    const match = /^MCP Tool\s+(\S+)$/i.exec(command);
+    if (match === null) return undefined;
+    return { server: "", tool: match[1]! };
+  }
+  if (detail.type === "unknown" && isRecord(detail.input)) {
+    const rawTool = typeof detail.input.ToolName === "string"
+      ? detail.input.ToolName
+      : typeof detail.input.tool === "string"
+        ? detail.input.tool
+        : "";
+    const tool = rawTool.trim();
+    if (tool === "") return undefined;
+    const rawServer = typeof detail.input.ServerName === "string"
+      ? detail.input.ServerName
+      : typeof detail.input.server === "string"
+        ? detail.input.server
+        : "";
+    return { server: rawServer.trim().toLowerCase(), tool };
+  }
+  return undefined;
+}
+
 function gatewayPaseoTool(name: string, detail: ToolDetail | undefined): string | undefined {
-  if (name.trim().toLowerCase() !== "mcp_call_tool") return undefined;
+  const normalized = name.trim().toLowerCase();
+  if (normalized === "call_mcp_tool") {
+    const target = antigravityMcpTarget(name, detail);
+    if (target === undefined) return undefined;
+    if (target.server !== "" && target.server !== "paseo" && !target.server.startsWith("paseo_")) {
+      return undefined;
+    }
+    const candidate = `mcp__paseo__${target.tool}`;
+    return paseoMcpLabel(candidate) !== undefined ? candidate : undefined;
+  }
+  if (normalized !== "mcp_call_tool") return undefined;
   if (detail === undefined || detail.type !== "unknown") return undefined;
   const input = detail.input;
   if (!isRecord(input)) return undefined;
@@ -3397,14 +3469,32 @@ export function toolCallData(
   let detailHeadline = "";
 
   switch (type) {
-    case "shell":
-      primary = str(detail, "command");
-      // The head keeps one line, so a multi-line command is only ever readable
-      // in the block — lead it with the command the way DSH's own row does.
-      detailHeadline = primary;
-      body = str(detail, "output");
-      bodyLabel = copy.bodyLabels.output;
+    case "shell": {
+      const agyMcp = antigravityMcpTarget(item.name, detail);
+      if (agyMcp !== undefined) {
+        // When the proxied tool already has its own localized label (e.g. a Paseo
+        // MCP tool or agy-fast tool), the head label already names it — drop the
+        // redundant `"MCP Tool <name>"` summary and keep the raw tool name for the
+        // expanded detail lead. Unknown third-party MCP tools show the bare tool
+        // name beside the generic "Call MCP tool" label.
+        const proxiedKnown =
+          gatewayPaseoTool(item.name, detail) !== undefined ||
+          agyFastToolLabel(agyMcp.tool) !== undefined;
+        primary = proxiedKnown ? "" : agyMcp.tool;
+        detailHeadline = agyMcp.tool;
+        body = str(detail, "output");
+        bodyLabel = copy.bodyLabels.result;
+        code = true;
+      } else {
+        primary = str(detail, "command");
+        // The head keeps one line, so a multi-line command is only ever readable
+        // in the block — lead it with the command the way DSH's own row does.
+        detailHeadline = primary;
+        body = str(detail, "output");
+        bodyLabel = copy.bodyLabels.output;
+      }
       break;
+    }
     case "read":
       primary = str(detail, "filePath");
       body = str(detail, "content");

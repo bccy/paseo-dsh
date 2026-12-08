@@ -502,7 +502,7 @@ function TaskDetail({
   const hasExtraMeta = task.blockedBy.length > 0 || task.writeScopes.length > 0;
 
   return (
-    <View style={{ ...popoverRootBox(), margin: -12, paddingBottom: 12 }}>
+    <View style={{ ...popoverRootBox(), paddingBottom: 12 }}>
       <View
         style={{
           flexDirection: "row",
@@ -697,7 +697,7 @@ export function TeamPanel({ team, text, theme, compact, initialTaskId, initialDo
     <TaskRow key={task.id} task={task} members={team.members} theme={theme} text={text} compact={compact} onOpen={() => setTaskId(task.id)} />
   );
   return (
-    <View style={{ ...popoverRootBox(), margin: -12, paddingBottom: 6 }}>
+    <View style={{ ...popoverRootBox(), paddingBottom: 6 }}>
       {team.failure === undefined ? null : <FailureRow theme={theme} text={text} failure={team.failure} />}
       <TeamHeadline team={team} theme={theme} text={text} />
       <PopoverHairline theme={theme} marginVertical={2} />
@@ -735,7 +735,7 @@ export function TeamPanel({ team, text, theme, compact, initialTaskId, initialDo
 /** The body before the first poll lands, or when the board could not be read. */
 export function TeamPanelNote({ theme, compact, message }: { theme: PopoverTheme; compact: boolean; message: string }) {
   return (
-    <View style={{ ...popoverRootBox(), margin: -12 }}>
+    <View style={popoverRootBox()}>
       <NoteLine theme={theme} compact={compact}>
         {message}
       </NoteLine>

@@ -232,26 +232,28 @@ export const PAGE_PADDING_VERTICAL = 4;
 
 /**
  * The padding `PluginPopoverContent` puts around every plugin popover body.
- * = host `spacing[3]`.
  *
- * This is the one layer a host track panel does not have, and the reason the body
- * has to cancel it: without the cancel a row lands 12 further in than the
- * subagent panel's.
+ * Since Paseo 0.20, `PluginPopoverContent` is a bare `<PluginSurfaceScope>`
+ * with zero padding, and `PluginPopoverSurface` defaults `scrollable` to
+ * `false` (`<MenuPage depth={0} raw>` -> `rawPage`, also zero vertical
+ * padding). Keeping the legacy `-12` cancel margin from Paseo 0.16–0.19 pulls
+ * the body outside the `MenuSurface` border and clips edges/headers.
  */
-export const POPOVER_HOST_PADDING = 12;
+export const POPOVER_HOST_PADDING = 0;
 
 /** The margin that cancels {@link POPOVER_HOST_PADDING}, on all four sides. */
-export const POPOVER_CANCEL_MARGIN = -POPOVER_HOST_PADDING;
+export const POPOVER_CANCEL_MARGIN = 0;
 
 /**
- * The body's own vertical page padding: zero.
+ * The body's own vertical page padding: `PAGE_PADDING_VERTICAL` (4px).
  *
- * `MenuPage` already wraps the body in `paddingVertical: spacing[1]`, and adding
- * it again is what put the first row 8 from the top instead of 4.
+ * Since Paseo 0.20, `PluginPopoverSurface` renders `<MenuPage raw>` which omits
+ * `MenuPage`'s `paddingVertical: spacing[1]`, so the popover root supplies that
+ * 4px top/bottom inset itself to stay aligned with host track panels.
  */
-export const POPOVER_PAGE_PADDING_VERTICAL = 0;
+export const POPOVER_PAGE_PADDING_VERTICAL = PAGE_PADDING_VERTICAL;
 
-/** The root body's box: the cancel margin, and nothing else. */
+/** The root body's box: no negative cancel margin, and the 4px vertical page inset. */
 export interface PopoverRootBox {
   readonly margin: number;
   readonly paddingVertical: number;

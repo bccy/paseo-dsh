@@ -1182,6 +1182,7 @@ const TEXT: Record<Locale, UiText> = {
       swarm_wait: "Wait for swarm",
       list_resources: "List MCP resources",
       read_resource: "Read MCP resource",
+      call_mcp_tool: "Call MCP tool",
       // agy-fast MCP batch accelerator tools.
       batch_search: "Batch search",
       apply_edits: "Apply edits",
@@ -1977,6 +1978,7 @@ const TEXT: Record<Locale, UiText> = {
       swarm_wait: "等待蜂群消息",
       list_resources: "列出 MCP 资源",
       read_resource: "读取 MCP 资源",
+      call_mcp_tool: "调用 MCP 工具",
       // agy-fast MCP 批处理加速工具。
       batch_search: "批量搜索",
       apply_edits: "批量编辑",
