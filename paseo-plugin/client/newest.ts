@@ -116,6 +116,8 @@ const rows = new Map<string, AgentRows>();
 const agentRunningStates = new Map<string, boolean>();
 /** Active newest-row listeners per agent so a newer commit or status change immediately updates the shimmer. */
 const pulseListeners = new Map<string, Set<() => void>>();
+/** Observers notified when an agent's active pulse-listener count crosses 0 <-> 1. */
+const pulseDemandListeners = new Set<(agentId: string, active: boolean) => void>();
 /** The current render pass per agent, folded in afterwards. */
 const pending = new Map<string, PendingPass>();
 /** Per-agent mount batch state for entrance/reveal commit-phase coordination. */
@@ -382,18 +384,52 @@ function notifyPulseListeners(agentId: string): void {
   }
 }
 
+function notifyPulseDemand(agentId: string, active: boolean): void {
+  if (pulseDemandListeners.size === 0) return;
+  for (const listener of Array.from(pulseDemandListeners)) {
+    listener(agentId, active);
+  }
+}
+
+/**
+ * Observe when mounted timeline rows start or stop needing live pulse-handover
+ * notifications for `agentId` (`active: true` when listener count goes `0 -> 1`,
+ * `false` when it drops `1 -> 0`). Used by `agent-activity-monitor` to watch
+ * timelines only for running agents that are actually on screen.
+ */
+export function subscribePulseDemand(
+  listener: (agentId: string, active: boolean) => void,
+): () => void {
+  pulseDemandListeners.add(listener);
+  return () => {
+    pulseDemandListeners.delete(listener);
+  };
+}
+
+/** Agent ids that currently have at least one mounted row watching pulse handover. */
+export function pulseDemandedAgentIds(): string[] {
+  return Array.from(pulseListeners.keys());
+}
+
 function subscribePulseHandover(agentId: string, listener: () => void): () => void {
   let listeners = pulseListeners.get(agentId);
+  const becameActive = listeners === undefined;
   if (listeners === undefined) {
     listeners = new Set();
     pulseListeners.set(agentId, listeners);
   }
   listeners.add(listener);
+  if (becameActive) {
+    notifyPulseDemand(agentId, true);
+  }
   return () => {
     const current = pulseListeners.get(agentId);
     if (current === undefined) return;
     current.delete(listener);
-    if (current.size === 0) pulseListeners.delete(agentId);
+    if (current.size === 0) {
+      pulseListeners.delete(agentId);
+      notifyPulseDemand(agentId, false);
+    }
   };
 }
 
@@ -816,6 +852,7 @@ export function resetNewestForTests(agentId?: string): void {
     rows.clear();
     agentRunningStates.clear();
     pulseListeners.clear();
+    pulseDemandListeners.clear();
     pending.clear();
     mountBatches.clear();
     animatedKeys.clear();
@@ -823,9 +860,11 @@ export function resetNewestForTests(agentId?: string): void {
     seqCounter = 0;
     return;
   }
+  const hadListeners = pulseListeners.has(agentId);
   rows.delete(agentId);
   agentRunningStates.delete(agentId);
   pulseListeners.delete(agentId);
+  if (hadListeners) notifyPulseDemand(agentId, false);
   pending.delete(agentId);
   mountBatches.delete(agentId);
   animatedKeys.delete(agentId);

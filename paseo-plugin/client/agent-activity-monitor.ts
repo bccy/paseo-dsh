@@ -26,19 +26,29 @@ import type {
 import {
   clearAllAgentRunningStates,
   clearAgentRunningState,
+  getAgentRunningState,
   isAgentLifecycleRunning,
+  pulseDemandedAgentIds,
   replaceAgentRunningSnapshot,
   setAgentRunningState,
+  subscribePulseDemand,
   yieldRowPulse,
 } from "./newest";
 import { markAgentLiveActivity } from "./row-cascade";
 
 /** Upper bound on paginated directory pages pulled per snapshot. */
 const MAX_DIRECTORY_PAGES = 20;
-/** Cap on concurrent live timeline watches for running agents. */
+/** Cap on concurrent live timeline watches for visible running agents. */
 const MAX_WATCHED_RUNNING_AGENTS = 24;
 /** Backoff before retrying an initial directory observation failure. */
 const RETRY_DELAY_MS = 5000;
+/**
+ * Short grace window before releasing a timeline watch after demand drops to 0.
+ * Swallows React effect re-runs and row-to-row handovers in the same commit so
+ * we never tear down and re-subscribe mid-turn, while still releasing promptly
+ * when the user navigates away from the chat screen.
+ */
+const DEFAULT_UNWATCH_GRACE_MS = 100;
 
 interface MonitorEntry {
   id: string;
@@ -48,6 +58,7 @@ interface MonitorEntry {
 export interface AgentActivityMonitorOptions {
   onError?: (message: string, error?: unknown) => void;
   retryDelayMs?: number;
+  unwatchGraceMs?: number;
 }
 
 /**
@@ -107,14 +118,25 @@ export function startAgentActivityMonitor(
   }
   const onError = options.onError ?? (() => {});
   const retryDelayMs = options.retryDelayMs ?? RETRY_DELAY_MS;
+  const unwatchGraceMs = options.unwatchGraceMs ?? DEFAULT_UNWATCH_GRACE_MS;
   const controller = typeof AbortController === "function" ? new AbortController() : undefined;
   const watches = new Map<string, () => void>();
+  const pendingUnwatch = new Map<string, ReturnType<typeof setTimeout>>();
+  const demanded = new Set<string>(pulseDemandedAgentIds());
   let directorySubscription: PaseoAgentListResult["subscription"] | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let snapshotGen = 0;
   let disposed = false;
 
+  const cancelPendingUnwatch = (agentId: string): void => {
+    const timer = pendingUnwatch.get(agentId);
+    if (timer === undefined) return;
+    pendingUnwatch.delete(agentId);
+    if (typeof clearTimeout === "function") clearTimeout(timer);
+  };
+
   const unwatch = (agentId: string): void => {
+    cancelPendingUnwatch(agentId);
     const release = watches.get(agentId);
     if (release === undefined) return;
     watches.delete(agentId);
@@ -125,14 +147,33 @@ export function startAgentActivityMonitor(
     }
   };
 
+  const scheduleUnwatch = (agentId: string): void => {
+    if (!watches.has(agentId) || pendingUnwatch.has(agentId)) return;
+    if (unwatchGraceMs <= 0 || typeof setTimeout !== "function") {
+      unwatch(agentId);
+      return;
+    }
+    const timer = setTimeout(() => {
+      pendingUnwatch.delete(agentId);
+      if (disposed || !demanded.has(agentId)) {
+        unwatch(agentId);
+      }
+    }, unwatchGraceMs);
+    pendingUnwatch.set(agentId, timer);
+  };
+
   const unwatchAll = (): void => {
+    for (const agentId of Array.from(pendingUnwatch.keys())) {
+      cancelPendingUnwatch(agentId);
+    }
     for (const agentId of Array.from(watches.keys())) {
       unwatch(agentId);
     }
   };
 
   const watch = (agentId: string): void => {
-    if (disposed || agentId === "" || watches.has(agentId)) return;
+    cancelPendingUnwatch(agentId);
+    if (disposed || agentId === "" || !demanded.has(agentId) || watches.has(agentId)) return;
     if (typeof paseo.agents.ref !== "function") return;
     if (watches.size >= MAX_WATCHED_RUNNING_AGENTS) {
       const oldest = watches.keys().next().value;
@@ -165,10 +206,24 @@ export function startAgentActivityMonitor(
     });
   };
 
+  const unsubscribeDemand = subscribePulseDemand((agentId, active) => {
+    if (disposed || agentId === "") return;
+    if (active) {
+      demanded.add(agentId);
+      cancelPendingUnwatch(agentId);
+      if (getAgentRunningState(agentId) === true) {
+        watch(agentId);
+      }
+      return;
+    }
+    demanded.delete(agentId);
+    scheduleUnwatch(agentId);
+  });
+
   const syncAgent = (agent: MonitorEntry): void => {
     const running = isAgentLifecycleRunning(agent.status);
     setAgentRunningState(agent.id, running);
-    if (running) {
+    if (running && demanded.has(agent.id)) {
       watch(agent.id);
     } else {
       unwatch(agent.id);
@@ -177,17 +232,17 @@ export function startAgentActivityMonitor(
 
   const syncSnapshotEntries = (entries: readonly MonitorEntry[]): void => {
     replaceAgentRunningSnapshot(entries);
-    const runningIds = new Set<string>();
+    const activeWatchIds = new Set<string>();
     for (const entry of entries) {
-      if (isAgentLifecycleRunning(entry.status)) {
-        runningIds.add(entry.id);
+      if (isAgentLifecycleRunning(entry.status) && demanded.has(entry.id)) {
+        activeWatchIds.add(entry.id);
       }
     }
     for (const watchedId of Array.from(watches.keys())) {
-      if (!runningIds.has(watchedId)) unwatch(watchedId);
+      if (!activeWatchIds.has(watchedId)) unwatch(watchedId);
     }
-    for (const runningId of runningIds) {
-      watch(runningId);
+    for (const activeId of activeWatchIds) {
+      watch(activeId);
     }
   };
 
@@ -282,6 +337,8 @@ export function startAgentActivityMonitor(
   return () => {
     disposed = true;
     snapshotGen += 1;
+    unsubscribeDemand();
+    demanded.clear();
     if (retryTimer !== undefined && typeof clearTimeout === "function") {
       clearTimeout(retryTimer);
       retryTimer = undefined;

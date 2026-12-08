@@ -2451,9 +2451,30 @@ async function main() {
         }),
       );
 
-      // 3. `startAgentActivityMonitor` directory + running-agent timeline witness
+      // 3. `startAgentActivityMonitor` on-demand timeline witness (only for visible running agents)
+      const monitorHarness = createMiniReactHarness({ includeLayoutEffect: true });
+      const originalLoadMonitor = Module._load;
+      for (const key of Object.keys(require.cache)) {
+        if (key.endsWith("newest.js") || key.endsWith("agent-activity-monitor.js")) {
+          delete require.cache[key];
+        }
+      }
+      let monNewest;
+      let monStart;
+      Module._load = function load(request, parent, isMain) {
+        if (request === "react") return monitorHarness.hooks;
+        return originalLoadMonitor.call(this, request, parent, isMain);
+      };
+      try {
+        monNewest = require(join(__dirname, "client", "newest.js"));
+        monStart = require(join(__dirname, "client", "agent-activity-monitor.js")).startAgentActivityMonitor;
+      } finally {
+        Module._load = originalLoadMonitor;
+      }
+
       const dirHandlers = [];
       const timelineHandlers = new Map();
+      const subscribeCounts = new Map();
       const releasedTimelines = [];
       let dirReleased = false;
       const fakePaseo = {
@@ -2481,6 +2502,7 @@ async function main() {
               timeline: {
                 subscribe(handler) {
                   timelineHandlers.set(agentId, handler);
+                  subscribeCounts.set(agentId, (subscribeCounts.get(agentId) ?? 0) + 1);
                   return {
                     ready: Promise.resolve(),
                     async release() {
@@ -2495,87 +2517,132 @@ async function main() {
         },
       };
 
-      const stopMonitor = startAgentActivityMonitor(fakePaseo);
+      const stopMonitor = monStart(fakePaseo, { unwatchGraceMs: 25 });
       await settle();
       await settle();
 
-      const initialTrackedCorrectly =
-        freshNewest.getAgentRunningState("mon-running") === true &&
-        freshNewest.getAgentRunningState("mon-idle") === false &&
-        timelineHandlers.has("mon-running") === true &&
+      // Background running agent with NO mounted row on screen must NOT subscribe to timeline!
+      const unopenedBgNotSubscribed =
+        monNewest.getAgentRunningState("mon-running") === true &&
+        monNewest.getAgentRunningState("mon-idle") === false &&
+        timelineHandlers.has("mon-running") === false &&
         timelineHandlers.has("mon-idle") === false;
 
-      // Commit a tool row on `mon-running`: pulses indefinitely past PULSE_MS
-      freshNewest.noteRender("mon-running", base);
+      // Mount a live row for `mon-running` (user opened the chat) -> subscribes on demand!
+      monNewest.noteRender("mon-running", base);
       await settle();
-      const monCommit = freshNewest.noteCommit("mon-running", base);
-      const monPulsesPastWindow = freshNewest.isPulsing("mon-running", monCommit, base + PULSE_MS * 10) === true;
+      let monRowPulse = null;
+      function MonRow({ agent, ts, rk }) {
+        monRowPulse = monNewest.useRowPulse(agent, ts, rk, false);
+        return { type: "MonRow", props: monRowPulse };
+      }
+      monitorHarness.render(MonRow, { agent: "mon-running", ts: base + 100, rk: "tool:1" });
+      await settle();
+      const subscribedOnOpen =
+        timelineHandlers.has("mon-running") === true &&
+        subscribeCounts.get("mon-running") === 1 &&
+        monRowPulse !== null &&
+        monNewest.shouldPulse("completed", monRowPulse) === true;
+
+      // Unmount + immediately remount within grace window -> zero reconnect churn!
+      monitorHarness.unmountAll();
+      monitorHarness.render(MonRow, { agent: "mon-running", ts: base + 150, rk: "tool:2" });
+      await settle();
+      const noChurnAcrossHandover =
+        timelineHandlers.has("mon-running") === true &&
+        subscribeCounts.get("mon-running") === 1;
 
       // Live `tool_call` event must NOT prematurely cancel the row's pulse
       timelineHandlers.get("mon-running")({
         agentId: "mon-running",
         event: { type: "timeline", item: { type: "tool_call", callId: "c1", name: "read_file", status: "completed" } },
       });
-      const stillPulsingAfterToolEvent = freshNewest.isPulsing("mon-running", monCommit, base + PULSE_MS * 10) === true;
+      monitorHarness.render(MonRow, { agent: "mon-running", ts: base + 150, rk: "tool:2" });
+      await settle();
+      const stillPulsingAfterToolEvent =
+        monRowPulse !== null && monNewest.shouldPulse("completed", monRowPulse) === true;
 
       // Live `assistant_message` event yields immediately and stops the pulsing row above
       timelineHandlers.get("mon-running")({
         agentId: "mon-running",
         event: { type: "timeline", item: { type: "assistant_message", text: "hi" } },
       });
-      const stoppedOnAssistantMessage = freshNewest.isPulsing("mon-running", monCommit, base + PULSE_MS * 10) === false;
+      monitorHarness.render(MonRow, { agent: "mon-running", ts: base + 150, rk: "tool:2" });
+      await settle();
+      const stoppedOnAssistantMessage =
+        monRowPulse !== null && monNewest.shouldPulse("completed", monRowPulse) === false;
 
-      // Directory `agent_update` moves `mon-idle` -> `running` and `mon-running` -> `idle`
+      // Navigate away (unmount row) while `mon-running` is still running -> releases after grace window!
+      monitorHarness.unmountAll();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const unwatchedAfterNavigateAway =
+        monNewest.getAgentRunningState("mon-running") === true &&
+        timelineHandlers.has("mon-running") === false &&
+        releasedTimelines.includes("mon-running");
+
+      // Open `mon-idle` while idle (no timeline watch yet), then it starts running -> subscribes!
+      monNewest.noteRender("mon-idle", base);
+      await settle();
+      monitorHarness.render(MonRow, { agent: "mon-idle", ts: base + 200, rk: "tool:idle-1" });
+      await settle();
+      const idleOpenNotSubscribed = timelineHandlers.has("mon-idle") === false;
       dirHandlers[0].update({
         type: "agent_update",
         payload: { kind: "upsert", agent: { id: "mon-idle", status: "running" } },
       });
-      dirHandlers[0].update({
-        type: "agent_update",
-        payload: { kind: "upsert", agent: { id: "mon-running", status: "idle" } },
-      });
-      const transitionedCorrectly =
-        freshNewest.getAgentRunningState("mon-idle") === true &&
-        timelineHandlers.has("mon-idle") === true &&
-        freshNewest.getAgentRunningState("mon-running") === false &&
-        timelineHandlers.has("mon-running") === false &&
-        releasedTimelines.includes("mon-running");
+      const subscribedWhenIdleTurnsRunning =
+        monNewest.getAgentRunningState("mon-idle") === true &&
+        timelineHandlers.has("mon-idle") === true;
 
-      // `turn_completed` on `mon-idle` immediately flips running state to false
+      // `turn_completed` immediately flips running state to false; `agent_update(idle)` releases watch
       timelineHandlers.get("mon-idle")({
         agentId: "mon-idle",
         event: { type: "turn_completed", turnId: "t1" },
       });
-      const stoppedOnTurnCompleted = freshNewest.getAgentRunningState("mon-idle") === false;
+      const stoppedOnTurnCompleted = monNewest.getAgentRunningState("mon-idle") === false;
+      dirHandlers[0].update({
+        type: "agent_update",
+        payload: { kind: "upsert", agent: { id: "mon-idle", status: "idle" } },
+      });
+      const releasedImmediatelyOnIdle = timelineHandlers.has("mon-idle") === false;
 
-      // `dispose()` releases directory + timeline subscriptions and clears observed state
+      // `dispose()` releases directory + clears observed state
+      monitorHarness.unmountAll();
       stopMonitor();
       const disposedCleanly =
         dirReleased === true &&
         timelineHandlers.size === 0 &&
-        freshNewest.getAgentRunningState("mon-idle") === undefined &&
-        freshNewest.getAgentRunningState("mon-running") === undefined;
+        monNewest.getAgentRunningState("mon-idle") === undefined &&
+        monNewest.getAgentRunningState("mon-running") === undefined;
 
-      freshNewest.replaceAgentRunningSnapshot([]);
-      freshNewest.resetNewestForTests("mon-running");
-      freshNewest.resetNewestForTests("mon-idle");
+      monNewest.replaceAgentRunningSnapshot([]);
+      monNewest.resetNewestForTests("mon-running");
+      monNewest.resetNewestForTests("mon-idle");
 
       check(
-        "startAgentActivityMonitor tracks running agents, watches only running timelines, yields on assistant_message, and cleans up",
-        initialTrackedCorrectly &&
-          monPulsesPastWindow &&
+        "startAgentActivityMonitor subscribes timelines strictly on demand for visible running agents, avoids handover churn, yields on assistant_message, and cleans up",
+        unopenedBgNotSubscribed &&
+          subscribedOnOpen &&
+          noChurnAcrossHandover &&
           stillPulsingAfterToolEvent &&
           stoppedOnAssistantMessage &&
-          transitionedCorrectly &&
+          unwatchedAfterNavigateAway &&
+          idleOpenNotSubscribed &&
+          subscribedWhenIdleTurnsRunning &&
           stoppedOnTurnCompleted &&
+          releasedImmediatelyOnIdle &&
           disposedCleanly,
         JSON.stringify({
-          initialTrackedCorrectly,
-          monPulsesPastWindow,
+          unopenedBgNotSubscribed,
+          subscribedOnOpen,
+          noChurnAcrossHandover,
           stillPulsingAfterToolEvent,
           stoppedOnAssistantMessage,
-          transitionedCorrectly,
+          unwatchedAfterNavigateAway,
+          idleOpenNotSubscribed,
+          subscribedWhenIdleTurnsRunning,
           stoppedOnTurnCompleted,
+          releasedImmediatelyOnIdle,
           disposedCleanly,
         }),
       );
