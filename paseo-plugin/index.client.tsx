@@ -37,6 +37,7 @@ import {
 } from "./client/console-screen";
 import { DEEPSEEK_MARK_SVG } from "./client/deepseek-mark-svg";
 import { guardCleanup, installFatalGuard, report } from "./client/dsh-plugins-guard";
+import { startAgentActivityMonitor } from "./client/agent-activity-monitor";
 import { contributeGoalPill } from "./client/goal-pill";
 import { InlineThinking } from "./client/inline-thinking";
 import { yieldRowPulse } from "./client/newest";
@@ -746,6 +747,20 @@ function buildContributions(client: PluginClientContext): () => void {
         ]
       : []),
   ];
+
+  // Real-time agent lifecycle & running-agent timeline witness for `client/newest`:
+  // keeps the latest live row shimmering continuously while the agent runs (no
+  // 6s cutoff), yields immediately when a live assistant reply or other row
+  // arrives below it, and stops the instant the turn finishes.
+  cleanups.push(
+    startAgentActivityMonitor(client.paseo, {
+      onError: (message, error) => {
+        console.error(
+          `[dsh-paseo] ${message}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      },
+    }),
+  );
 
   // The live witness behind the capsule: a per-agent timeline subscription
   // records which report rows arrived live, so a replayed or refetched row is

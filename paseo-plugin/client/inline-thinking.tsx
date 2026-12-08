@@ -2664,7 +2664,7 @@ export function InlineThinking({
     [bodyInk.active, bodyInk.frozenText, styles.full],
   );
 
-  const thinkingPulseOwner = useIsPulseOwner(agentId, growing && !open, rowAt);
+  const thinkingPulseOwner = useIsPulseOwner(agentId, growing && !open, rowAt, !open);
   const thinkingIconStatus = resolveThinkingIconStatus(growing);
   const thinkingStatusLabel =
     thinkingIconStatus === "idle" ? "" : copy.rowStatus[thinkingIconStatus];
@@ -2910,7 +2910,7 @@ function renderThinkingShimmerMain({
   return (
     <View style={mainStyle}>
       <TextShimmer
-        active={growing && !open && thinkingPulseOwner}
+        active={!open && thinkingPulseOwner}
         contentStyle={textRowStyle}
         highlightColor={foregroundColor}
         surfaceColor={surfaceColor}

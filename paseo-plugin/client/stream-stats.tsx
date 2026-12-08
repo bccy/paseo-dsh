@@ -1,8 +1,8 @@
 import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { Fragment, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Pressable, Text, View, type TextStyle } from "react-native";
 import { z } from "zod";
-import { normalizeRowTimestamp } from "./newest";
+import { normalizeRowTimestamp, yieldRowPulse } from "./newest";
 import { hasRecentLiveActivity } from "./row-cascade";
 import { RowEntrance } from "./row-entrance";
 
@@ -77,6 +77,11 @@ function StreamStatsRow({ agentId, timestamp, item, theme, layout }: PluginTimel
   if (liveAtMountRef.current === null) {
     liveAtMountRef.current = hasRecentLiveActivity(agentId);
   }
+  useEffect(() => {
+    if (liveAtMountRef.current) {
+      yieldRowPulse(agentId, normalizeRowTimestamp(timestamp));
+    }
+  }, [agentId, timestamp]);
   const data = item.data;
   const fontSize = layout.compact ? 10 : 11;
   const muted = theme.colors.foregroundMuted;

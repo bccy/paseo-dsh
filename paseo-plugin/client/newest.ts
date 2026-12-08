@@ -108,7 +108,13 @@ interface MountBatch {
 }
 
 const rows = new Map<string, AgentRows>();
-/** Active newest-row listeners per agent so a newer commit immediately stops the previous row's shimmer. */
+/**
+ * Real-time agent lifecycle status from Paseo's agent directory (`true` while
+ * `running` or `initializing`, `false` once `idle` / `error` / `closed`,
+ * absent when unobserved — e.g. headless tests or before the first snapshot).
+ */
+const agentRunningStates = new Map<string, boolean>();
+/** Active newest-row listeners per agent so a newer commit or status change immediately updates the shimmer. */
 const pulseListeners = new Map<string, Set<() => void>>();
 /** The current render pass per agent, folded in afterwards. */
 const pending = new Map<string, PendingPass>();
@@ -144,8 +150,70 @@ export interface Commit {
 export interface RowPulse {
   /** This row is the newest one rendered for its agent. */
   newest: boolean;
-  /** It committed recently, as the last row, outside a batch. */
+  /** It committed while the agent is still running (or within the fallback window when unobserved), as the last row, outside a batch. */
   fresh: boolean;
+  /**
+   * Authoritative agent running state when observed (`true` while running,
+   * `false` once idle/error/closed). Omitted when unobserved.
+   */
+  agentRunning?: boolean;
+}
+
+/** Whether a Paseo agent lifecycle status means a turn is actively running. */
+export function isAgentLifecycleRunning(status: string | undefined): boolean {
+  return status === "running" || status === "initializing";
+}
+
+/** Read the last observed running state for `agentId`, or `undefined` if unobserved. */
+export function getAgentRunningState(agentId: string | undefined): boolean | undefined {
+  if (agentId === undefined || agentId === "") return undefined;
+  return agentRunningStates.get(agentId);
+}
+
+/** Record an observed lifecycle running state for `agentId`, waking active pulse listeners on change. */
+export function setAgentRunningState(agentId: string, running: boolean): void {
+  if (agentId === "") return;
+  if (agentRunningStates.get(agentId) === running) return;
+  if (!agentRunningStates.has(agentId) && agentRunningStates.size >= MAX_AGENTS) {
+    const oldest = agentRunningStates.keys().next().value;
+    if (oldest !== undefined) agentRunningStates.delete(oldest);
+  }
+  agentRunningStates.set(agentId, running);
+  notifyPulseListeners(agentId);
+}
+
+/** Drop the observed running state for one removed agent, waking active listeners if it was tracked. */
+export function clearAgentRunningState(agentId: string): void {
+  if (agentId === "" || !agentRunningStates.has(agentId)) return;
+  agentRunningStates.delete(agentId);
+  notifyPulseListeners(agentId);
+}
+
+/** Replace all observed agent running states from a directory snapshot. */
+export function replaceAgentRunningSnapshot(
+  entries: ReadonlyArray<{ id: string; status?: string }>,
+): void {
+  const incoming = new Set<string>();
+  for (const entry of entries) {
+    if (entry.id === "") continue;
+    incoming.add(entry.id);
+    setAgentRunningState(entry.id, isAgentLifecycleRunning(entry.status));
+  }
+  for (const trackedId of Array.from(agentRunningStates.keys())) {
+    if (!incoming.has(trackedId)) {
+      clearAgentRunningState(trackedId);
+    }
+  }
+}
+
+/** Clear all observed agent running states (e.g. on monitor disconnect/dispose) so rows fall back to `PULSE_MS`. */
+export function clearAllAgentRunningStates(): void {
+  if (agentRunningStates.size === 0) return;
+  const previousIds = Array.from(agentRunningStates.keys());
+  agentRunningStates.clear();
+  for (const agentId of previousIds) {
+    notifyPulseListeners(agentId);
+  }
 }
 
 /**
@@ -353,44 +421,100 @@ export function yieldRowPulse(agentId: string | undefined, at?: number): void {
  * own active state (e.g. `InlineThinking`). Returns true while this row still
  * holds the latest `seq` for `agentId`, and flips to false the instant any
  * newer tool row, thinking row, or assistant reply commits below it.
+ *
+ * When `holdWhileAgentRunning` is true, a row that previously claimed live
+ * ownership keeps holding it after `active` turns false as long as it still
+ * owns `seq` AND Paseo reports the agent is still actively running — so a
+ * collapsed thinking row stays seamlessly shimmering across the gap before the
+ * next tool call or reply arrives, and stops immediately once a newer row
+ * arrives or the turn finishes.
  */
 export function useIsPulseOwner(
   agentId: string | undefined,
   active: boolean,
   at?: number,
+  holdWhileAgentRunning = false,
 ): boolean {
   const claimedSeqRef = useRef<number | null>(null);
   const [, setTick] = useState(0);
+  const agentRunning = getAgentRunningState(agentId);
+  const heldSeqForRender = claimedSeqRef.current;
+  const holdingOwned =
+    !active &&
+    holdWhileAgentRunning &&
+    agentId !== undefined &&
+    agentId !== "" &&
+    heldSeqForRender !== null &&
+    heldSeqForRender > 0 &&
+    rows.get(agentId)?.seq === heldSeqForRender &&
+    agentRunning === true;
 
   useEffect(() => {
-    if (!active || agentId === undefined || agentId === "") {
+    if (agentId === undefined || agentId === "") {
       claimedSeqRef.current = null;
       return;
     }
-    const state = stateOf(agentId);
-    // An older thought above a newer committed tool row must never steal `seq` back.
-    if (at !== undefined && at > 0 && state.at > 0 && state.at - at > LIVE_CLOCK_SKEW_MS) {
-      claimedSeqRef.current = -1;
-      return;
+    if (!active) {
+      const heldSeq = claimedSeqRef.current;
+      const canHold =
+        holdWhileAgentRunning &&
+        heldSeq !== null &&
+        heldSeq > 0 &&
+        rows.get(agentId)?.seq === heldSeq &&
+        agentRunningStates.get(agentId) === true;
+      if (!canHold) {
+        claimedSeqRef.current = null;
+        return;
+      }
+      const unsub = subscribePulseHandover(agentId, () => {
+        if (rows.get(agentId)?.seq !== heldSeq || agentRunningStates.get(agentId) !== true) {
+          setTick((n) => (n + 1) & 0x7fffffff);
+        }
+      });
+      return () => {
+        unsub();
+      };
     }
-    seqCounter += 1;
-    const mySeq = seqCounter;
-    state.seq = mySeq;
-    state.lastIdentity = undefined;
-    state.lastCommit = undefined;
-    claimedSeqRef.current = mySeq;
-    notifyPulseListeners(agentId);
+    const state = stateOf(agentId);
+    // Reuse our existing claim if we still own `seq` (e.g. brief pause and resume).
+    let mySeq: number;
+    if (
+      claimedSeqRef.current !== null &&
+      claimedSeqRef.current > 0 &&
+      state.seq === claimedSeqRef.current
+    ) {
+      mySeq = claimedSeqRef.current;
+    } else {
+      // An older thought above a newer committed tool row must never steal `seq` back.
+      if (at !== undefined && at > 0 && state.at > 0 && state.at - at > LIVE_CLOCK_SKEW_MS) {
+        claimedSeqRef.current = -1;
+        return;
+      }
+      seqCounter += 1;
+      mySeq = seqCounter;
+      state.seq = mySeq;
+      state.lastIdentity = undefined;
+      state.lastCommit = undefined;
+      claimedSeqRef.current = mySeq;
+      notifyPulseListeners(agentId);
+    }
+    const observedRunning = agentRunningStates.get(agentId);
     const unsub = subscribePulseHandover(agentId, () => {
-      if (rows.get(agentId)?.seq !== mySeq) {
+      if (
+        rows.get(agentId)?.seq !== mySeq ||
+        agentRunningStates.get(agentId) !== observedRunning
+      ) {
         setTick((n) => (n + 1) & 0x7fffffff);
       }
     });
     return () => {
       unsub();
     };
-  }, [agentId, active, at]);
+  }, [agentId, active, at, holdWhileAgentRunning, agentRunning, holdingOwned]);
 
-  if (!active) return false;
+  if (!active) {
+    return holdingOwned;
+  }
   if (agentId === undefined || agentId === "") return true;
   const mySeq = claimedSeqRef.current;
   if (mySeq === -1) return false;
@@ -439,6 +563,13 @@ export function isPulsing(agentId: string, commit: Commit, now: number): boolean
   // last commit still matches. It is also why an early row of a replayed burst
   // stops on its own, one frame after the burst is recognised.
   if (state === undefined || state.seq !== commit.seq || commit.bulk || commit.replay) return false;
+  const running = agentRunningStates.get(agentId);
+  // When Paseo's real-time agent lifecycle is observed, reflect it truthfully:
+  // keep pulsing continuously while running (until the next row commits or
+  // yields) and stop immediately once idle/error/closed. Fall back to the
+  // bounded `PULSE_MS` window only when lifecycle status is unobserved.
+  if (running === true) return true;
+  if (running === false) return false;
   return now - commit.seenAt < PULSE_MS;
 }
 
@@ -451,9 +582,13 @@ export function isPulsing(agentId: string, commit: Commit, now: number): boolean
  * again — ungated it would blink for the rest of the session. The server closes
  * those out on the next `turn/end` and on every replay, but an item already
  * stored is not rewritten retroactively, so the client has to be defensive too.
+ * When Paseo confirms the agent itself is idle/error/closed (`agentRunning ===
+ * false`), even a stuck `running` newest row stops pulsing immediately.
  */
 export function shouldPulse(status: string, pulse: RowPulse): boolean {
-  return pulse.newest && (status === "running" || pulse.fresh);
+  if (!pulse.newest) return false;
+  if (pulse.agentRunning === false) return false;
+  return status === "running" || pulse.fresh;
 }
 
 /** Milliseconds until this commit's pulse window closes; 0 once it has. */
@@ -679,6 +814,7 @@ export function resetNewestForTests(agentId?: string): void {
   resetRowCascadeForTests(agentId);
   if (agentId === undefined) {
     rows.clear();
+    agentRunningStates.clear();
     pulseListeners.clear();
     pending.clear();
     mountBatches.clear();
@@ -688,6 +824,7 @@ export function resetNewestForTests(agentId?: string): void {
     return;
   }
   rows.delete(agentId);
+  agentRunningStates.delete(agentId);
   pulseListeners.delete(agentId);
   pending.delete(agentId);
   mountBatches.delete(agentId);
@@ -792,6 +929,7 @@ export function useRowPulse(
     setCommit(noteCommit(agentId, now, identity));
   }, [agentId, identity]);
   const currentSeq = rows.get(agentId)?.seq;
+  const agentRunning = getAgentRunningState(agentId);
   const superseded =
     activeCommit !== null && currentSeq !== undefined && currentSeq !== activeCommit.seq;
   const newest = activeCommit !== null ? !superseded : rawNewest;
@@ -799,19 +937,27 @@ export function useRowPulse(
   useEffect(() => {
     if (!newest && !fresh) return;
     const mySeq = activeCommit?.seq;
+    const observedRunning = agentRunning;
     return subscribePulseHandover(agentId, () => {
-      if (mySeq === undefined || rows.get(agentId)?.seq !== mySeq) {
+      if (
+        mySeq === undefined ||
+        rows.get(agentId)?.seq !== mySeq ||
+        agentRunningStates.get(agentId) !== observedRunning
+      ) {
         setTick((n) => (n + 1) & 0x7fffffff);
       }
     });
-  }, [agentId, newest, fresh, activeCommit?.seq]);
+  }, [agentId, newest, fresh, activeCommit?.seq, agentRunning]);
   useEffect(() => {
-    if (activeCommit === null || !fresh) return;
+    // Only schedule the bounded `PULSE_MS` fallback timeout when Paseo's real-time
+    // agent lifecycle is unobserved. While `agentRunning === true`, the row keeps
+    // pulsing until superseded by a newer row or until `agentRunning` flips false.
+    if (agentRunning !== undefined || activeCommit === null || !fresh) return;
     const remaining = pulseRemainingMs(activeCommit, Date.now());
     if (remaining <= 0) return;
     // One frame past the window, so the re-render reads an expired window.
     const timer = setTimeout(() => setTick((n) => (n + 1) & 0x7fffffff), remaining + 16);
     return () => clearTimeout(timer);
-  }, [activeCommit, fresh]);
-  return { newest, fresh };
+  }, [activeCommit, fresh, agentRunning]);
+  return agentRunning === undefined ? { newest, fresh } : { newest, fresh, agentRunning };
 }

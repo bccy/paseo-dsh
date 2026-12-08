@@ -2271,6 +2271,315 @@ async function main() {
         resetNewestForTests(burstAgent);
       }
     }
+
+    console.log("real-time agent lifecycle pulse & activity monitor");
+    {
+      // Load a fresh pair of `newest` + `agent-activity-monitor` sharing the exact
+      // same `newest` singleton (earlier hook sections deleted `newest.js` from
+      // `require.cache`).
+      for (const key of Object.keys(require.cache)) {
+        if (key.endsWith("newest.js") || key.endsWith("agent-activity-monitor.js")) {
+          delete require.cache[key];
+        }
+      }
+      const freshNewest = require(join(__dirname, "client", "newest.js"));
+      const { startAgentActivityMonitor } = require(join(__dirname, "client", "agent-activity-monitor.js"));
+
+      // 1. Pure `isPulsing` / `shouldPulse` under observed lifecycle states
+      const liveAgent = "lifecycle-live";
+      freshNewest.noteRender(liveAgent, base);
+      await settle();
+      const c1 = freshNewest.noteCommit(liveAgent, base);
+      freshNewest.setAgentRunningState(liveAgent, true);
+      check(
+        "while agent is running, newest live row pulses past PULSE_MS indefinitely",
+        freshNewest.isPulsing(liveAgent, c1, base + PULSE_MS * 20) === true,
+      );
+      freshNewest.setAgentRunningState(liveAgent, false);
+      check(
+        "when agent stops running, pulsing stops immediately even inside PULSE_MS",
+        freshNewest.isPulsing(liveAgent, c1, base + 10) === false,
+      );
+      check(
+        "shouldPulse stops even a stuck status='running' row when agentRunning is false",
+        freshNewest.shouldPulse("running", { newest: true, fresh: false, agentRunning: false }) === false &&
+          freshNewest.shouldPulse("running", { newest: true, fresh: false, agentRunning: true }) === true,
+      );
+      freshNewest.clearAgentRunningState(liveAgent);
+      check(
+        "clearing observed state restores bounded PULSE_MS fallback",
+        freshNewest.isPulsing(liveAgent, c1, base + PULSE_MS - 1) === true &&
+          freshNewest.isPulsing(liveAgent, c1, base + PULSE_MS) === false,
+      );
+      freshNewest.resetNewestForTests(liveAgent);
+
+      // 2. React hook reactivity: `useRowPulse` and `useIsPulseOwner(holdWhileAgentRunning)`
+      const reactHarness = createMiniReactHarness({ includeLayoutEffect: true });
+      let externalStateUpdates = 0;
+      const instrumentedHooks = {
+        ...reactHarness.hooks,
+        useState(initial) {
+          const [value, setter] = reactHarness.hooks.useState(initial);
+          return [
+            value,
+            (next) => {
+              externalStateUpdates += 1;
+              return setter(next);
+            },
+          ];
+        },
+      };
+      const originalLoadLifecycle = Module._load;
+      for (const key of Object.keys(require.cache)) {
+        if (key.endsWith("newest.js")) delete require.cache[key];
+      }
+      let hookNewest;
+      Module._load = function load(request, parent, isMain) {
+        if (request === "react") return instrumentedHooks;
+        return originalLoadLifecycle.call(this, request, parent, isMain);
+      };
+      try {
+        hookNewest = require(join(__dirname, "client", "newest.js"));
+      } finally {
+        Module._load = originalLoadLifecycle;
+      }
+
+      const hookAgent = "lifecycle-hooks";
+      hookNewest.resetNewestForTests(hookAgent);
+      hookNewest.setAgentRunningState(hookAgent, true);
+      // Settle an initial pass so subsequent rows are live.
+      hookNewest.noteRender(hookAgent, base);
+      await settle();
+
+      let toolPulse = null;
+      let thinkingActive = true;
+      let thinkingOwns = false;
+      let historicThinkingOwns = false;
+      function LifecycleScene() {
+        toolPulse = hookNewest.useRowPulse(hookAgent, base + 100, "tool:long-wait", false);
+        return { type: "Tool", props: toolPulse };
+      }
+      reactHarness.render(LifecycleScene, {});
+      await settle();
+      const pulsingWhileRunning =
+        toolPulse !== null &&
+        hookNewest.shouldPulse("completed", toolPulse) === true &&
+        hookNewest.pulseListenerCountForTests(hookAgent) === 1;
+
+      // Flip agent to idle: tool row must receive a setState wakeup immediately (no timer needed)
+      const updatesBeforeIdle = externalStateUpdates;
+      hookNewest.setAgentRunningState(hookAgent, false);
+      const idleTriggeredWakeup = externalStateUpdates > updatesBeforeIdle;
+      reactHarness.render(LifecycleScene, {});
+      await settle();
+      const stoppedOnIdle =
+        idleTriggeredWakeup &&
+        toolPulse !== null &&
+        hookNewest.shouldPulse("completed", toolPulse) === false;
+      reactHarness.unmountAll();
+
+      // Now test `useIsPulseOwner(..., holdWhileAgentRunning = true)` on live vs historic thinking
+      hookNewest.resetNewestForTests(hookAgent);
+      hookNewest.setAgentRunningState(hookAgent, true);
+      thinkingActive = true;
+      function ThinkingHoldScene() {
+        thinkingOwns = hookNewest.useIsPulseOwner(hookAgent, thinkingActive, base + 200, true);
+        historicThinkingOwns = hookNewest.useIsPulseOwner(hookAgent, false, base + 50, true);
+        return { type: "Think", props: { thinkingOwns, historicThinkingOwns } };
+      }
+      reactHarness.render(ThinkingHoldScene, {});
+      await settle();
+      const ownsWhileStreaming = thinkingOwns === true && historicThinkingOwns === false;
+
+      // Thinking finishes (`active = false`), agent is STILL running -> holds shimmer & listener!
+      thinkingActive = false;
+      reactHarness.render(ThinkingHoldScene, {});
+      await settle();
+      const holdsAfterThinkingSettles =
+        thinkingOwns === true &&
+        historicThinkingOwns === false &&
+        hookNewest.pulseListenerCountForTests(hookAgent) === 1;
+
+      // Next message arrives (`yieldRowPulse`) -> wakes immediately and stops!
+      const updatesBeforeYield = externalStateUpdates;
+      hookNewest.yieldRowPulse(hookAgent);
+      const yieldTriggeredWakeup = externalStateUpdates > updatesBeforeYield;
+      reactHarness.render(ThinkingHoldScene, {});
+      await settle();
+      const yieldsOnNextMessage =
+        yieldTriggeredWakeup &&
+        thinkingOwns === false &&
+        hookNewest.pulseListenerCountForTests(hookAgent) === 0;
+
+      // Claim again, settle, then end turn (`setAgentRunningState(false)`) -> wakes immediately and stops!
+      thinkingActive = true;
+      reactHarness.render(ThinkingHoldScene, {});
+      await settle();
+      thinkingActive = false;
+      reactHarness.render(ThinkingHoldScene, {});
+      await settle();
+      const reheldWhileRunning = thinkingOwns === true;
+      const updatesBeforeEnd = externalStateUpdates;
+      hookNewest.setAgentRunningState(hookAgent, false);
+      const endTriggeredWakeup = externalStateUpdates > updatesBeforeEnd;
+      reactHarness.render(ThinkingHoldScene, {});
+      await settle();
+      const stopsWhenTurnEnds =
+        endTriggeredWakeup &&
+        thinkingOwns === false &&
+        hookNewest.pulseListenerCountForTests(hookAgent) === 0;
+
+      reactHarness.unmountAll();
+      hookNewest.resetNewestForTests(hookAgent);
+      check(
+        "useRowPulse & useIsPulseOwner reflect live running state, hold across gaps, and stop on handover or idle",
+        pulsingWhileRunning &&
+          stoppedOnIdle &&
+          ownsWhileStreaming &&
+          holdsAfterThinkingSettles &&
+          yieldsOnNextMessage &&
+          reheldWhileRunning &&
+          stopsWhenTurnEnds,
+        JSON.stringify({
+          pulsingWhileRunning,
+          stoppedOnIdle,
+          ownsWhileStreaming,
+          holdsAfterThinkingSettles,
+          yieldsOnNextMessage,
+          reheldWhileRunning,
+          stopsWhenTurnEnds,
+        }),
+      );
+
+      // 3. `startAgentActivityMonitor` directory + running-agent timeline witness
+      const dirHandlers = [];
+      const timelineHandlers = new Map();
+      const releasedTimelines = [];
+      let dirReleased = false;
+      const fakePaseo = {
+        agents: {
+          async list() {
+            return {
+              requestId: "req-1",
+              entries: [
+                { agent: { id: "mon-running", status: "running" } },
+                { agent: { id: "mon-idle", status: "idle" } },
+              ],
+              pageInfo: { hasMore: false, nextCursor: null },
+              subscription: {
+                subscribe(observer) {
+                  dirHandlers.push(observer);
+                },
+                async release() {
+                  dirReleased = true;
+                },
+              },
+            };
+          },
+          ref(agentId) {
+            return {
+              timeline: {
+                subscribe(handler) {
+                  timelineHandlers.set(agentId, handler);
+                  return {
+                    ready: Promise.resolve(),
+                    async release() {
+                      timelineHandlers.delete(agentId);
+                      releasedTimelines.push(agentId);
+                    },
+                  };
+                },
+              },
+            };
+          },
+        },
+      };
+
+      const stopMonitor = startAgentActivityMonitor(fakePaseo);
+      await settle();
+      await settle();
+
+      const initialTrackedCorrectly =
+        freshNewest.getAgentRunningState("mon-running") === true &&
+        freshNewest.getAgentRunningState("mon-idle") === false &&
+        timelineHandlers.has("mon-running") === true &&
+        timelineHandlers.has("mon-idle") === false;
+
+      // Commit a tool row on `mon-running`: pulses indefinitely past PULSE_MS
+      freshNewest.noteRender("mon-running", base);
+      await settle();
+      const monCommit = freshNewest.noteCommit("mon-running", base);
+      const monPulsesPastWindow = freshNewest.isPulsing("mon-running", monCommit, base + PULSE_MS * 10) === true;
+
+      // Live `tool_call` event must NOT prematurely cancel the row's pulse
+      timelineHandlers.get("mon-running")({
+        agentId: "mon-running",
+        event: { type: "timeline", item: { type: "tool_call", callId: "c1", name: "read_file", status: "completed" } },
+      });
+      const stillPulsingAfterToolEvent = freshNewest.isPulsing("mon-running", monCommit, base + PULSE_MS * 10) === true;
+
+      // Live `assistant_message` event yields immediately and stops the pulsing row above
+      timelineHandlers.get("mon-running")({
+        agentId: "mon-running",
+        event: { type: "timeline", item: { type: "assistant_message", text: "hi" } },
+      });
+      const stoppedOnAssistantMessage = freshNewest.isPulsing("mon-running", monCommit, base + PULSE_MS * 10) === false;
+
+      // Directory `agent_update` moves `mon-idle` -> `running` and `mon-running` -> `idle`
+      dirHandlers[0].update({
+        type: "agent_update",
+        payload: { kind: "upsert", agent: { id: "mon-idle", status: "running" } },
+      });
+      dirHandlers[0].update({
+        type: "agent_update",
+        payload: { kind: "upsert", agent: { id: "mon-running", status: "idle" } },
+      });
+      const transitionedCorrectly =
+        freshNewest.getAgentRunningState("mon-idle") === true &&
+        timelineHandlers.has("mon-idle") === true &&
+        freshNewest.getAgentRunningState("mon-running") === false &&
+        timelineHandlers.has("mon-running") === false &&
+        releasedTimelines.includes("mon-running");
+
+      // `turn_completed` on `mon-idle` immediately flips running state to false
+      timelineHandlers.get("mon-idle")({
+        agentId: "mon-idle",
+        event: { type: "turn_completed", turnId: "t1" },
+      });
+      const stoppedOnTurnCompleted = freshNewest.getAgentRunningState("mon-idle") === false;
+
+      // `dispose()` releases directory + timeline subscriptions and clears observed state
+      stopMonitor();
+      const disposedCleanly =
+        dirReleased === true &&
+        timelineHandlers.size === 0 &&
+        freshNewest.getAgentRunningState("mon-idle") === undefined &&
+        freshNewest.getAgentRunningState("mon-running") === undefined;
+
+      freshNewest.replaceAgentRunningSnapshot([]);
+      freshNewest.resetNewestForTests("mon-running");
+      freshNewest.resetNewestForTests("mon-idle");
+
+      check(
+        "startAgentActivityMonitor tracks running agents, watches only running timelines, yields on assistant_message, and cleans up",
+        initialTrackedCorrectly &&
+          monPulsesPastWindow &&
+          stillPulsingAfterToolEvent &&
+          stoppedOnAssistantMessage &&
+          transitionedCorrectly &&
+          stoppedOnTurnCompleted &&
+          disposedCleanly,
+        JSON.stringify({
+          initialTrackedCorrectly,
+          monPulsesPastWindow,
+          stillPulsingAfterToolEvent,
+          stoppedOnAssistantMessage,
+          transitionedCorrectly,
+          stoppedOnTurnCompleted,
+          disposedCleanly,
+        }),
+      );
+    }
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);
