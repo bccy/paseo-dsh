@@ -442,10 +442,13 @@ const check = (name, pass, detail) => {
       // user-visible duplication), so they are compared exactly.
       const appliedRow = toggleIn(toggleApplied);
       const appliedLabel = appliedRow?.label;
-      const sep = SERVER_UI.settings.dshToggle.failureLabelSeparator;
+      const isZh = SERVER_UI.settings.dshToggle.on === "开启";
+      const stem = typeof appliedLabel === "string"
+        ? (isZh ? appliedLabel.replace(/模式$/, "").trim() : appliedLabel.replace(/\s+mode$/i, "").trim()) || appliedLabel.trim()
+        : "";
       const expectedOptionLabels = [
-        `${appliedLabel}${sep}${SERVER_UI.settings.dshToggle.on}`,
-        `${appliedLabel}${sep}${SERVER_UI.settings.dshToggle.off}`,
+        isZh ? `${stem}${SERVER_UI.settings.dshToggle.on}` : `${stem} ${SERVER_UI.settings.dshToggle.on}`,
+        isZh ? `${stem}${SERVER_UI.settings.dshToggle.off}` : `${stem} ${SERVER_UI.settings.dshToggle.off}`,
       ];
       const titleDict = firstToggle.title;
       const titleChoices = titleDict !== undefined && titleDict !== null && typeof titleDict === "object"

@@ -182,16 +182,32 @@ export function dshSettingLabel(
 }
 
 /**
- * One select option's label: `<switchLabel>：开启` / `<switchLabel>：关闭`
- * (`<switchLabel>: On` / `<switchLabel>: Off` in English), or the bare
- * localized on/off word when no switch name is given.
+ * Short stem of a switch's display name for compact toolbar/menu option copy:
+ * strips a trailing 「模式」 / `mode` suffix so 「破限模式」 + 「开启」 reads
+ * 「破限开启」 (and `Unrestricted mode` + `On` reads `Unrestricted On`) rather
+ * than a verbose `破限模式：开启` on Paseo 0.20's compact toolbar.
+ */
+function compactSwitchStem(switchLabel: string): string {
+  const trimmed = switchLabel.trim();
+  if (trimmed === "") return "";
+  if (LOCALE === "zh-CN") {
+    const stripped = trimmed.replace(/模式$/, "").trim();
+    return stripped !== "" ? stripped : trimmed;
+  }
+  const stripped = trimmed.replace(/\s+mode$/i, "").trim();
+  return stripped !== "" ? stripped : trimmed;
+}
+
+/**
+ * One select option's label: `<stem>开启` / `<stem>关闭` (`<stem> On` /
+ * `<stem> Off` in English), or the bare localized on/off word when no switch
+ * name is given.
  *
  * Paseo 0.20's composer toolbar renders a select trigger using only the
  * selected choice's `label` (without `control.label`), and the dropdown menu
- * lists only the choice labels with no title header. Bare `开启` / `关闭`
- * therefore displayed `[⚙ 关闭]` on the toolbar with no hint of which switch it
- * controlled; prefixing the switch's localized name keeps both the toolbar
- * button and the dropdown self-explanatory.
+ * lists only the choice labels with no title header. Keeping the option copy
+ * compact (`破限开启` / `破限关闭`) keeps both the toolbar button and the
+ * dropdown self-explanatory without repeating 「模式：」.
  *
  * @param value - the option's boolean state.
  * @param switchLabel - localized display name of the switch (from {@link dshSettingLabel}).
@@ -200,8 +216,9 @@ export function dshSettingLabel(
 export function dshSettingOptionLabel(value: boolean, switchLabel?: string): string {
   const copy = UI.settings.dshToggle;
   const state = value ? copy.on : copy.off;
-  const name = switchLabel?.trim();
-  return name ? `${name}${copy.failureLabelSeparator}${state}` : state;
+  const stem = switchLabel === undefined ? "" : compactSwitchStem(switchLabel);
+  if (stem === "") return state;
+  return LOCALE === "zh-CN" ? `${stem}${state}` : `${stem} ${state}`;
 }
 
 /**

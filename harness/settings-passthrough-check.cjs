@@ -376,8 +376,8 @@ process.on("exit", () => {
       enRow?.type === "select"
         && enRow?.value === "off"
         && JSON.stringify(enRow?.options) === JSON.stringify([
-          { label: "Unrestricted mode: On", value: "on" },
-          { label: "Unrestricted mode: Off", value: "off" },
+          { label: "Unrestricted On", value: "on" },
+          { label: "Unrestricted Off", value: "off" },
         ]),
       JSON.stringify(enRow),
     );
@@ -464,10 +464,10 @@ process.on("exit", () => {
     JSON.stringify(rowsA),
   );
   check(
-    "the select prefixes the switch's name onto each option so Paseo 0.20's toolbar and menu stay self-explanatory",
+    "the select prefixes a compact switch stem onto each option so Paseo 0.20's toolbar and menu stay concise and clear",
     JSON.stringify(rowsA[0]?.options) === JSON.stringify([
-      { label: "破限模式：开启", value: "on" },
-      { label: "破限模式：关闭", value: "off" },
+      { label: "破限开启", value: "on" },
+      { label: "破限关闭", value: "off" },
     ]),
     JSON.stringify(rowsA[0]?.options),
   );
@@ -1264,14 +1264,16 @@ process.on("exit", () => {
     ]),
   );
   check(
-    "dshSettingOptionLabel prefixes the switch's name when supplied and falls back to plain on/off otherwise",
-    dshSettingOptionLabel(true, "破限模式") === "破限模式：开启"
-      && dshSettingOptionLabel(false, "破限模式") === "破限模式：关闭"
+    "dshSettingOptionLabel strips trailing 模式 and prefixes the compact switch name when supplied",
+    dshSettingOptionLabel(true, "破限模式") === "破限开启"
+      && dshSettingOptionLabel(false, "破限模式") === "破限关闭"
+      && dshSettingOptionLabel(true, "自动保存") === "自动保存开启"
       && dshSettingOptionLabel(true) === "开启"
       && dshSettingOptionLabel(false) === "关闭",
     JSON.stringify([
       dshSettingOptionLabel(true, "破限模式"),
       dshSettingOptionLabel(false, "破限模式"),
+      dshSettingOptionLabel(true, "自动保存"),
       dshSettingOptionLabel(true),
       dshSettingOptionLabel(false),
     ]),
