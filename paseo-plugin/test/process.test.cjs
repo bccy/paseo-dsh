@@ -375,6 +375,8 @@ test("doctor detects npm DSH and treats an unavailable Windows Paseo CLI as opti
   writeFileSync(join(f.dir, "profiles", "paseo", "cordis.patch.yml"), "[]\n");
   // Isolate from a real desktop Paseo install on the test host so this case
   // exercises the "no Windows Paseo CLI found" warning path deterministically.
+  // Override rather than delete: libuv/Windows re-injects `ProgramFiles` when
+  // the variable is absent from a spawned process's environment block.
   const isolatedEnv = {};
   for (const [key, value] of Object.entries(f.env)) {
     const lower = key.toLowerCase();
@@ -382,7 +384,14 @@ test("doctor detects npm DSH and treats an unavailable Windows Paseo CLI as opti
     isolatedEnv[key] = value;
   }
   const result = spawnSync(process.execPath, [resolve(__dirname, "../bin/paseo-dsh.mjs"), "doctor"], {
-    env: { ...isolatedEnv, DSH_HOME: f.dir, DSH_PASEO_PROFILE: "paseo", PASEO_CLI: "missing-paseo" },
+    env: {
+      ...isolatedEnv,
+      ProgramFiles: join(f.dir, "no-program-files"),
+      LOCALAPPDATA: join(f.dir, "no-local-appdata"),
+      DSH_HOME: f.dir,
+      DSH_PASEO_PROFILE: "paseo",
+      PASEO_CLI: "missing-paseo",
+    },
     encoding: "utf8",
     timeout: 15000,
   });
