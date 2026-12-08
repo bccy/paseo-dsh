@@ -374,7 +374,7 @@ process.on("exit", () => {
     printCheck(
       "the DSH switch row is a select with fully English option labels",
       enRow?.type === "select"
-        && enRow?.value === "off"
+        && enRow?.value === "on"
         && JSON.stringify(enRow?.options) === JSON.stringify([
           { label: "Unrestricted On", value: "on" },
           { label: "Unrestricted Off", value: "off" },
@@ -960,8 +960,8 @@ process.on("exit", () => {
     `${String(setFrames().length - setMarkD)} set frame(s) during open`,
   );
   check(
-    "…and the open's config shows the runtime value, not the parked pick",
-    dshRows(configD)[0]?.value === "off",
+    "…and the open's config reflects the parked pick so Paseo's draft toolbar keeps the user's choice",
+    dshRows(configD)[0]?.value === "on",
     JSON.stringify(dshRows(configD)),
   );
   const markD = events.length;
@@ -1010,8 +1010,8 @@ process.on("exit", () => {
   const setMarkD2 = setFrames().length;
   const configD2 = await open(sessionD2, { providerOptions: { "dsh:dsh-unrestricted:enabled": false } });
   check(
-    "a fresh open carrying a legacy boolean pick parks it without writing",
-    setFrames().length === setMarkD2 && dshRows(configD2)[0]?.value === "on",
+    "a fresh open carrying a legacy boolean pick parks it without writing and reflects its normalised select value",
+    setFrames().length === setMarkD2 && dshRows(configD2)[0]?.value === "off",
     JSON.stringify({ frames: setFrames().length - setMarkD2, row: dshRows(configD2) }),
   );
   const markD2 = events.length;
@@ -1082,11 +1082,17 @@ process.on("exit", () => {
     );
   }
 
-  // ---- 6. a failed deferred write warns, but never blocks the prompt ------
+  // ---- 6. a failed deferred write warns, reverts config, and never blocks --
   writeSettingsFailure({ code: "conflict", message: "scripted conflict" });
   const sessionE = `settings-e-${Date.now()}`;
   const markE = events.length;
-  await open(sessionE, { providerOptions: { "dsh:dsh-unrestricted:enabled": "off" } });
+  const configE = await open(sessionE, { providerOptions: { "dsh:dsh-unrestricted:enabled": "off" } });
+  check(
+    "a fresh open reflects the parked pick before the first prompt runs",
+    dshRows(configE)[0]?.value === "off",
+    JSON.stringify(dshRows(configE)),
+  );
+  const markEPrompt = events.length;
   await prompt(sessionE, "prompt-pending-fail");
   const warningE = await until(
     (event) => event.type === "session.notice"
@@ -1094,7 +1100,15 @@ process.on("exit", () => {
       && event.notice?.title === "DSH 全局开关未能写回",
     "pending write failure warning",
     30000,
-    markE,
+    markEPrompt,
+  );
+  const revertedConfigE = await until(
+    (event) => event.type === "session.config"
+      && event.sessionId === sessionE
+      && dshRows(event)[0]?.value === "on",
+    "failed deferred write republishes runtime value",
+    30000,
+    markEPrompt,
   );
   const warningEDescription = String(warningE.notice?.description ?? "");
   check(
@@ -1112,8 +1126,8 @@ process.on("exit", () => {
     JSON.stringify(events.slice(markE).filter((event) => event.type === "session.prompt_result").length),
   );
   check(
-    "…and the runtime value is still the committed one",
-    dshRows(lastConfig(sessionE))[0]?.value === "on",
+    "…and session.config reverts back to the committed runtime value",
+    revertedConfigE !== undefined && dshRows(lastConfig(sessionE))[0]?.value === "on",
     JSON.stringify(dshRows(lastConfig(sessionE))),
   );
   writeSettingsFailure(undefined);
@@ -1148,15 +1162,48 @@ process.on("exit", () => {
   // ---- 7. a session that is never prompted writes nothing (draft path) ----
   const sessionF = `settings-f-${Date.now()}`;
   const setMarkF = setFrames().length;
-  await open(sessionF, { providerOptions: { "dsh:dsh-unrestricted:enabled": "off" } });
+  const configF = await open(sessionF, { providerOptions: { "dsh:dsh-unrestricted:enabled": "off" } });
   await conn.send({ type: "session.close", sessionId: sessionF });
   await until((event) => event.type === "session.closed" && event.sessionId === sessionF, "session F closed");
   await sleep(150);
   check(
-    "closing a draft session without prompting writes nothing",
-    setFrames().length === setMarkF,
-    `${String(setFrames().length - setMarkF)} set frame(s) after a never-prompted open`,
+    "closing a draft session without prompting reflects the pick on open and writes nothing",
+    dshRows(configF)[0]?.value === "off" && setFrames().length === setMarkF,
+    JSON.stringify({ value: dshRows(configF)[0]?.value, writes: setFrames().length - setMarkF }),
   );
+
+  // ---- 7b. configuring back to the runtime value before first prompt clears the parked pick --
+  const sessionF2 = `settings-f2-${Date.now()}`;
+  const setMarkF2 = setFrames().length;
+  const configF2 = await open(sessionF2, { providerOptions: { "dsh:dsh-unrestricted:enabled": "off" } });
+  const markF2Config = events.length;
+  await conn.send({
+    type: "session.configure",
+    requestId: "configure-clear-parked",
+    sessionId: sessionF2,
+    changes: { providerOptions: { "dsh:dsh-unrestricted:enabled": "on" } },
+  });
+  await until(
+    (event) => event.type === "request.completed" && event.requestId === "configure-clear-parked",
+    "configure clearing parked pick completed",
+    30000,
+    markF2Config,
+  );
+  await prompt(sessionF2, "prompt-after-clear-parked");
+  await sleep(150);
+  check(
+    "configuring back to the runtime value before first prompt clears the parked pick without writing",
+    dshRows(configF2)[0]?.value === "off"
+      && dshRows(lastConfig(sessionF2))[0]?.value === "on"
+      && setFrames().length === setMarkF2,
+    JSON.stringify({
+      openValue: dshRows(configF2)[0]?.value,
+      afterValue: dshRows(lastConfig(sessionF2))[0]?.value,
+      writes: setFrames().length - setMarkF2,
+    }),
+  );
+  await conn.send({ type: "session.close", sessionId: sessionF2 });
+  await until((event) => event.type === "session.closed" && event.sessionId === sessionF2, "session F2 closed");
 
   // ---- 8. a resumed session never writes its stored value ----------------
   //

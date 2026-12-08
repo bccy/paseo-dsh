@@ -1145,10 +1145,11 @@ export class DshSession {
     // the plain on/off words; the row's `label` carries the switch's name (see
     // {@link dshSettingOptionLabel} for why the name is not repeated there).
     for (const item of this.#dshSettings) {
+      const id = dshSettingId(item);
       const label = dshSettingLabel(item);
       controls.push({
         type: "select",
-        key: dshSettingId(item),
+        key: id,
         label,
         description: UI.settings.dshToggle.description,
         choices: [
@@ -1156,7 +1157,17 @@ export class DshSession {
           { label: dshSettingOptionLabel(false, label), value: dshSettingSelectValue(false) },
         ],
       });
-      providerOptions[dshSettingId(item)] = dshSettingSelectValue(item.field.value);
+      // Fresh opens (including Paseo's throwaway `listDraftControls` open) park
+      // `dsh:` picks in `#pendingDshSettings` instead of mutating the global
+      // profile immediately. Paseo 0.20 derives the draft toolbar's displayed
+      // value from `openOptionsPatch` against this config, so reporting the
+      // runtime value here snaps the draft button straight back until the first
+      // prompt runs. Reflect the parked pick in `providerOptions` so the
+      // toolbar matches what the user chose (and what the first prompt will
+      // write), while still writing nothing on open; resumed sessions never
+      // populate `#pendingDshSettings`.
+      const effectiveValue = this.#pendingDshSettings?.get(id) ?? item.field.value;
+      providerOptions[id] = dshSettingSelectValue(effectiveValue);
     }
     return {
       model: `${this.#route.provider}/${this.#route.model}`,
@@ -1392,6 +1403,12 @@ export class DshSession {
     this.#pendingDshSettings = pending.size === 0 ? undefined : pending;
   }
 
+  #clearPendingDshSetting(id: string): void {
+    if (this.#pendingDshSettings === undefined) return;
+    this.#pendingDshSettings.delete(id);
+    if (this.#pendingDshSettings.size === 0) this.#pendingDshSettings = undefined;
+  }
+
   /**
    * Apply the parked create-panel selections, before the first prompt.
    *
@@ -1411,6 +1428,7 @@ export class DshSession {
     this.#pendingDshSettings = undefined;
     const failures: string[] = [];
     let changed = false;
+    let reverted = false;
     for (const [id, requested] of pending) {
       const item = this.#dshSettings.find((candidate) => dshSettingId(candidate) === id);
       if (item === undefined) {
@@ -1429,6 +1447,7 @@ export class DshSession {
           item.field.value,
         );
         if (!applied.ok) {
+          reverted = true;
           failures.push(
             dshSettingFailureLine(
               dshSettingLabel(item),
@@ -1440,10 +1459,15 @@ export class DshSession {
         item.field = applied.field;
         changed = true;
       } catch (error) {
+        reverted = true;
         failures.push(dshSettingFailureLine(dshSettingLabel(item), messageOf(error)));
       }
     }
-    if (changed) {
+    // Republish when a write committed OR when a parked pick failed to land:
+    // `configState()` advertised the parked pick on open, so a failed write
+    // must push the real runtime value back to snap the composer out of the
+    // unapplied choice.
+    if (changed || reverted) {
       this.#options.emit({ type: "session.config", sessionId: this.id, config: this.configState() });
     }
     if (failures.length > 0) {
@@ -3023,7 +3047,10 @@ export class DshSession {
       if (!id.startsWith(DSH_SETTINGS_ID_PREFIX)) continue;
       if (requested === null) {
         // See the block comment above: the runtime's value is the only default
-        // this key has, so a reset request has nothing to write.
+        // this key has, so a reset request has nothing to write. Also clear any
+        // parked create-panel pick so the composer snaps back to the runtime
+        // value instead of keeping the parked choice.
+        this.#clearPendingDshSetting(id);
         this.#options.log(`ignoring reset request for DSH setting "${id}"; the runtime value is the only default`);
         continue;
       }
@@ -3031,6 +3058,10 @@ export class DshSession {
       if (requestedValue === undefined) {
         throw new Error(dshSettingUnexpectedValueMessage(id));
       }
+      // An explicit live configure supersedes any parked create-panel pick for
+      // this key — including toggling back to the runtime value (no write
+      // needed) or a refused write (whose catch republishes the runtime value).
+      this.#clearPendingDshSetting(id);
       const item = this.#dshSettings.find((candidate) => dshSettingId(candidate) === id);
       if (item === undefined) {
         // The row disappeared between the composer read and the click (the
