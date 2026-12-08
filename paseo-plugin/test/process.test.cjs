@@ -16,15 +16,31 @@
  *
  * Run with: `cd paseo-plugin && npm run test:process`
  */
+// Also teaches `require` to load the plugin's TypeScript sources, so the
+// regression modules under `test/process-regressions/` can assert the Windows
+// branches against the source of truth instead of a second build tree.
+require("./register-typescript.cjs");
+
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
-const { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = require("node:fs");
+const {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} = require("node:fs");
 const { tmpdir } = require("node:os");
 const { delimiter, join, resolve } = require("node:path");
 const { test } = require("node:test");
 
 const build = require("../../harness/plugin-build.cjs");
-const buildDir = build.buildPlugin({ dir: ".dbg-process-test", quiet: false });
+// `PASEO_PROCESS_BUILD_DIR` keeps parallel regression work from sharing one build
+// tree; the default is the path docs/HARNESS.md documents.
+const buildDir = build.buildPlugin({ dir: process.env.PASEO_PROCESS_BUILD_DIR ?? ".dbg-process-test", quiet: false });
 process.on("exit", () => {
   try {
     rmSync(buildDir, { recursive: true, force: true });
@@ -35,6 +51,18 @@ process.on("exit", () => {
 
 const { DshProcess, resolveDshBinary } = require(join(buildDir, "server", "dsh-process.js"));
 const { resolveDshCommand } = require(join(buildDir, "server", "dsh-command.mjs"));
+
+/**
+ * Per-user install roots `resolveDshCommand` probes after a PATH miss.
+ *
+ * A fixture must describe its own environment on every platform: a developer's
+ * real npm/fnm/Volta/Scoop directories (or a Windows CI runner's `%APPDATA%`)
+ * would otherwise leak into the launcher fallback and make these tests pass or
+ * fail depending on the machine. They are blanked rather than deleted because
+ * `DshProcess` layers the fixture env over `process.env` — on Windows the host
+ * values would come back through that spread.
+ */
+const WINDOWS_INSTALL_ROOT_ENV = ["APPDATA", "FNM_DIR", "NVM_SYMLINK", "LOCALAPPDATA", "USERPROFILE"];
 
 /**
  * A throwaway npm-style DSH install: `node_modules/@deepseek-ai/dsh` plus a
@@ -66,6 +94,9 @@ function fixture(t) {
   writeFileSync(join(dir, "dsh"), '#!/usr/bin/env node\nrequire("./node_modules/@deepseek-ai/dsh/cli.cjs");\n');
   chmodSync(join(dir, "dsh"), 0o755);
   const env = { ...process.env, TEST_MARKER: "session environment", DSH_PASEO_PROFILE: "profile 空白 & %PATH% ! ^ (test)" };
+  for (const key of Object.keys(env)) {
+    if (WINDOWS_INSTALL_ROOT_ENV.includes(key.toUpperCase())) env[key] = "";
+  }
   for (const key of Object.keys(env)) if (key.toLowerCase() === "path") delete env[key];
   env.PATH = dir + delimiter + (process.env.PATH ?? process.env.Path ?? "");
   delete env.DSH_BINARY;
@@ -255,22 +286,62 @@ test("direct Node launch preserves literal arguments, stdin, stderr and nonzero 
   assert.match(stderr, /fixture stderr/);
 });
 
-test("win32 explains an unresolved npm launcher instead of a bare spawn error", { timeout: 15000 }, async (t) => {
+// Two different Windows failures used to share one explanation, which made the
+// message ambiguous: "install DeepSeek Harness" is wrong advice when a shim *is*
+// installed but is not the official npm layout (a custom wrapper, a broken
+// package.json). The provider now distinguishes "nothing was found at all" from
+// "something was found but could not be resolved"; both keep the DSH_BINARY and
+// docs/WINDOWS.md pointers, and neither may use the other's diagnosis.
+test("win32 explains an unresolved non-official dsh.cmd instead of a bare spawn error", { timeout: 15000 }, async (t) => {
   const f = fixture(t);
   const priorBinary = process.env.DSH_BINARY;
   const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
   process.env.DSH_BINARY = "dsh.cmd";
-  // A PATH without any dsh shim: `resolveDshCommand` cannot resolve the command
-  // and Windows would otherwise fail with a bare ENOENT/EINVAL.
+  // A `.cmd` shim on PATH that is not the official npm layout: the resolver
+  // refuses to guess, and Windows would otherwise fail with a bare ENOENT/EINVAL.
+  const custom = join(f.dir, "custom-launcher");
+  mkdirSync(custom);
+  writeFileSync(join(custom, "dsh.cmd"), "@echo off\r\n");
+  f.env.PATH = custom;
+  try {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const s = session(t, f);
+    await assert.rejects(s.child.start(), (error) => {
+      assert.match(error.message, /Node entry point/);
+      assert.match(error.message, /official npm/);
+      assert.match(error.message, /DSH_BINARY/);
+      assert.match(error.message, /docs\/WINDOWS\.md/);
+      // The found launcher is named, so the fix ("replace this file") is obvious.
+      assert.match(error.message, /\(found: .*dsh\.cmd\)/);
+      assert.doesNotMatch(error.message, /could not find a dsh launcher/);
+      return true;
+    });
+  } finally {
+    Object.defineProperty(process, "platform", descriptor);
+    if (priorBinary === undefined) delete process.env.DSH_BINARY;
+    else process.env.DSH_BINARY = priorBinary;
+  }
+});
+
+test("win32 explains a completely missing dsh launcher instead of a bare spawn error", { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const priorBinary = process.env.DSH_BINARY;
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+  process.env.DSH_BINARY = "dsh.cmd";
+  // No dsh anywhere: not on PATH and (because fixture() blanks them) not in any
+  // common Windows install directory either.
   f.env.PATH = join(f.dir, "empty-path");
   mkdirSync(f.env.PATH);
   try {
     Object.defineProperty(process, "platform", { value: "win32" });
     const s = session(t, f);
     await assert.rejects(s.child.start(), (error) => {
-      assert.match(error.message, /Node entry point/);
+      assert.match(error.message, /could not find a dsh launcher/);
       assert.match(error.message, /DSH_BINARY/);
       assert.match(error.message, /docs\/WINDOWS\.md/);
+      assert.doesNotMatch(error.message, /Node entry point/);
+      assert.doesNotMatch(error.message, /official npm/);
+      assert.doesNotMatch(error.message, /layout/);
       return true;
     });
   } finally {
@@ -337,3 +408,24 @@ test("doctor tries the explicit PASEO_CLI executable before PATH discovery", (t)
   assert.ok(result.stdout.includes(`paseo ${process.version}`), result.stdout);
   assert.doesNotMatch(result.stdout, /paseo CLI version not checked/);
 });
+
+// ---------------------------------------------------------------------------
+// Windows-adaptation regressions, one module per area.
+//
+// Each module under `process-regressions/` exports `register(context)` and
+// registers its own `test()` cases. They run inside this same `node --test`
+// process (so `npm run test:process` covers them, and a separate build tree is
+// never paid for), and they live in their own files so parallel work on the
+// Windows adaptation never has to edit this file. The context is deliberately
+// small: the shared build directory plus the platform shim the tests above use.
+for (const name of readdirSync(join(__dirname, "process-regressions")).sort()) {
+  if (!name.endsWith(".cjs")) continue;
+  require(join(__dirname, "process-regressions", name))({
+    test,
+    assert,
+    buildDir,
+    asPlatform,
+    /** `require` a file out of the shared compiled plugin tree. */
+    requireBuilt: (relativePath) => require(join(buildDir, relativePath)),
+  });
+}

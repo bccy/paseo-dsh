@@ -243,6 +243,81 @@ export function dshHome(env: Readonly<Record<string, string | undefined>> = proc
   return resolve(expandHomePath(base));
 }
 
+/** One sibling profile whose `cordis.patch.yml` appears to carry a model route. */
+export interface SiblingRouteHint {
+  profile: string;
+  path: string;
+}
+
+/** The order sibling-route hints are listed in: `web` and `acp` first, then names. */
+const SIBLING_ROUTE_ORDER = ["web", "acp"];
+
+/**
+ * Whether one `cordis.patch.yml` text looks like it carries both halves of a
+ * model route: an `llm-pi-ai` entry and a `providers:` mapping.
+ *
+ * This is deliberately a light text scan rather than a YAML parse — the
+ * bootstrap path has no YAML dependency, and the only decision here is whether
+ * to print one "you can copy a route from here" line, where a false negative is
+ * acceptable and a false positive is not. Comment lines are stripped first so
+ * the starter template's commented-out example is not mistaken for a real route.
+ *
+ * @param text - the raw `cordis.patch.yml` contents.
+ * @returns whether the active (uncommented) text declares a provider route.
+ */
+function hasInlineModelRoute(text: string): boolean {
+  const active = text
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join("\n");
+  return active.includes("llm-pi-ai") && /^\s*providers\s*:/m.test(active);
+}
+
+/**
+ * Sibling profiles under the same DSH home that already have a model route.
+ *
+ * When this plugin writes the starter route patch because the current profile
+ * has none, another profile in the same home often already has one the user can
+ * copy from. Nothing is read out of that profile beyond the text scan and
+ * nothing is ever copied; the caller only prints the paths. Strictly read-only,
+ * and tolerant of a missing `profiles/` directory or unreadable files.
+ *
+ * @param home - absolute `$DSH_HOME`.
+ * @param profile - the current profile, excluded from the result.
+ * @returns the sibling route hints, ordered by {@link SIBLING_ROUTE_ORDER}.
+ */
+export function findSiblingRouteHints(home: string, profile: string): SiblingRouteHint[] {
+  const profilesDir = join(home, "profiles");
+  let entries;
+  try {
+    entries = readdirSync(profilesDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const hints: SiblingRouteHint[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === profile) continue;
+    const path = join(profilesDir, entry.name, "cordis.patch.yml");
+    let text: string;
+    try {
+      text = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    if (hasInlineModelRoute(text)) hints.push({ profile: entry.name, path });
+  }
+  return hints.sort((a, b) => {
+    const aRank = SIBLING_ROUTE_ORDER.indexOf(a.profile);
+    const bRank = SIBLING_ROUTE_ORDER.indexOf(b.profile);
+    if (aRank !== -1 || bRank !== -1) {
+      if (aRank === -1) return 1;
+      if (bRank === -1) return -1;
+      return aRank - bRank;
+    }
+    return a.profile < b.profile ? -1 : a.profile > b.profile ? 1 : 0;
+  });
+}
+
 function profilePackageJson(profile: string): string {
   return `${JSON.stringify(
     {
@@ -403,6 +478,18 @@ export function ensurePaseoProfile(): ProvisionResult {
   const patchCreated = !existsSync(patch);
   if (patchCreated) {
     writeFileSync(patch, Buffer.from(PROFILE_PATCH_TEMPLATE_BASE64, "base64"));
+    // The user now has the starter patch and has to write a route. If a sibling
+    // profile under the same DSH home already has one, say where to look instead
+    // of leaving them to rediscover it. Nothing is copied or modified.
+    const hints = findSiblingRouteHints(home, profile);
+    if (hints.length > 0) {
+      process.stderr.write(
+        `[dsh-paseo] another DSH profile under ${join(home, "profiles")} already has a model route: `
+          + `${hints.map((hint) => `${hint.profile} (${hint.path})`).join(", ")}. `
+          + "Nothing is copied automatically; merge the llm-pi-ai and agent-default-model entries "
+          + `you want into ${patch}\n`,
+      );
+    }
   }
 
   return { profile, dir, bridgeDir, bridgeFiles: Object.keys(BRIDGE_FILES).length, patchCreated };

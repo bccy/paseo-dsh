@@ -212,6 +212,30 @@ export function loadYaml(
     }
   | undefined;
 
+export interface PaseoLaunch {
+  command: string;
+  args: string[];
+  env: Readonly<Record<string, string | undefined>>;
+  windowsVerbatimArguments?: boolean;
+}
+
+export function windowsPaseoCandidates(
+  env?: Readonly<Record<string, string | undefined>>,
+): string[];
+
+export function resolvePaseoLaunch(
+  cmd: string,
+  args: readonly string[],
+  env?: Readonly<Record<string, string | undefined>>,
+  platform?: string,
+): PaseoLaunch | undefined;
+
+export function findReusableRouteProfiles(options?: {
+  dshHome?: string;
+  profile?: string;
+  yaml?: { name: string; module: { parse?: (s: string) => unknown; load?: (s: string) => unknown } };
+}): Array<{ profile: string; path: string }>;
+
 export function inspectInstallFiles(options?: Record<string, unknown>): DoctorFileInspection;
 
 export function runDoctorChecks(options?: Record<string, unknown>): RawDoctorReport;

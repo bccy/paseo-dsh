@@ -267,6 +267,7 @@ import {
   dshSettingFailureLine,
   dshSettingUnexpectedValueMessage,
   hasBuiltinMenuCopy,
+  permissionLabel,
   presetLabel,
   skillDescription,
 } from "./locale";
@@ -1085,12 +1086,14 @@ export class DshSession {
     // Surface DSH's permission presets as a composer control, so switching
     // between sandboxed and full access doesn't require typing /permission.
     //
-    // The label is the preset's own configured `name`, never its key: a
-    // deployment that renames presets (including into another language) must see
-    // its label, while `value` stays the key `/permission` accepts. DSH's
-    // per-preset `description` is still not carried: 0.16's `choices[].description`
-    // could hold it, but showing it is a UI change this options migration does
-    // not make — it stays on the bridge response.
+    // The choice `value` is the preset key and never changes; only the label is
+    // localized. DSH's built-in presets default their `name` to that key, so
+    // `permissionLabel` gives them copy in the current locale, while a
+    // deployment that renames presets (including into another language) still
+    // sees its configured name. `value` stays the key `/permission` accepts.
+    // DSH's per-preset `description` is still not carried: 0.16's
+    // `choices[].description` could hold it, but showing it is a UI change this
+    // options migration does not make — it stays on the bridge response.
     if (this.#permissionPresets.length > 0) {
       controls.push({
         type: "select",
@@ -1098,7 +1101,7 @@ export class DshSession {
         label: UI.settings.permission.label,
         description: UI.settings.permission.description,
         choices: this.#permissionPresets.map((preset) => ({
-          label: preset.name,
+          label: permissionLabel(preset.value, preset.name),
           value: preset.value,
         })),
       });

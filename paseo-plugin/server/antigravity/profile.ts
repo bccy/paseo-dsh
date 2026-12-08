@@ -47,6 +47,55 @@ function errorCode(error: unknown): string | undefined {
     : undefined;
 }
 
+/**
+ * The `type` argument for `fs.symlink` on this platform. Windows only allows directory symlinks
+ * when the process is elevated or Developer Mode is on; a junction needs neither. Every other
+ * combination (including Windows file links) returns `undefined` and leaves the default behavior.
+ */
+export function linkModeForTarget(
+  isDirectory: boolean,
+  platform: NodeJS.Platform,
+): "junction" | "file" | undefined {
+  return platform === "win32" && isDirectory ? "junction" : undefined;
+}
+
+/**
+ * EPERM/EACCES while creating a link on Windows almost always means Developer Mode is off and the
+ * process is not elevated; the caller degrades instead of failing the whole profile sync.
+ */
+export function isWindowsLinkPrivilegeError(error: unknown, platform: NodeJS.Platform): boolean {
+  if (platform !== "win32") return false;
+  const code = errorCode(error);
+  return code === "EPERM" || code === "EACCES";
+}
+
+/** Links whose Windows file-symlink fallback already warned in this process (one warning per link). */
+const warnedSkippedFileLinks = new Set<string>();
+
+function warnSkippedWindowsFileLink(link: string, target: string, error: unknown): void {
+  if (warnedSkippedFileLinks.has(link)) return;
+  warnedSkippedFileLinks.add(link);
+  console.warn(
+    "dsh-paseo/antigravity: Windows file symlinks need Developer Mode or an elevated process; " +
+      `skipped link=${link} target=${target} (${errorCode(error) ?? "EPERM"}). ` +
+      "The profile keeps no link here; move the file or enable Developer Mode to mirror it.",
+  );
+}
+
+/**
+ * On Windows a directory link is created as a junction (no elevation needed), but only when the
+ * link target is an absolute path that still resolves to a directory. Junctions normalize their
+ * target to an absolute path, so relative or dangling targets keep the verbatim symlink call.
+ */
+async function windowsDirectoryLinkType(
+  linkTarget: string,
+  linkDir: string,
+): Promise<"junction" | "file" | undefined> {
+  if (process.platform !== "win32" || !path.isAbsolute(linkTarget)) return undefined;
+  const targetStat = await fs.stat(path.resolve(linkDir, linkTarget)).catch(() => null);
+  return linkModeForTarget(Boolean(targetStat?.isDirectory()), process.platform);
+}
+
 async function readDirSafe(dir: string): Promise<Dirent[]> {
   try {
     return await fs.readdir(dir, { withFileTypes: true });
@@ -60,6 +109,10 @@ async function readDirSafe(dir: string): Promise<Dirent[]> {
  * Ensures `link` is a symlink to `target`. Leaves real files and directories alone.
  * Refuses self-referential links (`link === target`) and cross-profile targets so a
  * misconfigured `HOME` can never create an `ELOOP` symlink cycle.
+ *
+ * On Windows directories are linked as junctions, which need no elevation. A file link still needs
+ * Developer Mode or an elevated process; when that is missing the link is skipped with one warning
+ * (never copying the file) so profile sync succeeds without breaking credential isolation.
  */
 async function ensureLink(link: string, target: string): Promise<void> {
   const resolvedLink = path.resolve(link);
@@ -85,9 +138,15 @@ async function ensureLink(link: string, target: string): Promise<void> {
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
   }
+  const targetStat = await fs.stat(target).catch(() => null);
+  const isDirectory = Boolean(targetStat?.isDirectory());
   try {
-    await fs.symlink(target, link);
+    await fs.symlink(target, link, linkModeForTarget(isDirectory, process.platform));
   } catch (error) {
+    if (!isDirectory && isWindowsLinkPrivilegeError(error, process.platform)) {
+      warnSkippedWindowsFileLink(link, target, error);
+      return;
+    }
     if (errorCode(error) !== "EEXIST") throw error;
   }
 }
@@ -570,7 +629,10 @@ async function moveAcrossVolumes(accountId: string, source: string, target: stri
   if (!stat) return;
   if (stat.isSymbolicLink()) {
     const linkTarget = await fs.readlink(source);
-    await fs.symlink(linkTarget, target);
+    // Move the link itself, never its contents. On Windows a directory target becomes a junction
+    // (see windowsDirectoryLinkType); relative or dangling targets stay a verbatim symlink, and a
+    // Windows file link without Developer Mode still fails loudly here rather than losing the file.
+    await fs.symlink(linkTarget, target, await windowsDirectoryLinkType(linkTarget, path.dirname(source)));
     if ((await profileEntry(accountId, source))?.isSymbolicLink()) {
       await fs.unlink(source).catch(() => undefined);
     }

@@ -67,8 +67,12 @@ export interface PathResolveOptions {
   paseoHome?: string;
   homeDir?: string;
   pathEnv?: string;
-  /** Override default system search paths (`["/opt/homebrew/bin/agy", "/usr/local/bin/agy"]`), primarily for tests. */
+  /** Override default system search paths (POSIX `["/opt/homebrew/bin/agy", "/usr/local/bin/agy"]`), primarily for tests. */
   systemCandidates?: readonly string[];
+  /** Target platform for path/PATH/executable-name rules. Defaults to `process.platform`; tests pass `"win32"` on a POSIX host. */
+  platform?: NodeJS.Platform;
+  /** Environment for platform-specific defaults such as `LOCALAPPDATA`. Defaults to `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface MigrateOptions {
@@ -143,22 +147,77 @@ function errorCode(error: unknown): string | undefined {
     : undefined;
 }
 
-function buildAgyCandidates(
+/**
+ * Where agy falls back to when neither the configured command nor PATH finds it.
+ * Windows installs the CLI under `%LOCALAPPDATA%\agy\bin\agy.exe`; POSIX keeps the Homebrew and
+ * `/usr/local` locations. `env` supplies `LOCALAPPDATA` (an explicitly passed list always wins).
+ */
+export function defaultAgySystemCandidates(
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string[] {
+  if (platform !== "win32") return ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"];
+  const localAppDataKey = Object.keys(env)
+    .sort()
+    .find((key) => key.toLowerCase() === "localappdata");
+  const localAppData = (localAppDataKey ? env[localAppDataKey] : undefined)?.trim();
+  return [
+    path.join(localAppData ? localAppData : path.join(homeDir, "AppData", "Local"), "agy", "bin", "agy.exe"),
+  ];
+}
+
+function hasWindowsExtension(name: string): boolean {
+  return path.win32.extname(name) !== "";
+}
+
+/**
+ * The executable names to look up in every PATH directory. A bare `agy` on Windows means
+ * `agy.exe` first, then the script shims, mirroring the order a Windows shell tries them.
+ */
+function agyLookupNames(configured: string | null, platform: NodeJS.Platform): string[] {
+  const bare =
+    configured && !configured.includes("/") && !configured.includes("\\") ? configured : "agy";
+  if (platform !== "win32" || hasWindowsExtension(bare)) return [bare];
+  return [`${bare}.exe`, `${bare}.cmd`, `${bare}.bat`];
+}
+
+/** A configured command is a path when it carries either separator; win32 users type `\`. */
+function isPathLikeCommand(configured: string, platform: NodeJS.Platform): boolean {
+  return configured.includes("/") || (platform === "win32" && configured.includes("\\"));
+}
+
+/**
+ * Ordered candidate list for agy: the configured command first, then every PATH directory, then
+ * `~/.local/bin`, then the platform install locations. A configured bare name is expanded through
+ * the platform executable names but is never treated as a path.
+ */
+export function buildAgyCandidates(
   configured: string | null,
   homeDir: string,
   pathEnv: string,
-  systemCandidates: readonly string[] = ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"],
+  systemCandidates?: readonly string[],
+  platform: NodeJS.Platform = process.platform,
 ): string[] {
+  const windows = platform === "win32";
   const candidates: string[] = [];
-  if (configured) {
-    if (path.isAbsolute(configured)) candidates.push(configured);
-    else if (configured.includes("/")) candidates.push(path.resolve(homeDir, configured));
+  if (configured && isPathLikeCommand(configured, platform)) {
+    const absolute = windows ? path.win32.isAbsolute(configured) : path.isAbsolute(configured);
+    candidates.push(absolute ? configured : path.resolve(homeDir, configured));
   }
-  const name = configured && !configured.includes("/") ? configured : "agy";
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (dir) candidates.push(path.join(dir, name));
+  const names = agyLookupNames(configured, platform);
+  const separator = windows ? ";" : path.delimiter;
+  for (const rawDir of pathEnv.split(separator)) {
+    let dir = windows ? rawDir.trim() : rawDir;
+    // Windows PATH entries are often quoted (`"C:\Program Files\agy"`) to survive spaces.
+    if (windows && dir.length >= 2 && dir.startsWith('"') && dir.endsWith('"')) {
+      dir = dir.slice(1, -1);
+    }
+    if (!dir) continue;
+    for (const name of names) candidates.push(path.join(dir, name));
   }
-  candidates.push(path.join(homeDir, ".local", "bin", "agy"), ...systemCandidates);
+  candidates.push(path.join(homeDir, ".local", "bin", windows ? "agy.exe" : "agy"));
+  candidates.push(...(systemCandidates ?? defaultAgySystemCandidates(homeDir, platform)));
   return candidates;
 }
 
@@ -177,6 +236,11 @@ function parseConfiguredAgyCommand(raw: string): string | null {
   return null;
 }
 
+/**
+ * Tests a candidate the way the platform does. On win32 `constants.X_OK` behaves like `F_OK` (Node
+ * documents X_OK as a no-op there), so existence of a regular file returned by the PATH/PATHEXT
+ * lookup is enough; that lookup already restricts the names a Windows shell would execute.
+ */
 async function isExecutable(file: string): Promise<boolean> {
   try {
     const stat = await fs.stat(file);
@@ -188,6 +252,7 @@ async function isExecutable(file: string): Promise<boolean> {
   }
 }
 
+/** Synchronous counterpart to `isExecutable()` (win32: `X_OK` is a no-op, see above). */
 function isExecutableSync(file: string): boolean {
   try {
     const stat = fsSync.statSync(file);
@@ -220,11 +285,14 @@ function configuredAgyCommandSync(paseoHomeDir: string): string | null {
 
 /** Finds the agy executable the same way a user would expect: config override, PATH, usual installs. */
 export async function resolveAgy(options?: PathResolveOptions): Promise<string | null> {
+  const platform = options?.platform ?? process.platform;
+  const env = options?.env ?? process.env;
   const paseoHomeDir = options?.paseoHome ?? paseoHome();
   const homeDir = options?.homeDir ?? REAL_HOME;
-  const pathEnv = options?.pathEnv ?? process.env.PATH ?? "";
+  const pathEnv = options?.pathEnv ?? env.PATH ?? "";
   const configured = await configuredAgyCommand(paseoHomeDir);
-  const candidates = buildAgyCandidates(configured, homeDir, pathEnv, options?.systemCandidates);
+  const systemCandidates = options?.systemCandidates ?? defaultAgySystemCandidates(homeDir, platform, env);
+  const candidates = buildAgyCandidates(configured, homeDir, pathEnv, systemCandidates, platform);
   for (const candidate of candidates) {
     if (await isExecutable(candidate)) return candidate;
   }
@@ -233,11 +301,14 @@ export async function resolveAgy(options?: PathResolveOptions): Promise<string |
 
 /** Synchronous counterpart to `resolveAgy()`, used during synchronous plugin hook registration. */
 export function resolveAgySync(options?: PathResolveOptions): string | null {
+  const platform = options?.platform ?? process.platform;
+  const env = options?.env ?? process.env;
   const paseoHomeDir = options?.paseoHome ?? paseoHome();
   const homeDir = options?.homeDir ?? REAL_HOME;
-  const pathEnv = options?.pathEnv ?? process.env.PATH ?? "";
+  const pathEnv = options?.pathEnv ?? env.PATH ?? "";
   const configured = configuredAgyCommandSync(paseoHomeDir);
-  const candidates = buildAgyCandidates(configured, homeDir, pathEnv, options?.systemCandidates);
+  const systemCandidates = options?.systemCandidates ?? defaultAgySystemCandidates(homeDir, platform, env);
+  const candidates = buildAgyCandidates(configured, homeDir, pathEnv, systemCandidates, platform);
   for (const candidate of candidates) {
     if (isExecutableSync(candidate)) return candidate;
   }
@@ -345,6 +416,22 @@ export async function detectAntigravityPresence(options?: PresenceCheckOptions):
 }
 
 /**
+ * "junction" for a Windows symlink whose stored target is an absolute path that still resolves to
+ * a directory. A directory symlink needs Developer Mode or elevation on Windows, while a junction
+ * does not. Junctions normalize their target to an absolute path, so relative or dangling targets
+ * keep the plain symlink call and their verbatim meaning (which is what migration must preserve).
+ */
+async function windowsDirectoryLinkType(
+  link: string,
+  linkTarget: string,
+): Promise<"junction" | "file" | undefined> {
+  if (process.platform !== "win32" || !path.isAbsolute(linkTarget)) return undefined;
+  const targetStat = await fs.stat(link).catch(() => null); // stat follows the link
+  if (!targetStat?.isDirectory()) return undefined;
+  return "junction";
+}
+
+/**
  * Recursively copies a file, directory, or symlink without ever dereferencing symlinks.
  * Special files (sockets, FIFOs, devices) are skipped safely.
  */
@@ -352,7 +439,10 @@ async function copyPreservingSymlinks(src: string, dest: string): Promise<void> 
   const stat = await fs.lstat(src);
   if (stat.isSymbolicLink()) {
     const linkTarget = await fs.readlink(src);
-    await fs.symlink(linkTarget, dest);
+    // Copy the link itself, never its contents: dereferencing here would copy the user's real
+    // HOME files into plugin data. On Windows only an absolute directory target becomes a
+    // junction; everything else keeps the verbatim symlink call (see windowsDirectoryLinkType).
+    await fs.symlink(linkTarget, dest, await windowsDirectoryLinkType(src, linkTarget));
     return;
   }
   if (stat.isDirectory()) {

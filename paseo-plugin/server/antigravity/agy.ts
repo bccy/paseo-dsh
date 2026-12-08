@@ -16,15 +16,25 @@ export const FAKE_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
  * hides the keyring sign-in; AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 explicitly selects file-backed
  * sign-in (with SSH_CONNECTION kept for older agy builds). ANTIGRAVITY_HOME is ignored by agy,
  * but Paseo's built-in usage source reads it to show the quota of the account the agent runs on.
+ *
+ * Windows native programs (agy included) read USERPROFILE, not HOME, so on win32 both must point
+ * at the profile HOME; setting HOME alone would leave the real user profile visible and defeat the
+ * per-account isolation. `platform` is a parameter so the win32 branch is testable on POSIX hosts.
  */
-export function sessionEnv(accountId: string, current: Readonly<Record<string, string>>): Record<string, string> {
+export function sessionEnv(
+  accountId: string,
+  current: Readonly<Record<string, string>>,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
   if (accountId === SYSTEM_ACCOUNT_ID) return {};
-  return {
+  const env: Record<string, string> = {
     HOME: profileHome(accountId),
     SSH_CONNECTION: current.SSH_CONNECTION || FAKE_SSH_CONNECTION,
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
     ANTIGRAVITY_HOME: profileCliDir(accountId),
   };
+  if (platform === "win32") env.USERPROFILE = profileHome(accountId);
+  return env;
 }
 
 /** Full environment for the plugin's own agy calls (probes and sign-in). */
@@ -32,7 +42,7 @@ export function commandEnv(accountId: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   const base: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) if (value !== undefined) base[key] = value;
-  Object.assign(env, sessionEnv(accountId, base));
+  Object.assign(env, sessionEnv(accountId, base, process.platform));
   // Never let a probe or sign-in open a browser on the daemon host or update the CLI.
   env.BROWSER = "/usr/bin/false";
   env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";

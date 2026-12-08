@@ -26,10 +26,10 @@
  * @module paseo-dsh/server/doctor-core
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveDshCommand } from "./dsh-command.mjs";
 
@@ -158,6 +158,8 @@ function runSync(cmd, args, opts = {}) {
       env: opts.env,
       cwd: opts.cwd,
       timeout: opts.timeoutMs,
+      windowsHide: true,
+      ...(opts.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     }).trim();
     // Exit 0 with nothing on stdout is not a version, and treating `""` as one
     // printed `[ok] dsh ` with the line check silently skipped.
@@ -202,6 +204,8 @@ function runAsync(cmd, args, opts = {}) {
         stdio: ["ignore", "pipe", "ignore"],
         env: opts.env,
         cwd: opts.cwd,
+        windowsHide: true,
+        ...(opts.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
     } catch {
       resolveRun(undefined);
@@ -621,34 +625,270 @@ export function credentialContract(document, text, path) {
   return { refs, problems, legacy };
 }
 
-function findPaseoSync(env, execFn, checkBundledPaseo, cwd) {
+/**
+ * Case-insensitive environment lookup. Windows environment variable names are
+ * case-insensitive (`ProgramFiles` / `PROGRAMFILES` / `ComSpec` / `COMSPEC`),
+ * and a caller may hand this module an env copied from either a daemon or a
+ * child with a different spelling. When an env carries duplicate spellings the
+ * first sorted key wins, so the result is deterministic.
+ *
+ * @param {Readonly<Record<string, string | undefined>>} env
+ * @param {string} name
+ * @returns {string | undefined}
+ */
+function envValueInsensitive(env, name) {
+  const key = Object.keys(env)
+    .sort()
+    .find((candidate) => candidate.toLowerCase() === name.toLowerCase());
+  return key === undefined ? undefined : env[key];
+}
+
+/**
+ * The CLI locations a Windows Paseo desktop install ships, in priority order.
+ * Pure (only joins environment values), so a synthetic env can drive it on any
+ * host.
+ *
+ * @param {Readonly<Record<string, string | undefined>>} [env]
+ * @returns {string[]}
+ */
+export function windowsPaseoCandidates(env = {}) {
+  const candidates = [];
+  const programFiles = envValueInsensitive(env, "ProgramFiles");
+  if (programFiles !== undefined && programFiles.trim() !== "") {
+    candidates.push(join(programFiles, "Paseo", "resources", "bin", "paseo.cmd"));
+  }
+  const localAppData = envValueInsensitive(env, "LocalAppData");
+  if (localAppData !== undefined && localAppData.trim() !== "") {
+    candidates.push(join(localAppData, "Programs", "Paseo", "resources", "bin", "paseo.cmd"));
+  }
+  return candidates;
+}
+
+/**
+ * Everything the `cmd.exe /c` fallback may receive: the doctor only ever asks
+ * `--version` or `plugin ls`, and a character outside this grammar would change
+ * the meaning of the command line cmd.exe parses. An argument that cannot be
+ * proven safe makes the probe fail loudly (no launch) instead of being injected.
+ */
+const SHELL_SAFE_ARG = /^[A-Za-z0-9._-]+$/;
+
+/** Characters `cmd.exe` interprets as command/env/redirection metacharacters. */
+const SHELL_UNSAFE_CMD = /["&|<>^%!\r\n()]/;
+
+/**
+ * Turn one Paseo CLI path into a launch that never needs a command shell.
+ *
+ * `paseo.cmd` cannot be executed directly on Windows (`spawn`/`execFile` fail
+ * with EINVAL), and the two safe shapes are:
+ *   1. the desktop app layout — `<app>\resources\bin\paseo.cmd` beside
+ *      `<app>\Paseo.exe`, `<app>\resources\app.asar`, and the bundled daemon
+ *      entrypoint. Running `Paseo.exe --disable-warning=DEP0040
+ *      <node-entrypoint-runner.js> node-script <app.asar/...@getpaseo/cli/...>
+ *      ...args` with `ELECTRON_RUN_AS_NODE=1` and `PASEO_NODE_ENV=production`
+ *      matches Paseo's own `paseo.cmd` while keeping argv, stdio and
+ *      termination native;
+ *   2. otherwise `cmd.exe /d /s /c ""cmd" args"` with `windowsVerbatimArguments`
+ *      and every argument already checked against {@link SHELL_SAFE_ARG} (and
+ *      the command path free of {@link SHELL_UNSAFE_CMD}). Arguments are never
+ *      passed through unvalidated, and a path rejected here is reported as
+ *      "not found" rather than silently reinterpreted.
+ *
+ * Non-Windows platforms and non-`.cmd`/`.bat` commands are returned unchanged.
+ *
+ * @param {string} cmd - Paseo CLI path (or bare name) to execute.
+ * @param {readonly string[]} args - probe args; copied into the result.
+ * @param {Readonly<Record<string, string | undefined>>} [env]
+ * @param {string} [platform]
+ * @returns {{ command: string, args: string[], env: Readonly<Record<string, string | undefined>>, windowsVerbatimArguments?: boolean } | undefined}
+ */
+export function resolvePaseoLaunch(cmd, args, env = {}, platform = process.platform) {
+  const launchArgs = [...args];
+  if (platform !== "win32" || !/\.(?:cmd|bat)$/i.test(cmd)) {
+    return { command: cmd, args: launchArgs, env };
+  }
+  if (/^paseo\.cmd$/i.test(basename(cmd))) {
+    const resourcesDir = dirname(dirname(cmd));
+    const appDir = dirname(resourcesDir);
+    const exe = join(appDir, "Paseo.exe");
+    const runner = join(resourcesDir, "app.asar.unpacked", "dist", "daemon", "node-entrypoint-runner.js");
+    const asar = join(resourcesDir, "app.asar");
+    const cliEntry = join(asar, "node_modules", "@getpaseo", "cli", "dist", "index.js");
+    if (existsSync(exe) && existsSync(runner) && existsSync(asar)) {
+      return {
+        command: exe,
+        args: ["--disable-warning=DEP0040", runner, "node-script", cliEntry, ...launchArgs],
+        env: {
+          ...env,
+          ELECTRON_RUN_AS_NODE: "1",
+          PASEO_NODE_ENV: "production",
+          PASEO_CLI: cmd,
+        },
+      };
+    }
+  }
+  if (typeof cmd !== "string" || cmd.trim() === "" || SHELL_UNSAFE_CMD.test(cmd)) return undefined;
+  if (!launchArgs.every((arg) => typeof arg === "string" && SHELL_SAFE_ARG.test(arg))) return undefined;
+  const comSpec = envValueInsensitive(env, "ComSpec");
+  const shell = comSpec !== undefined && comSpec.trim() !== "" ? comSpec : "cmd.exe";
+  // With `cmd.exe /d /s /c` and `windowsVerbatimArguments: true`, `/s` strips
+  // the outer pair of quotes and executes the inner quoted path + args cleanly
+  // even when `cmd` contains spaces (e.g. `C:\Program Files\...`).
+  const inner = launchArgs.length === 0 ? `"${cmd}"` : `"${cmd}" ${launchArgs.join(" ")}`;
+  return {
+    command: shell,
+    args: ["/d", "/s", "/c", `"${inner}"`],
+    env,
+    windowsVerbatimArguments: true,
+  };
+}
+
+/** Executable names a Windows Paseo install may put on PATH, in probe order. */
+const PASEO_WIN_NAMES = ["paseo.exe", "paseo.cmd", "paseo.bat"];
+
+/**
+ * Existing `paseo.exe` / `paseo.cmd` / `paseo.bat` files on the Windows PATH.
+ * Node cannot resolve a `.cmd` itself, so PATH search plus
+ * {@link resolvePaseoLaunch} is what makes the PATH case work at all. `.exe`
+ * wins across the whole PATH before any `.cmd`/`.bat` is tried.
+ *
+ * @param {Readonly<Record<string, string | undefined>>} env
+ * @param {string} platform
+ * @param {string} cwd
+ * @returns {string[]}
+ */
+function paseoCandidatesOnPath(env, platform, cwd) {
+  const pathKey = Object.keys(env)
+    .sort()
+    .find((key) => key.toLowerCase() === "path");
+  const pathValue = pathKey === undefined ? "" : (env[pathKey] ?? "");
+  const separator = platform === "win32" ? ";" : delimiter;
+  const directories = pathValue
+    .split(separator)
+    .map((entry) => entry.replace(/^"|"$/g, "").trim())
+    .filter((entry) => entry !== "")
+    .map((entry) => resolve(cwd, entry));
+  const candidates = [];
+  for (const name of PASEO_WIN_NAMES) {
+    for (const directory of directories) {
+      const candidate = join(directory, name);
+      if (existsSync(candidate)) candidates.push(candidate);
+    }
+  }
+  return candidates;
+}
+
+/**
+ * Probe one Paseo CLI candidate with `--version` through a shell-free launch.
+ * `cmd` is kept in the result for wording even when the launch command differs
+ * (desktop `Paseo.exe` or `cmd.exe`).
+ */
+function probePaseoSync(cmd, env, platform, execFn, cwd) {
+  const launch = resolvePaseoLaunch(cmd, ["--version"], env, platform);
+  if (launch === undefined) return undefined;
+  const version = execFn(launch.command, launch.args, {
+    env: launch.env,
+    cwd,
+    timeoutMs: CLI_PROBE_TIMEOUT_MS,
+    ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
+  return version === undefined ? undefined : { cmd, version, launch };
+}
+
+async function probePaseoAsync(cmd, env, platform, execFn, cwd, signal, timeoutMs) {
+  const launch = resolvePaseoLaunch(cmd, ["--version"], env, platform);
+  if (launch === undefined) return undefined;
+  const version = await execFn(launch.command, launch.args, {
+    env: launch.env,
+    cwd,
+    signal,
+    timeoutMs,
+    ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
+  return version === undefined ? undefined : { cmd, version, launch };
+}
+
+/** `paseo plugin ls` through the same shell-free launch as the version probe. */
+function listPaseoPluginsSync(cmd, env, platform, execFn, cwd) {
+  const launch = resolvePaseoLaunch(cmd, ["plugin", "ls"], env, platform);
+  if (launch === undefined) return undefined;
+  return execFn(launch.command, launch.args, {
+    env: launch.env,
+    cwd,
+    timeoutMs: CLI_PROBE_TIMEOUT_MS,
+    ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
+}
+
+async function listPaseoPluginsAsync(cmd, env, platform, execFn, cwd, signal, timeoutMs) {
+  const launch = resolvePaseoLaunch(cmd, ["plugin", "ls"], env, platform);
+  if (launch === undefined) return undefined;
+  return execFn(launch.command, launch.args, {
+    env: launch.env,
+    cwd,
+    signal,
+    timeoutMs,
+    ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
+}
+
+function findPaseoSync(env, execFn, checkBundledPaseo, cwd, platform = process.platform) {
   // Prefer the app-bundled CLI: a `paseo` on PATH is often a stale npm install.
   if (env.PASEO_CLI) {
-    const version = execFn(env.PASEO_CLI, ["--version"], { env, cwd, timeoutMs: CLI_PROBE_TIMEOUT_MS });
-    if (version !== undefined) return { cmd: env.PASEO_CLI, version };
+    const found = probePaseoSync(env.PASEO_CLI, env, platform, execFn, cwd);
+    if (found !== undefined) return found;
   }
-  const bundled = "/Applications/Paseo.app/Contents/Resources/bin/paseo";
-  if (checkBundledPaseo && existsSync(bundled)) {
-    const v = execFn(bundled, ["--version"], { env, cwd, timeoutMs: CLI_PROBE_TIMEOUT_MS });
-    if (v !== undefined) return { cmd: bundled, version: v };
+  // A Windows desktop install ships the CLI inside the app and does not put it
+  // on PATH; the npm `paseo.cmd` shim is a separate install.
+  if (platform === "win32") {
+    for (const candidate of windowsPaseoCandidates(env)) {
+      if (!existsSync(candidate)) continue;
+      const found = probePaseoSync(candidate, env, platform, execFn, cwd);
+      if (found !== undefined) return found;
+    }
+  } else {
+    const bundled = "/Applications/Paseo.app/Contents/Resources/bin/paseo";
+    if (checkBundledPaseo && existsSync(bundled)) {
+      const found = probePaseoSync(bundled, env, platform, execFn, cwd);
+      if (found !== undefined) return found;
+    }
   }
-  const v = execFn("paseo", ["--version"], { env, cwd, timeoutMs: CLI_PROBE_TIMEOUT_MS });
-  if (v !== undefined) return { cmd: "paseo", version: v };
+  const direct = probePaseoSync("paseo", env, platform, execFn, cwd);
+  if (direct !== undefined) return direct;
+  if (platform === "win32") {
+    for (const candidate of paseoCandidatesOnPath(env, platform, cwd)) {
+      const found = probePaseoSync(candidate, env, platform, execFn, cwd);
+      if (found !== undefined) return found;
+    }
+  }
   return undefined;
 }
 
-async function findPaseoAsync(env, execFn, checkBundledPaseo, cwd, signal, timeoutMs) {
+async function findPaseoAsync(env, execFn, checkBundledPaseo, cwd, signal, timeoutMs, platform = process.platform) {
   if (env.PASEO_CLI) {
-    const version = await execFn(env.PASEO_CLI, ["--version"], { env, cwd, signal, timeoutMs });
-    if (version !== undefined) return { cmd: env.PASEO_CLI, version };
+    const found = await probePaseoAsync(env.PASEO_CLI, env, platform, execFn, cwd, signal, timeoutMs);
+    if (found !== undefined) return found;
   }
-  const bundled = "/Applications/Paseo.app/Contents/Resources/bin/paseo";
-  if (checkBundledPaseo && existsSync(bundled)) {
-    const v = await execFn(bundled, ["--version"], { env, cwd, signal, timeoutMs });
-    if (v !== undefined) return { cmd: bundled, version: v };
+  if (platform === "win32") {
+    for (const candidate of windowsPaseoCandidates(env)) {
+      if (!existsSync(candidate)) continue;
+      const found = await probePaseoAsync(candidate, env, platform, execFn, cwd, signal, timeoutMs);
+      if (found !== undefined) return found;
+    }
+  } else {
+    const bundled = "/Applications/Paseo.app/Contents/Resources/bin/paseo";
+    if (checkBundledPaseo && existsSync(bundled)) {
+      const found = await probePaseoAsync(bundled, env, platform, execFn, cwd, signal, timeoutMs);
+      if (found !== undefined) return found;
+    }
   }
-  const v = await execFn("paseo", ["--version"], { env, cwd, signal, timeoutMs });
-  if (v !== undefined) return { cmd: "paseo", version: v };
+  const direct = await probePaseoAsync("paseo", env, platform, execFn, cwd, signal, timeoutMs);
+  if (direct !== undefined) return direct;
+  if (platform === "win32") {
+    for (const candidate of paseoCandidatesOnPath(env, platform, cwd)) {
+      const found = await probePaseoAsync(candidate, env, platform, execFn, cwd, signal, timeoutMs);
+      if (found !== undefined) return found;
+    }
+  }
   return undefined;
 }
 
@@ -728,6 +968,82 @@ function providerProfiles(entry) {
   const providers = config.providers;
   if (providers === null || typeof providers !== "object" || Array.isArray(providers)) return undefined;
   return providers;
+}
+
+/** The order sibling-route hints are listed in: `web` and `acp` first. */
+const REUSABLE_PROFILE_ORDER = ["web", "acp"];
+
+/** Stable ordering for {@link findReusableRouteProfiles}: web, acp, then names. */
+function compareReusableProfiles(a, b) {
+  const aRank = REUSABLE_PROFILE_ORDER.indexOf(a.profile);
+  const bRank = REUSABLE_PROFILE_ORDER.indexOf(b.profile);
+  if (aRank !== -1 || bRank !== -1) {
+    if (aRank === -1) return 1;
+    if (bRank === -1) return -1;
+    return aRank - bRank;
+  }
+  return a.profile < b.profile ? -1 : a.profile > b.profile ? 1 : 0;
+}
+
+/**
+ * Other profiles under this DSH home that already define a non-empty
+ * `llm-pi-ai` provider route.
+ *
+ * A missing route in the current profile is the one problem the user can often
+ * solve by copying an existing route from a sibling profile, but doctor must
+ * never touch a profile itself: this only points at the files. Read-only — it
+ * never writes, creates or repairs anything.
+ *
+ * @param {object} [options]
+ * @param {string} [options.dshHome] - the DSH home to scan (`$DSH_HOME`).
+ * @param {string} [options.profile] - the current profile, excluded from the result.
+ * @param {{ name: string, module: { parse?: Function, load?: Function } }} [options.yaml]
+ *   - the YAML parser already resolved by the caller; without it the scan cannot judge.
+ * @returns {{ profile: string, path: string }[]} sorted by web, acp, then name
+ */
+export function findReusableRouteProfiles({ dshHome, profile, yaml } = {}) {
+  if (dshHome === undefined || dshHome === "" || yaml === undefined) return [];
+  const profilesDir = join(dshHome, "profiles");
+  let entries;
+  try {
+    entries = readdirSync(profilesDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const found = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === profile) continue;
+    const path = join(profilesDir, entry.name, "cordis.patch.yml");
+    const read = readText(path);
+    if (read.error !== undefined || read.text.trim() === "") continue;
+    let document;
+    try {
+      document = parseYaml(yaml, read.text);
+    } catch {
+      continue; // A profile with a broken patch is not a route to copy.
+    }
+    const list = patchEntries(document);
+    if (list.error !== undefined) continue;
+    const providers = providerProfiles(entryById(list.entries, "llm-pi-ai"));
+    if (providers === undefined || Object.keys(providers).length === 0) continue;
+    found.push({ profile: entry.name, path });
+  }
+  return found.sort(compareReusableProfiles);
+}
+
+/** One readable sentence pointing at the routes another profile already has. */
+function reusableRouteHint(profiles, patchPath) {
+  const list = profiles.map((entry) => `${entry.profile} (${entry.path})`).join(", ");
+  return (
+    `Another profile under this DSH home already has a model route you can copy from: ${list}. ` +
+    `Nothing is copied automatically; merge the llm-pi-ai and agent-default-model entries you want into ${patchPath}.`
+  );
+}
+
+/** Append a hint to an existing detail/fixHint sentence without losing it. */
+function appendDetail(detail, addition) {
+  if (detail === undefined || detail.trim() === "") return addition;
+  return `${detail.trimEnd()} ${addition}`;
 }
 
 /**
@@ -1124,6 +1440,18 @@ export function inspectInstallFiles(options = {}) {
         redactedProviders = extracted.providers;
         referencedApiKeyEnvs = extracted.referencedApiKeyEnvs;
       }
+    }
+  }
+
+  // 4b. When this profile has no usable route, point at a route a sibling
+  // profile under the same DSH home already has. This is only a hint: nothing is
+  // copied, no file is written, and the row's level does not change.
+  if (routeStatus !== "configured" && yaml !== undefined) {
+    const reusable = findReusableRouteProfiles({ dshHome, profile, yaml });
+    if (reusable.length > 0) {
+      const hint = reusableRouteHint(reusable, patchPath);
+      routeDetail = appendDetail(routeDetail, hint);
+      routeFixHint = appendDetail(routeFixHint, hint);
     }
   }
 
@@ -1735,10 +2063,10 @@ export function runDoctorChecks(options = {}) {
     timeoutMs: CLI_PROBE_TIMEOUT_MS,
   });
 
-  const paseo = findPaseoSync(env, execFn, checkBundledPaseo, cwd);
+  const paseo = findPaseoSync(env, execFn, checkBundledPaseo, cwd, files.platform);
   const paseoPluginsListed =
     paseo !== undefined && atLeast(paseo.version, MINIMUM_PASEO)
-      ? execFn(paseo.cmd, ["plugin", "ls"], { env, cwd, timeoutMs: CLI_PROBE_TIMEOUT_MS })
+      ? listPaseoPluginsSync(paseo.cmd, env, files.platform, execFn, cwd)
       : undefined;
 
   const canDump =
@@ -1803,15 +2131,19 @@ export async function runDoctorChecksAsync(options = {}) {
     cwd,
     signal,
     Math.min(CLI_PROBE_TIMEOUT_MS, remainingMs()),
+    files.platform,
   );
   const paseoPluginsListed =
     paseo !== undefined && atLeast(paseo.version, MINIMUM_PASEO)
-      ? await execFn(paseo.cmd, ["plugin", "ls"], {
+      ? await listPaseoPluginsAsync(
+          paseo.cmd,
           env,
+          files.platform,
+          execFn,
           cwd,
           signal,
-          timeoutMs: Math.min(CLI_PROBE_TIMEOUT_MS, remainingMs()),
-        })
+          Math.min(CLI_PROBE_TIMEOUT_MS, remainingMs()),
+        )
       : undefined;
 
   const canDump =

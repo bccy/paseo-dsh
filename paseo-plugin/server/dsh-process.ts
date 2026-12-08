@@ -20,7 +20,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { resolveDshCommand } from "./dsh-command.mjs";
+import { resolveDshCommand, windowsDshLookup } from "./dsh-command.mjs";
 import type { GoalErrorCode } from "../shared/goal";
 import { JOB_STOP_ERROR_CODES, type JobErrorCode, type JobStopErrorCode } from "../shared/jobs";
 import type { TeamErrorCode } from "../shared/team";
@@ -1153,12 +1153,18 @@ function assertExecutable(path: string): void {
  * spawned directly. Native `dsh.exe` and custom non-`dsh` executables are not
  * this shape and keep their existing error text.
  *
+ * `launch.command === binary` is the "left alone" half of the contract: the
+ * fallback discovery can resolve a bare `dsh` to a native `dsh.exe` **path** in
+ * a common install directory, and that launch must not be explained as an
+ * unresolved shim just because it still starts with `dsh`.
+ *
  * @param binary - the command `resolveDshBinary` selected.
  * @param launch - `resolveDshCommand`'s result.
  */
 function isUnresolvedWindowsShim(binary: string, launch: { command: string; args: string[] }): boolean {
   return (
     process.platform === "win32"
+    && launch.command === binary
     && launch.args.length === 0
     && /^dsh(?:\.cmd|\.ps1)?$/i.test(basename(binary))
   );
@@ -1167,30 +1173,53 @@ function isUnresolvedWindowsShim(binary: string, launch: { command: string; args
 /**
  * Explain a Windows spawn failure caused by an unresolved npm launcher.
  *
- * `resolveDshCommand` deliberately returns the original command when the layout
- * is not an official npm install (a custom `.cmd` wrapper, a broken
- * `package.json`, a missing `bin` entry). On Windows that leaves `spawn` failing
+ * `resolveDshCommand` deliberately returns the original command when nothing
+ * can be launched: either the PATH scan (and the common per-user install
+ * directories it falls back to) found **no** `dsh` launcher at all, or it found
+ * one that is not an official npm install (a custom `.cmd` wrapper, a broken
+ * `package.json`, a missing `bin` entry). On Windows both leave `spawn` failing
  * with a bare `ENOENT`/`EINVAL` that names no cause and suggests no fix. This
- * wrapper adds the reason and the two ways out — while leaving POSIX and
+ * wrapper separates the two cases — "install it" vs. "fix that launcher" — and
+ * names the first launcher the lookup did find, while leaving POSIX and
  * resolved/native launches byte-identical.
  *
  * @param error - the spawn error (its message is extended in place).
  * @param binary - the command `resolveDshBinary` selected.
  * @param launch - `resolveDshCommand`'s result; non-empty args mean it resolved.
+ * @param env - the environment the child would have been spawned with.
+ * @param cwd - the directory the child would have been spawned in.
  */
 function explainUnresolvedShim(
   error: Error,
   binary: string,
   launch: { command: string; args: string[] },
+  env: NodeJS.ProcessEnv,
+  cwd: string,
 ): Error {
   if (!isUnresolvedWindowsShim(binary, launch)) return error;
-  // Two error listeners may see the same Error object; extend it once.
+  // Two error listeners may see the same Error object; extend it once. Both
+  // messages end with the same doc pointer, so this guard stays sufficient.
   if (error.message.includes("docs/WINDOWS.md")) return error;
+  const lookup = windowsDshLookup(env, cwd);
+  const found = lookup.pathHits[0] ?? lookup.fallbackHits[0];
+  if (found === undefined) {
+    // Nothing to fix and nothing to point at: the launcher is simply absent.
+    error.message +=
+      " — Windows could not find a dsh launcher: no dsh.exe, dsh.com or dsh.cmd on the session PATH"
+      + " or in the common Windows install directories (%APPDATA%\\npm, fnm aliases, nvm-windows symlink,"
+      + " Volta, pnpm, Scoop). Install DeepSeek Harness (npm install -g @deepseek-ai/dsh) and put the dsh"
+      + " launcher on PATH, add the directory that holds it to PATH, or set DSH_BINARY to that launcher or"
+      + " its Node entry file. See docs/WINDOWS.md.";
+    return error;
+  }
+  // A launcher exists but is not the official npm layout (or its entry file is
+  // missing): keep the layout-shaped explanation, plus the file that was found.
   error.message +=
     " — Windows could not resolve this dsh launcher to its Node entry point: it is not the official npm"
     + " @deepseek-ai/dsh layout (dsh.cmd beside node_modules/@deepseek-ai/dsh with a readable package.json"
     + " bin entry), or the entry file is missing. Set DSH_BINARY to the real dsh.exe or to that package's"
-    + " Node entry file, and see docs/WINDOWS.md.";
+    + " Node entry file, and see docs/WINDOWS.md."
+    + ` (found: ${found})`;
   return error;
 }
 
@@ -1557,10 +1586,35 @@ function resolveBrowserMcpServer(cwd: string): { server?: DshMcpServer; gap?: st
   }
 }
 
-/** One stderr line explaining why a session got no browser MCP server. */
-function logBrowserGap(reason: string): void {
+/**
+ * Reasons already reported to stderr: one line per distinct reason and process.
+ *
+ * The shared `dsh` child serves many sessions, and every open re-runs the
+ * browser resolution. The absent-bridge reason is the same for every session of
+ * a profile (`bridge not found at <dataRoot>/mcp-bridge.mjs`), so without this
+ * set the developer stderr stream — the only place that diagnosis appears —
+ * would repeat one identical line per session open. Distinct reasons (another
+ * data root, another workspace, a registry error) still each get their line.
+ */
+const loggedBrowserGaps = new Set<string>();
+
+/**
+ * One stderr line explaining why a session got no browser MCP server.
+ *
+ * The written line is exactly
+ * `[deepseek-harness-native] no browser MCP server: <reason>`; a reason already
+ * written once by this plugin process stays silent, so the interesting distinct
+ * causes survive instead of being buried by per-session duplicates.
+ *
+ * Exported so the process regression can pin the format and the de-duplication
+ * against the source of truth; production callers go through
+ * `resolveBrowserMcpServer`.
+ */
+export function logBrowserGap(reason: string): void {
   // The provider tags every line it writes with its own id; repeating the literal
   // here keeps this module free of a cycle through `provider.ts`.
+  if (loggedBrowserGaps.has(reason)) return;
+  loggedBrowserGaps.add(reason);
   process.stderr.write(`[deepseek-harness-native] no browser MCP server: ${reason}\n`);
 }
 
@@ -2382,7 +2436,7 @@ export class DshProcess {
     } catch (thrown) {
       // A synchronous EINVAL is what Windows can raise for an unresolved `.cmd`
       // launcher; give it the same explanation as the asynchronous error path.
-      throw explainUnresolvedShim(toError(thrown, "failed to spawn dsh"), binary, launch);
+      throw explainUnresolvedShim(toError(thrown, "failed to spawn dsh"), binary, launch, env, this.#options.cwd);
     }
     this.#child = child;
     // The pid exists synchronously, and it is reported from this same tick: the
@@ -2453,7 +2507,7 @@ export class DshProcess {
       // `'exit'`, so this is the only event that can mark the process dead.
       // Without it `running` stayed `true` after a failed `start()` and every
       // later request queued behind a pipe that no longer exists.
-      const failure = explainUnresolvedShim(error, binary, launch);
+      const failure = explainUnresolvedShim(error, binary, launch, env, this.#options.cwd);
       this.#closed = true;
       this.#failAll(failure);
       this.#processHandlers.onProtocolError(failure.message);
@@ -2472,7 +2526,9 @@ export class DshProcess {
     if (isUnresolvedWindowsShim(binary, launch)) {
       await new Promise<void>((resolveSpawn, rejectSpawn) => {
         child.once("spawn", () => resolveSpawn());
-        child.once("error", (error) => rejectSpawn(explainUnresolvedShim(error, binary, launch)));
+        child.once("error", (error) => rejectSpawn(
+          explainUnresolvedShim(error, binary, launch, env, this.#options.cwd),
+        ));
       });
     }
 

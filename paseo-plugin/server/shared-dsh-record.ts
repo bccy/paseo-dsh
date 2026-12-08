@@ -26,14 +26,22 @@
  * 1. **A record is only trusted when it provably names a live `dsh` of this
  *    profile.** `pid` alone is not identity: pids are reused. The record carries
  *    the process's own start identity (Linux `/proc/<pid>/stat` field 22, macOS
- *    `ps -o lstart=`) and its command line, and a pid whose identity disagrees is
- *    a reused pid, not our child.
+ *    `ps -o lstart=`, Windows `Win32_Process.CreationDate`) and its command
+ *    line, and a pid whose identity disagrees is a reused pid, not our child.
  * 2. **Timing out is a loud failure, never a silent kill.** The wait never
  *    signals a process it does not own: the recorded pid may belong to another
  *    user's or another home's daemon. The caller turns the result into an error
  *    naming the pid, and the user decides.
  * 3. **Clearing is pid-guarded.** A successor that spawned its own child owns the
  *    same path, so an old owner waking up must not delete the successor's record.
+ *
+ * Windows has neither `/proc` nor `ps`: the start identity and the command line
+ * are read through a shell (`Get-CimInstance Win32_Process`, see
+ * {@link observeWindows}), which is a cold .NET start per invocation. Because the
+ * reclaim wait polls `inspect` every 100 ms, the Windows probe answers liveness
+ * with the cheap `kill(pid, 0)` first and caches one observation per pid for a
+ * couple of seconds — that caching is what keeps a reload from spawning dozens of
+ * PowerShell processes (see {@link systemProcessProbe}).
  *
  * @module dsh-paso/server/shared-dsh-record
  */
@@ -93,8 +101,11 @@ export const RECLAIM_KILL_WAIT_MS = 3_000;
  * What one probe of a pid observed.
  *
  * `alive` is the existence answer; `identity` and `commandLine` are best-effort
- * (a permission failure on `/proc/<pid>/cmdline` must not read as "process
- * gone"). `identity` is opaque to callers and only ever compared for equality.
+ * (a permission failure on `/proc/<pid>/cmdline`, or a Windows shell that cannot
+ * be run, must not read as "process gone"). `identity` is opaque to callers and
+ * only ever compared for equality. `commandLine` is already split into argv the
+ * way the platform reports it (Windows: `CommandLineToArgvW` rules, see
+ * {@link splitWindowsCommandLine}).
  */
 export interface ProcessObservation {
   alive: boolean;
@@ -271,12 +282,18 @@ export function clearSharedDshRecord(path: string, pid: number): boolean {
   }
 }
 
-/** `execFileSync` that answers `undefined` instead of throwing. */
-function runQuietly(command: string, args: readonly string[]): string | undefined {
+/**
+ * `execFileSync` that answers `undefined` instead of throwing.
+ *
+ * @param timeoutMs - how long the command may take. POSIX callers keep the 1 s
+ *   default; the Windows probe passes its own budget because a shell start is
+ *   much slower than `ps`.
+ */
+function runQuietly(command: string, args: readonly string[], timeoutMs = 1_000): string | undefined {
   try {
     return execFileSync(command, [...args], {
       encoding: "utf8",
-      timeout: 1_000,
+      timeout: timeoutMs,
       stdio: ["ignore", "pipe", "ignore"],
       windowsHide: true,
     });
@@ -332,6 +349,262 @@ function observePs(pid: number): ProcessObservation {
   return { alive: true, identity, commandLine: trimmed.split(/\s+/).slice(5) };
 }
 
+/* ------------------------------------------------------------------------- */
+/* Windows: `Win32_Process` through PowerShell                               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Timeout for one Windows probe.
+ *
+ * `Win32_Process` is only reachable through a shell: `powershell.exe` (present on
+ * every supported Windows) or `pwsh.exe` (PowerShell 7, when installed), each a
+ * cold .NET start of a few hundred milliseconds to about a second. The POSIX
+ * budget (1 s, {@link runQuietly}) would answer "unknown" on a busy machine, so
+ * Windows gets its own. A *timeout* still degrades to `unknown` — alive, no
+ * identity, see {@link observeWindows} — never to "gone".
+ */
+const WINDOWS_PROBE_TIMEOUT_MS = 2_000;
+
+/**
+ * How long one Windows observation is reused, failures included.
+ *
+ * Windows has no `/proc`, so reading a start identity or command line costs a
+ * shell round trip. `reclaimPreviousSharedDsh` polls `inspect` every 100 ms for
+ * up to 10 s ({@link SHARED_DSH_WAIT_MS}): without a cache one reload would spawn
+ * dozens to hundreds of PowerShell processes, and the probe could cost more than
+ * the wait it is supposed to hide. A 2 s TTL keeps a 10 s wait to roughly five
+ * probes per pid, while the fresh `kill(pid, 0)` check in front of every cached
+ * read still turns "it exited" into an immediate answer.
+ *
+ * Caching the **identity** is safe because a Windows process's identity is its
+ * creation time: it cannot change for as long as that pid names that process.
+ * The one stale case is a pid that exits and is reused inside the TTL, so the
+ * reused process would have to start within 2 s of the original's exit. Modern
+ * Windows allocates pids from a large space, so the window is bounded by the TTL
+ * rather than eliminated; that is the same "the OS answered at that moment"
+ * trust the wait loop already needs, and the TTL is the bound placed on it.
+ *
+ * A **failed** read is cached too: on a machine where PowerShell is blocked by
+ * policy or CIM is unavailable, paying the full timeout on every poll would make
+ * the reload slower than the bug this module exists to fix. A cached failure is
+ * still `{ alive: true }` — "cannot tell" — so it can delay a wait but can never
+ * authorise a signal.
+ */
+const WINDOWS_PROBE_CACHE_TTL_MS = 2_000;
+
+/**
+ * Cap on cached pids, least recently written evicted first.
+ *
+ * A connection probes a handful of pids (its own child, a previous owner, a
+ * recorded pid). The cap is far above that, and the cache lives in one probe
+ * instance's closure, so a pathological caller can neither grow it without bound
+ * nor leak it into process-global state.
+ */
+const WINDOWS_PROBE_CACHE_MAX = 32;
+
+/** True for the characters Windows' own command-line parser treats as separators. */
+function isWindowsSeparator(ch: string): boolean {
+  return ch === " " || ch === "\t";
+}
+
+/**
+ * Split a Windows command line into argv, the way `CreateProcess` consumers do.
+ *
+ * This is the `CommandLineToArgvW`/CRT convention (also what Node's `spawn`
+ * writes when it builds a command line), needed because
+ * `Win32_Process.CommandLine` is one string while
+ * {@link classifyRecordedChild} looks for a separate `--profile` argument and
+ * an executable path may itself contain spaces:
+ *
+ * - whitespace separates arguments, except inside double quotes;
+ * - `2n` backslashes followed by `"` produce `n` backslashes and the quote is a
+ *   delimiter; `2n+1` backslashes followed by `"` produce `n` backslashes and a
+ *   literal quote; backslashes not followed by a quote are literal;
+ * - inside a quoted run, `""` is a literal quote (the `CommandLineToArgvW`
+ *   escape);
+ * - an unterminated quote is tolerated: the rest of the line is the argument.
+ *
+ * @param commandLine - the command line as reported by the OS.
+ * @returns the argv; `[]` for an empty or blank string.
+ */
+export function splitWindowsCommandLine(commandLine: string): string[] {
+  const argv: string[] = [];
+  const length = commandLine.length;
+  let index = 0;
+  while (index < length) {
+    while (index < length && isWindowsSeparator(commandLine[index] ?? "")) index += 1;
+    if (index >= length) break;
+    let argument = "";
+    let quoted = false;
+    while (index < length) {
+      const ch = commandLine[index] ?? "";
+      if (!quoted && isWindowsSeparator(ch)) break;
+      if (ch === "\\") {
+        let backslashes = 0;
+        while (index < length && commandLine[index] === "\\") {
+          backslashes += 1;
+          index += 1;
+        }
+        if (index < length && commandLine[index] === '"') {
+          argument += "\\".repeat(Math.floor(backslashes / 2));
+          if (backslashes % 2 === 1) {
+            // 2n+1: the quote is literal, the backslashes collapse to n.
+            argument += '"';
+          } else {
+            // 2n: the quote is a delimiter. Toggle here rather than falling
+            // through, so the doubled-quote escape cannot reinterpret a
+            // backslash-escaped delimiter.
+            quoted = !quoted;
+          }
+          index += 1;
+          continue;
+        }
+        argument += "\\".repeat(backslashes);
+        continue;
+      }
+      if (ch === '"') {
+        if (quoted && commandLine[index + 1] === '"') {
+          argument += '"';
+          index += 2;
+          continue;
+        }
+        quoted = !quoted;
+        index += 1;
+        continue;
+      }
+      argument += ch;
+      index += 1;
+    }
+    argv.push(argument);
+  }
+  return argv;
+}
+
+/**
+ * `CreationDate.ToUniversalTime().ToString("o")`, e.g.
+ * `2025-11-13T10:41:02.1234567Z`.
+ *
+ * Pinned as a pattern instead of accepting any second line: a shell that printed
+ * a warning or an error on stdout must fall through to "unknown", not become an
+ * identity that can never match a record.
+ */
+const WINDOWS_CREATION_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?$/;
+
+/**
+ * Parse the fixed protocol {@link observeWindows} asks PowerShell for.
+ *
+ * The shell writes three lines for a process that exists:
+ *
+ *     OBS
+ *     2025-11-13T10:41:02.1234567Z            ← CreationDate, UTC, round-trip format
+ *     "C:\Program Files\nodejs\node.exe" ...  ← the full command line
+ *
+ * and **nothing** for a process that does not exist. Only the empty answer may
+ * read as "gone": a shell that failed (missing executable, timeout, CIM denied)
+ * also prints nothing, but it is caught one layer up as `undefined` (exec threw /
+ * exited non-zero → no protocol line), which callers must treat as "cannot tell".
+ * That distinction is the point of the module's identity rules; treating a failed
+ * shell as "gone" would silently turn the port wait off on Windows.
+ *
+ * The third line is optional: a process whose `CommandLine` is null (some
+ * protected processes) answers with only `OBS` and the creation time, and the
+ * observation then carries the identity alone.
+ *
+ * @param text - the shell's stdout, or `undefined` when it could not be run.
+ * @returns `undefined` when the text is not the protocol, `{ alive: false }` for
+ *   an empty answer, otherwise the observation.
+ */
+export function parseWindowsProcessOutput(text: string | undefined): ProcessObservation | undefined {
+  if (text === undefined) return undefined;
+  // Windows PowerShell may prefix redirected output with a BOM.
+  const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  if (normalized.trim() === "") return { alive: false };
+  const lines = normalized.split("\n");
+  if (lines[0]?.trim() !== "OBS") return undefined;
+  const creationDate = lines[1]?.trim();
+  if (creationDate === undefined || !WINDOWS_CREATION_DATE.test(creationDate)) return undefined;
+  const identity = `win:${creationDate}`;
+  // Everything after the second line is the command line; a trailing newline is
+  // the shell's, not part of it.
+  const commandLineText = lines.slice(2).join("\n").replace(/\n+$/, "");
+  if (commandLineText === "") return { alive: true, identity };
+  const commandLine = splitWindowsCommandLine(commandLineText);
+  return commandLine.length === 0 ? { alive: true, identity } : { alive: true, identity, commandLine };
+}
+
+/**
+ * The one PowerShell script a Windows observation runs.
+ *
+ * `pid` is interpolated only after {@link observeWindows} has validated it as a
+ * positive integer, so no caller input reaches the script (no quoting/injection
+ * surface). Both shells understand it: `Get-CimInstance` exists in Windows
+ * PowerShell 5.1 and in PowerShell 7, and CIM's `Win32_Process` is the documented
+ * way to read another process's `CreationDate` (a start identity, the Windows
+ * counterpart of `/proc/<pid>/stat` field 22) and `CommandLine`.
+ *
+ * Failure handling is deliberate:
+ *
+ * - `$ErrorActionPreference = 'Stop'` with no `catch` around the query turns a
+ *   CIM error (WMI denied, service down) into a non-zero exit, which the exec
+ *   layer answers as `undefined` = "unknown". Without it, a failed query prints
+ *   nothing and looks exactly like "no such process" — the one misreading this
+ *   module must never make.
+ * - `[Console]::OutputEncoding` is forced to UTF-8 because redirected
+ *   `powershell.exe` stdout otherwise uses the console code page and would mangle
+ *   a non-ASCII command line. A host without a console may refuse the
+ *   assignment; that must not fail the probe.
+ */
+function windowsProcessScript(pid: number): string {
+  return [
+    "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }",
+    "$ErrorActionPreference = 'Stop'",
+    `$p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = ${String(pid)}'`,
+    "if ($null -ne $p) { Write-Output 'OBS'; Write-Output $p.CreationDate.ToUniversalTime().ToString('o'); Write-Output ([string]$p.CommandLine) }",
+  ].join("; ");
+}
+
+/** The real Windows exec: {@link runQuietly} with the Windows probe budget. */
+function runWindowsProbe(command: string, args: readonly string[]): string | undefined {
+  return runQuietly(command, args, WINDOWS_PROBE_TIMEOUT_MS);
+}
+
+/**
+ * Read one Windows process through PowerShell, PowerShell 7 as the fallback.
+ *
+ * Windows PowerShell (`powershell.exe`) is present on every supported Windows;
+ * PowerShell 7 (`pwsh.exe`) has to be installed, and on a machine where Windows
+ * PowerShell is removed or blocked by policy it is the only shell left. The
+ * second name is tried only when the first produced **no protocol answer at all**
+ * (exec failed, timed out, or printed something unrecognised); a valid "the
+ * process does not exist" answer is final.
+ *
+ * @param pid - the process to read; must be a positive integer.
+ * @param exec - injectable runner (the checks pass a fake; never spawns a shell).
+ * @returns the observation, or `undefined` when neither shell could be read.
+ *   `undefined` is "unknown": callers must treat it as alive-but-unidentified,
+ *   never as gone.
+ */
+export function observeWindows(
+  pid: number,
+  exec: (command: string, args: readonly string[]) => string | undefined = runWindowsProbe,
+): ProcessObservation | undefined {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  const args = ["-NoProfile", "-NonInteractive", "-Command", windowsProcessScript(pid)];
+  for (const shell of ["powershell.exe", "pwsh.exe"] as const) {
+    let text: string | undefined;
+    try {
+      text = exec(shell, args);
+    } catch {
+      // An injected runner that throws is a failed observation, not a dead pid.
+      text = undefined;
+    }
+    if (text === undefined) continue;
+    const observed = parseWindowsProcessOutput(text);
+    if (observed !== undefined) return observed;
+  }
+  return undefined;
+}
+
 /** True when `pid` exists (signal 0), including when we may not signal it. */
 function existsBySignal(pid: number): boolean {
   try {
@@ -342,14 +615,111 @@ function existsBySignal(pid: number): boolean {
   }
 }
 
+/** Optional injection points for {@link systemProcessProbe}. */
+export interface SystemProcessProbeOptions {
+  /** Platform to behave as; defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
+  /**
+   * Windows command runner; defaults to `execFileSync` with the Windows probe
+   * budget. The checks pass a fake so the Windows branch runs on any host.
+   */
+  windowsExec?: (command: string, args: readonly string[]) => string | undefined;
+}
+
+/** One cached observation; `readAt` is the completion time of the probe. */
+interface WindowsProbeCacheEntry {
+  observed: ProcessObservation;
+  readAt: number;
+}
+
+/** Remember one Windows observation, evicting the least recently written pid. */
+function rememberWindowsObservation(
+  cache: Map<number, WindowsProbeCacheEntry>,
+  pid: number,
+  observed: ProcessObservation,
+  readAt: number,
+): void {
+  // Re-insert so Map order stays "least recently written first".
+  cache.delete(pid);
+  cache.set(pid, { observed, readAt });
+  while (cache.size > WINDOWS_PROBE_CACHE_MAX) {
+    const oldest = cache.keys().next();
+    if (oldest.done === true) break;
+    cache.delete(oldest.value);
+  }
+}
+
+/**
+ * The Windows probe: `kill(pid, 0)` for existence, PowerShell for identity.
+ *
+ * Two reasons it is not just {@link observeWindows}:
+ *
+ * 1. **The reclaim wait polls every 100 ms.** A cold PowerShell start per poll
+ *    would cost more than the wait it hides, so liveness is answered by the cheap
+ *    `kill(pid, 0)` first — a pid that is gone costs no shell at all — and the
+ *    identity/command line, which are immutable while the process is alive, are
+ *    reused from {@link WINDOWS_PROBE_CACHE_TTL_MS}.
+ * 2. **A failed read must stay "unknown".** With the liveness answer in hand, a
+ *    failed shell read becomes `{ alive: true }` (alive, no identity) instead of
+ *    "gone", and that answer is cached too: a broken PowerShell is probed once
+ *    per TTL rather than once per poll, but can never be mistaken for an exited
+ *    process. `classifyRecordedChild` turns it into `unknown` — the wait then
+ *    waits and never signals.
+ */
+function windowsProcessProbe(
+  exec: ((command: string, args: readonly string[]) => string | undefined) | undefined,
+): ProcessProbe {
+  const cache = new Map<number, WindowsProbeCacheEntry>();
+  return {
+    inspect(pid: number): ProcessObservation {
+      // Cheap liveness first, and never cached: "it exited" must be visible on the
+      // very next poll, while "it exists" still needs the shell to be identified.
+      if (!existsBySignal(pid)) {
+        cache.delete(pid);
+        return { alive: false };
+      }
+      const cached = cache.get(pid);
+      if (cached !== undefined && Date.now() - cached.readAt < WINDOWS_PROBE_CACHE_TTL_MS) {
+        return { ...cached.observed, alive: true };
+      }
+      const observed = observeWindows(pid, exec);
+      const readAt = Date.now();
+      if (observed === undefined) {
+        const unverified: ProcessObservation = { alive: true };
+        rememberWindowsObservation(cache, pid, unverified, readAt);
+        return unverified;
+      }
+      if (!observed.alive) {
+        cache.delete(pid);
+        return { alive: false };
+      }
+      rememberWindowsObservation(cache, pid, observed, readAt);
+      return observed;
+    },
+  };
+}
+
 /**
  * The real probe: `/proc` first, `ps` second, `kill(pid, 0)` as the existence
  * fallback when neither can identify the process.
+ *
+ * On Windows neither `/proc` nor `ps` exists, so `Win32_Process` through
+ * PowerShell stands in; that probe checks liveness cheaply and caches one
+ * observation per pid (see {@link windowsProcessProbe}). This is what lets
+ * `provider.#onSharedDshSpawned` record a start identity on Windows instead of
+ * logging "could not read its start identity" for every shared child.
+ *
+ * Linux/macOS behaviour is unchanged (same `observeLinux`/`observePs` path as
+ * before); the options exist so a check can drive the Windows branch on any host.
+ *
+ * @param options - platform override and Windows exec injection (checks only).
  */
-export function systemProcessProbe(): ProcessProbe {
+export function systemProcessProbe(options: SystemProcessProbeOptions = {}): ProcessProbe {
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") return windowsProcessProbe(options.windowsExec);
   return {
     inspect(pid: number): ProcessObservation {
-      const observed = process.platform === "linux" ? observeLinux(pid) : observePs(pid);
+      const observed = platform === "linux" ? observeLinux(pid) : observePs(pid);
       if (observed !== undefined) return observed;
       return { alive: existsBySignal(pid) };
     },

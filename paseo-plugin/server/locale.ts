@@ -11,10 +11,15 @@
  * Commands are localized in their description and argument hint instead.
  *
  * The locale follows `DSH_PASEO_LANG` when set, otherwise the daemon's own
- * `LC_ALL` / `LC_MESSAGES` / `LANG`, and falls back to English. The `en` tables
- * carry DSH's own wording verbatim, and anything a table does not know about
- * (a command this plugin has never seen, an effort id a provider invents) passes
- * through untouched rather than being guessed at.
+ * `LC_ALL` / `LC_MESSAGES` / `LANG`, and when none of them is set it falls back
+ * to the host's own locale (`Intl` — on Windows the daemon usually inherits no
+ * POSIX locale variable at all), then to English. That last fallback is skipped
+ * when the caller supplies an explicit environment map: `resolveLocale({})` is a
+ * closed world and keeps answering English, so offline checks do not depend on
+ * the machine they run on. The `en` tables carry DSH's own wording verbatim, and
+ * anything a table does not know about (a command this plugin has never seen, an
+ * effort id a provider invents) passes through untouched rather than being
+ * guessed at.
  *
  * @module dsh-paseo/server/locale
  */
@@ -29,9 +34,27 @@ export type Locale = "en" | "zh-CN";
  * `DSH_PASEO_LANG` is an explicit override and wins outright — including when it
  * asks for English on a Chinese host, which is the only way to opt a machine out
  * of its own locale. Without it the first set of `LC_ALL`, `LC_MESSAGES`, `LANG`
- * decides, matching how the rest of the toolchain reads the environment.
+ * decides, matching how the rest of the toolchain reads the environment. When
+ * none of those is set the host's own locale decides ({@link detectSystemLocale}),
+ * so a Windows box whose UI is Chinese gets Chinese copy even though the daemon
+ * inherits no POSIX locale variables.
+ *
+ * The second parameter is for a caller that already knows the system locale (and
+ * for tests). Its default is deliberately tied to the identity of `env`: an
+ * explicitly supplied environment map is a closed world — `resolveLocale({})`
+ * must keep answering English instead of reading whatever host this process
+ * happens to run on, which is the semantics every offline check was written
+ * against.
+ *
+ * @param env - the environment to read; defaults to this process's own.
+ * @param systemLocale - host locale tag, consulted only when the environment
+ *   chain is entirely unset. Defaults to {@link detectSystemLocale} when `env`
+ *   is `process.env` and to `""` otherwise, so passing a map never reads the host.
  */
-export function resolveLocale(env: Record<string, string | undefined> = process.env): Locale {
+export function resolveLocale(
+  env: Record<string, string | undefined> = process.env,
+  systemLocale: string = env === process.env ? detectSystemLocale() : "",
+): Locale {
   const explicit = env.DSH_PASEO_LANG?.trim().toLowerCase();
   if (explicit !== undefined && explicit !== "") return explicit.startsWith("zh") ? "zh-CN" : "en";
 
@@ -39,7 +62,42 @@ export function resolveLocale(env: Record<string, string | undefined> = process.
     const value = env[key]?.trim().toLowerCase();
     if (value !== undefined && value !== "") return value.startsWith("zh") ? "zh-CN" : "en";
   }
-  return "en";
+  return localeFromSystemLocale(systemLocale);
+}
+
+/**
+ * Map a host locale tag to one of the two display locales.
+ *
+ * Same rule as the environment chain: a `zh` prefix (any casing, so `zh-TW`,
+ * `zh_CN.UTF-8` and `zh-Hans-CN` all count) means Chinese; everything else —
+ * POSIX `C`, `en-US`, an empty string, nothing at all — means English. Nothing
+ * else is guessed from the tag. Pure so the mapping can be asserted without a
+ * real host of that locale.
+ *
+ * @param value - a locale tag such as `Intl` reports, or anything else.
+ */
+export function localeFromSystemLocale(value: string | undefined): Locale {
+  return value !== undefined && value.toLowerCase().startsWith("zh") ? "zh-CN" : "en";
+}
+
+/**
+ * The host's own locale tag as the runtime sees it, or `""` when the runtime
+ * cannot say.
+ *
+ * `Intl.DateTimeFormat().resolvedOptions().locale` is the runtime's own best
+ * answer, and it works on Windows (where `LC_ALL` / `LANG` are usually unset) as
+ * well as on POSIX. It is only a fallback: any explicit locale variable or
+ * `DSH_PASEO_LANG` still wins. A runtime without a usable `Intl` degrades to
+ * English rather than failing plugin startup.
+ *
+ * @returns a BCP 47 tag such as `"zh-CN"`, or `""` when detection failed.
+ */
+export function detectSystemLocale(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().locale;
+  } catch {
+    return "";
+  }
 }
 
 /** The locale this process renders in; the environment cannot change mid-run. */
@@ -401,6 +459,51 @@ const PRESET_LABELS: Record<Locale, Readonly<Record<string, string>>> = {
 export function presetLabel(id: string, reported?: string): string {
   if (reported !== undefined && reported !== "") return reported;
   return PRESET_LABELS[LOCALE][id] ?? id;
+}
+
+/**
+ * Display names for DSH's built-in permission presets.
+ *
+ * Keyed by the preset `value` — the key `/permission` accepts and the only value
+ * Paseo ever sends back; the label is display-only and never rides the wire. DSH
+ * defaults a preset's `name` to its key when the configuration sets no label, so
+ * a reported name equal to the key is the raw key, not the deployment's wording;
+ * that is exactly the case this table replaces. A preset this table does not know
+ * about (one a deployment added, or a newer DSH) keeps its reported name or key.
+ */
+const PERMISSION_LABELS: Record<Locale, Readonly<Record<string, string>>> = {
+  en: {
+    "read-only": "Read-only",
+    "workspace-write": "Workspace write",
+    "danger-full-access": "Full access",
+  },
+  "zh-CN": {
+    "read-only": "只读",
+    "workspace-write": "工作区可写",
+    "danger-full-access": "完全访问",
+  },
+};
+
+/**
+ * The display label for one permission-preset choice.
+ *
+ * Only the label is localized; `value` is the wire value and is never translated.
+ * A reported name that differs from the key is an explicit choice — typically a
+ * deployment renaming the built-in presets, possibly into another language — and
+ * wins verbatim (not trimmed: the wording is the deployment's, not ours). A
+ * missing, blank, or key-identical reported name means "no name configured", so
+ * the built-in table supplies the label; an unknown key keeps `reported || value`.
+ *
+ * @param value - the preset key from the bridge; also what is sent back.
+ * @param reported - the label the preset's own configuration declares, if any.
+ * @param locale - copy locale; defaults to the process locale.
+ */
+export function permissionLabel(value: string, reported?: string, locale: Locale = LOCALE): string {
+  const custom = reported?.trim();
+  if (reported !== undefined && custom !== "" && custom !== value) return reported;
+  // Unknown key: `reported || value`, exactly — an empty reported name means
+  // "use the key", a non-empty one (even whitespace) is the deployment's text.
+  return PERMISSION_LABELS[locale][value] ?? (reported || value);
 }
 
 /** One command's menu copy. The name is the runtime's own and never translated. */
