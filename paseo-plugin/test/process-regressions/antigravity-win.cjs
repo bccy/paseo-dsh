@@ -272,7 +272,7 @@ module.exports = function register({ test, assert }) {
   // USERPROFILE isolation
   // -------------------------------------------------------------------------
 
-  test("sessionEnv syncs USERPROFILE with HOME on win32 and keeps POSIX output unchanged", () => {
+  test("sessionEnv syncs USERPROFILE and disables auto-update on win32 while keeping POSIX output unchanged", () => {
     const accountId = "a1234567";
     const home = paths.profileHome(accountId);
     const cliDir = paths.profileCliDir(accountId);
@@ -294,22 +294,39 @@ module.exports = function register({ test, assert }) {
     const win32 = agy.sessionEnv(accountId, {}, "win32");
     assert.equal(win32.HOME, home);
     assert.equal(win32.USERPROFILE, home, "Windows native tools read USERPROFILE, not HOME");
-    const { USERPROFILE, ...withoutProfile } = win32;
+    assert.equal(
+      win32.AGY_CLI_DISABLE_AUTO_UPDATE,
+      "true",
+      "win32 disables agy auto_updater with strict \"true\" so --bg-updater cannot flash a console",
+    );
+    const { USERPROFILE, AGY_CLI_DISABLE_AUTO_UPDATE, ...withoutWin32Only } = win32;
     assert.equal(USERPROFILE, home);
-    assert.deepEqual(withoutProfile, posix, "win32 adds USERPROFILE and changes nothing else");
+    assert.equal(AGY_CLI_DISABLE_AUTO_UPDATE, "true");
+    assert.deepEqual(withoutWin32Only, posix, "win32 adds USERPROFILE and AGY_CLI_DISABLE_AUTO_UPDATE only");
 
     // An inherited SSH_CONNECTION is kept on both platforms.
     const inherited = { SSH_CONNECTION: "10.0.0.5 1234 10.0.0.5 5678" };
     assert.equal(agy.sessionEnv(accountId, inherited, "win32").SSH_CONNECTION, inherited.SSH_CONNECTION);
     assert.equal(agy.sessionEnv(accountId, inherited, "linux").SSH_CONNECTION, inherited.SSH_CONNECTION);
 
-    // SYSTEM_ACCOUNT_ID keeps the real environment on both platforms: no isolated HOME.
-    assert.deepEqual(agy.sessionEnv(SYSTEM_ACCOUNT_ID, {}, "win32"), {});
+    // SYSTEM_ACCOUNT_ID keeps the real HOME/USERPROFILE on both platforms, and only disables auto-update on win32.
+    assert.deepEqual(agy.sessionEnv(SYSTEM_ACCOUNT_ID, {}, "win32"), {
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    });
     assert.deepEqual(agy.sessionEnv(SYSTEM_ACCOUNT_ID, {}, "linux"), {});
+
+    // commandEnv always sets AGY_CLI_DISABLE_AUTO_UPDATE="true" (not "1") on every platform.
+    assert.equal(agy.commandEnv(accountId).AGY_CLI_DISABLE_AUTO_UPDATE, "true");
+    assert.equal(agy.commandEnv(SYSTEM_ACCOUNT_ID).AGY_CLI_DISABLE_AUTO_UPDATE, "true");
 
     // The default platform is this host's platform.
     const hostDefault = agy.sessionEnv(accountId, {});
-    if (process.platform === "win32") assert.equal(hostDefault.USERPROFILE, home);
-    else assert.equal("USERPROFILE" in hostDefault, false);
+    if (process.platform === "win32") {
+      assert.equal(hostDefault.USERPROFILE, home);
+      assert.equal(hostDefault.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
+    } else {
+      assert.equal("USERPROFILE" in hostDefault, false);
+      assert.equal("AGY_CLI_DISABLE_AUTO_UPDATE" in hostDefault, false);
+    }
   });
 };
