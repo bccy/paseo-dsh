@@ -281,6 +281,12 @@ export class OrchestratorSettings {
     return this.supportsModel(accountId, model);
   }
 
+  /** Returns the raw `agy models` IDs for `accountId`, fetching when missing or stale. */
+  async listModelsForAccount(accountId: string, refresh = false): Promise<string[] | null> {
+    const models = await this.catalog(accountId, this.currentIdentity(accountId), refresh);
+    return models ? models.map((entry) => entry.id) : null;
+  }
+
   /** Resolves the effective planner and executor model labels for an account (override -> global settings). */
   async effectiveModelsForAccount(accountId: string): Promise<{ planner: string | null; executor: string | null }> {
     const global = await this.refreshGlobalSettingsCache();

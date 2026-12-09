@@ -7,7 +7,9 @@ import {
   backgroundRefreshModeSchema,
   defaultAccountIdSchema,
   fallbackStrategySchema,
+  keepalivePoolSchema,
   orchestratorChoiceSchema,
+  quotaKeepaliveSettingsSchema,
 } from "../../shared/antigravity/contracts";
 import { storeFile } from "./paths";
 
@@ -47,6 +49,11 @@ const storeSchema = z.object({
     })
     .default({ enabled: true, retries: 2, strategy: "order", preemptiveThreshold: 0 }),
   backgroundRefresh: backgroundRefreshModeSchema.default("all"),
+  quotaKeepalive: quotaKeepaliveSettingsSchema.default({
+    enabled: false,
+    pools: ["gemini", "third-party"],
+    autoClean: true,
+  }),
   /** Optional per-workspace default account overrides keyed by workspaceId. */
   workspaceDefaults: z.record(z.string(), defaultAccountIdSchema).default({}),
 });
@@ -176,6 +183,41 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
     warnings.push("backgroundRefresh was invalid and reset");
   }
 
+  const kaIsObject = Boolean(
+    src.quotaKeepalive && typeof src.quotaKeepalive === "object" && !Array.isArray(src.quotaKeepalive),
+  );
+  if (src.quotaKeepalive !== undefined && !kaIsObject) {
+    warnings.push("quotaKeepalive was not an object and was reset");
+  }
+  const kaRaw = kaIsObject ? (src.quotaKeepalive as Record<string, unknown>) : {};
+  const keepaliveEnabled = kaRaw.enabled === true;
+  if (kaRaw.enabled !== undefined && typeof kaRaw.enabled !== "boolean") {
+    warnings.push("quotaKeepalive.enabled was invalid and reset");
+  }
+  const keepaliveAutoClean = kaRaw.autoClean === undefined ? true : kaRaw.autoClean === true;
+  if (kaRaw.autoClean !== undefined && typeof kaRaw.autoClean !== "boolean") {
+    warnings.push("quotaKeepalive.autoClean was invalid and reset");
+  }
+  let keepalivePools: Array<z.infer<typeof keepalivePoolSchema>> = ["gemini", "third-party"];
+  if (kaRaw.pools !== undefined) {
+    if (Array.isArray(kaRaw.pools)) {
+      const seen = new Set<z.infer<typeof keepalivePoolSchema>>();
+      const nextPools: Array<z.infer<typeof keepalivePoolSchema>> = [];
+      for (const entry of kaRaw.pools) {
+        const parsed = keepalivePoolSchema.safeParse(entry);
+        if (parsed.success && !seen.has(parsed.data)) {
+          seen.add(parsed.data);
+          nextPools.push(parsed.data);
+        } else if (!parsed.success) {
+          warnings.push("quotaKeepalive.pools contained an invalid pool and was skipped");
+        }
+      }
+      keepalivePools = nextPools;
+    } else {
+      warnings.push("quotaKeepalive.pools was invalid and reset");
+    }
+  }
+
   const workspaceDefaults: Record<string, z.infer<typeof defaultAccountIdSchema>> = {};
   if (src.workspaceDefaults && typeof src.workspaceDefaults === "object" && !Array.isArray(src.workspaceDefaults)) {
     for (const [wsId, val] of Object.entries(src.workspaceDefaults as Record<string, unknown>)) {
@@ -204,6 +246,11 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
       preemptiveThreshold,
     },
     backgroundRefresh: backgroundRefreshResult.success ? backgroundRefreshResult.data : "all",
+    quotaKeepalive: {
+      enabled: keepaliveEnabled,
+      pools: keepalivePools,
+      autoClean: keepaliveAutoClean,
+    },
     workspaceDefaults,
   });
 

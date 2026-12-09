@@ -4,21 +4,25 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
 import {
   AUTO_ACCOUNT_ID,
+  SYSTEM_ACCOUNT_ID,
   clearCooldownRpc,
   createAccountRpc,
   moveAccountRpc,
   refreshAccountsRpc,
   removeAccountRpc,
   renameAccountRpc,
+  runQuotaKeepaliveRpc,
   setAccountOptionsRpc,
   setBackgroundRefreshRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
+  setQuotaKeepaliveRpc,
   signOutAccountRpc,
   type AccountSummary,
   type BackgroundRefreshMode,
   type DefaultAccountId,
   type FallbackStrategy,
+  type KeepalivePool,
 } from "../../shared/antigravity/contracts";
 import { AccountCard, type CardAction } from "./AccountCard";
 import type { AgentObservation } from "./agents";
@@ -32,6 +36,7 @@ import {
   RoutingPreviewDialog,
   WorkspaceDefaultsDialog,
 } from "./dialogs";
+import { relative } from "./format";
 import { displayLabel } from "./labels";
 import { errorMessage, useAntigravityTranslation } from "./messages";
 import { AccountOrchestratorDialog, OrchestratorRows } from "./orchestrator";
@@ -155,7 +160,7 @@ export function AntigravityTabContent({
   observation,
 }: AntigravityTabProps & { observation: AgentObservation }) {
   const { colors } = theme;
-  const { t } = useAntigravityTranslation();
+  const { t, locale } = useAntigravityTranslation();
   const toast = useToast();
   const { data, error, accept, refetch } = useAccounts();
   const counts = useSyncExternalStore(observation.subscribe, observation.counts);
@@ -169,11 +174,14 @@ export function AntigravityTabContent({
   const setDefault = useRpc(setDefaultAccountRpc);
   const setFallback = useRpc(setFallbackRpc);
   const setBackgroundRefresh = useRpc(setBackgroundRefreshRpc);
+  const setQuotaKeepalive = useRpc(setQuotaKeepaliveRpc);
+  const runQuotaKeepalive = useRpc(runQuotaKeepaliveRpc);
   const signOut = useRpc(signOutAccountRpc);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [busy, setBusy] = useState<Record<string, CardAction | null>>({});
   const [refreshingAll, setRefreshingAll] = useState(false);
+  const [runningKeepalive, setRunningKeepalive] = useState(false);
   const [now, setNow] = useState(Date.now);
   const [measuredWidth, setMeasuredWidth] = useState(0);
   const dialogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -538,6 +546,179 @@ export function AntigravityTabContent({
                   .catch((reason: unknown) => toast.error(errorMessage(reason)));
               }}
             />
+            {(() => {
+              const keepalive = data.quotaKeepalive ?? {
+                enabled: false,
+                pools: ["gemini", "third-party"] as KeepalivePool[],
+                autoClean: true,
+              };
+              const keepaliveStatus = data.quotaKeepaliveStatus;
+              const isKeepaliveRunning = runningKeepalive || keepaliveStatus?.running === true;
+              const hasGemini = keepalive.pools.includes("gemini");
+              const hasThirdParty = keepalive.pools.includes("third-party");
+              const poolSelection =
+                hasGemini && hasThirdParty ? "both" : hasThirdParty ? "third-party" : "gemini";
+              const lastAttempt = keepaliveStatus?.recentAttempts[0] ?? null;
+              const progress = keepaliveStatus?.progress ?? null;
+              const nextCheckText =
+                keepalive.enabled && keepaliveStatus?.nextCheckAt
+                  ? t("settings.quotaKeepaliveNextCheck", {
+                      time: relative(keepaliveStatus.nextCheckAt, now, locale),
+                    })
+                  : null;
+              let progressText: string | null = null;
+              if (isKeepaliveRunning) {
+                if (progress) {
+                  const accountLabel = displayLabel(
+                    progress.label,
+                    t,
+                    progress.accountId === SYSTEM_ACCOUNT_ID ? "system" : "profile",
+                  );
+                  const poolLabel = progress.pool ? t(`cooldownPool.${progress.pool}`) : null;
+                  const params = {
+                    label: accountLabel,
+                    pool: poolLabel ?? "",
+                    completed: progress.completed,
+                    total: progress.total,
+                  };
+                  const base =
+                    progress.stage === "pinging"
+                      ? t("settings.quotaKeepaliveProgressPinging", params)
+                      : progress.stage === "cleaning"
+                        ? t("settings.quotaKeepaliveProgressCleaning", params)
+                        : poolLabel
+                          ? t("settings.quotaKeepaliveProgressCheckingPool", params)
+                          : t("settings.quotaKeepaliveProgressRefreshing", params);
+                  progressText =
+                    progress.activeCount && progress.activeCount > 1
+                      ? `${base} · ${t("settings.quotaKeepaliveProgressParallel", { count: progress.activeCount })}`
+                      : base;
+                } else {
+                  progressText = t("settings.quotaKeepaliveRunning");
+                }
+              }
+              let lastSummary: string | null = null;
+              if (lastAttempt) {
+                const accountLabel = displayLabel(
+                  lastAttempt.label,
+                  t,
+                  lastAttempt.accountId === SYSTEM_ACCOUNT_ID ? "system" : "profile",
+                );
+                const poolLabel = t(`cooldownPool.${lastAttempt.pool}`);
+                const timeText = relative(lastAttempt.at, now, locale);
+                if (lastAttempt.status === "ok") {
+                  lastSummary = lastAttempt.cleaned
+                    ? t("settings.quotaKeepaliveLastOkCleaned", {
+                        label: accountLabel,
+                        pool: poolLabel,
+                        time: timeText,
+                      })
+                    : t("settings.quotaKeepaliveLastOk", {
+                        label: accountLabel,
+                        pool: poolLabel,
+                        time: timeText,
+                      });
+                } else {
+                  lastSummary = t("settings.quotaKeepaliveLastFailed", {
+                    label: accountLabel,
+                    pool: poolLabel,
+                    detail: lastAttempt.detail ?? t("settings.quotaKeepaliveUnknownError"),
+                  });
+                }
+              }
+              const runHint =
+                progressText ||
+                [lastSummary, nextCheckText].filter(Boolean).join(" · ") ||
+                t("settings.quotaKeepaliveRunHint");
+              return (
+                <>
+                  <SettingsSwitch
+                    label={t("settings.quotaKeepalive")}
+                    hint={t("settings.quotaKeepaliveHint")}
+                    value={keepalive.enabled}
+                    onValueChange={(enabled) => {
+                      void setQuotaKeepalive({ enabled })
+                        .then(accept)
+                        .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                    }}
+                  />
+                  <SettingsSelect
+                    label={t("settings.quotaKeepalivePools")}
+                    disabled={!keepalive.enabled}
+                    value={poolSelection}
+                    options={[
+                      { value: "both", label: t("settings.quotaKeepalivePoolsBoth") },
+                      { value: "gemini", label: t("settings.quotaKeepalivePoolsGemini") },
+                      { value: "third-party", label: t("settings.quotaKeepalivePoolsThirdParty") },
+                    ]}
+                    onValueChange={(value) => {
+                      const pools: KeepalivePool[] =
+                        value === "both"
+                          ? ["gemini", "third-party"]
+                          : value === "third-party"
+                            ? ["third-party"]
+                            : ["gemini"];
+                      void setQuotaKeepalive({ pools })
+                        .then(accept)
+                        .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                    }}
+                  />
+                  <SettingsSwitch
+                    label={t("settings.quotaKeepaliveAutoClean")}
+                    hint={t("settings.quotaKeepaliveAutoCleanHint")}
+                    disabled={!keepalive.enabled}
+                    value={keepalive.autoClean}
+                    onValueChange={(autoClean) => {
+                      void setQuotaKeepalive({ autoClean })
+                        .then(accept)
+                        .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                    }}
+                  />
+                  <SettingsRow label={t("settings.quotaKeepaliveRun")} hint={runHint}>
+                    <Button
+                      colors={colors}
+                      size="sm"
+                      variant="secondary"
+                      icon="Zap"
+                      loading={isKeepaliveRunning}
+                      disabled={!data.agyPath}
+                      label={t("settings.quotaKeepaliveRunButton")}
+                      onPress={() => {
+                        setRunningKeepalive(true);
+                        void runQuotaKeepalive({})
+                          .then((result) => {
+                            accept(result.state);
+                            const failedCount = result.attempts.filter((a) => a.status === "failed").length;
+                            if (result.triggered > 0 && failedCount === 0) {
+                              toast.show(
+                                t("settings.quotaKeepaliveRunDone", { count: result.triggered }),
+                                { variant: "success" },
+                              );
+                            } else if (result.triggered > 0 && failedCount > 0) {
+                              toast.show(
+                                t("settings.quotaKeepaliveRunPartial", {
+                                  ok: result.triggered,
+                                  failed: failedCount,
+                                }),
+                                { variant: "warning" },
+                              );
+                            } else if (failedCount > 0) {
+                              const firstDetail = result.attempts.find((a) => a.status === "failed")?.detail;
+                              toast.error(
+                                firstDetail || t("settings.quotaKeepaliveRunFailed", { count: failedCount }),
+                              );
+                            } else {
+                              toast.show(t("settings.quotaKeepaliveRunNone"), { variant: "info" });
+                            }
+                          })
+                          .catch((reason: unknown) => toast.error(errorMessage(reason)))
+                          .finally(() => setRunningKeepalive(false));
+                      }}
+                    />
+                  </SettingsRow>
+                </>
+              );
+            })()}
             <SettingsRow
               label={t("workspaceDefaults.row")}
               hint={

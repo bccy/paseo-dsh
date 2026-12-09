@@ -345,6 +345,51 @@ export type FallbackStrategy = z.infer<typeof fallbackStrategySchema>;
 export const backgroundRefreshModeSchema = z.enum(["all", "active", "manual"]);
 export type BackgroundRefreshMode = z.infer<typeof backgroundRefreshModeSchema>;
 
+/** Quota pools supported by automatic quota keepalive pings. */
+export const keepalivePoolSchema = z.enum(["gemini", "third-party"]);
+export type KeepalivePool = z.infer<typeof keepalivePoolSchema>;
+
+/** Global settings for keeping 5-hour and 7-day rolling quota windows active after reset. */
+export const quotaKeepaliveSettingsSchema = z.object({
+  enabled: z.boolean().default(false),
+  pools: z.array(keepalivePoolSchema).default(["gemini", "third-party"]),
+  /** Automatically remove the temporary keepalive conversation via `agy conversations clean`. */
+  autoClean: z.boolean().default(true),
+});
+export type QuotaKeepaliveSettings = z.infer<typeof quotaKeepaliveSettingsSchema>;
+
+export const keepaliveAttemptSchema = z.object({
+  accountId: accountIdSchema,
+  label: z.string(),
+  pool: keepalivePoolSchema,
+  model: z.string().nullable(),
+  at: z.string(),
+  status: z.enum(["ok", "failed"]),
+  cleaned: z.boolean().optional(),
+  detail: z.string().nullable().optional(),
+});
+export type KeepaliveAttempt = z.infer<typeof keepaliveAttemptSchema>;
+
+export const keepaliveProgressSchema = z.object({
+  stage: z.enum(["refreshing", "pinging", "cleaning"]),
+  accountId: accountIdSchema,
+  label: z.string(),
+  pool: keepalivePoolSchema.nullable(),
+  model: z.string().nullable().optional(),
+  completed: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+  activeCount: z.number().int().nonnegative().optional(),
+});
+export type KeepaliveProgress = z.infer<typeof keepaliveProgressSchema>;
+
+export const quotaKeepaliveStatusSchema = z.object({
+  running: z.boolean(),
+  nextCheckAt: z.string().nullable(),
+  recentAttempts: z.array(keepaliveAttemptSchema),
+  progress: keepaliveProgressSchema.nullable().optional(),
+});
+export type QuotaKeepaliveStatus = z.infer<typeof quotaKeepaliveStatusSchema>;
+
 /** Automatic account fallback when an Antigravity turn fails. */
 export const fallbackSettingsSchema = z.object({
   enabled: z.boolean(),
@@ -381,6 +426,10 @@ export const accountsStateSchema = z.object({
   fallback: fallbackSettingsSchema,
   /** Background quota/model refresh scope: all accounts, active default only, or manual/on-demand only. */
   backgroundRefresh: backgroundRefreshModeSchema.default("all"),
+  /** Automatic 5h/7d quota window keepalive configuration (global across all signed-in accounts). */
+  quotaKeepalive: quotaKeepaliveSettingsSchema.optional(),
+  /** Runtime status and recent attempts of the quota keepalive scheduler. */
+  quotaKeepaliveStatus: quotaKeepaliveStatusSchema.optional(),
   /** Optional per-workspace default account overrides keyed by workspaceId. */
   workspaceDefaults: z.record(z.string(), defaultAccountIdSchema).optional(),
   /** True while a background refreshAll run is currently in flight. */
@@ -912,6 +961,27 @@ export const setBackgroundRefreshRpc = defineRpc({
   name: "accounts.set-background-refresh",
   input: z.object({ mode: backgroundRefreshModeSchema }).strict(),
   output: accountsStateSchema,
+});
+
+export const setQuotaKeepaliveRpc = defineRpc({
+  name: "accounts.set-quota-keepalive",
+  input: quotaKeepaliveSettingsSchema.partial().strict(),
+  output: accountsStateSchema,
+});
+
+export const runQuotaKeepaliveRpc = defineRpc({
+  name: "accounts.run-quota-keepalive",
+  input: z
+    .object({
+      accountId: accountIdSchema.optional(),
+      pool: keepalivePoolSchema.optional(),
+    })
+    .strict(),
+  output: z.object({
+    triggered: z.number().int().nonnegative(),
+    attempts: z.array(keepaliveAttemptSchema),
+    state: accountsStateSchema,
+  }),
 });
 
 /** Timeline row the plugin appends when it retries or moves an agent to another account. */

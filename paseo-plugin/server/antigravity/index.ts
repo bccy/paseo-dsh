@@ -18,6 +18,7 @@ import {
   removeAccountRpc,
   renameAccountRpc,
   routingPreviewRpc,
+  runQuotaKeepaliveRpc,
   savedFilesRpc,
   searchArtifactsAttachmentRpc,
   setAccountOptionsRpc,
@@ -25,6 +26,7 @@ import {
   setDefaultAccountRpc,
   setFallbackRpc,
   setOrchestratorRpc,
+  setQuotaKeepaliveRpc,
   setWorkspaceDefaultAccountRpc,
   signOutAccountRpc,
   startSignInAsyncRpc,
@@ -52,6 +54,7 @@ import {
   registerHooks,
   switchAgentAccount,
 } from "./hooks";
+import { QuotaKeepaliveController } from "./keepalive";
 import { OrchestratorSettings } from "./orchestrator";
 import {
   detectAntigravityPresence,
@@ -145,9 +148,16 @@ export function registerAntigravityServer(
     null;
 
   const fallback = new FallbackController(service, pending, orchestrator, opts.notifications);
+  const keepalive = new QuotaKeepaliveController(service, orchestrator);
   service.setModelProvider((accountId) => orchestrator.supportedModelIds(accountId));
+  service.setKeepaliveStatusProvider(() => keepalive.status());
   service.setDefaultResolver((accounts, strategy) => fallback.pickBestSync(accounts, null, strategy));
   const removers: Array<() => void> = [];
+  removers.push(
+    service.onChange(() => {
+      void keepalive.schedule().catch(() => undefined);
+    }),
+  );
   const lastAccountStatus = new Map<string, string>();
   removers.push(
     service.onStatusUpdated((event) => {
@@ -172,6 +182,7 @@ export function registerAntigravityServer(
     sweepTimer = null;
     for (const remove of removers) remove();
     removers.length = 0;
+    keepalive.dispose();
     fallback.dispose();
     stats.dispose();
     service.dispose();
@@ -303,6 +314,24 @@ export function registerAntigravityServer(
       return state;
     });
 
+    server.handle(setQuotaKeepaliveRpc, async (patch, ctx) => {
+      onContext?.(ctx);
+      await ready;
+      const changed = await service.setQuotaKeepalive(patch);
+      if (changed) {
+        await keepalive.schedule();
+      }
+      return accountState();
+    });
+
+    server.handle(runQuotaKeepaliveRpc, async ({ accountId, pool }, ctx) => {
+      onContext?.(ctx);
+      await ready;
+      if (accountId) service.requireAccount(accountId);
+      const result = await keepalive.runNow({ accountId, pool });
+      return { ...result, state: await accountState() };
+    });
+
     server.handle(setDefaultAccountRpc, async ({ accountId }, ctx) => {
       onContext?.(ctx);
       await ready;
@@ -333,6 +362,7 @@ export function registerAntigravityServer(
       onContext?.(ctx);
       await ready;
       fallback.clearCooldown(accountId);
+      keepalive.resetAccount(accountId);
       orchestrator.invalidateAccount(accountId);
       const moved = await service.remove(accountId, {
         force,
@@ -345,6 +375,7 @@ export function registerAntigravityServer(
       onContext?.(ctx);
       await ready;
       fallback.clearCooldown(accountId);
+      keepalive.resetAccount(accountId);
       orchestrator.invalidateAccount(accountId);
       await service.signOut(accountId);
       return accountState();
@@ -363,6 +394,7 @@ export function registerAntigravityServer(
       await service.submitSignIn(loginId, code);
       if (accountId) {
         fallback.clearCooldown(accountId);
+        keepalive.resetAccount(accountId);
         orchestrator.invalidateAccount(accountId);
       }
       return accountState();
@@ -379,6 +411,7 @@ export function registerAntigravityServer(
       await ready;
       return service.submitSignInAsync(loginId, code, (accountId: string) => {
         fallback.clearCooldown(accountId);
+        keepalive.resetAccount(accountId);
         orchestrator.invalidateAccount(accountId);
       });
     });
@@ -502,6 +535,7 @@ export function registerAntigravityServer(
     .then(() => detectPresence())
     .then((presence) => {
       if (disposed || (!presence.agyInstalled && !presence.hasAntigravityAccounts)) return;
+      keepalive.start();
       warmup = setTimeout(() => {
         if (disposed) return;
         void ready
@@ -594,6 +628,11 @@ export {
   registerHooks,
   switchAgentAccount,
 } from "./hooks";
+export {
+  QuotaKeepaliveController,
+  evaluatePoolKeepaliveState,
+  selectKeepaliveModel,
+} from "./keepalive";
 export { OrchestratorSettings } from "./orchestrator";
 export { SubagentReader } from "./subagents";
 export { createUsageSource, quotaWindows } from "./usage";

@@ -16,6 +16,8 @@ import {
   type ModelQuotaPool,
   type OrchestratorChoice,
   type QuotaGroup,
+  type QuotaKeepaliveSettings,
+  type QuotaKeepaliveStatus,
   type QuotaRecoveryEvent,
   type SavedFiles,
   type SignInPhase,
@@ -231,6 +233,7 @@ export class AccountService {
   private disposed = false;
   private cooldownProvider: (accountId: string) => AccountCooldown[] = () => [];
   private modelProvider: (accountId: string) => string[] | null = () => null;
+  private keepaliveStatusProvider: () => QuotaKeepaliveStatus | undefined = () => undefined;
   private defaultResolver: (accounts: readonly AccountSummary[], strategy: FallbackStrategy) => string | null = () => null;
   /** Starts from the clock so it keeps increasing across daemon and plugin restarts. */
   private revision = Date.now();
@@ -653,6 +656,10 @@ export class AccountService {
 
   setModelProvider(provider: (accountId: string) => string[] | null): void {
     this.modelProvider = provider;
+  }
+
+  setKeepaliveStatusProvider(provider: () => QuotaKeepaliveStatus | undefined): void {
+    this.keepaliveStatusProvider = provider;
   }
 
   setDefaultResolver(resolver: (accounts: readonly AccountSummary[], strategy: FallbackStrategy) => string | null): void {
@@ -1167,6 +1174,8 @@ export class AccountService {
         ? this.defaultResolver(accounts, data.fallback.strategy)
         : defaultAccountId;
 
+    const keepaliveStatus = this.keepaliveStatusProvider();
+
     return {
       accounts,
       defaultAccountId,
@@ -1176,6 +1185,11 @@ export class AccountService {
       problems,
       fallback: { ...data.fallback },
       backgroundRefresh: data.backgroundRefresh,
+      quotaKeepalive: {
+        ...data.quotaKeepalive,
+        pools: [...data.quotaKeepalive.pools],
+      },
+      ...(keepaliveStatus ? { quotaKeepaliveStatus: keepaliveStatus } : {}),
       workspaceDefaults: { ...data.workspaceDefaults },
       refreshing: this.isRefreshing(),
       recentRecoveries: this.prunedRecoveries(),
@@ -1231,6 +1245,41 @@ export class AccountService {
     });
     if (switched) this.changed();
     return switched;
+  }
+
+  quotaKeepaliveSettings(): QuotaKeepaliveSettings {
+    const current = this.store.readonlyData().quotaKeepalive;
+    return {
+      enabled: current.enabled,
+      pools: [...current.pools],
+      autoClean: current.autoClean,
+    };
+  }
+
+  async setQuotaKeepalive(patch: Partial<QuotaKeepaliveSettings>): Promise<boolean> {
+    await this.store.load();
+    this.store.assertWritable();
+    const changed = await this.store.update((data) => {
+      const prev = data.quotaKeepalive;
+      const nextEnabled = patch.enabled !== undefined ? patch.enabled : prev.enabled;
+      const nextAutoClean = patch.autoClean !== undefined ? patch.autoClean : prev.autoClean;
+      const nextPools =
+        patch.pools !== undefined ? [...new Set(patch.pools)] : [...prev.pools];
+      const same =
+        prev.enabled === nextEnabled &&
+        prev.autoClean === nextAutoClean &&
+        prev.pools.length === nextPools.length &&
+        prev.pools.every((pool, index) => pool === nextPools[index]);
+      if (same) return false;
+      data.quotaKeepalive = {
+        enabled: nextEnabled,
+        pools: nextPools,
+        autoClean: nextAutoClean,
+      };
+      return true;
+    });
+    if (changed) this.changed();
+    return changed;
   }
 
   async setFallback(patch: Partial<FallbackSettings>): Promise<void> {

@@ -316,6 +316,140 @@ export async function probeAccount(agyPath: string, accountId: string, timeoutMs
   return parsed;
 }
 
+const keepalivePingResponse = z.object({
+  status: z.string(),
+  conversation_id: z.string().nullish(),
+  error: z.string().optional(),
+  response: z.string().optional(),
+});
+
+const MODEL_EFFORT_SUFFIX = /-(minimal|none|low|medium|high|xhigh|max)$/i;
+const SAFE_CONVERSATION_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+
+export type KeepalivePingResult =
+  | { kind: "ok"; conversationId: string | null }
+  | { kind: "signed-out"; detail: string }
+  | { kind: "error"; detail: string; conversationId: string | null };
+
+export async function ensureKeepaliveCwd(baseDir?: string): Promise<string> {
+  const root = baseDir ?? dataDir();
+  const dir = path.join(root, "keepalive-cwd");
+  try {
+    const rootStat = await fs.lstat(root).catch(() => null);
+    if (rootStat && !rootStat.isDirectory()) return os.tmpdir();
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    const dirStat = await fs.lstat(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return os.tmpdir();
+    return dir;
+  } catch {
+    return os.tmpdir();
+  }
+}
+
+export function parseKeepalivePingResult(
+  result: { stdout: string; stderr: string; code: number | null; timedOut: boolean; stopped: boolean },
+  timeoutMs: number,
+): KeepalivePingResult {
+  if (result.stopped) return { kind: "signed-out", detail: "Not signed in" };
+  const stdout = result.stdout.trim();
+  const jsonStart = stdout.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const parsed = keepalivePingResponse.parse(JSON.parse(stdout.slice(jsonStart)));
+      const conversationId =
+        typeof parsed.conversation_id === "string" && parsed.conversation_id.trim()
+          ? parsed.conversation_id.trim()
+          : null;
+      if (parsed.status === "SUCCESS") {
+        return { kind: "ok", conversationId };
+      }
+      const detail = parsed.error || parsed.response || `agy reported ${parsed.status}`;
+      if (SIGN_IN_TEXT.test(detail)) return { kind: "signed-out", detail: firstMeaningfulLine(detail) };
+      return { kind: "error", detail: firstMeaningfulLine(detail), conversationId };
+    } catch {
+      // Fall through to text error reporting.
+    }
+  }
+  const combined = `${result.stdout}\n${result.stderr}`;
+  if (SIGN_IN_TEXT.test(combined)) {
+    return { kind: "signed-out", detail: "Not signed in" };
+  }
+  if (result.timedOut) {
+    const secs = Math.max(1, Math.round(timeoutMs / 1000));
+    return { kind: "error", detail: `agy did not answer within ${secs} seconds`, conversationId: null };
+  }
+  return {
+    kind: "error",
+    detail: firstMeaningfulLine(combined) || `agy exited with code ${String(result.code)}`,
+    conversationId: null,
+  };
+}
+
+/**
+ * Sends a minimal single-turn prompt via `agy -p` in an empty isolated working directory
+ * to start a freshly reset rolling quota window (5h / 7d) with minimal token usage.
+ */
+export async function sendKeepalivePing(
+  agyPath: string,
+  accountId: string,
+  model: string,
+  options: { timeoutMs?: number; prompt?: string; baseDir?: string } = {},
+): Promise<KeepalivePingResult> {
+  const timeoutMs = options.timeoutMs ?? 45_000;
+  const prompt = options.prompt ?? "hi";
+  const cwd = await ensureKeepaliveCwd(options.baseDir);
+  const logFile = await probeLogFile(accountId, options.baseDir);
+  const timeoutSecs = Math.max(5, Math.ceil(timeoutMs / 1000));
+  const args = [
+    "-p",
+    prompt,
+    "--model",
+    model,
+    ...(MODEL_EFFORT_SUFFIX.test(model) ? [] : ["--effort", "low"]),
+    "--disable-slash-commands",
+    "--output-format",
+    "json",
+    "--print-timeout",
+    `${timeoutSecs}s`,
+    ...(logFile ? ["--log-file", logFile] : []),
+  ];
+  const result = await runAgy(agyPath, args, {
+    env: commandEnv(accountId),
+    cwd,
+    timeoutMs: timeoutMs + 5_000,
+    stopWhen: NEEDS_SIGN_IN,
+  });
+  return parseKeepalivePingResult(result, timeoutMs);
+}
+
+/** Deletes a temporary keepalive conversation created by `sendKeepalivePing`. */
+export async function cleanKeepaliveConversation(
+  agyPath: string,
+  accountId: string,
+  conversationId: string,
+  options: { timeoutMs?: number; baseDir?: string } = {},
+): Promise<{ cleaned: boolean; detail?: string }> {
+  const id = conversationId.trim();
+  if (!SAFE_CONVERSATION_ID.test(id)) {
+    return { cleaned: false, detail: "Invalid conversation id" };
+  }
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const cwd = await ensureKeepaliveCwd(options.baseDir);
+  const result = await runAgy(agyPath, ["conversations", "clean", "--yes", id], {
+    env: commandEnv(accountId),
+    cwd,
+    timeoutMs,
+    stopWhen: NEEDS_SIGN_IN,
+  });
+  if (result.code === 0 && !result.timedOut && !result.stopped) {
+    return { cleaned: true };
+  }
+  const detail = result.timedOut
+    ? `cleanup timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s`
+    : firstMeaningfulLine(`${result.stdout}\n${result.stderr}`) || `agy exited with code ${String(result.code)}`;
+  return { cleaned: false, detail };
+}
+
 export interface AccountIdentityProbe {
   status: "signed-in" | "signed-out" | "error";
   email: string | null;
