@@ -939,6 +939,7 @@ function spawnDshCommand(
     env: options.env,
     stdio: ["ignore", "pipe", "pipe"],
     detached: options.detached,
+    windowsHide: true,
   });
 }
 

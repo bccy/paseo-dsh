@@ -1546,6 +1546,67 @@ export function browserMcpGap(cwd: string): string | undefined {
  * @param cwd - the session's working directory.
  * @returns the entry, or the reason a present bridge could not be used.
  */
+/**
+ * Whether Paseo's plugin config explicitly rules out the Server Browser plugin.
+ *
+ * Uninstalling or disabling `server-browser` in Paseo leaves its external
+ * runtime tree (`~/.local/share/paseo-server-browser/visual/mcp-bridge.mjs`) on
+ * disk. Checking only `existsSync(bridge)` then keeps injecting a dead
+ * `server_browser` entry into every session — turning single-server gateways
+ * into two-server gateways and causing omitted-`server` calls to fail.
+ *
+ * Only returns a skip reason when `$PASEO_HOME/config.json` exists and clearly
+ * shows plugins are disabled or no enabled Server Browser entry is configured.
+ * Missing `config.json` (e.g. minimal fixtures that only stage `workspaces.json`)
+ * falls through to the bridge-file check unchanged.
+ */
+function browserPluginInactiveReason(home: string): string | undefined {
+  const configPath = join(home, "config.json");
+  if (!existsSync(configPath)) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(configPath, "utf8"));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logBrowserGap(`cannot read ${configPath}: ${message}`);
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+  const record = parsed as { pluginsEnabled?: unknown; plugins?: unknown };
+  if (record.pluginsEnabled === false) {
+    return `Paseo plugins are disabled in ${configPath}`;
+  }
+  if (typeof record.plugins !== "object" || record.plugins === null || Array.isArray(record.plugins)) {
+    return undefined;
+  }
+  const plugins = record.plugins as Record<string, unknown>;
+  const isServerBrowserEntry = (id: string, entry: unknown): boolean => {
+    const lowerId = id.toLowerCase();
+    if (lowerId === "server-browser" || lowerId === "paseo-server-browser" || lowerId === "server_browser") {
+      return true;
+    }
+    if (typeof entry !== "object" || entry === null) return false;
+    const item = entry as { path?: unknown; source?: unknown };
+    const pathHit = typeof item.path === "string"
+      && /(?:^|[\\/])(?:paseo-)?server[-_]browser(?:$|[\\/])/i.test(item.path);
+    const sourceHit = typeof item.source === "string"
+      && /(?:^|[/:\\])(?:paseo-)?server[-_]browser(?:$|[/:\\])/i.test(item.source);
+    return pathHit || sourceHit;
+  };
+  let foundDisabled = false;
+  for (const [id, entry] of Object.entries(plugins)) {
+    if (!isServerBrowserEntry(id, entry)) continue;
+    if (typeof entry === "object" && entry !== null && (entry as { enabled?: unknown }).enabled === false) {
+      foundDisabled = true;
+      continue;
+    }
+    return undefined;
+  }
+  return foundDisabled
+    ? `server-browser plugin is disabled in ${configPath}`
+    : `server-browser plugin is not installed in ${configPath}`;
+}
+
 function resolveBrowserMcpServer(cwd: string): { server?: DshMcpServer; gap?: string } {
   const env = process.env;
   const dataRoot = browserDataRoot(env);
@@ -1558,14 +1619,20 @@ function resolveBrowserMcpServer(cwd: string): { server?: DshMcpServer; gap?: st
     logBrowserGap(`bridge not found at ${bridge}`);
     return {};
   }
+  const home = paseoHome(env);
+  const inactiveReason = browserPluginInactiveReason(home);
+  if (inactiveReason !== undefined) {
+    logBrowserGap(inactiveReason);
+    return {};
+  }
   try {
-    const workspaceId = browserWorkspaceId(cwd, paseoHome(env), env);
+    const workspaceId = browserWorkspaceId(cwd, home, env);
     if (workspaceId === undefined) {
       const reason = `cwd ${cwd} maps to no single live Paseo workspace`;
       logBrowserGap(reason);
       return {
         gap: `工作目录 ${cwd} 没有唯一对应的活动 Paseo 工作区`
-          + `（${join(paseoHome(env), "projects", "workspaces.json")}）`,
+          + `（${join(home, "projects", "workspaces.json")}）`,
       };
     }
     return {
@@ -2432,6 +2499,7 @@ export class DshProcess {
         cwd: this.#options.cwd,
         stdio: ["pipe", "pipe", "pipe"],
         env,
+        windowsHide: true,
       });
     } catch (thrown) {
       // A synchronous EINVAL is what Windows can raise for an unresolved `.cmd`

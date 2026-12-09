@@ -74,6 +74,7 @@ export function runAgy(
       env: options.env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: false,
+      windowsHide: true,
     });
     let stdout = "";
     let stderr = "";
@@ -429,6 +430,7 @@ export async function readPlan(agyPath: string, accountId: string): Promise<Acco
       env: commandEnv(accountId),
       stdio: ["pipe", "pipe", "pipe"],
       detached: false,
+      windowsHide: true,
     });
     let settled = false;
     let exited = false;

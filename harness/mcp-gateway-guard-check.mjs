@@ -567,6 +567,89 @@ try {
       : `unavailable=${JSON.stringify(healthyListing.value?.unavailable)} — a probe that never clears is as wrong as one that never fires`,
   );
   probeSucceeds = false;
+
+  // ---- Multi-server discovery when `server` is omitted ---------------------
+  // Omitting `server` on `mcp_list_tools` must fan out across every configured
+  // server and tag each tool with its owning server instead of failing the call,
+  // while `mcp_call_tool` still requires an explicit server to prevent ambiguity.
+  const multiTools = new Map();
+  const multiCtx = {
+    effect() {},
+    get: () => undefined,
+    tools: {
+      register(tool) {
+        multiTools.set(tool.name, tool);
+      },
+    },
+  };
+  apply(multiCtx, {
+    servers: {
+      alpha: { url: `${base}/rpc` },
+      beta: { url: `${base}/rpc` },
+    },
+  });
+  probeSucceeds = true;
+  const multiList = await run(multiTools, 'mcp_list_tools', { query: 'echo' });
+  check(
+    'omitting server on multi-server mcp_list_tools searches across all servers and tags each tool',
+    multiList.error === undefined
+      && multiList.value?.server === 'alpha, beta'
+      && Array.isArray(multiList.value?.tools)
+      && multiList.value.tools.length === 2
+      && multiList.value.tools.map((t) => `${t.server}/${t.name}`).join(',') === 'alpha/echo,beta/echo',
+    multiList.error ?? JSON.stringify(multiList.value),
+  );
+  const multiCallWithoutServer = await run(multiTools, 'mcp_call_tool', { tool: 'echo', arguments: { text: 'hi' } });
+  check(
+    'mcp_call_tool still requires explicit server when several servers are configured',
+    multiCallWithoutServer.error !== undefined && /"server" is required/.test(multiCallWithoutServer.error),
+    multiCallWithoutServer.error ?? JSON.stringify(multiCallWithoutServer.value),
+  );
+
+  // Partial failure: one healthy server + one unreachable server must still
+  // return the healthy tools while surfacing the broken server in `errors`.
+  const partialTools = new Map();
+  apply(
+    { effect() {}, get: () => undefined, tools: { register(tool) { partialTools.set(tool.name, tool); } } },
+    {
+      servers: {
+        alpha: { url: `${base}/rpc` },
+        broken: { url: 'http://127.0.0.1:1/unreachable' },
+      },
+      timeoutMs: 1500,
+    },
+  );
+  const partialList = await run(partialTools, 'mcp_list_tools', { query: 'echo' });
+  check(
+    'multi-server mcp_list_tools returns healthy server tools and reports broken server in errors',
+    partialList.error === undefined
+      && partialList.value?.tools?.length === 1
+      && partialList.value.tools[0].server === 'alpha'
+      && Array.isArray(partialList.value?.errors)
+      && partialList.value.errors.length === 1
+      && partialList.value.errors[0].server === 'broken',
+    partialList.error ?? JSON.stringify(partialList.value),
+  );
+
+  // Total failure: when every server fails, fail loudly rather than returning empty.
+  const allBrokenTools = new Map();
+  apply(
+    { effect() {}, get: () => undefined, tools: { register(tool) { allBrokenTools.set(tool.name, tool); } } },
+    {
+      servers: {
+        bad1: { url: 'http://127.0.0.1:1/a' },
+        bad2: { url: 'http://127.0.0.1:1/b' },
+      },
+      timeoutMs: 1500,
+    },
+  );
+  const allBrokenList = await run(allBrokenTools, 'mcp_list_tools', {});
+  check(
+    'multi-server mcp_list_tools fails loudly when all configured servers fail',
+    allBrokenList.error !== undefined && /failed for all configured servers/.test(allBrokenList.error),
+    allBrokenList.error ?? JSON.stringify(allBrokenList.value),
+  );
+  probeSucceeds = false;
 } finally {
   server.close();
 }

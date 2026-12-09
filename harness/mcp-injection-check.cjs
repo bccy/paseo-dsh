@@ -862,6 +862,72 @@ function gatewayServers(entries) {
       browserNoticeOf(workingNotices).length === 0,
       `notices: ${JSON.stringify(workingNotices.map((event) => event.notice?.title))}`,
     );
+
+    // (3) Leftover `mcp-bridge.mjs` on disk after `server-browser` is uninstalled
+    // or disabled in `$PASEO_HOME/config.json` must NOT inject a zombie server
+    // and must NOT emit a browser timeline warning.
+    const configFile = path.join(workingHome, "config.json");
+    const runWithConfig = async (label, configObj) => {
+      fs.writeFileSync(configFile, JSON.stringify(configObj));
+      const savedCfg = { data: process.env.PASEO_SERVER_BROWSER_DATA, home: process.env.PASEO_HOME };
+      process.env.PASEO_SERVER_BROWSER_DATA = workingTree;
+      process.env.PASEO_HOME = workingHome;
+      try {
+        const sid = `mcp-browser-cfg-${label}-${Date.now()}`;
+        const mark = events.length;
+        const ents = await open(sid, undefined);
+        await sleep(200);
+        const notices = events
+          .slice(mark)
+          .filter((event) => event.type === "session.notice" && event.sessionId === sid);
+        return { servers: gatewayServers(ents), notices: browserNoticeOf(notices) };
+      } finally {
+        if (savedCfg.data === undefined) delete process.env.PASEO_SERVER_BROWSER_DATA;
+        else process.env.PASEO_SERVER_BROWSER_DATA = savedCfg.data;
+        if (savedCfg.home === undefined) delete process.env.PASEO_HOME;
+        else process.env.PASEO_HOME = savedCfg.home;
+      }
+    };
+
+    const uninstalled = await runWithConfig("uninstalled", {
+      pluginsEnabled: true,
+      plugins: { "dsh-paseo": { source: "directory", path: "/x/dsh-paseo", enabled: true } },
+    });
+    check(
+      "leftover mcp-bridge.mjs is NOT injected when server-browser is uninstalled in config.json",
+      uninstalled.servers.server_browser === undefined && uninstalled.notices.length === 0,
+      `servers=${JSON.stringify(Object.keys(uninstalled.servers))} notices=${uninstalled.notices.length}`,
+    );
+
+    const disabledPlugin = await runWithConfig("disabled", {
+      pluginsEnabled: true,
+      plugins: { "server-browser": { source: "directory", path: "/x/server-browser", enabled: false } },
+    });
+    check(
+      "leftover mcp-bridge.mjs is NOT injected when server-browser is disabled in config.json",
+      disabledPlugin.servers.server_browser === undefined && disabledPlugin.notices.length === 0,
+      `servers=${JSON.stringify(Object.keys(disabledPlugin.servers))} notices=${disabledPlugin.notices.length}`,
+    );
+
+    const pluginsOff = await runWithConfig("plugins-off", {
+      pluginsEnabled: false,
+      plugins: { "server-browser": { source: "directory", path: "/x/server-browser", enabled: true } },
+    });
+    check(
+      "leftover mcp-bridge.mjs is NOT injected when pluginsEnabled is false in config.json",
+      pluginsOff.servers.server_browser === undefined && pluginsOff.notices.length === 0,
+      `servers=${JSON.stringify(Object.keys(pluginsOff.servers))} notices=${pluginsOff.notices.length}`,
+    );
+
+    const enabledPlugin = await runWithConfig("enabled", {
+      pluginsEnabled: true,
+      plugins: { "server-browser": { source: "directory", path: "/x/server-browser", enabled: true } },
+    });
+    check(
+      "server_browser IS still injected when server-browser is enabled in config.json (control)",
+      enabledPlugin.servers.server_browser !== undefined && enabledPlugin.notices.length === 0,
+      `servers=${JSON.stringify(Object.keys(enabledPlugin.servers))} notices=${enabledPlugin.notices.length}`,
+    );
   }
 
   // ---- a late `paseo/mcp/set` is a failed session preparation ------------

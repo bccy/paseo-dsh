@@ -393,6 +393,7 @@ function dumpProfileSync(profile, launcher, opts = {}) {
     env: opts.env,
     cwd: opts.cwd,
     timeout: timeoutMs,
+    windowsHide: true,
   });
   return {
     status: result.status,
@@ -428,6 +429,7 @@ function dumpProfileAsync(profile, launcher, opts = {}) {
         stdio: ["ignore", "ignore", "pipe"],
         env: opts.env,
         cwd: opts.cwd,
+        windowsHide: true,
       });
     } catch (error) {
       resolveDump({

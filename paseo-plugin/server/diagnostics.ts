@@ -398,6 +398,7 @@ function probeVersionAsync(
         stdio: ["ignore", "pipe", "ignore"],
         env: env as NodeJS.ProcessEnv,
         cwd,
+        windowsHide: true,
       });
     } catch {
       resolveProbe(undefined);

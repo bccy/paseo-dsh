@@ -163,6 +163,7 @@ export class SignInManager {
       cwd: profileHome(accountId),
       env: commandEnv(accountId),
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
     });
     // Prevent unhandled 'error' events (e.g. EPIPE / ERR_STREAM_DESTROYED) from crashing plugin-process.
     child.stdin.on("error", () => undefined);

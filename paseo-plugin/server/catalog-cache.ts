@@ -280,6 +280,7 @@ function dshVersionStamp(
       timeout: 4_000,
       stdio: ["ignore", "pipe", "ignore"],
       env: env as NodeJS.ProcessEnv,
+      windowsHide: true,
     });
     const version = `version:${out.trim()}`;
     memoizedVersions.set(key, version);

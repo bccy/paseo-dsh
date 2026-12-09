@@ -258,7 +258,7 @@ export function decompressZstd(buffer: Buffer, filePath?: string): Promise<Buffe
 function decompressZstdViaCli(buffer: Buffer, filePath?: string): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     const args = filePath ? ["-d", "-c", "--", filePath] : ["-d", "-c"];
-    const child = spawn("zstd", args, { stdio: [filePath ? "ignore" : "pipe", "pipe", "pipe"] });
+    const child = spawn("zstd", args, { stdio: [filePath ? "ignore" : "pipe", "pipe", "pipe"], windowsHide: true });
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let settled = false;

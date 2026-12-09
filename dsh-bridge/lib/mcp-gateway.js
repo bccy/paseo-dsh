@@ -445,12 +445,58 @@ export function apply(ctx, config = {}) {
    */
   ctx.effect(() => () => Promise.allSettled([...clients.values()].map((client) => client.dispose?.())));
 
+  const listOneServer = async (server, query, signal) => {
+    const client = clientFor(server);
+    const all = await client.listTools({ signal });
+    // Browser tools are registered whether or not a host is attached, so prove
+    // the host before promising them: an unreachable listing is cheap to learn
+    // here and expensive to discover as a failed model turn. Paseo answers the
+    // probe as an ordinary result (`browser_no_host`) rather than a JSON-RPC
+    // error, so both shapes go through `browserHostGapOf`.
+    //
+    // The probe tool differs by server, so it is picked from the listing rather
+    // than hard-coded: Paseo's own HTTP server names it `browser_list_tabs`, the
+    // Server Browser bridge names the same capability `browser_tabs`. Probing
+    // with a name the server does not expose would fail on every listing and
+    // leave `unavailable` permanently empty — a dead probe that looks alive.
+    let hostGap;
+    const names = new Set((Array.isArray(all) ? all : []).map((tool) => tool?.name));
+    const probe = BROWSER_HOST_PROBES.find((entry) => names.has(entry.name));
+    if (probe !== undefined) {
+      try {
+        // The entry's own arguments, so a probe never becomes a write: see
+        // `BROWSER_HOST_PROBES` for what `{}` did to the shared browser panel.
+        hostGap = browserHostGapOf(await client.callTool(probe.name, probe.args, { signal }));
+      } catch (error) {
+        // A cancelled turn is not a missing browser host: let the cancellation
+        // settle the tool call instead of turning it into a successful listing
+        // with an "unavailable" label.
+        if (signal?.aborted) throw error;
+        hostGap = browserHostGapOf(error);
+      }
+    }
+    if (signal?.aborted) throw new Error('mcp: mcp_list_tools canceled');
+    const unavailable = unavailableBrowserTools(all, hostGap);
+    const matched = query === ''
+      ? all
+      : all.filter((tool) => `${tool.name} ${tool.description ?? ''}`.toLowerCase().includes(query));
+    return {
+      server,
+      total: all.length,
+      tools: matched.map((tool) => ({
+        name: tool.name,
+        description: String(tool.description ?? '').replace(/\s+/g, ' ').slice(0, DESCRIPTION_LIMIT),
+      })),
+      unavailable,
+    };
+  };
+
   ctx.tools.register(defineTool({
     name: 'mcp_list_tools',
     description: 'List the tools a connected MCP server exposes (Paseo agent/browser control lives here). '
-      + 'Call this before mcp_tool_schema/mcp_call_tool. Pass "query" to filter by substring.',
+      + 'Call this before mcp_tool_schema/mcp_call_tool. Pass "query" to filter by substring; omit "server" to search across all configured servers.',
     parameters: {
-      server: { type: 'string', description: 'Server name; omit when only one is configured.' },
+      server: { type: 'string', description: 'Server name; omit to list across all configured servers.' },
       query: { type: 'string', description: 'Case-insensitive substring matched against tool name and description.' },
     },
     output: {
@@ -467,6 +513,7 @@ export function apply(ctx, config = {}) {
               type: 'object',
               additionalProperties: false,
               properties: {
+                server: { type: 'string' },
                 name: { type: 'string', required: true },
                 description: { type: 'string', required: true },
               },
@@ -478,64 +525,74 @@ export function apply(ctx, config = {}) {
             description: 'Browser tools that cannot run until a desktop browser host connects.',
             items: { type: 'string' },
           },
+          errors: {
+            type: 'array',
+            description: 'Per-server errors when listing across multiple servers and at least one succeeded.',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                server: { type: 'string', required: true },
+                error: { type: 'string', required: true },
+              },
+            },
+          },
         },
       },
       render: (_args, value) => [{
         type: 'text',
-        text: `${value.server}: ${value.total} tool(s)\n${value.tools.map((tool) => `- ${tool.name}: ${tool.description}`).join('\n')}`
+        text: `${value.server}: ${value.total} tool(s)\n${value.tools.map((tool) => (tool.server ? `- [${tool.server}] ${tool.name}: ${tool.description}` : `- ${tool.name}: ${tool.description}`)).join('\n')}`
           + (value.unavailable.length === 0
             ? ''
-            : `\n\n[unavailable] ${value.unavailable.length} browser tool(s) need a connected desktop browser host: ${value.unavailable.join(', ')}`),
+            : `\n\n[unavailable] ${value.unavailable.length} browser tool(s) need a connected desktop browser host: ${value.unavailable.join(', ')}`)
+          + (!Array.isArray(value.errors) || value.errors.length === 0
+            ? ''
+            : `\n\n[error] ${value.errors.map((entry) => `${entry.server}: ${entry.error}`).join('; ')}`),
       }],
     },
     async execute(args, exec) {
       const signal = exec?.signal;
       if (signal?.aborted) throw new Error('mcp: mcp_list_tools canceled');
-      const server = serverFor(args.server);
-      const client = clientFor(server);
-      const all = await client.listTools({ signal });
-      // Browser tools are registered whether or not a host is attached, so prove
-      // the host before promising them: an unreachable listing is cheap to learn
-      // here and expensive to discover as a failed model turn. Paseo answers the
-      // probe as an ordinary result (`browser_no_host`) rather than a JSON-RPC
-      // error, so both shapes go through `browserHostGapOf`.
-      //
-      // The probe tool differs by server, so it is picked from the listing rather
-      // than hard-coded: Paseo's own HTTP server names it `browser_list_tabs`, the
-      // Server Browser bridge names the same capability `browser_tabs`. Probing
-      // with a name the server does not expose would fail on every listing and
-      // leave `unavailable` permanently empty — a dead probe that looks alive.
-      let hostGap;
-      const names = new Set((Array.isArray(all) ? all : []).map((tool) => tool?.name));
-      const probe = BROWSER_HOST_PROBES.find((entry) => names.has(entry.name));
-      if (probe !== undefined) {
+      const query = String(args.query ?? '').trim().toLowerCase();
+      const requested = typeof args.server === 'string' ? args.server.trim() : args.server;
+      if ((requested !== undefined && requested !== null && requested !== '') || serverNames.length === 1) {
+        const server = serverFor(requested);
+        return listOneServer(server, query, signal);
+      }
+      let total = 0;
+      let succeeded = 0;
+      const tools = [];
+      const unavailable = [];
+      const errors = [];
+      for (const name of serverNames) {
+        if (signal?.aborted) throw new Error('mcp: mcp_list_tools canceled');
         try {
-          // The entry's own arguments, so a probe never becomes a write: see
-          // `BROWSER_HOST_PROBES` for what `{}` did to the shared browser panel.
-          hostGap = browserHostGapOf(await client.callTool(probe.name, probe.args, { signal }));
+          const listing = await listOneServer(name, query, signal);
+          succeeded += 1;
+          total += listing.total;
+          for (const tool of listing.tools) {
+            tools.push({ server: name, name: tool.name, description: tool.description });
+          }
+          for (const item of listing.unavailable) {
+            unavailable.push(`${name}/${item}`);
+          }
         } catch (error) {
-          // A cancelled turn is not a missing browser host: let the cancellation
-          // settle the tool call instead of turning it into a successful listing
-          // with an "unavailable" label.
           if (signal?.aborted) throw error;
-          hostGap = browserHostGapOf(error);
+          const message = error instanceof Error ? error.message : String(error);
+          errors.push({ server: name, error: message });
         }
       }
-      if (signal?.aborted) throw new Error('mcp: mcp_list_tools canceled');
-      const unavailable = unavailableBrowserTools(all, hostGap);
-      const query = String(args.query ?? '').trim().toLowerCase();
-      const matched = query === ''
-        ? all
-        : all.filter((tool) => `${tool.name} ${tool.description ?? ''}`.toLowerCase().includes(query));
-      return {
-        server,
-        total: all.length,
-        tools: matched.map((tool) => ({
-          name: tool.name,
-          description: String(tool.description ?? '').replace(/\s+/g, ' ').slice(0, DESCRIPTION_LIMIT),
-        })),
+      if (succeeded === 0) {
+        throw new Error(`mcp: mcp_list_tools failed for all configured servers (${errors.map((entry) => `${entry.server}: ${entry.error}`).join('; ')})`);
+      }
+      const result = {
+        server: serverNames.join(', '),
+        total,
+        tools,
         unavailable,
       };
+      if (errors.length > 0) result.errors = errors;
+      return result;
     },
   }));
 
