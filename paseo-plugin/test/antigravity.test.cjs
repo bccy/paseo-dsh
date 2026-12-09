@@ -5562,8 +5562,7 @@ test("Antigravity UsageSource declares manual refresh, providers hint, and split
   assert.deepEqual(source.providers, ["antigravity"]);
 
   const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, "..", "paseo-plugin.json"), "utf8"));
-  assert.equal(manifest.requirements.paseo, ">=0.19.0");
-  assert.equal(manifest.requirements.app, ">=0.18.2");
+  assert.deepEqual(manifest.requirements, { paseo: ">=0.19.0" });
 });
 
 test("agent.open.before routes mid-chat provider switches through default profile and Auto routing (Paseo 0.19.0)", async () => {

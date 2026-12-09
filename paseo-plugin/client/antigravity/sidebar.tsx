@@ -30,11 +30,17 @@ const FONT_SIZE = 12;
 const ICON_SIZE = 14;
 const SIDEBAR_LOGO = { svg: antigravityMark };
 
-// Host PluginPopoverSurface adds 24px horizontal padding + 2px border and clamps outer width to [280, 420].
-const POPOVER_CHROME_X = 26;
-const POPOVER_MIN_INNER = 254;
-const POPOVER_MAX_INNER = 394;
-const POPOVER_FALLBACK_INNER = 310;
+// Paseo 0.20's raw popover canvas adds 2px border chrome and clamps outer width to [280, 420].
+const POPOVER_CHROME_X = 2;
+const POPOVER_MIN_INNER = 280 - POPOVER_CHROME_X;
+const POPOVER_MAX_INNER = 420 - POPOVER_CHROME_X;
+const POPOVER_FALLBACK_INNER = 334;
+
+export function quotaPopoverWidth(rowWidth: number): number {
+  return rowWidth > 0
+    ? Math.max(POPOVER_MIN_INNER, Math.min(POPOVER_MAX_INNER, rowWidth - POPOVER_CHROME_X))
+    : POPOVER_FALLBACK_INNER;
+}
 
 let measuredRowWidth = 0;
 const rowWidthListeners = new Set<() => void>();
@@ -335,10 +341,7 @@ function QuotaOverview({
   const showAutoToggle = accounts.length > 1 || isAuto;
   const isRefreshing = refreshing || Boolean(data?.refreshing);
 
-  const innerWidth =
-    rowWidth > 0
-      ? Math.max(POPOVER_MIN_INNER, Math.min(POPOVER_MAX_INNER, rowWidth - POPOVER_CHROME_X))
-      : POPOVER_FALLBACK_INNER;
+  const innerWidth = quotaPopoverWidth(rowWidth);
 
   async function chooseDefault(accountId: DefaultAccountId) {
     if (switching) return;
@@ -368,8 +371,17 @@ function QuotaOverview({
     />
   ));
 
+  const scrollable = !compact && !(error && accounts.length === 0) && accounts.length > 0;
+
   return (
-    <View style={{ width: compact ? "100%" : innerWidth, gap: space.sm }}>
+    <View
+      style={{
+        width: compact ? "100%" : innerWidth,
+        gap: space.sm,
+        ...(compact ? {} : { padding: space.md }),
+        ...(scrollable ? { flex: 1, minHeight: 0 } : {}),
+      }}
+    >
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs + 2 }}>
         {!compact ? (
           <>
@@ -459,7 +471,7 @@ function QuotaOverview({
       ) : compact ? (
         <View style={{ gap: singleAccount ? 0 : 4 }}>{accountRows}</View>
       ) : (
-        <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ gap: singleAccount ? 0 : 4 }}>
+        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: singleAccount ? 0 : 4 }}>
           {accountRows}
         </ScrollView>
       )}

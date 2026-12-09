@@ -19,7 +19,11 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
-import { UNATTRIBUTED_ACCOUNT_ID, type WeeklyWindow } from "../shared/antigravity/contracts";
+import {
+  UNATTRIBUTED_ACCOUNT_ID,
+  type WeeklyPoolEstimate,
+  type WeeklyWindow,
+} from "../shared/antigravity/contracts";
 import { pricingUpdateRpc } from "../shared/pricing";
 import type { CapabilitiesSnapshot } from "../shared/capabilities";
 import {
@@ -120,6 +124,8 @@ interface UsageCopy {
   poolUnstarted(pool: string): string;
   poolExpired(pool: string, reset: string): string;
   poolUnavailable(pool: string): string;
+  poolEstimateLeft(remaining: string, limit: string): string;
+  poolEstimateCap(limit: string): string;
   perMinutes(minutes: number): string;
   perHour: string;
   perSixHours: string;
@@ -192,6 +198,8 @@ const COPY_EN: UsageCopy = {
   poolUnstarted: (pool) => `${pool} · unstarted`,
   poolExpired: (pool, reset) => `${pool} · reset ${reset}`,
   poolUnavailable: (pool) => `${pool} · no reset time`,
+  poolEstimateLeft: (remaining, limit) => `~${remaining} / ~${limit} left`,
+  poolEstimateCap: (limit) => `~${limit} cap`,
   perMinutes: (minutes) => (minutes <= 1 ? "per minute" : `per ${minutes}m`),
   perHour: "per hour",
   perSixHours: "per 6 hours",
@@ -280,6 +288,8 @@ const COPY_ZH: UsageCopy = {
   poolUnstarted: (pool) => `${pool} · 尚未消耗`,
   poolExpired: (pool, reset) => `${pool} · 已于 ${reset} 重置`,
   poolUnavailable: (pool) => `${pool} · 暂无重置时间`,
+  poolEstimateLeft: (remaining, limit) => `剩 ~${remaining} / ~${limit}`,
+  poolEstimateCap: (limit) => `周限额 ~${limit}`,
   perMinutes: (minutes) => (minutes <= 1 ? "每分钟" : `每 ${minutes} 分钟`),
   perHour: "按小时",
   perSixHours: "按 6 小时",
@@ -521,15 +531,24 @@ function windowLabel(stats: UsageStats, locale: string, copy: UsageCopy): string
 function WeeklyWindowBanner({
   colors,
   weeklyWindow,
+  weeklyEstimates,
+  currency,
+  usdToCnyRate,
   locale,
   copy,
 }: {
   colors: Colors;
   weeklyWindow: WeeklyWindow;
+  weeklyEstimates?: readonly WeeklyPoolEstimate[];
+  currency: Currency;
+  usdToCnyRate: number;
   locale: string;
   copy: UsageCopy;
 }) {
   if (!weeklyWindow.accountId && weeklyWindow.pools.length === 0) return null;
+  const estimateByPool = new Map((weeklyEstimates ?? []).map((item) => [item.pool, item]));
+  const formatUsd = (usd: number) =>
+    money(currency === "CNY" ? usd * usdToCnyRate : usd, currency);
   return (
     <View
       style={{
@@ -554,7 +573,7 @@ function WeeklyWindowBanner({
         </View>
       ) : null}
       {weeklyWindow.pools.map((pool) => {
-        const text =
+        const baseText =
           pool.status === "active" && pool.resetAt !== null
             ? copy.poolResets(pool.label, formatShortDateTime(pool.resetAt, locale))
             : pool.status === "expired" && pool.resetAt !== null
@@ -562,6 +581,14 @@ function WeeklyWindowBanner({
               : pool.status === "unstarted"
                 ? copy.poolUnstarted(pool.label)
                 : copy.poolUnavailable(pool.label);
+        const est = estimateByPool.get(pool.key);
+        const estimateText =
+          est && est.estimatedLimitUsd !== null
+            ? est.remainingUsd !== null
+              ? copy.poolEstimateLeft(formatUsd(est.remainingUsd), formatUsd(est.estimatedLimitUsd))
+              : copy.poolEstimateCap(formatUsd(est.estimatedLimitUsd))
+            : null;
+        const text = estimateText ? `${baseText} · ${estimateText}` : baseText;
         const toneColor =
           pool.status === "active"
             ? colors.foregroundMuted
@@ -3117,6 +3144,9 @@ export function ConsoleUsageTab({
         <WeeklyWindowBanner
           colors={colors}
           weeklyWindow={stats.weeklyWindow}
+          weeklyEstimates={stats.weeklyEstimates}
+          currency={effectiveCurrency}
+          usdToCnyRate={stats.usdToCnyRate}
           locale={locale}
           copy={copy}
         />

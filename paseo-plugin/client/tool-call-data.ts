@@ -1251,18 +1251,50 @@ export function agyFastToolLabel(name: string): string | undefined {
   return bare === undefined ? undefined : localeText().toolLabels[bare];
 }
 
-export function toolLabel(name: string, detail?: ToolDetail): string {
-  const gateway = gatewayPaseoTool(name, detail);
+/** Structured MCP server/tool identity introduced in Paseo 0.20.3 (`tool_call.mcp`). */
+export type McpIdentity = {
+  server: string;
+  tool: string;
+};
+
+function readMcpIdentity(value: unknown): McpIdentity | undefined {
+  if (!isRecord(value)) return undefined;
+  const server = typeof value.server === "string" ? value.server.trim() : "";
+  const tool = typeof value.tool === "string" ? value.tool.trim() : "";
+  if (server === "" || tool === "") return undefined;
+  return { server, tool };
+}
+
+function isPaseoServerName(server: string): boolean {
+  const normalized = server.trim().toLowerCase();
+  return normalized === "paseo" || normalized.startsWith("paseo_");
+}
+
+export function toolLabel(name: string, detail?: ToolDetail, mcp?: McpIdentity): string {
+  const gateway = gatewayPaseoTool(name, detail, mcp);
   if (gateway !== undefined) {
     const label = paseoMcpLabel(gateway);
     if (label !== undefined) return label;
   }
-  const agyMcp = antigravityMcpTarget(name, detail);
+  const agyMcp = antigravityMcpTarget(name, detail, mcp);
   if (agyMcp !== undefined) {
     const fastLabel = agyFastToolLabel(agyMcp.tool);
     if (fastLabel !== undefined) return fastLabel;
   }
-  return localeText().toolLabels[name] ?? paseoMcpLabel(name) ?? agyFastToolLabel(name) ?? name;
+  if (mcp !== undefined) {
+    if (isPaseoServerName(mcp.server)) {
+      const label = paseoMcpLabel(`mcp__paseo__${mcp.tool}`);
+      if (label !== undefined) return label;
+    }
+    const fastLabel = agyFastToolLabel(mcp.tool);
+    if (fastLabel !== undefined) return fastLabel;
+  }
+  const resolved = localeText().toolLabels[name] ?? paseoMcpLabel(name) ?? agyFastToolLabel(name);
+  if (resolved !== undefined) return resolved;
+  if (mcp !== undefined && mcp.tool.trim().toLowerCase() !== "speak") {
+    return `${mcp.server}.${mcp.tool}`;
+  }
+  return name;
 }
 
 /**
@@ -1327,7 +1359,7 @@ const WEB_ROW_ICONS: Record<string, string> = {
 export const UNNAMED_TOOL = "tool";
 
 /** Choose the same icon Paseo's stock row would. */
-export function toolIcon(name: string, detail: ToolDetail | undefined): string {
+export function toolIcon(name: string, detail: ToolDetail | undefined, mcp?: McpIdentity): string {
   const normalized = name.trim().toLowerCase();
   if (normalized === UNNAMED_TOOL) return "Wrench";
   if (detail !== undefined && detail.type === "plain_text" && typeof detail.icon === "string") {
@@ -1341,10 +1373,13 @@ export function toolIcon(name: string, detail: ToolDetail | undefined): string {
   // Only for `unknown` details: a typed detail (shell/read/edit/…) already
   // carries a better icon than the tool's name would suggest. A gateway
   // meta-call borrows the proxied Paseo tool's icon when its input names one.
-  const gateway = gatewayPaseoTool(name, detail);
-  const agyMcp = antigravityMcpTarget(name, detail);
-  const agyFastBare = agyFastBareName(agyMcp !== undefined ? agyMcp.tool : normalized);
+  const gateway = gatewayPaseoTool(name, detail, mcp);
+  const agyMcp = antigravityMcpTarget(name, detail, mcp);
+  const agyFastBare = agyFastBareName(
+    agyMcp !== undefined ? agyMcp.tool : mcp !== undefined ? mcp.tool : normalized,
+  );
   const named = (gateway === undefined ? undefined : paseoMcpIcon(gateway))
+    ?? (mcp !== undefined && isPaseoServerName(mcp.server) ? paseoMcpIcon(`mcp__paseo__${mcp.tool}`) : undefined)
     ?? (agyFastBare === undefined ? undefined : TOOL_NAME_ICONS[agyFastBare])
     ?? TOOL_NAME_ICONS[normalized]
     ?? paseoMcpIcon(name);
@@ -3162,9 +3197,11 @@ function paseoMcpName(name: string): string | undefined {
  * The same rule as `paseoMcpName`, with Paseo's own exception: a `speak` tool is
  * never one of its own (`isPaseoToolName` excludes it there too).
  */
-function isPaseoToolName(name: string): boolean {
-  const tokens = name.trim().toLowerCase().match(/[a-z0-9]+/g);
+function isPaseoToolName(name: string, mcp?: McpIdentity): boolean {
+  const target = mcp !== undefined ? mcp.tool : name;
+  const tokens = target.trim().toLowerCase().match(/[a-z0-9]+/g);
   if (tokens !== null && tokens[tokens.length - 1] === "speak") return false;
+  if (mcp !== undefined) return isPaseoServerName(mcp.server);
   return paseoMcpName(name) !== undefined;
 }
 
@@ -3216,8 +3253,13 @@ function parseQualifiedMcpTarget(raw: string): { server: string; tool: string } 
 function antigravityMcpTarget(
   name: string,
   detail: ToolDetail | undefined,
+  mcp?: McpIdentity,
 ): { server: string; tool: string } | undefined {
-  if (name.trim().toLowerCase() !== "call_mcp_tool" || detail === undefined) return undefined;
+  if (name.trim().toLowerCase() !== "call_mcp_tool") return undefined;
+  if (mcp !== undefined) {
+    return { server: mcp.server.toLowerCase(), tool: mcp.tool };
+  }
+  if (detail === undefined) return undefined;
   if (detail.type === "shell") {
     const command = typeof detail.command === "string" ? detail.command.trim() : "";
     const match = /^MCP Tool\s+(\S+)$/i.exec(command);
@@ -3437,10 +3479,18 @@ function antigravityMcpOutputSummary(tool: string, output: string): string {
   return "";
 }
 
-function gatewayPaseoTool(name: string, detail: ToolDetail | undefined): string | undefined {
+function gatewayPaseoTool(
+  name: string,
+  detail: ToolDetail | undefined,
+  mcp?: McpIdentity,
+): string | undefined {
+  if (mcp !== undefined && isPaseoServerName(mcp.server)) {
+    const candidate = `mcp__paseo__${mcp.tool}`;
+    return paseoMcpLabel(candidate) !== undefined ? candidate : undefined;
+  }
   const normalized = name.trim().toLowerCase();
   if (normalized === "call_mcp_tool") {
-    const target = antigravityMcpTarget(name, detail);
+    const target = antigravityMcpTarget(name, detail, mcp);
     if (target === undefined) return undefined;
     if (target.server !== "" && target.server !== "paseo" && !target.server.startsWith("paseo_")) {
       return undefined;
@@ -3627,6 +3677,7 @@ export function toolCallData(
   item: {
     callId?: unknown;
     name: string;
+    mcp?: unknown;
     status: string;
     detail: unknown;
     error?: unknown;
@@ -3651,6 +3702,7 @@ export function toolCallData(
 ): ToolCallData {
   const detail = (item.detail ?? {}) as ToolDetail;
   const metadata = (item.metadata ?? {}) as ToolDetail;
+  const mcp = readMcpIdentity(item.mcp);
   // The server wrote this session's roster on this item (see `team-roster`);
   // it is item-scoped, so no state is shared between sessions or rows.
   const teamRoster = rosterFromMetadata(metadata);
@@ -3683,7 +3735,7 @@ export function toolCallData(
 
   switch (type) {
     case "shell": {
-      const agyMcp = antigravityMcpTarget(item.name, detail);
+      const agyMcp = antigravityMcpTarget(item.name, detail, mcp);
       if (agyMcp !== undefined) {
         // When the proxied tool already has its own localized label (e.g. a Paseo
         // MCP tool or agy-fast tool), the head label already names it — drop the
@@ -3691,7 +3743,7 @@ export function toolCallData(
         // expanded detail lead. Unknown third-party MCP tools show the bare tool
         // name beside the generic "Call MCP tool" label.
         const proxiedKnown =
-          gatewayPaseoTool(item.name, detail) !== undefined ||
+          gatewayPaseoTool(item.name, detail, mcp) !== undefined ||
           agyFastToolLabel(agyMcp.tool) !== undefined;
         body = str(detail, "output");
         primary = proxiedKnown ? antigravityMcpOutputSummary(agyMcp.tool, body) : agyMcp.tool;
@@ -4004,19 +4056,19 @@ export function toolCallData(
   // The daemon hints an agent-message row's glyph with `icon: "bot"`; when that
   // hint is missing the row would fall to the wrench, so a message always reads
   // as an agent's row.
-  const rowIcon = toolIcon(item.name, detail);
+  const rowIcon = toolIcon(item.name, detail, mcp);
   const icon = agentMessage !== undefined && rowIcon === "Wrench" ? "Bot" : rowIcon;
   // A Paseo-owned tool with no glyph of its own would draw the generic wrench.
   // Draw Paseo's mark there instead, so it still reads as Paseo's rather than as
   // unknown; a tool we do have a glyph for keeps it (the mark is coarser).
-  const paseoMark = icon === "Wrench" && isPaseoToolName(item.name);
+  const paseoMark = icon === "Wrench" && isPaseoToolName(item.name, mcp);
   // An agent-message row is titled by what happened ("Agent finished"), and the
   // sender is its second half — the protocol's own display model puts the
   // sender in the summary (`buildAgentMessageDisplay`). Its block carries the
   // message text, so the title is never a repeated subject.
   const label =
     agentMessage === undefined
-      ? toolLabel(item.name, detail)
+      ? toolLabel(item.name, detail, mcp)
       : agentMessageLabel(agentMessage.event);
   const rawSummary = truncate(
     agentMessage !== undefined

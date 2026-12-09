@@ -8,10 +8,45 @@
  * @module dsh-paseo/server/timeline
  */
 import type {
+  McpToolIdentity,
   ProviderTimelineItem,
   ProviderToolCallDetail,
 } from "@getpaseo/plugin/server/provider";
 import type { JsonValue } from "./json-value";
+/**
+ * Resolve Paseo 0.20.3's structured `mcp: { server, tool }` identity for a tool call
+ * when the call itself carries an unambiguous server and tool name.
+ *
+ * - Gateway calls (`mcp_call_tool`) carry `{ server, tool }` in their input.
+ * - Native DSH MCP calls arrive spelled `mcp__<server>__<tool>`.
+ *
+ * Never guesses when `server` is omitted (a session can mount multiple gateway
+ * servers such as `paseo` and `server_browser`).
+ */
+export function mcpIdentityForTool(
+  name: string,
+  input?: Record<string, unknown>,
+): McpToolIdentity | undefined {
+  const trimmedName = name.trim();
+  if (trimmedName === "") return undefined;
+  if (trimmedName === "mcp_call_tool") {
+    if (input === undefined) return undefined;
+    const server = typeof input.server === "string" ? input.server.trim() : "";
+    const tool = typeof input.tool === "string" ? input.tool.trim() : "";
+    if (server !== "" && tool !== "") return { server, tool };
+    return undefined;
+  }
+  if (trimmedName.includes("__")) {
+    const parts = trimmedName.split("__");
+    if (parts.length >= 3 && parts[0] === "mcp") {
+      const server = parts[1]!.trim();
+      const tool = parts.slice(2).join("__").trim();
+      if (server !== "" && tool !== "") return { server, tool };
+    }
+  }
+  return undefined;
+}
+
 import { LOCALE, UI } from "./locale";
 import { ActivityTimeline } from "./activity-timeline";
 import {
@@ -1720,6 +1755,11 @@ export class TimelineBuilder {
     }
   }
 
+  /** Read the parsed arguments remembered for `callId`, if any. */
+  toolInputFor(callId: string): Record<string, unknown> | undefined {
+    return this.#toolInputs.get(callId);
+  }
+
   /**
    * Close every tool call still running because no `turn/end` will ever arrive.
    *
@@ -2044,12 +2084,14 @@ export class TimelineBuilder {
         out.push(...this.#put({ type: "todo", id: `todo:${callId}`, items }));
       }
     }
+    const mcp = mcpIdentityForTool(name, input);
     out.push(
       ...this.#put({
         type: "tool_call",
         id: `tool:${callId}`,
         callId,
         name,
+        ...(mcp === undefined ? {} : { mcp }),
         detail,
         metadata: {
           ...toolMetadata(
@@ -2360,11 +2402,13 @@ export class TimelineBuilder {
       this.#subagentCalls.set(callId, tracked);
       dshSubagent = this.#buildSubagentMetadata(tracked);
     }
+    const mcp = mcpIdentityForTool(name, input);
     const item: ProviderTimelineItem = {
       type: "tool_call",
       id: `tool:${callId}`,
       callId,
       name,
+      ...(mcp === undefined ? {} : { mcp }),
       detail: toolDetail(name, input),
       metadata: toolMetadata(
         input,

@@ -1,9 +1,12 @@
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   SYSTEM_ACCOUNT_ID,
   UNATTRIBUTED_ACCOUNT_ID,
+  type WeeklyPoolEstimate,
   type WeeklyWindow,
 } from "../../shared/antigravity/contracts";
 import { resolvePricingKey } from "../../shared/antigravity/pricing-defaults";
@@ -19,7 +22,7 @@ import type { AccountHistory } from "./accountHistory";
 import { normalizeEmail } from "./activeEmail";
 import { decode, int, message, seconds, text } from "./protobuf";
 import { readTranscriptHead } from "./transcriptHead";
-import { resolveWeeklyQuotaWindow } from "./weeklyQuota";
+import { estimateWeeklyPools, resolveWeeklyQuotaWindow, type EstimateCallInput } from "./weeklyQuota";
 
 export { buildCalendarBins };
 
@@ -230,12 +233,78 @@ function loadSqlite(): Promise<SqliteModule | null> {
   return sqlite;
 }
 
-function openSqliteReadOnly(module: SqliteModule, file: string) {
-  try {
-    return new module.DatabaseSync(file, { readOnly: true, timeout: 1000 });
-  } catch {
-    return new module.DatabaseSync(file, { timeout: 1000 });
+const WAL_SNAPSHOT_RETRY_DELAYS_MS = [5, 15, 30, 60] as const;
+
+export class WalSnapshotBusyError extends Error {
+  constructor(message = "Conversation changed during WAL snapshot") {
+    super(message);
+    this.name = "WalSnapshotBusyError";
   }
+}
+
+function isEnoent(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "ENOENT");
+}
+
+function sameFileStat(a: fsSync.Stats, b: fsSync.Stats): boolean {
+  return a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
+/** An immutable main file never creates sidecars. Replay an outstanding WAL only in a private copy. */
+export async function openUsageDatabase(module: SqliteModule, file: string) {
+  const wal = file + "-wal";
+  for (let attempt = 0; attempt <= WAL_SNAPSHOT_RETRY_DELAYS_MS.length; attempt += 1) {
+    const walStat = fsSync.statSync(wal, { throwIfNoEntry: false });
+    if (!walStat || walStat.size === 0) {
+      const uri = pathToFileURL(file);
+      uri.search = "mode=ro&immutable=1";
+      const db = new module.DatabaseSync(uri.href, { readOnly: true });
+      return { db, close: () => db.close() };
+    }
+    const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "agy-usage-"));
+    let keepDir = false;
+    let snapshotBusy = false;
+    try {
+      const copy = path.join(dir, "usage.db");
+      const before = fsSync.statSync(file);
+      fsSync.copyFileSync(file, copy, fsSync.constants.COPYFILE_FICLONE);
+      try {
+        fsSync.copyFileSync(wal, copy + "-wal", fsSync.constants.COPYFILE_FICLONE);
+      } catch (error) {
+        if (isEnoent(error)) {
+          snapshotBusy = true;
+        } else {
+          throw error;
+        }
+      }
+      if (!snapshotBusy) {
+        const after = fsSync.statSync(file);
+        const afterWal = fsSync.statSync(wal, { throwIfNoEntry: false });
+        if (!afterWal || !sameFileStat(before, after) || !sameFileStat(walStat, afterWal)) {
+          snapshotBusy = true;
+        } else {
+          const db = new module.DatabaseSync(copy, { readOnly: true });
+          keepDir = true;
+          return {
+            db,
+            close: () => {
+              try {
+                db.close();
+              } finally {
+                fsSync.rmSync(dir, { recursive: true, force: true });
+              }
+            },
+          };
+        }
+      }
+    } finally {
+      if (!keepDir) fsSync.rmSync(dir, { recursive: true, force: true });
+    }
+    const delayMs = WAL_SNAPSHOT_RETRY_DELAYS_MS[attempt];
+    if (delayMs === undefined) break;
+    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+  }
+  throw new WalSnapshotBusyError();
 }
 
 async function mapConcurrent<T, R>(
@@ -392,9 +461,10 @@ export async function readConversationMeta(
 
   const module = await loadSqlite();
   if (!module) return summariesCache?.entries ?? new Map();
-  let db: InstanceType<SqliteModule["DatabaseSync"]> | null = null;
+  let opened: { db: InstanceType<SqliteModule["DatabaseSync"]>; close: () => void } | null = null;
   try {
-    db = openSqliteReadOnly(module, file);
+    opened = await openUsageDatabase(module, file);
+    const db = opened.db;
     const colRows = db.prepare("PRAGMA table_info(conversation_summaries)").all() as Array<{ name?: unknown }>;
     const cols = new Set(colRows.map((c) => (typeof c.name === "string" ? c.name : "")));
     if (!cols.has("conversation_id")) return summariesCache?.entries ?? new Map();
@@ -454,7 +524,7 @@ export async function readConversationMeta(
     return summariesCache?.entries ?? new Map();
   } finally {
     try {
-      db?.close();
+      opened?.close();
     } catch {
       // Already closed.
     }
@@ -863,10 +933,10 @@ export class UsageStatsReader {
     if (previous && (previous.ino !== stat.ino || stat.size < previous.size)) previous = undefined;
     const nextGenerations = previous ? [...previous.generations] : [];
     let nextLastGenIndex = previous ? previous.lastGenIndex : -1;
-    let db: InstanceType<SqliteModule["DatabaseSync"]> | null = null;
+    let opened: { db: InstanceType<SqliteModule["DatabaseSync"]>; close: () => void } | null = null;
     try {
-      db = new module.DatabaseSync(file, { timeout: 1000 });
-      db.exec("PRAGMA query_only = ON");
+      opened = await openUsageDatabase(module, file);
+      const db = opened.db;
       // One read transaction keeps `gen_metadata` and `steps` mutually consistent.
       db.exec("BEGIN");
       if (previous) {
@@ -910,11 +980,13 @@ export class UsageStatsReader {
       }
       return next;
     } catch (error) {
-      console.error(`dsh-paseo/antigravity: could not read usage from ${path.basename(file)}`, error);
+      if (!(error instanceof WalSnapshotBusyError)) {
+        console.error(`dsh-paseo/antigravity: could not read usage from ${path.basename(file)}`, error);
+      }
       return previous ?? null;
     } finally {
       try {
-        db?.close();
+        opened?.close();
       } catch {
         // Already closed.
       }
@@ -1378,6 +1450,61 @@ export class UsageStatsReader {
         (accountId === SYSTEM_ACCOUNT_ID ? this.getAccountQuota?.(now)?.quotaEmail ?? null : accountId)
       : this.getAccountQuota?.(now)?.quotaEmail ?? this.getActiveEmail?.(now) ?? this.history?.emailAt(now) ?? null;
     return resolveWeeklyQuotaWindow(identity, identity ? this.history?.quotaFor(identity) ?? null : null, now);
+  }
+
+  /**
+   * Estimate weekly quota pool capacity (USD & token limits and remaining budget) for `accountId`
+   * (or the active/default Antigravity identity) by correlating persisted quota checkpoints with
+   * locally priced calls across the last 29 days.
+   */
+  async weeklyEstimates(
+    accountId?: string,
+    pricer?: AntigravityPricerCallback,
+    now = this.now(),
+  ): Promise<WeeklyPoolEstimate[]> {
+    await this.beforeRead?.().catch(() => undefined);
+    this.history?.refresh();
+    const identity = accountId
+      ? normalizeEmail(accountId) ??
+        this.history?.forSlot(accountId, now) ??
+        (accountId === SYSTEM_ACCOUNT_ID ? this.getAccountQuota?.(now)?.quotaEmail ?? null : accountId)
+      : this.getAccountQuota?.(now)?.quotaEmail ?? this.getActiveEmail?.(now) ?? this.history?.emailAt(now) ?? null;
+    const email = normalizeEmail(identity);
+    if (!email || !this.history) return [];
+
+    const quota = this.history.quotaFor(email);
+    const cycles = this.history.weeklyCyclesFor(email);
+    if (!quota && cycles.length === 0) return [];
+
+    const { records, parentById } = await this.snapshot();
+    const cutoff = now - 29 * 86_400_000;
+    const calls: EstimateCallInput[] = [];
+    for (const record of records) {
+      const billedAt = record.at + Math.max(0, record.generation) * 1000;
+      if (billedAt < cutoff || record.at > now) continue;
+      const recordAccountId = this.accountForConversationCall(
+        record.conversationId,
+        record.at,
+        parentById,
+        record.subagentSpawnAt,
+      );
+      if (recordAccountId !== email) continue;
+      const priced = pricer
+        ? pricer(record.pricingKey, record.input, record.cached, record.output)
+        : null;
+      const cost = priced && priced.priced ? priced.cost : null;
+      calls.push({
+        at: record.at,
+        generationSeconds: record.generation,
+        modelText: `${record.label} ${record.modelId ?? ""}`,
+        input: record.input,
+        cached: record.cached,
+        output: record.output,
+        cost,
+        origin: "cli",
+      });
+    }
+    return estimateWeeklyPools(email, quota, cycles, calls, now);
   }
 
   dispose(): void {

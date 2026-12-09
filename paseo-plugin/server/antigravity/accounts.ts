@@ -1223,12 +1223,14 @@ export class AccountService {
   async setBackgroundRefresh(mode: BackgroundRefreshMode): Promise<boolean> {
     await this.store.load();
     this.store.assertWritable();
-    if (this.store.readonlyData().backgroundRefresh === mode) return false;
-    await this.store.update((data) => {
+    // Compare inside the write queue: a switch still being written is not in readonlyData() yet.
+    const switched = await this.store.update((data) => {
+      if (data.backgroundRefresh === mode) return false;
       data.backgroundRefresh = mode;
+      return true;
     });
-    this.changed();
-    return true;
+    if (switched) this.changed();
+    return switched;
   }
 
   async setFallback(patch: Partial<FallbackSettings>): Promise<void> {

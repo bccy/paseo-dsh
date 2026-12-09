@@ -8,6 +8,7 @@
  * @module dsh-paseo-bridge
  */
 import { Command } from 'commander';
+import { Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
 import { exitOnStdinEnd, parseCmdline } from '@deepseek-ai/dsh-cmdline';
 import { PaseoTransport } from './transport.js';
@@ -91,7 +92,7 @@ function startBridge(ctx, config = {}) {
       resolve: (execution) => server.identityEnvForExecution(execution),
     });
   });
-  const rootFiber = ctx.root.fiber;
+  const rootFiber = (Context.root === undefined ? ctx.root : ctx[Context.root]).fiber;
 
   // File snapshots for the rewind's file rollback. DSH dispatches the tool
   // lifecycle through the same event bus plugins use; these listeners only read

@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { weeklyWindowSchema } from "./antigravity/contracts";
+import { weeklyPoolEstimateSchema, weeklyWindowSchema } from "./antigravity/contracts";
 
 /**
  * Shared wire contracts, schemas, and pure aggregation helpers for DSH usage
@@ -187,6 +187,8 @@ export const usageStatsSchema = z.object({
   availableSources: z.array(z.enum(["dsh", "antigravity"])).optional(),
   /** Antigravity weekly quota window of the active/selected identity; attached for `range: "weekly"`. */
   weeklyWindow: weeklyWindowSchema.nullable().optional(),
+  /** Estimated per-pool weekly quota capacity and remaining budget (USD/tokens) for `range: "weekly"`. */
+  weeklyEstimates: z.array(weeklyPoolEstimateSchema).optional(),
   /** Google email agy is currently signed in with, when known. */
   activeAccountEmail: z.string().nullable().optional(),
   /** Nominal bin duration in ms (DST days can be 23h or 25h; each bin carries exact start/end). */

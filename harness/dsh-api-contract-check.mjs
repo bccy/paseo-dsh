@@ -73,6 +73,7 @@ const dshPackages = process.env.DSH_PACKAGES_DIR ?? DEFAULT_DSH_PACKAGES;
  * below fails when it drifts, in either direction.
  */
 const EXPECTED = {
+  cordis: { named: { Context: 'function' } },
   'dsh-brand': { named: { brandString: 'function' } },
   'dsh-llm': {
     named: {

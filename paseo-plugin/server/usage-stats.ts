@@ -18,7 +18,11 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { UNATTRIBUTED_ACCOUNT_ID, type WeeklyWindow } from "../shared/antigravity/contracts";
+import {
+  UNATTRIBUTED_ACCOUNT_ID,
+  type WeeklyPoolEstimate,
+  type WeeklyWindow,
+} from "../shared/antigravity/contracts";
 import {
   DAILY_HISTORY_DAYS,
   DEFAULT_USD_TO_CNY_RATE,
@@ -147,6 +151,17 @@ export interface AntigravityStatsAdapter {
    * forward compatibility (quota pools are model-family scoped, not per model).
    */
   weeklyWindow?(account?: string, model?: string, now?: number): Promise<WeeklyWindow> | WeeklyWindow;
+  /** Optional weekly quota capacity estimator per pool (USD/tokens) for `range: "weekly"`. */
+  weeklyEstimates?(
+    account?: string,
+    pricer?: (
+      modelId: string,
+      input: number,
+      cached: number,
+      output: number,
+    ) => { cost: number; priced: boolean } | null,
+    now?: number,
+  ): Promise<WeeklyPoolEstimate[]> | WeeklyPoolEstimate[];
   /** Google email `agy` is currently signed in with, or `null` when not observable. */
   activeAccountEmail?(): Promise<string | null> | string | null;
 }
@@ -1268,6 +1283,33 @@ export class UsageStatsEngine {
         ? pricerSnapshot.usdToCnyRate
         : DEFAULT_USD_TO_CNY_RATE;
 
+    const agWeeklyEstimates =
+      range === "weekly" && includeAntigravity && this.antigravityStats?.weeklyEstimates
+        ? await Promise.resolve(
+            this.antigravityStats.weeklyEstimates(
+              input.account,
+              (modelId, inputTokens, cachedTokens, outputTokens) => {
+                const { cost } = priceCallInCurrency(
+                  pricerSnapshot,
+                  {
+                    at: now,
+                    provider: ANTIGRAVITY_PROVIDER,
+                    model: modelId,
+                    input: inputTokens,
+                    cached: cachedTokens,
+                    output: outputTokens,
+                  },
+                  "USD",
+                  usdToCnyRate,
+                  modelId,
+                );
+                return cost === null ? null : { cost, priced: true };
+              },
+              now,
+            ),
+          ).catch(() => [])
+        : [];
+
     const scope: UsageScope = input.scope ?? "all";
     const filterProvider = input.provider;
     const filterAccount = input.account;
@@ -1680,6 +1722,7 @@ export class UsageStatsEngine {
       indexing: includeDsh ? this.getIndexingStatus() : { active: false, done: 0, total: 0 },
       // The weekly quota window is only meaningful for the rolling `range: "weekly"` axis.
       ...(isWeekly ? { weeklyWindow: agWeekly ?? null } : {}),
+      ...(isWeekly && agWeeklyEstimates.length > 0 ? { weeklyEstimates: agWeeklyEstimates } : {}),
       // Only advertise the active identity when the adapter can observe one.
       ...(includeAntigravity && this.antigravityStats?.activeAccountEmail ? { activeAccountEmail: agActiveEmail } : {}),
       generatedAt: new Date(now).toISOString(),

@@ -51,7 +51,7 @@ import {
   type DshUsage,
 } from "./dsh-process";
 import { paseoIdentityFromEnv } from "./identity-env";
-import { ASSISTANT_DELTA_EVENT, TimelineBuilder } from "./timeline";
+import { ASSISTANT_DELTA_EVENT, TimelineBuilder, mcpIdentityForTool } from "./timeline";
 import { isGoalRoundSource } from "./activity-timeline";
 import { assistantStreamFirstTokenTime } from "./first-token";
 import {
@@ -4463,8 +4463,12 @@ export class DshSession {
     };
     signal.addEventListener("abort", cancel, { once: true });
     try {
+      const mcp = mcpIdentityForTool(
+        request.toolName,
+        request.callId ? this.#timeline.toolInputFor(request.callId) : undefined,
+      );
       const response = await this.#openCard(this.id, {
-        id: permissionId, name: request.toolName, kind: "tool", title: request.toolName,
+        id: permissionId, name: request.toolName, ...(mcp === undefined ? {} : { mcp }), kind: "tool", title: request.toolName,
         ...(request.reason ? { description: request.reason } : {}),
         input: { ...(request.callId ? { callId: request.callId } : {}), ...(request.reason ? { reason: request.reason } : {}) },
         actions: [
