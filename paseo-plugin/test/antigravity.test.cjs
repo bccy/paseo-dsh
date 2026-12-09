@@ -2395,6 +2395,105 @@ test("SubagentReader.toolSummaries maps exact and truncated run_command CommandL
   assert.deepEqual(empty, { byCommand: {}, prefixes: [] });
 });
 
+test("SubagentReader.toolSummaries prefers transcript_full.jsonl, drops ambiguous prefixes, and avoids short-prefix collisions", async (t) => {
+  const cliDir = makeTempDir(t, "paseo-ag-summaries-full-");
+  const parentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const logsDir = path.join(cliDir, "brain", parentId, ".system_generated", "logs");
+  fs.mkdirSync(logsDir, { recursive: true });
+
+  const sharedBoilerplate =
+    'set -e\nENV_PREFIX="env -i HOME=/home/yywl USER=yywl LOGNAME=yywl XDG_RUNTIME_DIR=/run/user/1000 PATH=/usr/local/bin:/usr/bin:/bin"\n';
+  const cmd1 = `${sharedBoilerplate}systemctl --user stop orca && dpkg -l | tail -n 5`;
+  const cmd2 = `${sharedBoilerplate}$ENV_PREFIX t3 up --lan && $ENV_PREFIX t3 status`;
+  const cmdUnwritten = `${sharedBoilerplate}$ENV_PREFIX t3 pair --help`;
+  const quotedStartCmd = '"echo" "hello world" && echo ok';
+  const longCmd = `${"echo 'padding-line-for-body-limit-check'\n".repeat(170)}echo "tail-marker"`;
+  assert.ok(longCmd.length > 6000);
+
+  // Compact log has truncated entries; full log has native untruncated strings.
+  fs.writeFileSync(
+    path.join(logsDir, "transcript.jsonl"),
+    `${JSON.stringify({
+      step_index: 1,
+      tool_calls: [
+        {
+          name: "run_command",
+          args: {
+            CommandLine: `"${sharedBoilerplate.replace(/\n/g, "\\n")}\n<truncated 120 bytes>`,
+            toolSummary: JSON.stringify("旧截断标题"),
+          },
+        },
+      ],
+    })}\n`,
+  );
+  fs.writeFileSync(
+    path.join(logsDir, "transcript_full.jsonl"),
+    `${[
+      {
+        step_index: 1,
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: cmd1, toolSummary: "停止 Orca 服务并查看本次安装的依赖" } },
+          { name: "run_command", args: { CommandLine: cmd2, toolSummary: "开启 T3 Code 局域网访问并检查状态" } },
+          { name: "run_command", args: { CommandLine: quotedStartCmd, toolSummary: "执行带引号开头的命令" } },
+          { name: "run_command", args: { CommandLine: longCmd, toolSummary: "运行超长脚本检查" } },
+        ],
+      },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join("\n")}\n`,
+  );
+
+  const reader = new SubagentReader(
+    { conversationId: async (_paseo, agentId) => (agentId === "agent-full" ? parentId : null) },
+    cliDir,
+  );
+  const summaries = await reader.toolSummaries({}, "agent-full");
+
+  assert.equal(agContracts.matchAntigravityCommandSummary(summaries, cmd1), "停止 Orca 服务并查看本次安装的依赖");
+  assert.equal(agContracts.matchAntigravityCommandSummary(summaries, cmd2), "开启 T3 Code 局域网访问并检查状态");
+  assert.equal(agContracts.matchAntigravityCommandSummary(summaries, quotedStartCmd), "执行带引号开头的命令");
+  // A brand-new command sharing the same >96-char boilerplate prefix must NOT inherit cmd1/cmd2's title!
+  assert.equal(agContracts.matchAntigravityCommandSummary(summaries, cmdUnwritten), "");
+  // A shorter command must NEVER reverse-match a longer stored prefix (`p.startsWith(norm)` regression).
+  assert.equal(agContracts.matchAntigravityCommandSummary(summaries, "echo 'padding-line-for-body-limit-check'"), "");
+  // A client-truncated >6000-char headline must still match via the long prefix.
+  const clientTruncatedHeadline = `${longCmd.slice(0, 6000)}\n… [truncated]`;
+  assert.equal(agContracts.matchAntigravityCommandSummary(summaries, clientTruncatedHeadline), "运行超长脚本检查");
+
+  // Compact-only fallback: two distinct truncated commands colliding on the same prefix must be dropped as ambiguous.
+  const compactOnlyId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const compactDir = path.join(cliDir, "brain", compactOnlyId, ".system_generated", "logs");
+  fs.mkdirSync(compactDir, { recursive: true });
+  const sharedTrunc = '"ENV_PREFIX=\\"env -i HOME=/home/yywl USER=yywl LOGNAME=yywl\\"\n<truncated 300 bytes>';
+  fs.writeFileSync(
+    path.join(compactDir, "transcript.jsonl"),
+    `${[
+      {
+        step_index: 1,
+        tool_calls: [
+          { name: "run_command", args: { CommandLine: sharedTrunc, toolSummary: JSON.stringify("查看 t3 connect 与 t3 up 用法") } },
+          { name: "run_command", args: { CommandLine: sharedTrunc, toolSummary: JSON.stringify("查看 t3 pair 用法与局域网监听端口") } },
+        ],
+      },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join("\n")}\n`,
+  );
+  const compactReader = new SubagentReader(
+    { conversationId: async () => compactOnlyId },
+    cliDir,
+  );
+  const compactSummaries = await compactReader.toolSummaries({}, "agent-compact");
+  assert.deepEqual(compactSummaries.prefixes, [], "ambiguous collided prefix must be dropped");
+  assert.equal(
+    agContracts.matchAntigravityCommandSummary(
+      compactSummaries,
+      'ENV_PREFIX="env -i HOME=/home/yywl USER=yywl LOGNAME=yywl" t3 status',
+    ),
+    "",
+  );
+});
+
 test("ThinkingTranslator detects English prose, chunks paragraphs, caches to disk, and rejects quota warnings", async (t) => {
   const { needsChineseTranslation, splitTranslationChunks, isPreviewReadyForTranslation } = require("../shared/translate-text.ts");
   const { ThinkingTranslator } = require("../server/translate.ts");
@@ -4281,6 +4380,37 @@ test("tool-summaries poll skips listener notifications when map content is uncha
   assert.equal(rowB.ticks, 1, "rowB must wake once when its summary arrives");
   assert.equal(rowB.render(), "摘要 B");
   assert.equal(intervals.size, 0, "poll interval stops once running row gets its summary");
+
+  // Repeated command in a new running row: even though old cache has an exact match
+  // for `git status`, a brand-new running row triggers one staleness-gated refresh
+  // without starting a polling interval, and updates when the summary changes.
+  payload = {
+    byCommand: { "git status": "旧状态检查" },
+    prefixes: [{ prefix: "git status --porcelain --branch", summary: "检查分支与变更" }],
+  };
+  const repeatA = mount(() => mod.useAntigravityCommandSummary("ag-repeat", "git status", "completed", "rep-1", true));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(repeatA.render(), "旧状态检查");
+
+  // Short command must not reverse-match a longer prefix in client matchSummary either.
+  const shortRow = mount(() => mod.useAntigravityCommandSummary("ag-repeat", "git status --porcelain", "completed", "rep-short", true));
+  assert.equal(shortRow.render(), "", "client matchSummary must not reverse-match longer prefix");
+
+  // New running row with the same command after STALE_MS refreshes once and picks up the new title.
+  payload = {
+    byCommand: { "git status": "确认推送后工作区状态" },
+    prefixes: [{ prefix: "git status --porcelain --branch", summary: "检查分支与变更" }],
+  };
+  fakeNow += 2_000;
+  const fetchesBeforeRepeat = fetches;
+  const repeatB = mount(() => mod.useAntigravityCommandSummary("ag-repeat", "git status", "running", "rep-2", true));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetches, fetchesBeforeRepeat + 1, "new running row for repeated command triggers one refresh");
+  assert.equal(repeatB.render(), "确认推送后工作区状态");
+  assert.equal(intervals.size, 0, "repeated running row with summary must not hold a poll interval");
+  repeatA.unmount();
+  repeatB.unmount();
+  shortRow.unmount();
 
   // Render-to-effect race: an in-flight fetch settles after render saw empty cache
   // but before the new row's listener effect commits. `add(onUpdate)` must immediately

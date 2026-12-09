@@ -1249,7 +1249,7 @@ export function matchAntigravityCommandSummary(summaries: ToolSummaries | undefi
   for (const entry of summaries.prefixes) {
     const p = entry.prefix;
     if (p.length < 16) continue;
-    if ((norm.startsWith(p) || p.startsWith(norm)) && p.length >= bestLen) {
+    if (norm.startsWith(p) && p.length > bestLen) {
       best = entry.summary;
       bestLen = p.length;
     }

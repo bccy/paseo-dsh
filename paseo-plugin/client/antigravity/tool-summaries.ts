@@ -184,7 +184,7 @@ function matchSummary(summaries: AntigravityToolSummaries | null, command: strin
   for (const item of summaries.prefixes) {
     const p = item.prefix;
     if (p.length < 16) continue;
-    if ((norm.startsWith(p) || p.startsWith(norm)) && p.length >= bestLen) {
+    if (norm.startsWith(p) && p.length > bestLen) {
       best = item.summary;
       bestLen = p.length;
     }
@@ -248,8 +248,16 @@ export function useAntigravityCommandSummary(
       retriedPhaseRef.current = null;
       return undefined;
     }
-    if (summary !== "") return undefined;
     const phaseKey = `${rowKey}:${status}`;
+    if (summary !== "") {
+      // If a repeated command hits an older exact entry while a new run is active,
+      // perform one staleness-gated refresh per running phase without polling.
+      if (status === "running" && fetchedPhaseRef.current !== phaseKey) {
+        fetchedPhaseRef.current = phaseKey;
+        fetchSummaries(agentId, false);
+      }
+      return undefined;
+    }
     if (fetchedPhaseRef.current !== phaseKey) {
       fetchedPhaseRef.current = phaseKey;
       fetchSummaries(agentId, false);

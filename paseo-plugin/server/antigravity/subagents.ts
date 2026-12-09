@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
   cleanSwarmPlanLabel,
   extractSwarmBriefLabel,
@@ -141,12 +142,26 @@ interface CachedInboxFile {
   content: string;
 }
 
+interface CachedToolSummaries {
+  file: string;
+  mtimeMs: number;
+  size: number;
+  value: ToolSummaries;
+}
+
+const CLIENT_COMMAND_BODY_LIMIT = 6000;
+const LONG_COMMAND_PREFIX_RAW_LEN = 5800;
+
 function brainDir(cliDir: string, conversationId: string): string {
   return path.join(cliDir, "brain", conversationId);
 }
 
 function logPath(cliDir: string, conversationId: string): string {
   return path.join(brainDir(cliDir, conversationId), ".system_generated", "logs", "transcript.jsonl");
+}
+
+function fullLogPath(cliDir: string, conversationId: string): string {
+  return path.join(brainDir(cliDir, conversationId), ".system_generated", "logs", "transcript_full.jsonl");
 }
 
 function inboxDir(cliDir: string, conversationId: string): string {
@@ -704,6 +719,7 @@ export type ConversationCostLookup = (
 
 export class SubagentReader {
   private readonly logs = new Map<string, CachedLog>();
+  private readonly toolSummariesCache = new Map<string, CachedToolSummaries>();
   private readonly listCache = new Map<string, { at: number; hasCost: boolean; value: SubagentList }>();
   private readonly inboxCache = new Map<string, { dirMtimeMs: number; files: Map<string, CachedInboxFile> }>();
   private readonly firstSeenDescriptor = new Map<string, number>();
@@ -732,6 +748,15 @@ export class SubagentReader {
     if (this.logs.size > MAX_LOG_CACHE) {
       const oldest = this.logs.keys().next().value;
       if (oldest) this.logs.delete(oldest);
+    }
+  }
+
+  private rememberToolSummaries(conversationId: string, entry: CachedToolSummaries): void {
+    this.toolSummariesCache.delete(conversationId);
+    this.toolSummariesCache.set(conversationId, entry);
+    if (this.toolSummariesCache.size > MAX_LOG_CACHE) {
+      const oldest = this.toolSummariesCache.keys().next().value;
+      if (oldest) this.toolSummariesCache.delete(oldest);
     }
   }
 
@@ -1529,46 +1554,62 @@ export class SubagentReader {
   }
 
   /**
-   * Maps `run_command` CommandLine values from the parent conversation's `transcript.jsonl`
+   * Maps `run_command` CommandLine values from the parent conversation's transcript
    * back to their model-written `toolSummary` labels, since Paseo's ACP adapter does not
    * forward `toolSummary` into `metadata.description`.
+   *
+   * Prefers `transcript_full.jsonl` (untruncated native JSON strings, streamed line-by-line
+   * with stat-based caching so large tool outputs stay out of memory) and falls back to
+   * compact `transcript.jsonl` when only the compact log exists. Ambiguous prefixes shared by
+   * commands with different summaries are dropped instead of mislabeling new commands.
    */
   async toolSummaries(paseo: PaseoApi, agentId: string): Promise<ToolSummaries> {
     const conversationId = await this.agents.conversationId(paseo, agentId);
     if (!conversationId) return { byCommand: {}, prefixes: [] };
+
+    const fullFile = fullLogPath(this.cliDir, conversationId);
+    const fullStat = await fs.stat(fullFile).catch(() => null);
+    if (fullStat?.isFile()) {
+      const cached = this.toolSummariesCache.get(conversationId);
+      if (cached && cached.file === fullFile && cached.size === fullStat.size && cached.mtimeMs === fullStat.mtimeMs) {
+        this.rememberToolSummaries(conversationId, cached);
+        return cached.value;
+      }
+      const calls = await readFullRunCommandCalls(fullFile);
+      const value = buildToolSummaries(calls);
+      this.rememberToolSummaries(conversationId, {
+        file: fullFile,
+        size: fullStat.size,
+        mtimeMs: fullStat.mtimeMs,
+        value,
+      });
+      return value;
+    }
+
+    const compactFile = logPath(this.cliDir, conversationId);
+    const compactStat = await fs.stat(compactFile).catch(() => null);
+    if (!compactStat?.isFile()) return { byCommand: {}, prefixes: [] };
+    const cached = this.toolSummariesCache.get(conversationId);
+    if (
+      cached &&
+      cached.file === compactFile &&
+      cached.size === compactStat.size &&
+      cached.mtimeMs === compactStat.mtimeMs
+    ) {
+      this.rememberToolSummaries(conversationId, cached);
+      return cached.value;
+    }
     const log = await this.rows(conversationId);
     if (!log) return { byCommand: {}, prefixes: [] };
-    const { rows } = log;
-    const byCommand: Record<string, string> = {};
-    const prefixMap = new Map<string, string>();
-    for (const row of rows) {
-      if (!row.tool_calls?.length) continue;
-      for (const call of row.tool_calls) {
-        if (call.name !== "run_command") continue;
-        const summary = argText(call, "toolSummary");
-        const rawCmd = argText(call, "CommandLine");
-        if (!summary || !rawCmd) continue;
-        const rawArg = call.args?.CommandLine;
-        const trimmedRawArg = typeof rawArg === "string" ? rawArg.trim() : "";
-        const truncated =
-          typeof rawArg === "string" &&
-          (TRUNCATED_BYTES_MARKER_RE.test(trimmedRawArg) ||
-            (trimmedRawArg.startsWith('"') && !trimmedRawArg.endsWith('"')));
-        const cleaned = normalizeCommandKey(rawCmd);
-        if (!cleaned) continue;
-        if (truncated) {
-          const prefix = cleaned.replace(/(?:\.\.\.|…)+$/, "").trim();
-          if (prefix.length >= 16) prefixMap.set(prefix, summary);
-        } else {
-          byCommand[cleaned] = summary;
-          if (cleaned.length >= 48) {
-            prefixMap.set(cleaned.slice(0, 96), summary);
-          }
-        }
-      }
-    }
-    const entries = [...prefixMap.entries()].slice(-500).map(([prefix, summary]) => ({ prefix, summary }));
-    return { byCommand, prefixes: entries };
+    const calls = extractCompactRunCommandCalls(log.rows);
+    const value = buildToolSummaries(calls);
+    this.rememberToolSummaries(conversationId, {
+      file: compactFile,
+      size: compactStat.size,
+      mtimeMs: compactStat.mtimeMs,
+      value,
+    });
+    return value;
   }
 
   /** Verifies that `childConversationId` belongs to `agentId`'s subagent / swarm tree. */
@@ -1604,16 +1645,161 @@ export class SubagentReader {
     if (cached) {
       if (cached.value.conversationId) {
         this.logs.delete(logPath(this.cliDir, cached.value.conversationId));
+        this.toolSummariesCache.delete(cached.value.conversationId);
         this.inboxCache.delete(cached.value.conversationId);
       }
       for (const subagent of cached.value.subagents) {
         this.logs.delete(logPath(this.cliDir, subagent.id));
+        this.toolSummariesCache.delete(subagent.id);
         this.inboxCache.delete(subagent.id);
         this.firstSeenDescriptor.delete(subagent.id.toLowerCase());
       }
     }
     this.listCache.delete(agentId);
   }
+}
+
+interface RunCommandSummaryCall {
+  rawCmd: string;
+  summary: string;
+  truncated: boolean;
+}
+
+function safeRawPrefix(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  let end = maxLen;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
+/**
+ * Streams `transcript_full.jsonl` line-by-line and parses only rows mentioning `run_command`,
+ * keeping memory usage proportional to a single line even for multi-MB transcripts.
+ * Unlike compact `transcript.jsonl`, `transcript_full.jsonl` stores `args` values as native
+ * JSON strings rather than double-encoded JSON strings.
+ */
+async function readFullRunCommandCalls(file: string): Promise<RunCommandSummaryCall[]> {
+  const calls: RunCommandSummaryCall[] = [];
+  const handle = await fs.open(file, "r").catch(() => null);
+  if (!handle) return calls;
+  const CHUNK_SIZE = 64 * 1024;
+  const buf = Buffer.alloc(CHUNK_SIZE);
+  const decoder = new StringDecoder("utf8");
+  let carry = "";
+  const consumeLine = (line: string) => {
+    if (!line.includes('"run_command"')) return;
+    let row: Row;
+    try {
+      row = JSON.parse(line) as Row;
+    } catch {
+      return;
+    }
+    if (!row.tool_calls?.length) return;
+    for (const call of row.tool_calls) {
+      if (call.name !== "run_command") continue;
+      const rawSummary = call.args?.toolSummary;
+      const rawCmdArg = call.args?.CommandLine;
+      const summary = typeof rawSummary === "string" ? rawSummary.trim() : "";
+      const rawCmd = typeof rawCmdArg === "string" ? rawCmdArg.trim() : "";
+      if (!summary || !rawCmd) continue;
+      calls.push({ rawCmd, summary, truncated: false });
+    }
+  };
+  try {
+    let position = 0;
+    while (true) {
+      const { bytesRead } = await handle.read(buf, 0, CHUNK_SIZE, position);
+      if (bytesRead === 0) break;
+      position += bytesRead;
+      const text = carry + decoder.write(buf.subarray(0, bytesRead));
+      let start = 0;
+      while (true) {
+        const nl = text.indexOf("\n", start);
+        if (nl === -1) break;
+        const line = text.slice(start, nl).trim();
+        if (line) consumeLine(line);
+        start = nl + 1;
+      }
+      carry = text.slice(start);
+    }
+    const tail = (carry + decoder.end()).trim();
+    if (tail) consumeLine(tail);
+  } finally {
+    await handle.close();
+  }
+  return calls;
+}
+
+function extractCompactRunCommandCalls(rows: Row[]): RunCommandSummaryCall[] {
+  const calls: RunCommandSummaryCall[] = [];
+  for (const row of rows) {
+    if (!row.tool_calls?.length) continue;
+    for (const call of row.tool_calls) {
+      if (call.name !== "run_command") continue;
+      const summary = argText(call, "toolSummary");
+      const rawCmd = argText(call, "CommandLine");
+      if (!summary || !rawCmd) continue;
+      const rawArg = call.args?.CommandLine;
+      const trimmedRawArg = typeof rawArg === "string" ? rawArg.trim() : "";
+      const truncated =
+        typeof rawArg === "string" &&
+        (TRUNCATED_BYTES_MARKER_RE.test(trimmedRawArg) ||
+          (trimmedRawArg.startsWith('"') && !trimmedRawArg.endsWith('"')));
+      calls.push({ rawCmd, summary, truncated });
+    }
+  }
+  return calls;
+}
+
+function buildToolSummaries(calls: RunCommandSummaryCall[]): ToolSummaries {
+  const byCommand: Record<string, string> = {};
+  const prefixCandidates = new Map<string, string | null>();
+  const recordPrefix = (prefix: string, summary: string) => {
+    if (prefix.length < 16) return;
+    const existing = prefixCandidates.get(prefix);
+    if (existing === undefined) {
+      prefixCandidates.set(prefix, summary);
+    } else if (existing !== null && existing !== summary) {
+      prefixCandidates.set(prefix, null);
+    }
+  };
+
+  for (const call of calls) {
+    const cleaned = normalizeCommandKey(call.rawCmd);
+    if (!cleaned) continue;
+    if (call.truncated) {
+      const prefix = cleaned.replace(/(?:\.\.\.|…)+$/, "").trim();
+      recordPrefix(prefix, call.summary);
+    } else {
+      byCommand[cleaned] = call.summary;
+      // Only commands exceeding the client's headline truncation limit (`BODY_LIMIT = 6000`)
+      // need a prefix fallback; slicing the raw command before whitespace collapse ensures
+      // the client's truncated headline starts with this normalized prefix.
+      if (call.rawCmd.length > CLIENT_COMMAND_BODY_LIMIT) {
+        const longPrefix = normalizeCommandKey(safeRawPrefix(call.rawCmd, LONG_COMMAND_PREFIX_RAW_LEN));
+        recordPrefix(longPrefix, call.summary);
+      }
+    }
+  }
+
+  // Drop any prefix that also matches a full command with a different summary,
+  // preventing shared boilerplate prefixes from mislabeling unrelated commands.
+  const exactEntries = Object.entries(byCommand);
+  const prefixes: Array<{ prefix: string; summary: string }> = [];
+  for (const [prefix, summary] of prefixCandidates) {
+    if (summary === null) continue;
+    let ambiguous = false;
+    for (const [cmd, cmdSummary] of exactEntries) {
+      if (cmdSummary !== summary && cmd.startsWith(prefix)) {
+        ambiguous = true;
+        break;
+      }
+    }
+    if (!ambiguous) prefixes.push({ prefix, summary });
+  }
+
+  return { byCommand, prefixes: prefixes.slice(-500) };
 }
 
 /** Parses the complete lines of `file` between `from` and `to`, with each line's start offset. */
