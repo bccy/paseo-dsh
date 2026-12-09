@@ -708,7 +708,7 @@ export function AntigravityTabContent({
                                 firstDetail || t("settings.quotaKeepaliveRunFailed", { count: failedCount }),
                               );
                             } else {
-                              toast.show(t("settings.quotaKeepaliveRunNone"), { variant: "info" });
+                              toast.show(t("settings.quotaKeepaliveRunNone"), { variant: "success" });
                             }
                           })
                           .catch((reason: unknown) => toast.error(errorMessage(reason)))

@@ -344,7 +344,7 @@ export function observeAgents(
     if (when === "now") {
       notify(translateAntigravity("switchingNow", { label: nameOf(account.label, account.kind) }), {
         toast,
-        options: { variant: "info", durationMs: 6000 },
+        options: { durationMs: 6000 },
       });
     }
     try {
@@ -353,10 +353,9 @@ export function observeAgents(
       else scheduledSwitches.delete(agentId);
       const tracked = agents.get(agentId);
       if (tracked) renderAccountPill(tracked);
-      const variant = result.result === "unchanged" ? "info" : "success";
       notify(translateAntigravity(result.result, { label: nameOf(result.accountLabel, account.kind) }), {
         toast,
-        options: { variant },
+        options: { variant: "success" },
       });
     } catch (error) {
       notify(errorMessage(error), { toast, isError: true });
@@ -373,7 +372,7 @@ export function observeAgents(
         renderAccountPill(tracked);
       }
       if (result.cancelled) {
-        notify(translateAntigravity("pendingSwitchCancelled"), { toast, options: { variant: "info" } });
+        notify(translateAntigravity("pendingSwitchCancelled"), { toast, options: { variant: "success" } });
       }
       emit();
     } catch (error) {

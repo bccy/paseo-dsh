@@ -1607,7 +1607,7 @@ function DshPluginsBody({
               if (next.kind === "check") {
                 const count = next.updates !== undefined ? Object.keys(next.updates).length : 0;
                 if (count > 0) {
-                  toastRef.current.show(currentText.job.updatesFound(count), { variant: "info" });
+                  toastRef.current.show(currentText.job.updatesFound(count));
                 } else {
                   toastRef.current.show(currentExtra.toastUpToDate, { variant: "success" });
                 }
