@@ -43,6 +43,8 @@ const MYMEMORY_WARNING_RE = /MYMEMORY WARNING/i;
 const FAST_MODEL_RE = /(?:flash|mini|lite|haiku|small|fast)/i;
 
 const SYSTEM_PROMPT = "英译简中，保留分段、代码、路径和标识符，只输出译文。";
+export const TRANSLATION_AGENT_ID = "dsh-paseo-translate";
+const TRANSLATION_USER_AGENT = `${TRANSLATION_AGENT_ID}/1.0`;
 
 function defaultCacheFile(): string {
   return path.join(paseoHome(), "plugin-data", "dsh-paseo", "thinking-translations.json");
@@ -473,6 +475,9 @@ export class ThinkingTranslator {
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${endpoint.apiKey}`,
+            "User-Agent": TRANSLATION_USER_AGENT,
+            "X-Session-Id": TRANSLATION_AGENT_ID,
+            "X-Magpie-Session": TRANSLATION_AGENT_ID,
           },
           body: requestBody,
         },

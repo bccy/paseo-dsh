@@ -995,3 +995,53 @@ test("client/thinking-text.ts left-scroll stream normalizer and adaptive cursor 
   assert.ok(segsFrame1[1].opacity < 0.5 && segsFrame1[1].highlight === 2);
 
 });
+
+test("ThinkingTranslator tags DSH requests with dedicated auxiliary agent/session headers to bypass memory hooks", async (t) => {
+  const { TRANSLATION_AGENT_ID, ThinkingTranslator } = require("../server/translate.ts");
+  const dir = makeTempDir(t, "paseo-translate-headers-");
+  const patchFile = path.join(dir, "profiles", "paseo", "cordis.patch.yml");
+  fs.mkdirSync(path.dirname(patchFile), { recursive: true });
+  fs.writeFileSync(
+    patchFile,
+    [
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      local:",
+      "        api: openai-completions",
+      "        apiKeyEnv: TEST_HDR_KEY",
+      "        baseURL: https://example.test/v1",
+      "        models:",
+      "          - id: fast-model",
+    ].join("\n"),
+  );
+  fs.writeFileSync(path.join(dir, ".credentials.yaml"), 'TEST_HDR_KEY: "dummy-token"\n');
+
+  let capturedHeaders = null;
+  const mockFetch = async (_url, init) => {
+    capturedHeaders = init.headers;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ finish_reason: "stop", message: { content: "已验证跳过记忆钩子的请求头。" } }],
+      }),
+    };
+  };
+
+  const translator = new ThinkingTranslator({
+    cacheFile: path.join(dir, "cache.json"),
+    fetchImpl: mockFetch,
+    dshHomeDir: dir,
+    profile: "paseo",
+    allowPublicFallback: false,
+  });
+  t.after(() => translator.dispose());
+
+  const res = await translator.translate("Verifying dedicated auxiliary headers on DSH translation calls.", "zh-CN");
+  assert.equal(res.provider, "dsh");
+  assert.equal(res.translated, "已验证跳过记忆钩子的请求头。");
+  assert.equal(capturedHeaders["User-Agent"], `${TRANSLATION_AGENT_ID}/1.0`);
+  assert.equal(capturedHeaders["X-Session-Id"], TRANSLATION_AGENT_ID);
+  assert.equal(capturedHeaders["X-Magpie-Session"], TRANSLATION_AGENT_ID);
+});
