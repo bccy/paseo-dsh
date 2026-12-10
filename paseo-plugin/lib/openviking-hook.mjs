@@ -1011,7 +1011,7 @@ function handleStop(payload, policy, runtimePaths) {
           },
         );
         // Pass user text via stdin pipe rather than argv so it is not exposed in process listings
-        child.stdin.end(userToStore.slice(0, 4000));
+        child.stdin.end(sliceUtf16Safe(userToStore, 4000));
         child.unref();
         logMetric(policy, runtimePaths, {
           ts: Math.floor(Date.now() / 1000),

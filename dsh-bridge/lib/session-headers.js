@@ -16,12 +16,16 @@ export const PLACEHOLDER_SESSION_ID = '__paseo_shared_process__';
 
 /**
  * Registers the `llm-pi-ai/request-headers` waterfall listener that adds `x-session-id`
- * from `request.sessionId` when present, safe, non-placeholder, and not already set.
+ * from `request.sessionId` for primary conversation turns (`!request.purpose`) when present,
+ * safe, non-placeholder, and not already set. Auxiliary calls (`compaction`, `session-title`, etc.)
+ * are excluded so they are never bound into the main conversation's recall ledger or capture scope.
  */
 export function registerSessionHeader(ctx) {
   return ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
+    const purpose = typeof request?.purpose === 'string' ? request.purpose.trim() : '';
     const sid = typeof request?.sessionId === 'string' ? request.sessionId.trim() : '';
     if (
+      !purpose &&
       sid &&
       sid !== PLACEHOLDER_SESSION_ID &&
       SAFE_SESSION_HEADER_VALUE.test(sid) &&

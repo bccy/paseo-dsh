@@ -260,6 +260,15 @@ test("dsh-bridge registerSessionHeader: forwards real DSH sessionId as X-Session
   const h4 = new Headers();
   listener({ sessionId: "bad\r\nid" }, h4, () => h4);
   assert.equal(h4.has("x-session-id"), false);
+
+  // 5. Auxiliary purposes (compaction / session-title) -> NOT bound to main session
+  const h5 = new Headers();
+  listener({ sessionId: "0f3a6589-9109-4a80-83f8-9b0c85ace806", purpose: "compaction" }, h5, () => h5);
+  assert.equal(h5.has("x-session-id"), false);
+
+  const h6 = new Headers();
+  listener({ sessionId: "0f3a6589-9109-4a80-83f8-9b0c85ace806", purpose: "session-title" }, h6, () => h6);
+  assert.equal(h6.has("x-session-id"), false);
 });
 
 test("openviking-hook hardening: bundled asset parity, non-object hooks.json guard, profile XML & emoji UTF-16 budget", async () => {
