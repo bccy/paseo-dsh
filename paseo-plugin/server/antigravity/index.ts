@@ -56,6 +56,7 @@ import {
 } from "./hooks";
 import { QuotaKeepaliveController } from "./keepalive";
 import { OrchestratorSettings } from "./orchestrator";
+import { syncAntigravityOpenVikingHook } from "./openviking-hook";
 import {
   detectAntigravityPresence,
   legacyPricingFile,
@@ -535,6 +536,9 @@ export function registerAntigravityServer(
     .then(() => detectPresence())
     .then((presence) => {
       if (disposed || (!presence.agyInstalled && !presence.hasAntigravityAccounts)) return;
+      void syncAntigravityOpenVikingHook().catch((error: unknown) => {
+        console.warn("dsh-paseo/antigravity: OpenViking hook sync skipped", error);
+      });
       keepalive.start();
       warmup = setTimeout(() => {
         if (disposed) return;
@@ -634,5 +638,11 @@ export {
   selectKeepaliveModel,
 } from "./keepalive";
 export { OrchestratorSettings } from "./orchestrator";
+export {
+  buildOpenVikingHooksEntry,
+  syncAntigravityOpenVikingHook,
+  type SyncOpenVikingHookOptions,
+  type SyncOpenVikingHookResult,
+} from "./openviking-hook";
 export { SubagentReader } from "./subagents";
 export { createUsageSource, quotaWindows } from "./usage";

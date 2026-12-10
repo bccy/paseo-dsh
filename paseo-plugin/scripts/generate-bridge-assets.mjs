@@ -16,13 +16,15 @@
  */
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..", "..");
 const bridgeDir = join(repoRoot, "dsh-bridge");
 const templateFile = join(repoRoot, "templates", "cordis.patch.yml");
 const outFile = join(here, "..", "server", "bridge-assets.ts");
+const ovHookFile = join(here, "..", "lib", "openviking-hook.mjs");
+const ovHookAssetOut = join(here, "..", "server", "antigravity", "openviking-hook-asset.ts");
 
 function walk(dir, base = dir) {
   const out = [];
@@ -94,4 +96,27 @@ const lines = [
 writeFileSync(outFile, lines.join("\n"), "utf8");
 console.log(
   `wrote ${relative(repoRoot, outFile)} (${bridgeFiles.length} bridge files, patch template ${patchTemplate.length} bytes)`,
+);
+
+// Also embed the cross-platform Antigravity OpenViking hook script + default policy so
+// bundled CJS plugin builds never rely on `import.meta.url` or sibling file lookups.
+const ovHookSource = readFileSync(ovHookFile, "utf8");
+const ovHookMod = await import(pathToFileURL(ovHookFile).href);
+const ovPolicyJson = `${JSON.stringify(ovHookMod.DEFAULT_POLICY, null, 2)}\n`;
+const ovAssetLines = [
+  "// GENERATED FILE — do not edit by hand.",
+  "// Regenerate with: node scripts/generate-bridge-assets.mjs",
+  "//",
+  "// Embedded copy of `lib/openviking-hook.mjs` and its default policy JSON so",
+  "// Paseo's bundled CJS server build can provision the unified cross-platform",
+  "// hook into ~/.gemini/config/scripts/ without runtime relative-path lookups.",
+  "",
+  `export const OPENVIKING_HOOK_SOURCE_BASE64 =\n${literal(b64(ovHookSource), "  ")};`,
+  "",
+  `export const DEFAULT_OPENVIKING_POLICY_BASE64 =\n${literal(b64(ovPolicyJson), "  ")};`,
+  "",
+];
+writeFileSync(ovHookAssetOut, ovAssetLines.join("\n"), "utf8");
+console.log(
+  `wrote ${relative(repoRoot, ovHookAssetOut)} (hook ${ovHookSource.length} bytes, policy ${ovPolicyJson.length} bytes)`,
 );

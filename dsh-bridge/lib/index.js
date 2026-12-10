@@ -16,6 +16,9 @@ import { PaseoHarnessServer } from './server.js';
 import { registerApprovalAnswerer } from './approval.js';
 import { isHumanUserMessage } from './revert.js';
 import { isDelegatedSession } from './snapshot-owners.js';
+import { registerSessionHeader } from './session-headers.js';
+
+export { registerSessionHeader };
 
 /** Stable Cordis plugin name. */
 export const name = 'paseo-bridge';
@@ -71,6 +74,7 @@ function normalizeAnswer(result) {
 function startBridge(ctx, config = {}) {
   const transport = new PaseoTransport(process.stdin, process.stdout);
   const server = new PaseoHarnessServer(ctx, transport, { adapters: config.adapters ?? {} });
+  registerSessionHeader(ctx);
   // Per-session Paseo identity as managed `DSH_*` shell facts. `ctx.shellEnv` is
   // DSH's public extension point for this (the web app registers `DSH_WEB_URL`
   // the same way); the resolver reads the identity table by the execution's own
