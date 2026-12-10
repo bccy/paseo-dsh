@@ -313,24 +313,19 @@ try {
   }
 
   // -------------------------------------------------------------------------
-  console.log("\na probe that was killed is reaped before the next child boots");
+  console.log("\nan empty-pool probe promotes into the resident shared child instead of double-booting");
   {
     const home = freshHome("b");
     const cwd = join(ROOT, "workspace-b");
     mkdirSync(cwd, { recursive: true });
     const port = await freePort();
     process.env.DSH_FAKE_PORT = String(port);
-    // The probe keeps the listener for 1200 ms after SIGTERM: the teardown window
-    // `DshProcess.kill()` opens and the pool spawn used to land in.
     process.env.DSH_FAKE_EXIT_HOLD_MS = "1200";
 
     const conn = await connect();
     connections.push(conn);
-    // Whatever the connect spawned (a prewarmed child, or nothing on a code that
-    // still skips a cold prewarm): get it out of the way, because this case needs
-    // the catalog *probe* path. The spawn is fire-and-forget, so wait for its
-    // record instead of assuming it already exists. A killed child frees its
-    // listener at once.
+    // Kill the initial prewarm so the pool is empty (simulating an unexpected
+    // child exit or idle retirement before the next UI controls/catalog probe).
     const prewarmRecord = await waitFor(
       () => recordApi.readSharedDshRecord(recordFor(home)),
       3000,
@@ -344,32 +339,30 @@ try {
       await waitFor(() => recordApi.readSharedDshRecord(recordFor(home)) === undefined, 5000);
     }
 
+    const spawnMark = spawns().length;
     const stderrMark = stderrLog.length;
     const catalogEvents = await sendCatalog(conn, `gate-probe-catalog-${Date.now()}`, cwd);
     check(
-      "the catalog request answered through a probe",
+      "the catalog request answered after promoting a shared child on an empty pool",
       catalogAnswered(catalogEvents),
       failedEvents(catalogEvents).map((e) => e.error?.message).join(" | ") || "catalog event",
     );
 
-    const probePid = spawns().at(-1)?.pid;
+    const catalogPid = spawns().at(-1)?.pid;
     const id = `gate-probe-open-${Date.now()}`;
     const events = await openSession(conn, id, cwd);
     const openFailures = failedEvents(events).map((e) => e.error?.message ?? "").join(" | ");
-    check("the session opened right after the probe was killed", ready(events, id), openFailures || "ready");
+    check("the session opened right after the catalog probe", ready(events, id), openFailures || "ready");
     check(
-      "…without the pool child racing the probe's listener",
+      "…without any listener port collision",
       ready(events, id) && !/EADDRINUSE|address already in use/.test(sinceMark(stderrMark)),
       sinceMark(stderrMark).split("\n").filter((line) => /EADDRINUSE/.test(line)).join(" | ") || "no EADDRINUSE",
     );
     const poolPid = spawns().at(-1)?.pid;
-    const probeExited = probePid === undefined ? undefined : await waitForExit(probePid, 8000);
-    const poolSpawned = spawns().find((entry) => entry.pid === poolPid);
     check(
-      "the pool child was spawned only after the probe's process was gone",
-      probePid !== undefined && probePid !== poolPid && probeExited !== undefined && poolSpawned !== undefined
-        && poolSpawned.at >= probeExited.at,
-      `probe ${String(probePid)} exited ${String(probeExited?.at)}, pool ${String(poolPid)} spawned ${String(poolSpawned?.at)}`,
+      "the session reused the same shared child spawned by the catalog probe (1 spawn, no double cold boot)",
+      catalogPid !== undefined && poolPid === catalogPid && spawns().length === spawnMark + 1,
+      `catalog pid=${String(catalogPid)}, open pid=${String(poolPid)}, total spawns=${String(spawns().length - spawnMark)}`,
     );
     delete process.env.DSH_FAKE_EXIT_HOLD_MS;
     await conn.close();
@@ -440,14 +433,8 @@ try {
     await conn.close();
   }
   // -------------------------------------------------------------------------
-  console.log("\ntwo concurrent probes never boot the profile at the same time");
+  console.log("\ntwo concurrent empty-pool probes coalesce onto one resident shared child");
   {
-    // The profile has one listener, so the gate is what makes "kill one probe,
-    // start the next" safe. Sequential scenarios cannot see the gate at all; this
-    // one crosses it: two catalog requests on one connection race for the probe,
-    // and the fake child's slow SIGTERM exit tells "serialized" from "concurrent"
-    // without trusting event order (both requests are answered either way — a
-    // bind-failing child still answers the RPC before it exits).
     const home = freshHome("d");
     const cwdA = join(ROOT, "workspace-d1");
     const cwdB = join(ROOT, "workspace-d2");
@@ -455,15 +442,10 @@ try {
     mkdirSync(cwdB, { recursive: true });
     const port = await freePort();
     process.env.DSH_FAKE_PORT = String(port);
-    // Long enough that a serialized pair is two ~1.2 s lifetimes in a row, while
-    // an unserialized pair overlaps (one probe dies at bind in tens of ms).
     process.env.DSH_FAKE_EXIT_HOLD_MS = "1200";
 
     const conn = await connect();
     connections.push(conn);
-    // Retire the prewarmed child: this case needs the probe path, and a live
-    // resident child would be reused instead (the correct behaviour when the
-    // profile already has a child — covered by the cold-prewarm case above).
     const prewarmRecord = await waitFor(() => recordApi.readSharedDshRecord(recordFor(home)), 3000);
     if (prewarmRecord !== undefined) {
       try {
@@ -478,7 +460,7 @@ try {
     const eventMark = pluginEvents.length;
     const ids = [`gate-concurrent-a-${String(Date.now())}`, `gate-concurrent-b-${String(Date.now())}`];
     // Same turn, no await between them: both `#catalog` handlers are in flight at
-    // the same time, which is the only way the gate is exercised.
+    // the same time on an empty pool and must coalesce onto a single shared boot.
     await Promise.all([
       conn.send({ type: "catalog", requestId: ids[0], cwd: cwdA }),
       conn.send({ type: "catalog", requestId: ids[1], cwd: cwdB }),
@@ -491,35 +473,24 @@ try {
     );
     check("both concurrent catalog requests were answered", answered !== undefined, ids.join(", "));
 
-    const probes = spawns().slice(spawnMark);
-    await waitFor(
-      () => probes.length === 2 && probes.every((entry) => !processProbe.inspect(entry.pid).alive),
-      15000,
-    );
-    const spans = probes.map((entry) => ({
-      pid: entry.pid,
-      started: entry.at,
-      exited: exits().find((exit) => exit.pid === entry.pid)?.at,
-    }));
+    const spawnedForProbes = spawns().slice(spawnMark);
     check(
-      "…and exactly two probes were spawned for them",
-      spans.length === 2,
-      spans.map((span) => `pid ${String(span.pid)}`).join(", ") || "(none)",
+      "…and both concurrent probes coalesced onto exactly one shared child",
+      spawnedForProbes.length === 1,
+      spawnedForProbes.map((entry) => `pid ${String(entry.pid)}`).join(", ") || "(none)",
     );
+    const sharedPid = spawnedForProbes[0]?.pid;
     check(
-      "…both probes are reaped (their lifetimes are known)",
-      spans.length === 2 && spans.every((span) => span.exited !== undefined),
-      spans.map((span) => `${String(span.pid)} ${String(span.started)}→${String(span.exited)}`).join(", "),
+      "…which stays alive in the pool for subsequent sessions",
+      sharedPid !== undefined && processProbe.inspect(sharedPid).alive,
+      `pid ${String(sharedPid)}`,
     );
-    const ordered = [...spans].sort((a, b) => a.started - b.started);
-    const disjoint = ordered.length === 2
-      && ordered[0].exited !== undefined
-      && ordered[1].exited !== undefined
-      && ordered[0].exited <= ordered[1].started;
+    const followUpId = `gate-concurrent-open-${Date.now()}`;
+    const openEvents = await openSession(conn, followUpId, cwdA);
     check(
-      "…and the second probe is spawned only after the first one exited (lifetimes do not overlap)",
-      disjoint,
-      ordered.map((span) => `${String(span.pid)} alive ${String(span.started)}→${String(span.exited)}`).join(" | "),
+      "…and a follow-up session reuses that same child without spawning again",
+      ready(openEvents, followUpId) && spawns().length === spawnMark + 1,
+      `total spawns=${String(spawns().length - spawnMark)}`,
     );
     delete process.env.DSH_FAKE_EXIT_HOLD_MS;
     await conn.close();

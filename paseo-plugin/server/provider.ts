@@ -590,6 +590,13 @@ interface ProfileProbeAccess {
   residentClaims?: () => number;
   /** Safely retire an idle (zero-claim) shared child and wait for its port to release. */
   retireIdleResident?: () => Promise<void>;
+  /**
+   * Spawn (or join an in-flight spawn of) the connection's resident shared child
+   * when the pool is empty, so a cold catalog/controls/sessions probe warms the
+   * pool once instead of booting a throwaway probe, killing it, and forcing the
+   * next session open to pay a second cold boot.
+   */
+  ensureResident?: () => Promise<DshProcess>;
   /** Connection-scoped abort signal fired by `close()`. */
   signal?: AbortSignal;
   /** Register an in-flight throwaway probe's exit wait so `close()` can await port release. */
@@ -647,6 +654,18 @@ async function withProfileProbe<T>(
       (options.residentClaims?.() ?? 0) === 0
     ) {
       await raceAbort(options.retireIdleResident(), options.signal);
+      throwIfAborted(options.signal);
+    }
+  }
+
+  // Promote an empty-pool probe into the resident shared child (outside the
+  // profile-child gate, because `#ensurePoolProcess` acquires the gate itself).
+  // Concurrent probes and a racing session open coalesce onto the same single
+  // `#poolSpawn` instead of running back-to-back cold boots.
+  if (options.ensureResident !== undefined) {
+    const currentResident = options.resident?.();
+    if (currentResident === undefined || !currentResident.running) {
+      await raceAbort(options.ensureResident(), options.signal);
       throwIfAborted(options.signal);
     }
   }
@@ -1126,7 +1145,7 @@ class DshConnection implements ProviderConnection {
    * `DshSession#joinedLiveProcess` then trusts when it replays a native child's
    * open turn: a killed child's last turn would be kept "running" forever.
    */
-  #prewarmSpawn = false;
+  #prewarmSpawners = 0;
   /**
    * This connection's rewind counter, used to keep canary notices distinct.
    *
@@ -1272,6 +1291,37 @@ class DshConnection implements ProviderConnection {
    * A session that does set real keys is not silently broken: {@link
    * #acquirePoolProcess} retires the unused prewarm and spawns with its env.
    */
+  /**
+   * Spawn (or join an in-flight spawn of) the resident shared child without
+   * claiming it for a real conversation. Shared by {@link prewarmSharedDsh} and
+   * empty-pool probes so neither boots a throwaway child that gets killed right
+   * before the user's next session open.
+   */
+  async #spawnPrewarmPoolProcess(): Promise<{
+    process: DshProcess;
+    reused: boolean;
+    route: DshRoute | undefined;
+  }> {
+    if (this.#closed) throw new Error("the provider connection is closed");
+    const route = this.#prewarmRoute();
+    this.#prewarmSpawners += 1;
+    let ensured: { process: DshProcess; reused: boolean };
+    try {
+      ensured = await this.#ensurePoolProcess({
+        route: route ?? FALLBACK_ROUTE,
+        env: {},
+        deferRoute: route === undefined,
+      });
+    } finally {
+      this.#prewarmSpawners = Math.max(0, this.#prewarmSpawners - 1);
+    }
+    const { process: child, reused } = ensured;
+    if (!reused && this.#claimsOf(child) === 0) {
+      this.#poolPrewarmed = true;
+    }
+    return { process: child, reused, route };
+  }
+
   prewarmSharedDsh(): void {
     const task = (async (): Promise<void> => {
       if (this.#closed) return;
@@ -1281,21 +1331,8 @@ class DshConnection implements ProviderConnection {
       // boot a throwaway probe first — the cost the prewarm exists to remove — and
       // giving up would leave the first open to pay the whole cold boot in the
       // user's window, which is exactly where the fixed-port race lives.
-      const route = this.#prewarmRoute();
-      this.#prewarmSpawn = true;
-      const prewarm = await this.#ensurePoolProcess({
-        route: route ?? FALLBACK_ROUTE,
-        env: {},
-        deferRoute: route === undefined,
-      }).finally(() => {
-        this.#prewarmSpawn = false;
-      });
-      const { process: child, reused } = prewarm;
+      const { process: child, reused, route } = await this.#spawnPrewarmPoolProcess();
       if (!reused && this.#claimsOf(child) === 0) {
-        // Marked only once published and still unclaimed: a session that opened
-        // while this spawn was in flight has already claimed it through
-        // `#ensurePoolProcess`'s join path.
-        this.#poolPrewarmed = true;
         process.stderr.write(
           route === undefined
             ? `[${PROVIDER_ID}] prewarmed the shared dsh (pid ${String(child.pid)}) with no route: the profile's `
@@ -1394,6 +1431,7 @@ class DshConnection implements ProviderConnection {
         if (pooled === undefined || this.#claimsOf(pooled) > 0) return;
         await this.#shutdownPool();
       },
+      ensureResident: async () => (await this.#spawnPrewarmPoolProcess()).process,
       signal: extraSignal ?? this.#stopProbes.signal,
       trackCleanup: (cleanup) => {
         this.#activeProbeCleanups.add(cleanup);
@@ -1494,7 +1532,7 @@ class DshConnection implements ProviderConnection {
       // was already serving conversations. Reporting `reused` here made every
       // restart look like an adoption and left killed children "running" forever
       // (`FIELD-NOTES` 106).
-      return { process: shared, reused: !this.#prewarmSpawn };
+      return { process: shared, reused: this.#prewarmSpawners === 0 };
     }
     const spawnTask = (async (): Promise<DshProcess> => withProfileChildGate(async (): Promise<DshProcess> => {
       if (this.#closed) throw new Error("the provider connection is closed");
@@ -1578,7 +1616,7 @@ class DshConnection implements ProviderConnection {
       // before the prewarm's own continuation runs must still see the same
       // "prewarmed and untouched" child the published-after case sees, so the
       // retirement decision cannot depend on that microtask race.
-      this.#poolPrewarmed = this.#prewarmSpawn;
+      this.#poolPrewarmed = this.#prewarmSpawners > 0;
       this.#poolEnv = { ...options.env };
       this.#poolFingerprint = spawnFingerprint;
       return child;
@@ -1624,7 +1662,7 @@ class DshConnection implements ProviderConnection {
     // same input with two outcomes depending on timing. Waiting for the in-flight
     // spawn to publish first, then taking the *same* retirement path, makes the
     // first open's environment deterministic (FIELD-NOTES 34, verify round 2).
-    if (this.#prewarmSpawn) await this.#awaitPoolSpawn();
+    if (this.#prewarmSpawners > 0) await this.#awaitPoolSpawn();
     await this.#retireUnusedPrewarmFor(options.env);
     await this.#retireIdleEnvMismatch(options.env);
     await this.#retireIdleStalePool();
