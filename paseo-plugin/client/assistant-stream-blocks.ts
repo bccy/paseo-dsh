@@ -79,10 +79,8 @@ const BULLET_BODY_RE = /^ {0,3}[-*+]\s+(.+)$/;
 const ORDERED_BODY_RE = /^ {0,3}(\d+[.)])\s+(.+)$/;
 const PENDING_SYNTAX_PREFIX_RE = /^ {0,3}(?:#+|[-*+]\s*$|\d+[.)]?\s*$|>\s*$)/;
 
-/** Base 30fps frame threshold for calm/slow streaming (28ms -> steady 33.3ms). */
+/** Strict 30fps frame threshold for battery-friendly streaming (28ms -> steady 33.3ms). */
 export const INK_FRAME_INTERVAL_MS = 28;
-/** High-motion 60fps frame threshold engaged only during fast scrolling/streaming bursts. */
-export const INK_FAST_FRAME_INTERVAL_MS = 14;
 /** Default/reference wave width (~3 CJK lines); live streaming scales dynamically by rate. */
 export const INK_WAVE_WIDTH = 72;
 /** Dynamic wave width bounds (~1.2 lines at slow pace up to ~5.5 lines at burst speed). */
@@ -139,17 +137,6 @@ export function dynamicLookaheadForWave(waveWidth: number): number {
   return Math.round(
     Math.max(INK_LOOKAHEAD_MIN_CHARS, Math.min(INK_LOOKAHEAD_MAX_CHARS, safeWave * 0.35)),
   );
-}
-
-/**
- * Adaptive frame interval: run silky 60fps during fast height glides or fast
- * text bursts, and automatically drop back to battery-friendly 30fps when calm.
- */
-export function adaptiveFrameIntervalMs(rateCps: number, heightVelocityPtPerSec: number): number {
-  if (heightVelocityPtPerSec >= 35 || rateCps >= 140) {
-    return INK_FAST_FRAME_INTERVAL_MS;
-  }
-  return INK_FRAME_INTERVAL_MS;
 }
 
 /**

@@ -1,7 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
-  INK_FAST_FRAME_INTERVAL_MS,
   INK_FRAME_INTERVAL_MS,
   INK_LOOKAHEAD_CHARS,
   INK_WAVE_MAX_WIDTH,
@@ -9,7 +8,6 @@ const {
   INK_WAVE_WIDTH,
   PACER_COMPLETE_MAX_CPS,
   PACER_CRUISE_MAX_CPS,
-  adaptiveFrameIntervalMs,
   applyInlineStylesToRuns,
   buildWaveInkRuns,
   createLiveStreamTracker,
@@ -376,19 +374,17 @@ test("stepSmoothHeight chases line/block growth monotonically without overshoot 
   assert.deepEqual(shrunk, { height: 80, velocity: 0, settled: true });
 });
 
-test("stepDynamicWaveWidth and adaptiveFrameIntervalMs scale wave lines and frame cadence with speed", () => {
-  // Slow streaming stays tight (~1.2-1.6 lines) and calm 30fps.
+test("stepDynamicWaveWidth scales wave lines with speed while staying locked to 30fps", () => {
+  // Slow streaming stays tight (~1.2-1.6 lines) on the strict 30fps cadence.
   let slowW = INK_WAVE_WIDTH;
   for (let i = 0; i < 40; i += 1) slowW = stepDynamicWaveWidth(slowW, 40, 33);
   assert.ok(slowW >= INK_WAVE_MIN_WIDTH && slowW <= 40, `expected compact slow wave, got ${slowW}`);
-  assert.equal(adaptiveFrameIntervalMs(40, 10), INK_FRAME_INTERVAL_MS);
+  assert.equal(INK_FRAME_INTERVAL_MS, 28);
 
-  // Fast burst expands smoothly toward ~5 lines (up to INK_WAVE_MAX_WIDTH) and engages 60fps glide.
+  // Fast burst still expands smoothly toward ~5 lines (up to INK_WAVE_MAX_WIDTH) at 30fps.
   let fastW = slowW;
-  for (let i = 0; i < 40; i += 1) fastW = stepDynamicWaveWidth(fastW, 380, 16);
+  for (let i = 0; i < 25; i += 1) fastW = stepDynamicWaveWidth(fastW, 380, 33);
   assert.ok(fastW >= 120 && fastW <= INK_WAVE_MAX_WIDTH, `expected wide burst wave, got ${fastW}`);
-  assert.equal(adaptiveFrameIntervalMs(380, 120), INK_FAST_FRAME_INTERVAL_MS);
-  assert.equal(adaptiveFrameIntervalMs(60, 80), INK_FAST_FRAME_INTERVAL_MS);
 
   // Lookahead scales cleanly within bounds.
   assert.ok(dynamicLookaheadForWave(slowW) < dynamicLookaheadForWave(fastW));

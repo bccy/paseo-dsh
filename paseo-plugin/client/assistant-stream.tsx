@@ -15,9 +15,9 @@ import { claimCascadeDelay } from "./row-cascade";
 import {
   INK_BLOOM_DURATION_MS,
   INK_BLOOM_MIN_ALPHA,
+  INK_FRAME_INTERVAL_MS,
   INK_WAVE_MIN_WIDTH,
   INK_WAVE_WIDTH,
-  adaptiveFrameIntervalMs,
   applyInlineStylesToRuns,
   buildWaveInkRuns,
   dynamicLookaheadForWave,
@@ -518,12 +518,11 @@ export function StreamingAssistantMessage({
         return;
       }
       const now = nowMs();
-      const frameIntervalMs = adaptiveFrameIntervalMs(s.rate, s.heightVel);
-      if (lastEmitAt !== 0 && now - lastEmitAt < frameIntervalMs) {
+      if (lastEmitAt !== 0 && now - lastEmitAt < INK_FRAME_INTERVAL_MS) {
         s.rafId = globalThis.requestAnimationFrame(tick);
         return;
       }
-      const dt = s.lastFrame === 0 ? 16 : Math.max(1, now - s.lastFrame);
+      const dt = s.lastFrame === 0 ? 33 : Math.max(1, now - s.lastFrame);
       s.lastFrame = now;
 
       const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, dt, s.isComplete, s.waveWidth);
