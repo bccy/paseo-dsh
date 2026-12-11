@@ -126,6 +126,7 @@ function readKinds(source) {
       return new Proxy({}, { get: () => () => noop });
     }
     if (id === './client/newest') return { yieldRowPulse: noop };
+    if (id === './client/app-active') return { isAppActiveNow: () => true, subscribeAppActive: () => noop };
     if (id === './client/row-entrance') return { retainRowEntranceObservers: () => noop, disposeRowEntranceObservers: noop };
     if (/^\.\/client\/(assistant-stream|inline-thinking|rewind-notice|tool-call)$/.test(id)) return {};
     return fromBuild(id);

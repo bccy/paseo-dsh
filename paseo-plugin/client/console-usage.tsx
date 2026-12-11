@@ -25,6 +25,7 @@ import {
   type WeeklyWindow,
 } from "../shared/antigravity/contracts";
 import { pricingUpdateRpc } from "../shared/pricing";
+import { useAppActive } from "./app-active";
 import type { CapabilitiesSnapshot } from "../shared/capabilities";
 import {
   deriveUsageMetrics,
@@ -2313,8 +2314,14 @@ export function ConsoleUsageTab({
   // Smooth non-overlapping polling while cold indexing is active, then gentle 60s refresh.
   const indexing = activeIndexingOf(stats, daily);
   const isIndexingActive = Boolean(indexing?.active);
+  const appActive = useAppActive();
+  const pausedByBackgroundRef = useRef(false);
 
   useEffect(() => {
+    if (!appActive) {
+      pausedByBackgroundRef.current = true;
+      return;
+    }
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -2330,12 +2337,19 @@ export function ConsoleUsageTab({
       );
     };
 
-    schedule();
+    if (pausedByBackgroundRef.current) {
+      pausedByBackgroundRef.current = false;
+      void Promise.all([fetchStats(true), fetchDaily(true)]).then(() => {
+        schedule();
+      });
+    } else {
+      schedule();
+    }
     return () => {
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [isIndexingActive, fetchStats, fetchDaily]);
+  }, [appActive, isIndexingActive, fetchStats, fetchDaily]);
 
   const handleCurrencyToggle = useCallback(
     (next: Currency) => {

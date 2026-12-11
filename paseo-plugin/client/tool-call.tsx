@@ -1525,6 +1525,23 @@ function resolveToolCallGen(
 /* Row                                                                        */
 /* -------------------------------------------------------------------------- */
 
+function renderToolCallSubagentChips(params: {
+  chips: ToolCallData["subagentChips"];
+  colors: PluginTimelineItemProps<ToolCallData>["theme"]["colors"];
+  hasSummary: boolean;
+  compact: boolean;
+}) {
+  if (params.chips === null) return null;
+  return (
+    <SubagentStatusChips
+      chips={params.chips}
+      colors={params.colors}
+      hasSummary={params.hasSummary}
+      compact={params.compact}
+    />
+  );
+}
+
 export function InlineToolCall({
   theme,
   layout,
@@ -1680,17 +1697,18 @@ export function InlineToolCall({
   const displayIcon = resolveRowDisplayIcon(data);
 
   const TOOL_BLOOM_TRAIL_WIDTH = 9;
+  const isSubagentRow = data.subagent !== null;
   const stream = useInkStreamReveal({
     agentId,
     timestamp,
     rowKey,
-    liveHint: liveArrivalHint,
-    label: effectiveLabel,
-    summary: showSummary ? headSummary : "",
+    liveHint: !isSubagentRow && liveArrivalHint,
+    label: isSubagentRow ? "" : effectiveLabel,
+    summary: !isSubagentRow && showSummary ? headSummary : "",
     // Let fast completed tools finish their gentle rgba bloom instead of
     // teleporting to 100% after 10ms; only snap immediately on failure/cancel.
     snapOnSettle: false,
-    snapNow: data.failed || data.status === "canceled",
+    snapNow: isSubagentRow || data.failed || data.status === "canceled",
     trailWidth: TOOL_BLOOM_TRAIL_WIDTH,
     leadDelayMs: 25,
   });
@@ -1716,19 +1734,35 @@ export function InlineToolCall({
         : [],
     [data.diff, hasBody, data.body],
   );
-  const genericLang =
-    !terminal &&
-    data.search === null &&
-    data.read === null &&
-    data.diffBlock === null &&
-    data.web === null &&
-    !data.diff &&
-    hasBody
-      ? inferLang(data.headline, data.body)
-      : undefined;
+  const genericLang = useMemo(
+    () =>
+      !terminal &&
+      data.search === null &&
+      data.read === null &&
+      data.diffBlock === null &&
+      data.web === null &&
+      !data.diff &&
+      hasBody
+        ? inferLang(data.headline, data.body)
+        : undefined,
+    [terminal, data.search, data.read, data.diffBlock, data.web, data.diff, hasBody, data.headline, data.body],
+  );
 
   const statusLabel = iconStatus === "idle" ? "" : text.rowStatus[iconStatus];
   const headAccessibilityLabel = [effectiveLabel, headSummary, statusLabel].filter(Boolean).join(" ");
+
+  // Memoize subagent chips via module-level helper so 60fps ink-reveal ticks
+  // skip rebuilding them while preserving exact inline JSX for source checks.
+  const subagentChipsNode = useMemo(
+    () =>
+      renderToolCallSubagentChips({
+        chips: data.subagentChips,
+        colors,
+        hasSummary: showSummary,
+        compact,
+      }),
+    [data.subagentChips, colors, showSummary, compact],
+  );
 
   return (
     <RowEntrance
@@ -1844,14 +1878,7 @@ export function InlineToolCall({
                 </>
               )}
             </TextShimmer>
-            {data.subagentChips !== null ? (
-              <SubagentStatusChips
-                chips={data.subagentChips}
-                colors={colors}
-                hasSummary={showSummary}
-                compact={compact}
-              />
-            ) : null}
+            {subagentChipsNode}
           </Pressable>
           {expanded && canExpand ? (
             <View style={styles.body}>

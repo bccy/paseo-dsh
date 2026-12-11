@@ -6,6 +6,7 @@ const {
   INK_WAVE_WIDTH,
   PACER_COMPLETE_MAX_CPS,
   PACER_CRUISE_MAX_CPS,
+  buildStreamingCodeLines,
   buildWaveInkRuns,
   createLiveStreamTracker,
   hasGenUiFence,
@@ -18,6 +19,7 @@ const {
   snapUtf16GraphemeBoundary,
   splitStreamingMarkdownBlocks,
   stepRevealPacer,
+  updateStreamingMarkdownBlocks,
 } = require("../client/assistant-stream-blocks.ts");
 
 test("hasGenUiFence detects ui/app fences (closed or streaming) and ignores normal code fences", () => {
@@ -189,4 +191,117 @@ test("splitStreamingMarkdownBlocks and selectVisibleWaveBlocks reuse prefix refe
   assert.equal(upToCode[2], blocks[2]);
 
   assert.equal(selectVisibleWaveBlocks(blocks, md.length, md.length), blocks);
+});
+
+test("updateStreamingMarkdownBlocks matches full splitStreamingMarkdownBlocks across every prefix and reuses settled block references", () => {
+  const richDoc = [
+    "# 标题一",
+    "",
+    "普通段落第一行，包含中文与 English。",
+    "紧贴的下一行",
+    "",
+    "- 列表项一",
+    "  列表续行一",
+    "- 列表项二",
+    "",
+    "> 引用第一行",
+    "> 引用第二行",
+    "",
+    "ColA | ColB",
+    "| --- | --- |",
+    "| 1 | 2 |",
+    "| 3 | 4 |",
+    "",
+    "```ts",
+    "const a = 1;",
+    "",
+    "function add(x: number, y: number) {",
+    "  return x + y;",
+    "}",
+    "```",
+    "",
+    "$$",
+    "E = mc^2",
+    "$$",
+    "",
+    "收尾总结。",
+  ].join("\n");
+
+  let prevText = "";
+  let prevBlocks = [];
+  let referenceReuseCount = 0;
+
+  for (let len = 1; len <= richDoc.length; len += 1) {
+    const nextText = richDoc.slice(0, len);
+    const nextBlocks = updateStreamingMarkdownBlocks(prevText, prevBlocks, nextText);
+    const fullBlocks = splitStreamingMarkdownBlocks(nextText);
+    assert.deepEqual(nextBlocks, fullBlocks, `mismatch at prefix len=${len}`);
+    if (prevBlocks.length >= 3 && nextBlocks.length >= prevBlocks.length) {
+      if (nextBlocks[0] === prevBlocks[0]) referenceReuseCount += 1;
+    }
+    prevText = nextText;
+    prevBlocks = nextBlocks;
+  }
+
+  assert.ok(referenceReuseCount > 100, `expected settled prefix references to be reused, got ${referenceReuseCount}`);
+
+  // Shrinking or unrelated text safely falls back to a full split.
+  const shrunk = updateStreamingMarkdownBlocks(prevText, prevBlocks, "# 标题一\n\n新内容");
+  assert.deepEqual(shrunk, splitStreamingMarkdownBlocks("# 标题一\n\n新内容"));
+
+  // Pipe-containing paragraph directly followed by a table separator exercises the step-back path.
+  const stepBackDoc = "# Head\n\nA | B\n| --- | --- |\n| x | y |";
+  let sbText = "";
+  let sbBlocks = [];
+  for (let len = 1; len <= stepBackDoc.length; len += 1) {
+    const next = stepBackDoc.slice(0, len);
+    sbBlocks = updateStreamingMarkdownBlocks(sbText, sbBlocks, next);
+    assert.deepEqual(sbBlocks, splitStreamingMarkdownBlocks(next), `step-back mismatch at len=${len}`);
+    sbText = next;
+  }
+
+  // CRLF inputs safely fall back to full normalization.
+  const crlf = "First\r\n\r\nSecond\r\nThird";
+  assert.deepEqual(
+    updateStreamingMarkdownBlocks("First\r\n", splitStreamingMarkdownBlocks("First\r\n"), crlf),
+    splitStreamingMarkdownBlocks(crlf),
+  );
+});
+
+test("buildStreamingCodeLines marks settled lines with null runs and matches wave progression without trailing unreached lines", () => {
+  const code = [
+    "const firstLine = 100;",
+    "const secondLine = 200;",
+    "",
+    "function compute(a, b) {",
+    "  return a + b;",
+    "}",
+  ].join("\n");
+  const bodyStart = 10;
+  // Place cursor inside line 4 ("function compute(a, b) {") well past line 1 so line 1 is settled.
+  const line4Start = bodyStart + code.indexOf("function compute");
+  const cursor = line4Start + 10;
+  const lines = buildStreamingCodeLines(code, bodyStart, cursor, 0, 16, 12);
+
+  assert.ok(lines.length >= 4 && lines.length <= 6);
+  // Early lines well behind `cursor - waveWidth` are settled (`runs === null`, memo-friendly).
+  assert.equal(lines[0].settled, true);
+  assert.equal(lines[0].runs, null);
+  assert.equal(lines[0].text, "const firstLine = 100;");
+  // Active line carries smoothstep gradient runs (`alpha` strictly monotonic).
+  const activeLine = lines.find((l) => l.index === 3);
+  assert.ok(activeLine && !activeLine.settled && activeLine.runs && activeLine.runs.length >= 2);
+  for (let i = 1; i < activeLine.runs.length; i += 1) {
+    assert.ok(activeLine.runs[i].alpha < activeLine.runs[i - 1].alpha);
+  }
+  // Once settled past end + waveWidth, every line is settled with null runs.
+  const allSettled = buildStreamingCodeLines(code, bodyStart, bodyStart + code.length + 20, 0, 16, 12);
+  assert.equal(allSettled.length, 6);
+  assert.equal(allSettled.every((l) => l.settled && l.runs === null), true);
+
+  // Trailing blank line in code block stays present once cursor reaches it (avoids 1-line settle jump).
+  const trailingBlank = "const x = 1;\n";
+  const tbLines = buildStreamingCodeLines(trailingBlank, 0, trailingBlank.length, 0, 16, 12);
+  assert.equal(tbLines.length, 2);
+  assert.equal(tbLines[1].text, "");
 });

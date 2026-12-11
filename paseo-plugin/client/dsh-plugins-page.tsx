@@ -17,6 +17,7 @@ import type {
   PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
+import { useAppActive } from "./app-active";
 import {
   Icon,
   Modal as HostModal,
@@ -1588,8 +1589,10 @@ function DshPluginsBody({
     void refresh(false);
   }, [refresh]);
 
+  const jobPollingAppActive = useAppActive(job?.state === "running");
+
   useEffect(() => {
-    if (job === null || job.state !== "running") return;
+    if (!jobPollingAppActive || job === null || job.state !== "running") return;
     let cancelled = false;
     let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -1653,7 +1656,7 @@ function DshPluginsBody({
       cancelled = true;
       if (timer !== undefined) clearInterval(timer);
     };
-  }, [job?.id, job?.state, jobStatus, refresh]);
+  }, [jobPollingAppActive, job?.id, job?.state, jobStatus, refresh]);
 
   useEffect(() => {
     if (job?.state === "succeeded" && job.kind === "install") {

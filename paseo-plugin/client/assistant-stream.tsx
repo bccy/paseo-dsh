@@ -18,14 +18,16 @@ import {
   INK_FRAME_INTERVAL_MS,
   INK_LOOKAHEAD_CHARS,
   INK_WAVE_WIDTH,
+  buildStreamingCodeLines,
   buildWaveInkRuns,
   inkChromeAlpha,
   sanitizeStreamingMarkdownPrefix,
   selectVisibleWaveBlocks,
-  splitStreamingMarkdownBlocks,
   stepRevealPacer,
+  updateStreamingMarkdownBlocks,
   type InkAlphaRun,
   type InkBlockKind,
+  type StreamingMarkdownBlock,
 } from "./assistant-stream-blocks";
 import { withAlpha } from "./tokens";
 
@@ -94,10 +96,45 @@ function renderAlphaRuns(runs: readonly InkAlphaRun[], baseColor: string) {
   });
 }
 
+interface CodeLineViewProps {
+  text: string;
+  runs: readonly InkAlphaRun[] | null;
+  foregroundColor: string;
+}
+
+const CodeLineView = memo(function CodeLineView({
+  text,
+  runs,
+  foregroundColor,
+}: CodeLineViewProps): ReactElement {
+  const content =
+    runs === null
+      ? (text.length === 0 ? "\u200B" : text)
+      : (runs.length === 0 ? "\u200B" : renderAlphaRuns(runs, foregroundColor));
+  return (
+    <Text
+      selectable={false}
+      style={{
+        color: foregroundColor,
+        fontFamily: MONO_FONT_FAMILY,
+        fontSize: CODE_FONT_SIZE,
+        lineHeight: CODE_LINE_HEIGHT,
+      }}
+    >
+      {content}
+    </Text>
+  );
+});
+
 interface InkBlockViewProps {
   kind: InkBlockKind;
   text: string;
   runs: readonly InkAlphaRun[] | null;
+  codeLines: readonly {
+    readonly index: number;
+    readonly text: string;
+    readonly runs: readonly InkAlphaRun[] | null;
+  }[] | null;
   selectable: boolean;
   marker: string;
   chromeAlpha: number;
@@ -114,6 +151,7 @@ const InkBlockView = memo(function InkBlockView({
   kind,
   text,
   runs,
+  codeLines,
   selectable,
   marker,
   chromeAlpha,
@@ -133,7 +171,6 @@ const InkBlockView = memo(function InkBlockView({
             ? withAlpha(foregroundColor, 0.8)
             : foregroundColor)
         : foregroundColor;
-  const content = runs === null ? text : renderAlphaRuns(runs, baseColor);
   const gapStyle = gapPx > 0 ? { marginTop: gapPx } : null;
   const fadeStyle = chromeAlpha < 0.995 ? { opacity: chromeAlpha } : null;
 
@@ -150,20 +187,33 @@ const InkBlockView = memo(function InkBlockView({
           padding: 12,
         }}
       >
-        <Text
-          selectable={selectable}
-          style={{
-            color: foregroundColor,
-            fontFamily: MONO_FONT_FAMILY,
-            fontSize: CODE_FONT_SIZE,
-            lineHeight: CODE_LINE_HEIGHT,
-          }}
-        >
-          {content}
-        </Text>
+        {codeLines !== null ? (
+          codeLines.map((line) => (
+            <CodeLineView
+              key={line.index}
+              text={line.text}
+              runs={line.runs}
+              foregroundColor={foregroundColor}
+            />
+          ))
+        ) : (
+          <Text
+            selectable={selectable}
+            style={{
+              color: foregroundColor,
+              fontFamily: MONO_FONT_FAMILY,
+              fontSize: CODE_FONT_SIZE,
+              lineHeight: CODE_LINE_HEIGHT,
+            }}
+          >
+            {runs === null ? text : renderAlphaRuns(runs, baseColor)}
+          </Text>
+        )}
       </View>
     );
   }
+
+  const content = runs === null ? text : renderAlphaRuns(runs, baseColor);
 
   if (kind === "blockquote") {
     return (
@@ -446,10 +496,18 @@ export function StreamingAssistantMessage({
   const effectiveCursor = reducedMotion || !hasRaf || !needsLoop ? Number.POSITIVE_INFINITY : s.cursorFloat;
   const effectiveSettled = reducedMotion || !hasRaf || !needsLoop ? targetLen : s.settledFloor;
 
-  const fullBlocks = useMemo(
-    () => (fullText.length === 0 ? [] : splitStreamingMarkdownBlocks(fullText)),
-    [fullText],
-  );
+  // Incremental Markdown block parsing: reuses settled prefix block references
+  // across 10Hz streaming deltas instead of re-splitting the entire message.
+  const blocksCacheRef = useRef<{
+    text: string;
+    blocks: readonly StreamingMarkdownBlock[];
+  }>({ text: "", blocks: [] });
+  const fullBlocks = useMemo(() => {
+    const prev = blocksCacheRef.current;
+    const next = updateStreamingMarkdownBlocks(prev.text, prev.blocks, fullText);
+    blocksCacheRef.current = { text: fullText, blocks: next };
+    return next;
+  }, [fullText]);
   const blocks = useMemo(
     () => selectVisibleWaveBlocks(fullBlocks, effectiveCursor, targetLen),
     [fullBlocks, effectiveCursor, targetLen],
@@ -463,42 +521,91 @@ export function StreamingAssistantMessage({
   const borderColor = colors?.border ?? "rgba(128,128,128,0.25)";
   const paragraphGap = layout?.compact ? 12 : 16;
 
-  return (
-    <View testID="assistant-message" style={{ paddingVertical: ASSISTANT_PADDING_VERTICAL }}>
-      {blocks.map((block) => {
-        const gapPx = block.gapBefore === "paragraph" ? paragraphGap : 0;
-        const ink = block.ink;
+  // Cache rendered React elements for settled blocks keyed by block identity so
+  // 30fps wave frames only build elements for the 1-2 active wave-front blocks
+  // while keeping every child under the same parent View (zero remount/flash).
+  const styleSig = `${foregroundColor}|${mutedColor}|${surface1Color}|${surface2Color}|${borderColor}|${paragraphGap}|${isComplete ? 1 : 0}`;
+  const settledCacheRef = useRef<{
+    styleSig: string;
+    lastCursor: number;
+    elements: WeakMap<StreamingMarkdownBlock, ReactElement | null>;
+    prefixCount: number;
+    prefixBlocks: readonly StreamingMarkdownBlock[];
+    prefixNodes: Array<ReactElement | null>;
+  }>({
+    styleSig: "",
+    lastCursor: -1,
+    elements: new WeakMap(),
+    prefixCount: 0,
+    prefixBlocks: [],
+    prefixNodes: [],
+  });
+  const cache = settledCacheRef.current;
+  if (cache.styleSig !== styleSig) {
+    cache.styleSig = styleSig;
+    cache.lastCursor = effectiveCursor;
+    cache.elements = new WeakMap();
+    cache.prefixCount = 0;
+    cache.prefixBlocks = [];
+    cache.prefixNodes = [];
+  } else if (effectiveCursor < cache.lastCursor) {
+    // Cursor retreated (e.g. target shrank): re-evaluate settled status from index 0.
+    cache.lastCursor = effectiveCursor;
+    cache.prefixCount = 0;
+    cache.prefixBlocks = [];
+    cache.prefixNodes = [];
+  } else {
+    cache.lastCursor = effectiveCursor;
+    if (cache.prefixCount > 0) {
+      // Keep the cached settled prefix while its leading block references match.
+      let valid = Math.min(cache.prefixCount, blocks.length);
+      for (let i = 0; i < valid; i += 1) {
+        if (cache.prefixBlocks[i] !== blocks[i]) {
+          valid = i;
+          break;
+        }
+      }
+      if (valid !== cache.prefixCount) {
+        cache.prefixCount = valid;
+        cache.prefixNodes = cache.prefixNodes.slice(0, valid);
+      }
+    }
+  }
 
-        if (ink !== null) {
-          if (ink.kind === "code" && ink.text.length === 0) return null;
-          s.seenRich.add(block.startOffset);
-          const isSettled =
-            !Number.isFinite(effectiveCursor) ||
-            ink.bodyEnd <= effectiveSettled ||
-            effectiveCursor >= ink.bodyEnd + INK_WAVE_WIDTH;
-          const runs = isSettled
-            ? null
-            : buildWaveInkRuns(
-                ink.text,
-                ink.bodyStart,
-                effectiveCursor,
-                effectiveSettled,
-                INK_WAVE_WIDTH,
-                INK_LOOKAHEAD_CHARS,
-              );
-          const chromeAlpha = isSettled
-            ? 1
-            : inkChromeAlpha(effectiveCursor, ink.bodyStart, ink.kind === "code" ? 10 : 14);
+  const children: Array<ReactElement | null> =
+    cache.prefixCount > 0 ? cache.prefixNodes.slice(0, cache.prefixCount) : [];
+  let contiguousSettled = cache.prefixCount;
 
-          return (
+  for (let i = cache.prefixCount; i < blocks.length; i += 1) {
+    const block = blocks[i]!;
+    const gapPx = block.gapBefore === "paragraph" ? paragraphGap : 0;
+    const ink = block.ink;
+
+    if (ink !== null) {
+      if (ink.kind === "code" && ink.text.length === 0) {
+        children.push(null);
+        if (i === contiguousSettled) contiguousSettled += 1;
+        continue;
+      }
+      s.seenRich.add(block.startOffset);
+      const isSettled =
+        !Number.isFinite(effectiveCursor) ||
+        ink.bodyEnd <= effectiveSettled ||
+        effectiveCursor >= ink.bodyEnd + INK_WAVE_WIDTH;
+
+      if (isSettled) {
+        let el = cache.elements.get(block);
+        if (el === undefined) {
+          el = (
             <InkBlockView
               key={block.startOffset}
               kind={ink.kind}
               text={ink.text}
-              runs={runs}
-              selectable={isComplete && isSettled}
+              runs={null}
+              codeLines={null}
+              selectable={isComplete}
               marker={ink.marker ?? ""}
-              chromeAlpha={chromeAlpha}
+              chromeAlpha={1}
               level={ink.level ?? 1}
               gapPx={gapPx}
               foregroundColor={foregroundColor}
@@ -508,20 +615,86 @@ export function StreamingAssistantMessage({
               borderColor={borderColor}
             />
           );
+          cache.elements.set(block, el);
         }
+        children.push(el);
+        if (i === contiguousSettled) contiguousSettled += 1;
+        continue;
+      }
 
-        const seen = s.seenRich.has(block.startOffset);
-        if (!seen) s.seenRich.add(block.startOffset);
-        return (
-          <RichMarkdownBlock
-            key={block.startOffset}
-            text={block.text}
-            gapPx={gapPx}
-            animate={!reducedMotion && !seen && block.startOffset >= s.initialLen}
-            fallbackColor={foregroundColor}
-          />
-        );
-      })}
+      const useLineSplitCode = ink.kind === "code" && ink.text.includes("\n");
+      const codeLines = useLineSplitCode
+        ? buildStreamingCodeLines(
+            ink.text,
+            ink.bodyStart,
+            effectiveCursor,
+            effectiveSettled,
+            INK_WAVE_WIDTH,
+            INK_LOOKAHEAD_CHARS,
+          )
+        : null;
+      const runs = useLineSplitCode
+        ? null
+        : buildWaveInkRuns(
+            ink.text,
+            ink.bodyStart,
+            effectiveCursor,
+            effectiveSettled,
+            INK_WAVE_WIDTH,
+            INK_LOOKAHEAD_CHARS,
+          );
+      const chromeAlpha = inkChromeAlpha(effectiveCursor, ink.bodyStart, ink.kind === "code" ? 10 : 14);
+
+      children.push(
+        <InkBlockView
+          key={block.startOffset}
+          kind={ink.kind}
+          text={ink.text}
+          runs={runs}
+          codeLines={codeLines}
+          selectable={false}
+          marker={ink.marker ?? ""}
+          chromeAlpha={chromeAlpha}
+          level={ink.level ?? 1}
+          gapPx={gapPx}
+          foregroundColor={foregroundColor}
+          mutedColor={mutedColor}
+          surface1Color={surface1Color}
+          surface2Color={surface2Color}
+          borderColor={borderColor}
+        />,
+      );
+      continue;
+    }
+
+    let el = cache.elements.get(block);
+    if (el === undefined) {
+      const seen = s.seenRich.has(block.startOffset);
+      if (!seen) s.seenRich.add(block.startOffset);
+      el = (
+        <RichMarkdownBlock
+          key={block.startOffset}
+          text={block.text}
+          gapPx={gapPx}
+          animate={!reducedMotion && !seen && block.startOffset >= s.initialLen}
+          fallbackColor={foregroundColor}
+        />
+      );
+      cache.elements.set(block, el);
+    }
+    children.push(el);
+    if (i === contiguousSettled) contiguousSettled += 1;
+  }
+
+  if (contiguousSettled > cache.prefixCount) {
+    cache.prefixCount = contiguousSettled;
+    cache.prefixBlocks = blocks;
+    cache.prefixNodes = children.slice(0, contiguousSettled);
+  }
+
+  return (
+    <View testID="assistant-message" style={{ paddingVertical: ASSISTANT_PADDING_VERTICAL }}>
+      {children}
     </View>
   );
 }

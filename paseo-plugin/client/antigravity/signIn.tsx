@@ -15,6 +15,7 @@ import {
   type SignInPhase,
 } from "../../shared/antigravity/contracts";
 import { relative } from "./format";
+import { useAppActive } from "../app-active";
 import { displayLabel } from "./labels";
 import { errorMessage, useAntigravityTranslation } from "./messages";
 import { font, mono, radius, space, tint, type Colors } from "./theme";
@@ -96,11 +97,14 @@ export function SignIn({
   const active = useRef(true);
   const login = useRef<string | null>(null);
   const accountName = displayLabel(account.label, t, account.kind);
+  const appActive = useAppActive();
 
   useEffect(() => {
+    if (!appActive) return;
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 15_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [appActive]);
 
   useEffect(() => {
     let disposed = false;

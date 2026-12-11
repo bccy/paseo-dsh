@@ -33,6 +33,15 @@ export interface InkAlphaRun {
   readonly alpha: number;
 }
 
+export interface StreamingCodeLine {
+  readonly index: number;
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly text: string;
+  readonly settled: boolean;
+  readonly runs: readonly InkAlphaRun[] | null;
+}
+
 export interface RevealPacerStep {
   readonly cursorUtf16: number;
   readonly rateCps: number;
@@ -206,26 +215,42 @@ export function buildWaveInkRuns(
   );
 
   const runs: InkAlphaRun[] = [];
-  const pushRun = (segment: string, alpha: number): void => {
-    if (segment.length === 0) return;
-    const prev = runs[runs.length - 1];
-    if (
-      prev !== undefined &&
-      ((prev.alpha === 0 && alpha === 0) ||
-        (prev.alpha >= 0.995 && alpha >= 0.995) ||
-        (prev.alpha > 0 &&
-          alpha > 0 &&
-          prev.alpha < 0.995 &&
-          alpha < 0.995 &&
-          Math.abs(prev.alpha - alpha) < INK_ALPHA_MERGE_TOLERANCE))
-    ) {
-      runs[runs.length - 1] = { text: prev.text + segment, alpha: prev.alpha };
-      return;
+  let pendingStart = -1;
+  let pendingEnd = -1;
+  let pendingAlpha = -1;
+
+  const flushRun = (): void => {
+    if (pendingStart >= 0 && pendingEnd > pendingStart) {
+      runs.push({ text: bodyText.slice(pendingStart, pendingEnd), alpha: pendingAlpha });
     }
-    runs.push({ text: segment, alpha });
+    pendingStart = -1;
+    pendingEnd = -1;
+    pendingAlpha = -1;
   };
 
-  if (settledEnd > 0) pushRun(bodyText.slice(0, settledEnd), 1);
+  const pushSpan = (start: number, end: number, alpha: number): void => {
+    if (end <= start) return;
+    if (
+      pendingStart >= 0 &&
+      pendingEnd === start &&
+      ((pendingAlpha === 0 && alpha === 0) ||
+        (pendingAlpha >= 0.995 && alpha >= 0.995) ||
+        (pendingAlpha > 0 &&
+          alpha > 0 &&
+          pendingAlpha < 0.995 &&
+          alpha < 0.995 &&
+          Math.abs(pendingAlpha - alpha) < INK_ALPHA_MERGE_TOLERANCE))
+    ) {
+      pendingEnd = end;
+      return;
+    }
+    flushRun();
+    pendingStart = start;
+    pendingEnd = end;
+    pendingAlpha = alpha;
+  };
+
+  if (settledEnd > 0) pushSpan(0, settledEnd, 1);
 
   let transparentStart = waveEnd;
   for (let pos = settledEnd; pos < waveEnd; ) {
@@ -236,7 +261,7 @@ export function buildWaveInkRuns(
       transparentStart = pos;
       break;
     }
-    pushRun(bodyText.slice(pos, nextPos), alpha);
+    pushSpan(pos, nextPos, alpha);
     pos = nextPos;
   }
 
@@ -247,9 +272,112 @@ export function buildWaveInkRuns(
       lookEnd += 1;
     }
     lookEnd = snapUtf16GraphemeBoundary(bodyText, lookEnd);
-    if (lookEnd > transparentStart) pushRun(bodyText.slice(transparentStart, lookEnd), 0);
+    if (lookEnd > transparentStart) pushSpan(transparentStart, lookEnd, 0);
   }
+  flushRun();
   return runs;
+}
+
+/**
+ * Split a multi-line streaming code block into line-scoped wave descriptors so
+ * already-settled lines skip React/CoreText work while preserving exact char
+ * offsets and lookahead height with `buildWaveInkRuns`.
+ */
+export function buildStreamingCodeLines(
+  bodyText: string,
+  bodyStart: number,
+  cursorUtf16: number,
+  settledFloorUtf16 = 0,
+  waveWidth = INK_WAVE_WIDTH,
+  lookaheadChars = INK_LOOKAHEAD_CHARS,
+): StreamingCodeLine[] {
+  const len = bodyText.length;
+  if (len === 0) return [];
+  const rawLines = bodyText.split("\n");
+  const isAllSettled =
+    !Number.isFinite(cursorUtf16) || bodyStart + len <= settledFloorUtf16 || cursorUtf16 >= bodyStart + len + waveWidth;
+
+  let globalLookEnd = bodyStart + len;
+  if (!isAllSettled) {
+    const localCursor = cursorUtf16 - bodyStart;
+    const localFloor = Math.max(0, Math.min(len, Math.floor(settledFloorUtf16 - bodyStart)));
+    const waveEnd = Math.min(
+      len,
+      Math.max(localFloor, snapUtf16GraphemeBoundary(bodyText, Math.ceil(localCursor))),
+    );
+    let lookEnd = waveEnd;
+    if (lookaheadChars > 0 && waveEnd < len) {
+      lookEnd = Math.min(len, waveEnd + lookaheadChars);
+      const maxSnap = Math.min(len, lookEnd + 6);
+      while (lookEnd < maxSnap && !/[\s\n.,!?;:，。！？；：]/.test(bodyText[lookEnd]!)) {
+        lookEnd += 1;
+      }
+      lookEnd = snapUtf16GraphemeBoundary(bodyText, lookEnd);
+    }
+    globalLookEnd = bodyStart + lookEnd;
+  }
+
+  const out: StreamingCodeLine[] = [];
+  let offset = bodyStart;
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const lineText = rawLines[i]!;
+    const startOffset = offset;
+    const endOffset = offset + lineText.length;
+    offset = endOffset + 1;
+
+    if (!isAllSettled) {
+      if (startOffset > globalLookEnd) break;
+      if (startOffset === globalLookEnd && (lineText.length > 0 || cursorUtf16 < startOffset)) break;
+    }
+
+    const settled =
+      isAllSettled ||
+      endOffset <= settledFloorUtf16 ||
+      cursorUtf16 >= endOffset + waveWidth;
+
+    if (settled) {
+      out.push({ index: i, startOffset, endOffset, text: lineText, settled: true, runs: null });
+      continue;
+    }
+
+    if (lineText.length === 0) {
+      out.push({
+        index: i,
+        startOffset,
+        endOffset,
+        text: lineText,
+        settled: false,
+        runs: [],
+      });
+      continue;
+    }
+
+    const lineLookCap = Math.max(0, Math.min(lineText.length, globalLookEnd - startOffset));
+    const localCursor = cursorUtf16 - startOffset;
+    if (localCursor <= 0) {
+      out.push({
+        index: i,
+        startOffset,
+        endOffset,
+        text: lineText,
+        settled: false,
+        runs: lineLookCap > 0 ? [{ text: lineText.slice(0, lineLookCap), alpha: 0 }] : [],
+      });
+      continue;
+    }
+
+    const lineVisibleText = lineLookCap < lineText.length ? lineText.slice(0, lineLookCap) : lineText;
+    const runs = buildWaveInkRuns(
+      lineVisibleText,
+      startOffset,
+      cursorUtf16,
+      settledFloorUtf16,
+      waveWidth,
+      lineLookCap,
+    );
+    out.push({ index: i, startOffset, endOffset, text: lineText, settled: false, runs });
+  }
+  return out;
 }
 
 function isFenceClose(line: string, markerChar: string, markerLen: number): boolean {
@@ -444,24 +572,32 @@ function isTableStart(lines: readonly string[], index: number): boolean {
   );
 }
 
-/** Split a Markdown message into offset-keyed blocks with pre-parsed `ink` metadata. */
-export function splitStreamingMarkdownBlocks(rawText: string): StreamingMarkdownBlock[] {
-  const lines = rawText.replace(/\r\n?/g, "\n").split("\n");
+function splitMarkdownBlocksFrom(
+  normalizedText: string,
+  baseOffset: number,
+  hasPreviousBlocks: boolean,
+  initialPendingBlank: boolean,
+): StreamingMarkdownBlock[] {
+  const lines = normalizedText.split("\n");
   const lineStarts: number[] = [];
-  for (let k = 0, pos = 0; k < lines.length; k += 1) {
+  for (let k = 0, pos = baseOffset; k < lines.length; k += 1) {
     lineStarts.push(pos);
     pos += (lines[k]?.length ?? 0) + 1;
   }
 
   const blocks: StreamingMarkdownBlock[] = [];
-  let pendingBlank = false;
+  let pendingBlank = initialPendingBlank;
   const pushBlock = (startLine: number, endLine: number, text: string, structural: boolean) => {
     if (text.trim().length === 0) return;
-    const startOffset = lineStarts[startLine] ?? 0;
+    const startOffset = lineStarts[startLine] ?? baseOffset;
     const last = Math.max(startLine, endLine - 1);
-    const endOffset = (lineStarts[last] ?? 0) + (lines[last]?.length ?? 0);
+    const endOffset = (lineStarts[last] ?? baseOffset) + (lines[last]?.length ?? 0);
     const gapBefore: "none" | "paragraph" =
-      blocks.length === 0 ? "none" : pendingBlank || structural ? "paragraph" : "none";
+      !hasPreviousBlocks && blocks.length === 0
+        ? "none"
+        : pendingBlank || structural
+          ? "paragraph"
+          : "none";
     blocks.push({ startOffset, endOffset, text, gapBefore, ink: parseInkBlock(text, startOffset) });
     pendingBlank = false;
   };
@@ -563,6 +699,71 @@ export function splitStreamingMarkdownBlocks(rawText: string): StreamingMarkdown
     i += 1;
   }
   return blocks;
+}
+
+/** Split a Markdown message into offset-keyed blocks with pre-parsed `ink` metadata. */
+export function splitStreamingMarkdownBlocks(rawText: string): StreamingMarkdownBlock[] {
+  const normalized = rawText.replace(/\r\n?/g, "\n");
+  return splitMarkdownBlocksFrom(normalized, 0, false, false);
+}
+
+function hasBlankLineBetween(text: string, prevEndOffset: number, nextStartOffset: number): boolean {
+  const firstBreak = text.indexOf("\n", prevEndOffset);
+  if (firstBreak === -1 || firstBreak + 1 >= nextStartOffset) return false;
+  return true;
+}
+
+/**
+ * Incrementally update streaming Markdown blocks when `nextText` appends to
+ * `prevText`, reusing settled prefix block references (O(tail) instead of O(n))
+ * while producing results strictly identical to `splitStreamingMarkdownBlocks`.
+ */
+export function updateStreamingMarkdownBlocks(
+  prevText: string,
+  prevBlocks: readonly StreamingMarkdownBlock[],
+  nextText: string,
+): readonly StreamingMarkdownBlock[] {
+  if (nextText === prevText) return prevBlocks;
+  if (nextText.length === 0) return [];
+  if (
+    prevBlocks.length < 2 ||
+    prevText.length === 0 ||
+    prevText.includes("\r") ||
+    nextText.includes("\r") ||
+    !nextText.startsWith(prevText)
+  ) {
+    return splitStreamingMarkdownBlocks(nextText);
+  }
+
+  // Re-parse from the last existing block so unfinished fences, tables, lists,
+  // or blockquotes absorb appended lines. Step back one more block if the
+  // preceding block contains `|` without an intervening blank line (the new
+  // suffix could complete a Markdown table separator row directly beneath it).
+  let keepCount = prevBlocks.length - 1;
+  while (keepCount > 0) {
+    const tailAnchor = prevBlocks[keepCount]!;
+    const prevBlock = prevBlocks[keepCount - 1]!;
+    if (tailAnchor.startOffset <= prevBlock.endOffset || nextText[tailAnchor.startOffset - 1] !== "\n") {
+      return splitStreamingMarkdownBlocks(nextText);
+    }
+    const blankBetween = hasBlankLineBetween(prevText, prevBlock.endOffset, tailAnchor.startOffset);
+    if (!blankBetween && prevBlock.text.includes("|")) {
+      keepCount -= 1;
+      continue;
+    }
+    const tailBlocks = splitMarkdownBlocksFrom(
+      nextText.slice(tailAnchor.startOffset),
+      tailAnchor.startOffset,
+      true,
+      blankBetween,
+    );
+    if (tailBlocks.length === 0) return prevBlocks.slice(0, keepCount);
+    const merged = prevBlocks.slice(0, keepCount);
+    for (let i = 0; i < tailBlocks.length; i += 1) merged.push(tailBlocks[i]!);
+    return merged;
+  }
+
+  return splitStreamingMarkdownBlocks(nextText);
 }
 
 /** O(log N) prefix selector returning all blocks reached by `cursorUtf16` with zero re-parsing. */

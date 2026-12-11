@@ -25,6 +25,7 @@ import {
   type KeepalivePool,
 } from "../../shared/antigravity/contracts";
 import { AccountCard, type CardAction } from "./AccountCard";
+import { useAppActive } from "../app-active";
 import type { AgentObservation } from "./agents";
 import {
   AccountAgentsDialog,
@@ -185,14 +186,20 @@ export function AntigravityTabContent({
   const [now, setNow] = useState(Date.now);
   const [measuredWidth, setMeasuredWidth] = useState(0);
   const dialogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const appActive = useAppActive();
 
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => {
-      clearInterval(timer);
       if (dialogTimerRef.current) clearTimeout(dialogTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!appActive) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [appActive]);
 
   const contentWidth = externalWidth && externalWidth > 0 ? externalWidth : measuredWidth;
   const compact = externalCompact ?? (layout.compact || (contentWidth > 0 && contentWidth < 560));

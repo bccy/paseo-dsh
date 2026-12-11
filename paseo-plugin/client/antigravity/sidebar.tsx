@@ -17,6 +17,7 @@ import {
   type QuotaGroup,
 } from "../../shared/antigravity/contracts";
 import { bucketForWindow, groupForPool, isBucketResetExpired } from "./accountQuota";
+import { useAppActive } from "../app-active";
 import { percent, relative } from "./format";
 import { displayLabel, shortPlan } from "./labels";
 import { antigravityMark } from "./logo";
@@ -326,13 +327,14 @@ function QuotaOverview({
   const [switching, setSwitching] = useState(false);
   const [now, setNow] = useState(Date.now);
   const rowWidth = useSyncExternalStore(subscribeSidebarRowWidth, getSidebarRowWidth);
+  const appActive = useAppActive(active);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || !appActive) return;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
-  }, [active]);
+  }, [active, appActive]);
 
   const accounts = data?.accounts ?? [];
   const signedInCount = accounts.filter((entry) => entry.usable && entry.status === "signed-in").length;
@@ -559,10 +561,14 @@ function QuotaSidebarItemBody({
     [consoleScreenId],
   );
 
+  const appActive = useAppActive();
+
   useEffect(() => {
+    if (!appActive) return;
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 60_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [appActive]);
 
   useEffect(() => {
     if (!layout.compact && compactOpen) setCompactOpen(false);

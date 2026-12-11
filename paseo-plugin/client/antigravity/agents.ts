@@ -264,7 +264,10 @@ export function observeAgents(
   let orchestrator: OrchestratorState | undefined;
   // Polling timers are created/cleared by the foreground gate below.
   let orchestratorTimer: ReturnType<typeof setInterval> | null = null;
-  let subagentTimer: ReturnType<typeof setInterval> | null = null;
+  let subagentTimer: ReturnType<typeof setTimeout> | null = null;
+  let subagentTimerDueAt = 0;
+  let subagentPollFailures = 0;
+  let subagentRetryAfterAt = 0;
   /** Bumped on every foreground transition so stale in-flight responses drop. */
   let visibilityGeneration = 0;
   const listeners = new Set<() => void>();
@@ -814,6 +817,55 @@ export function observeAgents(
   // until the foreground gate below starts the timers.
   if (isAppActiveNow()) startOrchestratorTimer();
 
+  function computeNextSubagentPollDelayMs(now: number): number | null {
+    let minDelay: number | null = null;
+    for (const agent of agents.values()) {
+      if (!agent.workspace) continue;
+      const prev = lastPolledAt.get(agent.id) ?? 0;
+      const hasRunningSubagents = (subagentCounts.get(agent.id)?.running ?? 0) > 0;
+      const interval = agent.running || hasRunningSubagents ? SUBAGENT_POLL_MS : IDLE_POLL_MS;
+      const delay = prev === 0 ? SUBAGENT_POLL_MS : Math.max(500, prev + interval - now);
+      if (minDelay === null || delay < minDelay) minDelay = delay;
+    }
+    if (minDelay === null) return null;
+    if (subagentRetryAfterAt > now) {
+      return Math.max(minDelay, subagentRetryAfterAt - now);
+    }
+    return minDelay;
+  }
+
+  const clearSubagentTimer = () => {
+    if (subagentTimer !== null) {
+      clearTimeout(subagentTimer);
+      subagentTimer = null;
+    }
+    subagentTimerDueAt = 0;
+  };
+
+  const scheduleSubagentPoll = (onlyIfEarlier = false) => {
+    if (lifetime.signal.aborted || !isAppActiveNow()) {
+      clearSubagentTimer();
+      return;
+    }
+    const now = Date.now();
+    const delay = computeNextSubagentPollDelayMs(now);
+    if (delay === null) {
+      clearSubagentTimer();
+      return;
+    }
+    const nextDueAt = now + delay;
+    if (onlyIfEarlier && subagentTimer !== null && subagentTimerDueAt > now && subagentTimerDueAt <= nextDueAt) {
+      return;
+    }
+    clearSubagentTimer();
+    subagentTimerDueAt = nextDueAt;
+    subagentTimer = setTimeout(() => {
+      subagentTimer = null;
+      subagentTimerDueAt = 0;
+      void pollSubagents();
+    }, delay);
+  };
+
   let polling = false;
   async function pollSubagents(forceAll = false) {
     // Nothing to refresh for while the app is away; the resume path calls this
@@ -830,7 +882,11 @@ export function observeAgents(
         due.push(agent.id);
       }
     }
-    if (polling || lifetime.signal.aborted || due.length === 0) return;
+    if (polling || lifetime.signal.aborted) return;
+    if (due.length === 0) {
+      scheduleSubagentPoll();
+      return;
+    }
     polling = true;
     try {
       for (const batch of chunk(due, POLL_BATCH_SIZE)) {
@@ -857,11 +913,17 @@ export function observeAgents(
           }
         }
       }
+      subagentPollFailures = 0;
+      subagentRetryAfterAt = 0;
       publishWorkspaceSubagents();
     } catch (error) {
+      subagentPollFailures = Math.min(subagentPollFailures + 1, 4);
+      const backoffMs = Math.min(IDLE_POLL_MS, SUBAGENT_POLL_MS * 2 ** (subagentPollFailures - 1));
+      subagentRetryAfterAt = Date.now() + backoffMs;
       if (!lifetime.signal.aborted) console.warn("[dsh-paseo:antigravity] subagent count refresh failed", error);
     } finally {
       polling = false;
+      scheduleSubagentPoll();
     }
   }
 
@@ -881,8 +943,7 @@ export function observeAgents(
     }, 800);
   }
   const startSubagentTimer = () => {
-    if (subagentTimer !== null) return;
-    subagentTimer = setInterval(() => void pollSubagents(), SUBAGENT_POLL_MS);
+    scheduleSubagentPoll();
   };
   if (isAppActiveNow()) startSubagentTimer();
 
@@ -895,10 +956,7 @@ export function observeAgents(
       clearInterval(orchestratorTimer);
       orchestratorTimer = null;
     }
-    if (subagentTimer !== null) {
-      clearInterval(subagentTimer);
-      subagentTimer = null;
-    }
+    clearSubagentTimer();
     if (soon !== undefined) {
       clearTimeout(soon);
       soon = undefined;
@@ -1091,6 +1149,7 @@ export function observeAgents(
           for (const id of agents.keys()) if (!ids.has(id)) remove(id);
           entries.forEach(({ agent }) => upsert(agent));
           publishAgents();
+          scheduleSubagentPoll(true);
         },
         update(message) {
           if (lifetime.signal.aborted || message.type !== "agent_update") return;
@@ -1098,6 +1157,7 @@ export function observeAgents(
           if (update.kind === "remove") remove(update.agentId);
           else upsert(update.agent);
           publishAgents();
+          scheduleSubagentPoll(true);
         },
       });
     } catch (error) {

@@ -553,8 +553,8 @@ export function useStreamingTranslatedThinking(
 
     for (const seg of segments) {
       if (!seg.closed || seg.isCode) continue;
-      if (!needsChineseTranslation(seg.text)) continue;
       if (clientCache.has(seg.text)) continue;
+      if (!needsChineseTranslation(seg.text)) continue;
       const req = requestCachedTranslation(translator, seg.text);
       if (req) {
         void req.then(() => {

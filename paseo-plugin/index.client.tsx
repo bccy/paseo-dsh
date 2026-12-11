@@ -38,6 +38,7 @@ import {
 import { DEEPSEEK_MARK_SVG } from "./client/deepseek-mark-svg";
 import { guardCleanup, installFatalGuard, report } from "./client/dsh-plugins-guard";
 import { startAgentActivityMonitor } from "./client/agent-activity-monitor";
+import { isAppActiveNow, subscribeAppActive } from "./client/app-active";
 import { StreamingAssistantMessage } from "./client/assistant-stream";
 import {
   createLiveStreamTracker,
@@ -189,8 +190,9 @@ function buildContributions(client: PluginClientContext): () => void {
   const syncAgToolSummariesReader = (visible: boolean) => {
     if (visible && !disposed) {
       if (unregisterAgToolSummaries === null) {
-        unregisterAgToolSummaries = registerAntigravityToolSummariesReader((agentId) =>
-          client.rpc(toolSummariesRpc, { agentId }),
+        unregisterAgToolSummaries = registerAntigravityToolSummariesReader(
+          (agentId) => client.rpc(toolSummariesRpc, { agentId }),
+          { isAppActiveNow, subscribeAppActive },
         );
       }
       return;

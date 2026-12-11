@@ -17,6 +17,11 @@ export interface AntigravityToolSummaries {
 
 export type AntigravityToolSummariesReader = (agentId: string) => Promise<AntigravityToolSummaries>;
 
+export interface ToolSummariesAppActiveBridge {
+  isAppActiveNow: () => boolean;
+  subscribeAppActive: (listener: (active: boolean) => void) => () => void;
+}
+
 interface AgentCacheEntry {
   data: AntigravityToolSummaries | null;
   fetchedAt: number;
@@ -33,14 +38,58 @@ const SETTLED_RETRY_MS = 1_500;
 const MAX_AGENT_ENTRIES = 40;
 
 let activeReader: AntigravityToolSummariesReader | null = null;
+let appActiveBridge: ToolSummariesAppActiveBridge | null = null;
+let unsubscribeAppActiveBridge: (() => void) | null = null;
 const readerListeners = new Set<() => void>();
 const agentCache = new Map<string, AgentCacheEntry>();
+
+function isSummariesAppActive(): boolean {
+  return appActiveBridge ? appActiveBridge.isAppActiveNow() : true;
+}
+
+function detachAppActiveBridge(): void {
+  if (unsubscribeAppActiveBridge !== null) {
+    const detach = unsubscribeAppActiveBridge;
+    unsubscribeAppActiveBridge = null;
+    detach();
+  }
+}
+
+function hasAnyRunningWatchers(): boolean {
+  for (const entry of agentCache.values()) {
+    if (entry.runningWatchers > 0) return true;
+  }
+  return false;
+}
+
+function ensureAppActiveBridgeSubscription(): void {
+  if (unsubscribeAppActiveBridge !== null || appActiveBridge === null || !hasAnyRunningWatchers()) return;
+  unsubscribeAppActiveBridge = appActiveBridge.subscribeAppActive((active) => {
+    if (!active) {
+      for (const entry of agentCache.values()) {
+        if (entry.pollTimer !== null) {
+          clearInterval(entry.pollTimer);
+          entry.pollTimer = null;
+        }
+      }
+      return;
+    }
+    for (const [agentId, entry] of agentCache) {
+      if (entry.runningWatchers <= 0) continue;
+      if (entry.pollTimer === null) {
+        entry.pollTimer = setInterval(() => fetchSummaries(agentId, false), RUNNING_POLL_MS);
+      }
+      fetchSummaries(agentId, false);
+    }
+  });
+}
 
 function notifyReaderListeners(): void {
   for (const listener of Array.from(readerListeners)) listener();
 }
 
 function clearAgentCache(): void {
+  detachAppActiveBridge();
   for (const entry of agentCache.values()) {
     if (entry.pollTimer !== null) {
       clearInterval(entry.pollTimer);
@@ -51,12 +100,19 @@ function clearAgentCache(): void {
   agentCache.clear();
 }
 
-export function registerAntigravityToolSummariesReader(reader: AntigravityToolSummariesReader): () => void {
+export function registerAntigravityToolSummariesReader(
+  reader: AntigravityToolSummariesReader,
+  visibility?: ToolSummariesAppActiveBridge,
+): () => void {
+  detachAppActiveBridge();
   activeReader = reader;
+  appActiveBridge = visibility ?? null;
+  ensureAppActiveBridgeSubscription();
   notifyReaderListeners();
   return () => {
     if (activeReader === reader) {
       activeReader = null;
+      appActiveBridge = null;
       clearAgentCache();
       notifyReaderListeners();
     }
@@ -123,7 +179,7 @@ function summariesEqual(
 
 function fetchSummaries(agentId: string, force = false): void {
   const reader = activeReader;
-  if (!reader) return;
+  if (!reader || !isSummariesAppActive()) return;
   const entry = getEntry(agentId);
   if (entry.inflight) {
     if (force) entry.pendingForce = true;
@@ -156,7 +212,8 @@ function fetchSummaries(agentId: string, force = false): void {
 function retainRunningPoll(agentId: string): () => void {
   const entry = getEntry(agentId);
   entry.runningWatchers += 1;
-  if (entry.pollTimer === null) {
+  ensureAppActiveBridgeSubscription();
+  if (entry.pollTimer === null && isSummariesAppActive()) {
     entry.pollTimer = setInterval(() => fetchSummaries(agentId, false), RUNNING_POLL_MS);
   }
   return () => {
@@ -165,6 +222,7 @@ function retainRunningPoll(agentId: string): () => void {
       clearInterval(entry.pollTimer);
       entry.pollTimer = null;
     }
+    if (!hasAnyRunningWatchers()) detachAppActiveBridge();
   };
 }
 
