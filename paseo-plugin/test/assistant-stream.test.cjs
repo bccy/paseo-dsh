@@ -945,18 +945,186 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       assert.ok(h3 > h2, `expected height to keep advancing at frame 3 (h2=${h2}, h3=${h3})`);
       assert.ok(c3 > c2, `expected prose cursor to advance at exact 30Hz (c2=${c2}, c3=${c3})`);
 
-      // Native visible-bottom safety floor: if the lowest visible line reaches 96pt while
-      // spring displayHeight is still < 96pt, rendered clippedHeight MUST lift to >= 96pt.
+      // Native visible-bottom safety floor (P1-02): report `(blockOffset, bottomPt)` lifts
+      // clippedHeight >= 96pt AND rejects stale callbacks from earlier blocks (`offset < 10`).
       const reportVisibleBottom = t3?.props?.children?.props?.children?.props?.onNativeVisibleBottom;
       assert.equal(typeof reportVisibleBottom, "function");
-      reportVisibleBottom(96);
+      reportVisibleBottom(10, 96);
+      reportVisibleBottom(0, 50); // stale earlier block callback must be ignored
       const t4 = renderMsg({
         ...baseProps,
         agentId: "ag-decoupled",
         item: { data: { text: "第一段测试文字正在流式输出中，高度将从40增长到120", phase: "streaming", messageId: "msg-dec" } },
       });
       const h4 = t4?.props?.style?.height;
-      assert.ok(h4 >= 96, `visible-bottom floor must lift clippedHeight >= 96pt, got ${h4}`);
+      assert.ok(h4 >= 96, `visible-bottom floor must lift clippedHeight >= 96pt and ignore stale block, got ${h4}`);
+
+      // P1-01: when text finishes AND height settles between frames (via visible-bottom floor
+      // WITHOUT an intervening render), the next rAF tick MUST exit cleanly (`activeRafs.size === 0`)
+      // instead of spinning an idle rAF forever.
+      const doneTree = renderMsg({
+        ...baseProps,
+        agentId: "ag-p1-exit",
+        item: { data: { text: "短句", phase: "streaming", messageId: "msg-exit" } },
+      });
+      const exitOnLayout = doneTree?.props?.children?.props?.onLayout;
+      exitOnLayout({ nativeEvent: { layout: { height: 40 } } });
+      // 1. Let short text finish fading while height stays settled at 40.
+      for (let step = 0; step < 40 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[rid, rcb]] = [...activeRafs.entries()];
+        activeRafs.delete(rid);
+        rcb(fakeNow);
+      }
+      assert.equal(activeRafs.size, 0, "short text finishes cleanly before late layout");
+      // 2. Late layout reports taller height (400) while text is already done -> restarts rAF for height chase.
+      exitOnLayout({ nativeEvent: { layout: { height: 400 } } });
+      const chasingTree = renderMsg({
+        ...baseProps,
+        agentId: "ag-p1-exit",
+        item: { data: { text: "短句", phase: "streaming", messageId: "msg-exit" } },
+      });
+      assert.equal(activeRafs.size, 1, "late layout starts height-only rAF while textAlreadyDone=true");
+      const rep = chasingTree?.props?.children?.props?.children?.props?.onNativeVisibleBottom;
+      assert.equal(typeof rep, "function");
+      // 3. Native visible-bottom callback lifts displayHeight to 400 BEFORE next rAF fires (no render).
+      rep(0, 400);
+      assert.equal(activeRafs.size, 1, "one rAF pending right after mid-frame height settle");
+      fakeNow += 1000 / 60;
+      const [[finalId, finalCb]] = [...activeRafs.entries()];
+      activeRafs.delete(finalId);
+      finalCb(fakeNow);
+      assert.equal(activeRafs.size, 0, "P1-01: idle dual-budget tick (textDone && !heightActive) must exit instead of spinning");
+
+      // P1-02: InkBlockView pre-mounted as transparent lookahead (`trackNativeGeometry=true`,
+      // `onNativeVisibleBottom=undefined`) caches `(blockTop, lines)` from initial layout;
+      // when it later becomes the active block WITHOUT `onTextLayout` re-firing (RN 0.86
+      // ParagraphEventEmitter skips identical line metrics), advancing `visibleChars` STILL
+      // computes and emits the exact visible bottom!
+      const p12Reports = [];
+      const p12Tree = renderMsg({
+        ...baseProps,
+        agentId: "ag-p12-cache",
+        item: { data: { text: "第一段短文\n\n第二段两行内容测试长度足够换行", phase: "streaming", messageId: "msg-p12" } },
+      });
+      fakeNow += 1000 / 30;
+      const [[p12r1, p12cb1]] = [...activeRafs.entries()];
+      activeRafs.delete(p12r1);
+      p12cb1(fakeNow);
+      const p12Mid = renderMsg({
+        ...baseProps,
+        agentId: "ag-p12-cache",
+        item: { data: { text: "第一段短文\n\n第二段两行内容测试长度足够换行", phase: "streaming", messageId: "msg-p12" } },
+      });
+      const p12Prose = p12Mid?.props?.children?.props?.children;
+      const p12Children = p12Prose.type(p12Prose.props).props.children;
+      assert.equal(p12Children.length, 2, "second paragraph pre-mounted with lookahead");
+      assert.equal(p12Children[1].props.trackNativeGeometry, true, "lookahead block enables native geometry caching");
+      assert.equal(p12Children[1].props.onNativeVisibleBottom, undefined, "lookahead block does not emit before active");
+      // Mount InkBlockView in isolated hook state to verify cached `(blockTop, lines)` emit on alpha advance.
+      const InkBlockFn = p12Children[1].type;
+      const savedIdx = { s: stateIdx, r: refIdx, m: memoIdx, e: effectIdx };
+      const savedArr = { s: states.slice(), r: refs.slice(), m: memos.slice(), e: effects.slice() };
+      states.length = 0; refs.length = 0; memos.length = 0; effects.length = 0;
+      const renderInk = (inkProps) => {
+        stateIdx = 0; refIdx = 0; memoIdx = 0; effectIdx = 0;
+        const out = InkBlockFn(inkProps);
+        flushEffects();
+        return out;
+      };
+      const lookEl = renderInk({ ...p12Children[1].props });
+      lookEl.props.onLayout({ nativeEvent: { layout: { y: 40 } } });
+      lookEl.props.children.props.onTextLayout({
+        nativeEvent: {
+          lines: [
+            { text: "第二段两行内容", y: 0, height: 21 },
+            { text: "测试长度足够换行", y: 21, height: 21 },
+          ],
+        },
+      });
+      assert.equal(p12Reports.length, 0, "pure lookahead emits nothing before becoming active");
+      // Now block becomes active with line 1 visible — WITHOUT re-firing onTextLayout!
+      renderInk({
+        ...p12Children[1].props,
+        runs: [
+          { text: "第二段两行内容", alpha: 0.6 },
+          { text: "测试长度足够换行", alpha: 0 },
+        ],
+        onNativeVisibleBottom: (off, btm) => p12Reports.push([off, btm]),
+      });
+      assert.equal(p12Reports.length, 1, "P1-02: advancing visibleChars emits cached line 1 bottom without new onTextLayout");
+      assert.equal(p12Reports[0][1], 40 + 21 + 4, "line 1 bottom = blockTop(40) + line1(21) + safety(4)");
+      // Advance into line 2 — still WITHOUT re-firing onTextLayout!
+      renderInk({
+        ...p12Children[1].props,
+        runs: [
+          { text: "第二段两行内容测试", alpha: 0.6 },
+          { text: "长度足够换行", alpha: 0 },
+        ],
+        onNativeVisibleBottom: (off, btm) => p12Reports.push([off, btm]),
+      });
+      assert.equal(p12Reports.length, 2, "P1-02: advancing into line 2 recomputes line 2 bottom from cached lines");
+      assert.equal(p12Reports[1][1], 40 + 42 + 4, "line 2 bottom = blockTop(40) + line2(42) + safety(4)");
+      states.length = 0; states.push(...savedArr.s);
+      refs.length = 0; refs.push(...savedArr.r);
+      memos.length = 0; memos.push(...savedArr.m);
+      effects.length = 0; effects.push(...savedArr.e);
+      stateIdx = savedIdx.s; refIdx = savedIdx.r; memoIdx = savedIdx.m; effectIdx = savedIdx.e;
+      void p12Tree;
+
+      // P1-03: pre-mounted lookahead-only transparent ink block (`[文档]`) MUST NOT consume
+      // `seenRich` eligibility if it turns into a RichMarkdownBlock (`[文档](https://a.b)`)
+      // before cursor actually reaches it.
+      const preRich1 = renderMsg({
+        ...baseProps,
+        agentId: "ag-p1-rich",
+        item: { data: { text: "第一段短文\n\n[文档]", phase: "streaming", messageId: "msg-pre-rich" } },
+      });
+      // Advance 1 tick so cursor is inside block 1 while block 2 (`[文档]`) is pre-mounted as lookahead.
+      fakeNow += 1000 / 30;
+      const [[prId1, prCb1]] = [...activeRafs.entries()];
+      activeRafs.delete(prId1);
+      prCb1(fakeNow);
+      const preRichMid = renderMsg({
+        ...baseProps,
+        agentId: "ag-p1-rich",
+        item: { data: { text: "第一段短文\n\n[文档]", phase: "streaming", messageId: "msg-pre-rich" } },
+      });
+      const proseComp = preRichMid?.props?.children?.props?.children;
+      const midRendered = proseComp.type(proseComp.props);
+      assert.equal(midRendered.props.children.length, 2, "block 2 pre-mounts as transparent lookahead");
+      // Now block 2 completes into a Markdown link BEFORE cursor reaches block 2.
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-p1-rich",
+        item: { data: { text: "第一段短文\n\n[文档](https://a.b)", phase: "streaming", messageId: "msg-pre-rich" } },
+      });
+      // Advance cursor into block 2 so RichMarkdownBlock mounts.
+      let richChildEl = null;
+      for (let step = 0; step < 20 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[rid, rcb]] = [...activeRafs.entries()];
+        activeRafs.delete(rid);
+        rcb(fakeNow);
+        const tNow = renderMsg({
+          ...baseProps,
+          agentId: "ag-p1-rich",
+          item: { data: { text: "第一段短文\n\n[文档](https://a.b)", phase: "streaming", messageId: "msg-pre-rich" } },
+        });
+        const pc = tNow?.props?.children?.props?.children;
+        const rendered = pc.type(pc.props);
+        if (rendered.props.children.length >= 2) {
+          richChildEl = rendered.props.children[1];
+          break;
+        }
+      }
+      assert.ok(richChildEl !== null, "RichMarkdownBlock mounted once cursor reached block 2");
+      assert.equal(
+        richChildEl.props.animate,
+        true,
+        "P1-03: lookahead-only pre-mount must NOT consume RichMarkdownBlock first-appearance fade-in",
+      );
+      void preRich1;
     } finally {
       performance.now = prevPerfNow;
     }

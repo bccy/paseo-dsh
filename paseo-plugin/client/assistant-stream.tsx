@@ -56,7 +56,7 @@ const CODE_FONT_SIZE = 12;
 const CODE_LINE_HEIGHT = 19;
 const ASSISTANT_CASCADE_MAX_DELAY_MS = 220;
 const VISIBLE_BOTTOM_SAFETY_PX = 4;
-const VISIBLE_FLOOR_ALPHA_MIN = 0.14;
+const VISIBLE_FLOOR_ALPHA_MIN = 0.05;
 const BOLD_TEXT_STYLE: TextStyle = { fontWeight: "600" };
 const TRANSPARENT_TEXT_STYLE: TextStyle = { color: "transparent" };
 const FLEX_ONE_STYLE: TextStyle = { flex: 1 };
@@ -279,8 +279,12 @@ interface InkBlockViewProps {
   surface1Color: string;
   surface2Color: string;
   borderColor: string;
+  /** Block identity offset used to reject stale late native layout callbacks. */
+  blockOffset?: number;
+  /** Attach lightweight native layout/line caching on the 1-2 trailing active/lookahead blocks. */
+  trackNativeGeometry?: boolean;
   /** Native-only visible-bottom reporter attached ONLY to the single trailing active block. */
-  onNativeVisibleBottom?: (bottomPt: number) => void;
+  onNativeVisibleBottom?: (blockOffset: number, bottomPt: number) => void;
 }
 
 const InkBlockView = memo(function InkBlockView({
@@ -298,44 +302,77 @@ const InkBlockView = memo(function InkBlockView({
   surface1Color,
   surface2Color,
   borderColor,
+  blockOffset = 0,
+  trackNativeGeometry = false,
   onNativeVisibleBottom,
 }: InkBlockViewProps): ReactElement {
-  const blockTopRef = useRef<number>(0);
-  const trackNativeVisible = onNativeVisibleBottom !== undefined && runs !== null && Platform?.OS !== "web";
-  const visibleCharsRef = useRef<number>(0);
-  if (trackNativeVisible && runs !== null) {
-    let count = 0;
+  const blockTopRef = useRef<number | null>(null);
+  const linesRef = useRef<ReadonlyArray<{ text?: string; y: number; height: number }>>([]);
+  const lastReportedRef = useRef<number>(-1);
+  const shouldMeasureNative =
+    Platform?.OS !== "web" && runs !== null && (trackNativeGeometry || onNativeVisibleBottom !== undefined);
+  let visibleChars = 0;
+  if (shouldMeasureNative && runs !== null) {
     for (let i = 0; i < runs.length; i += 1) {
-      if (runs[i]!.alpha >= VISIBLE_FLOOR_ALPHA_MIN) count += runs[i]!.text.length;
+      if (runs[i]!.alpha >= VISIBLE_FLOOR_ALPHA_MIN) visibleChars += runs[i]!.text.length;
     }
-    visibleCharsRef.current = count;
   }
-  const handleBlockLayout = trackNativeVisible
+  const visibleCharsRef = useRef<number>(visibleChars);
+  visibleCharsRef.current = visibleChars;
+  const reporterRef = useRef<typeof onNativeVisibleBottom>(onNativeVisibleBottom);
+  reporterRef.current = onNativeVisibleBottom;
+  const blockOffsetRef = useRef<number>(blockOffset);
+  blockOffsetRef.current = blockOffset;
+
+  const emitNativeVisibleBottom = () => {
+    const report = reporterRef.current;
+    const blockTop = blockTopRef.current;
+    const lines = linesRef.current;
+    const visChars = visibleCharsRef.current;
+    if (!report || blockTop === null || lines.length === 0 || visChars <= 0) return;
+    let acc = 0;
+    let targetLine = lines[lines.length - 1]!;
+    for (let i = 0; i < lines.length; i += 1) {
+      const ln = lines[i]!;
+      acc += typeof ln.text === "string" ? ln.text.length : 0;
+      targetLine = ln;
+      if (acc >= visChars) break;
+    }
+    if (Number.isFinite(targetLine.y) && Number.isFinite(targetLine.height)) {
+      const padExtra = kind === "code" || kind === "blockquote" ? 12 : 0;
+      const nextBottom =
+        Math.ceil(blockTop + padExtra + targetLine.y + targetLine.height) + VISIBLE_BOTTOM_SAFETY_PX;
+      if (nextBottom !== lastReportedRef.current) {
+        lastReportedRef.current = nextBottom;
+        report(blockOffsetRef.current, nextBottom);
+      }
+    }
+  };
+
+  // RN 0.86 ParagraphEventEmitter skips emitting `onTextLayout` when line metrics
+  // are unchanged (e.g. alpha advancing over already pre-laid-out transparent text).
+  // Recompute from cached `(blockTop, lines)` whenever `visibleChars` advances.
+  useEffect(() => {
+    if (shouldMeasureNative && onNativeVisibleBottom !== undefined && visibleChars > 0) {
+      emitNativeVisibleBottom();
+    }
+  }, [shouldMeasureNative, onNativeVisibleBottom, visibleChars]);
+
+  const handleBlockLayout = shouldMeasureNative
     ? (e: LayoutChangeEvent) => {
         const y = e?.nativeEvent?.layout?.y;
-        if (Number.isFinite(y)) blockTopRef.current = y;
+        if (Number.isFinite(y)) {
+          blockTopRef.current = y;
+          emitNativeVisibleBottom();
+        }
       }
     : undefined;
-  const handleTextLayout = trackNativeVisible
+  const handleTextLayout = shouldMeasureNative
     ? (e: { nativeEvent?: TextLayoutEventData }) => {
         const lines = e?.nativeEvent?.lines;
-        const visChars = visibleCharsRef.current;
-        if (!Array.isArray(lines) || lines.length === 0 || visChars <= 0) return;
-        let acc = 0;
-        let targetLine = lines[lines.length - 1]!;
-        for (let i = 0; i < lines.length; i += 1) {
-          const ln = lines[i]!;
-          acc += typeof ln.text === "string" ? ln.text.length : 0;
-          targetLine = ln;
-          if (acc >= visChars) break;
-        }
-        if (Number.isFinite(targetLine.y) && Number.isFinite(targetLine.height)) {
-          const padExtra = kind === "code" || kind === "blockquote" ? 12 : 0;
-          onNativeVisibleBottom(
-            Math.ceil(blockTopRef.current + padExtra + targetLine.y + targetLine.height) +
-              VISIBLE_BOTTOM_SAFETY_PX,
-          );
-        }
+        if (!Array.isArray(lines) || lines.length === 0) return;
+        linesRef.current = lines;
+        emitNativeVisibleBottom();
       }
     : undefined;
   const baseColor =
@@ -530,7 +567,7 @@ interface ProseBlocksContentProps {
   surface2Color: string;
   borderColor: string;
   paragraphGap: number;
-  onNativeVisibleBottom?: (bottomPt: number) => void;
+  onNativeVisibleBottom?: (blockOffset: number, bottomPt: number) => void;
 }
 
 interface SettledBlockCache {
@@ -653,7 +690,12 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
         if (i === contiguousSettled) contiguousSettled += 1;
         continue;
       }
-      seenRich.add(block.startOffset);
+      // Only mark `seenRich` once the cursor has actually entered this block:
+      // a pre-mounted lookahead-only transparent ink block must NOT consume
+      // first-appearance fade-in eligibility if it later turns into a RichMarkdownBlock.
+      if (!Number.isFinite(effectiveCursor) || block.displayStart < effectiveCursor) {
+        seenRich.add(block.startOffset);
+      }
       const isSettled =
         !Number.isFinite(effectiveCursor) ||
         block.displayEnd <= effectiveSettled ||
@@ -716,6 +758,12 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
           surface1Color={surface1Color}
           surface2Color={surface2Color}
           borderColor={borderColor}
+          blockOffset={block.startOffset}
+          trackNativeGeometry={
+            onNativeVisibleBottom !== undefined &&
+            lastCursorBlockIdx >= 0 &&
+            i >= lastCursorBlockIdx
+          }
           onNativeVisibleBottom={i === lastCursorBlockIdx ? onNativeVisibleBottom : undefined}
         />,
       );
@@ -826,6 +874,7 @@ export function StreamingAssistantMessage({
     heightSettledAfterComplete: boolean;
     measuredHeight: number;
     visibleBottomHeight: number;
+    visibleBottomBlockOffset: number;
     displayHeight: number;
     heightVel: number;
   }
@@ -910,6 +959,7 @@ export function StreamingAssistantMessage({
         heightSettledAfterComplete: isComplete,
         measuredHeight: 0,
         visibleBottomHeight: 0,
+        visibleBottomBlockOffset: -1,
         displayHeight: 0,
         heightVel: 0,
       };
@@ -960,6 +1010,7 @@ export function StreamingAssistantMessage({
       }
       s.richScanIdx = 0;
       s.visibleBottomHeight = 0;
+      s.visibleBottomBlockOffset = -1;
     } else if (targetLen > prev && s.cursorFloat > prev) {
       s.settledFloor = Math.max(s.settledFloor, prev);
       s.cursorFloat = prev;
@@ -1024,8 +1075,11 @@ export function StreamingAssistantMessage({
   );
 
   const handleNativeVisibleBottom = useCallback(
-    (bottomPt: number) => {
+    (blockOffset: number, bottomPt: number) => {
       if (!Number.isFinite(bottomPt) || bottomPt <= 0) return;
+      // Ignore stale late layout callbacks from an earlier block once a newer block is active.
+      if (blockOffset < s.visibleBottomBlockOffset) return;
+      s.visibleBottomBlockOffset = blockOffset;
       s.visibleBottomHeight = bottomPt;
       if (
         s.everStreamed &&
@@ -1124,6 +1178,21 @@ export function StreamingAssistantMessage({
         proseBudget = null;
         s.lastInkStepMs = null;
         lastProseIntervalMs = 0;
+      }
+
+      // P1-01 guard: if both text AND height already finished before this rAF fired
+      // (e.g. a native visible-bottom callback or layout shrink settled height between
+      // frames), exit immediately instead of spinning an idle rAF loop forever.
+      if (textAlreadyDone && !heightActive) {
+        if (s.isComplete) s.heightSettledAfterComplete = true;
+        s.displayHeight = s.measuredHeight;
+        s.heightVel = 0;
+        s.lastFrame = null;
+        s.lastInkStepMs = null;
+        s.visibleBottomHeight = 0;
+        s.visibleBottomBlockOffset = -1;
+        setFrameTick((v) => (v + 1) & 0x7fffffff);
+        return;
       }
 
       if (heightFrame === null && proseFrame === null) {
@@ -1243,6 +1312,7 @@ export function StreamingAssistantMessage({
         s.lastFrame = null;
         s.lastInkStepMs = null;
         s.visibleBottomHeight = 0;
+        s.visibleBottomBlockOffset = -1;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
@@ -1286,13 +1356,13 @@ export function StreamingAssistantMessage({
   // Release to natural unconstrained height once streaming and chase settle.
   // Inner view uses `position: "absolute"` while clipped so Yoga measures its
   // true unconstrained height without ever clamping against the outer height.
-  const keepHeightClip =
+  const trackNativeFloor =
     s.everStreamed &&
     !s.heightSettledAfterComplete &&
     !reducedMotion &&
     hasRaf &&
-    s.measuredHeight > 0 &&
     (!isComplete || textNeedsLoop || heightNeedsLoop);
+  const keepHeightClip = trackNativeFloor && s.measuredHeight > 0;
   const safeFloorNow =
     keepHeightClip && s.visibleBottomHeight > 0
       ? Math.min(s.measuredHeight, s.visibleBottomHeight)
@@ -1342,7 +1412,7 @@ export function StreamingAssistantMessage({
           surface2Color={surface2Color}
           borderColor={borderColor}
           paragraphGap={paragraphGap}
-          onNativeVisibleBottom={keepHeightClip ? handleNativeVisibleBottom : undefined}
+          onNativeVisibleBottom={trackNativeFloor ? handleNativeVisibleBottom : undefined}
         />
       </View>
     </View>
