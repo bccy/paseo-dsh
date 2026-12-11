@@ -761,8 +761,8 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
           blockOffset={block.startOffset}
           trackNativeGeometry={
             onNativeVisibleBottom !== undefined &&
-            lastCursorBlockIdx >= 0 &&
-            i >= lastCursorBlockIdx
+            (i === lastCursorBlockIdx ||
+              (Number.isFinite(effectiveCursor) && block.displayStart >= effectiveCursor))
           }
           onNativeVisibleBottom={i === lastCursorBlockIdx ? onNativeVisibleBottom : undefined}
         />,

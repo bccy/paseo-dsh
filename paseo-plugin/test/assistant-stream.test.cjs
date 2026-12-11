@@ -946,18 +946,19 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       assert.ok(c3 > c2, `expected prose cursor to advance at exact 30Hz (c2=${c2}, c3=${c3})`);
 
       // Native visible-bottom safety floor (P1-02): report `(blockOffset, bottomPt)` lifts
-      // clippedHeight >= 96pt AND rejects stale callbacks from earlier blocks (`offset < 10`).
+      // clippedHeight >= 96pt AND rejects stale callbacks from earlier blocks (`offset < 10`)
+      // even when the stale callback carries a LARGER height (115 > 96).
       const reportVisibleBottom = t3?.props?.children?.props?.children?.props?.onNativeVisibleBottom;
       assert.equal(typeof reportVisibleBottom, "function");
       reportVisibleBottom(10, 96);
-      reportVisibleBottom(0, 50); // stale earlier block callback must be ignored
+      reportVisibleBottom(0, 115); // stale earlier block callback with larger height must be ignored
       const t4 = renderMsg({
         ...baseProps,
         agentId: "ag-decoupled",
         item: { data: { text: "第一段测试文字正在流式输出中，高度将从40增长到120", phase: "streaming", messageId: "msg-dec" } },
       });
       const h4 = t4?.props?.style?.height;
-      assert.ok(h4 >= 96, `visible-bottom floor must lift clippedHeight >= 96pt and ignore stale block, got ${h4}`);
+      assert.equal(h4, 96, `visible-bottom floor must lift to 96pt and reject larger stale block (115), got ${h4}`);
 
       // P1-01: when text finishes AND height settles between frames (via visible-bottom floor
       // WITHOUT an intervening render), the next rAF tick MUST exit cleanly (`activeRafs.size === 0`)
@@ -1071,6 +1072,62 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       effects.length = 0; effects.push(...savedArr.e);
       stateIdx = savedIdx.s; refIdx = savedIdx.r; memoIdx = savedIdx.m; effectIdx = savedIdx.e;
       void p12Tree;
+
+      // P1-02 boundary A: RichMarkdownBlock followed by a pre-mounted lookahead plain paragraph
+      // (lastCursorBlockIdx === -1 because block 0 is rich) MUST STILL enable `trackNativeGeometry`.
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-p12-rich-para",
+        item: { data: { text: "[链接](https://a.b)\n\n第二段预挂载普通正文", phase: "streaming", messageId: "msg-rp" } },
+      });
+      fakeNow += 1000 / 30;
+      const [[rpId, rpCb]] = [...activeRafs.entries()];
+      activeRafs.delete(rpId);
+      rpCb(fakeNow);
+      const rpTree = renderMsg({
+        ...baseProps,
+        agentId: "ag-p12-rich-para",
+        item: { data: { text: "[链接](https://a.b)\n\n第二段预挂载普通正文", phase: "streaming", messageId: "msg-rp" } },
+      });
+      const rpProse = rpTree?.props?.children?.props?.children;
+      const rpChildren = rpProse.type(rpProse.props).props.children;
+      assert.equal(rpChildren.length, 2, "rich block + pre-mounted lookahead plain paragraph");
+      assert.equal(rpChildren[1].props.trackNativeGeometry, true, "lookahead paragraph after RichMarkdownBlock must enable trackNativeGeometry");
+      assert.equal(rpChildren[1].props.onNativeVisibleBottom, undefined, "lookahead paragraph after RichMarkdownBlock stays silent until active");
+
+      // P1-02 boundary B: Settled cached prefix followed by newly appended lookahead paragraph
+      // (lastCursorBlockIdx === -1 because block 0 is already in `cache.prefixCount`) MUST STILL
+      // enable `trackNativeGeometry`.
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-p12-settled-para",
+        item: { data: { text: "第一段短文", phase: "streaming", messageId: "msg-sp" } },
+      });
+      for (let step = 0; step < 30 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[spId, spCb]] = [...activeRafs.entries()];
+        activeRafs.delete(spId);
+        spCb(fakeNow);
+      }
+      // Render once settled so block 0 enters `cache.prefixCount`, then append a new paragraph.
+      const spSettled = renderMsg({
+        ...baseProps,
+        agentId: "ag-p12-settled-para",
+        item: { data: { text: "第一段短文", phase: "streaming", messageId: "msg-sp" } },
+      });
+      const spSettledProse = spSettled?.props?.children?.props?.children;
+      spSettledProse.type(spSettledProse.props);
+      // Append block 1 (cursor is still at block 0's end -> block 1 is lookahead-only while block 0 is cached!).
+      const spAppended = renderMsg({
+        ...baseProps,
+        agentId: "ag-p12-settled-para",
+        item: { data: { text: "第一段短文\n\n第二段新追加正文", phase: "streaming", messageId: "msg-sp" } },
+      });
+      const spProse = spAppended?.props?.children?.props?.children;
+      const spChildren = spProse.type(spProse.props).props.children;
+      assert.equal(spChildren.length, 2, "settled block 0 + lookahead-only block 1");
+      assert.equal(spChildren[1].props.trackNativeGeometry, true, "lookahead paragraph after settled prefix must enable trackNativeGeometry");
+      assert.equal(spChildren[1].props.onNativeVisibleBottom, undefined, "lookahead paragraph stays silent until cursor enters it");
 
       // P1-03: pre-mounted lookahead-only transparent ink block (`[文档]`) MUST NOT consume
       // `seenRich` eligibility if it turns into a RichMarkdownBlock (`[文档](https://a.b)`)
