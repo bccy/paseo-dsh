@@ -323,9 +323,18 @@ test("parseSimpleInlineSpans and applyInlineStylesToRuns stream bold/code spans 
     ],
   });
 
-  // Complex inline Markdown (links, math, underscores, pipes) still delegates to host Markdown.
+  // Backticked identifiers with underscores, JSX tags, pipes, or tildes + range tildes stay on ink wave.
+  const techLine = parseSimpleInlineSpans(
+    "调用 `read_file` 与 `INK_WAVE_WIDTH`（约 300ms ~ 1s），在 `<View>` 下处理 `|` 符号。",
+  );
+  assert.ok(techLine !== null, "technical inline code and range tildes must stay on smooth ink-wave path");
+  assert.equal(techLine.spans.filter((s) => s.style === "code").length, 4);
+
+  // Complex inline Markdown outside backticks (links, math, strikethrough, HTML) delegates to host Markdown.
   assert.equal(parseSimpleInlineSpans("看 [文档](https://a.b)"), null);
   assert.equal(parseSimpleInlineSpans("公式 $x+1$"), null);
+  assert.equal(parseSimpleInlineSpans("删除 ~~旧文案~~ 内容"), null);
+  assert.equal(parseSimpleInlineSpans("斜体 _emphasis_ 文本"), null);
 
   // Applying inline styles onto alpha runs preserves exact text and monotonic alphas.
   const parsed = parseSimpleInlineSpans("这是 **重点强调** 与 `code` 示例段落");

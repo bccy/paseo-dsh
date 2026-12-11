@@ -64,7 +64,15 @@ const HEADING_RE = /^ {0,3}#{1,6}(?:\s|$)/;
 const HR_RE = /^ {0,3}(?:[-*_]\s*){3,}$/;
 const BLOCKQUOTE_RE = /^ {0,3}>/;
 const MATH_FENCE_RE = /^ {0,3}\$\$\s*$/;
-const COMPLEX_INLINE_MD_RE = /[_[\]$<~\\|]/;
+/**
+ * Only treat genuine non-trivial inline Markdown OUTSIDE backticks as needing
+ * host `<Markdown>`: links/images (`[...](...)`, `![`), LaTeX (`$`), GFM
+ * strikethrough (`~~`), backslash escapes (`\`), real HTML/autolinks (`<tag`,
+ * `<https://`), and boundary-delimited `_italic_` / `__bold__`.
+ * Plain tildes (`0 ~ 300ms`), intra-word underscores (`foo_bar`), bare `<`,
+ * and ANY punctuation inside `` `code` `` stay on the smooth ink-wave path.
+ */
+const PLAIN_COMPLEX_MD_RE = /!\[|\[[^\]]*\]\(|~~|\$|\\|<(?:https?:\/\/|[A-Za-z/])|(?:^|[\s(\[（【])_[^_\s]/;
 const SIMPLE_INLINE_MD_RE = /[`*]/;
 const ATX_HEADING_BODY_RE = /^ {0,3}(#{1,6})\s+(.+)$/;
 const BULLET_BODY_RE = /^ {0,3}[-*+]\s+(.+)$/;
@@ -397,8 +405,9 @@ export function parseSimpleInlineSpans(
   rawBody: string,
 ): { text: string; spans: readonly StyledInlineSpan[] } | null {
   if (rawBody.length === 0) return null;
-  if (COMPLEX_INLINE_MD_RE.test(rawBody)) return null;
-  if (!SIMPLE_INLINE_MD_RE.test(rawBody)) return { text: rawBody, spans: [] };
+  if (!SIMPLE_INLINE_MD_RE.test(rawBody)) {
+    return PLAIN_COMPLEX_MD_RE.test(rawBody) ? null : { text: rawBody, spans: [] };
+  }
 
   const spans: StyledInlineSpan[] = [];
   let out = "";
@@ -433,6 +442,7 @@ export function parseSimpleInlineSpans(
         break;
       }
       if (close === i + 1) return null;
+      // Everything inside backticks is literal code text (never complex Markdown).
       appendSpan(rawBody.slice(i + 1, close), "code");
       i = close + 1;
       continue;
@@ -450,18 +460,24 @@ export function parseSimpleInlineSpans(
         // Streaming mid-bold: render already-arrived bold chars smoothly.
         let end = len;
         if (rawBody[end - 1] === "*") end -= 1;
-        appendSpan(rawBody.slice(i + 2, end), "bold");
+        const innerOpen = rawBody.slice(i + 2, end);
+        if (PLAIN_COMPLEX_MD_RE.test(innerOpen)) return null;
+        appendSpan(innerOpen, "bold");
         break;
       }
       const inner = rawBody.slice(i + 2, close);
-      if (inner.length === 0 || inner.includes("`") || inner.includes("*")) return null;
+      if (inner.length === 0 || inner.includes("`") || inner.includes("*") || PLAIN_COMPLEX_MD_RE.test(inner)) {
+        return null;
+      }
       appendSpan(inner, "bold");
       i = close + 2;
       continue;
     }
     let next = i + 1;
     while (next < len && rawBody[next] !== "`" && rawBody[next] !== "*") next += 1;
-    appendSpan(rawBody.slice(i, next), "plain");
+    const plainChunk = rawBody.slice(i, next);
+    if (PLAIN_COMPLEX_MD_RE.test(plainChunk)) return null;
+    appendSpan(plainChunk, "plain");
     i = next;
   }
 
@@ -582,7 +598,7 @@ export function parseInkBlock(rawBlockText: string, blockStartOffset: number): P
   const ordered = ORDERED_BODY_RE.exec(rawBlockText);
   if (ordered !== null) return mkInline("ordered", ordered[2] ?? "", { marker: ordered[1] ?? "1." });
 
-  if (PENDING_SYNTAX_PREFIX_RE.test(rawBlockText)) return null;
+  if (PENDING_SYNTAX_PREFIX_RE.test(rawBlockText) || TABLE_ROW_RE.test(rawBlockText)) return null;
   const parsedPara = parseSimpleInlineSpans(rawBlockText);
   if (parsedPara === null) return null;
   return {
