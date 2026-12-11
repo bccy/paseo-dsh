@@ -436,6 +436,10 @@ export function StreamingAssistantMessage({
   }
 
   const [, setFrameTick] = useState<number>(0);
+  // Bumped whenever inner `onLayout` reports a taller height so the loop effect
+  // ALWAYS re-checks and restarts even if `onLayout` batches with the frame that
+  // just stopped the rAF (preventing a stuck clipped height after text completes).
+  const [layoutWake, setLayoutWake] = useState<number>(0);
   const textNeedsLoop = targetLen > 0 && s.cursorFloat < targetLen + INK_WAVE_WIDTH - 0.05;
   const heightNeedsLoop =
     s.everStreamed && s.measuredHeight > 0 && s.displayHeight < s.measuredHeight - 0.5;
@@ -458,16 +462,15 @@ export function StreamingAssistantMessage({
         if (s.displayHeight > nextH) {
           s.displayHeight = nextH;
           s.heightVel = 0;
-          setFrameTick((v) => (v + 1) & 0x7fffffff);
+          setLayoutWake((v) => (v + 1) & 0x7fffffff);
         }
         return;
       }
-      const wasIdle = s.rafId === null && s.delayTimer === null;
       s.measuredHeight = nextH;
-      // Wake the 30fps loop if a trailing layout measurement arrived after the
-      // text cursor had already settled.
-      if (wasIdle && s.displayHeight < nextH - 0.5) {
-        setFrameTick((v) => (v + 1) & 0x7fffffff);
+      // Always bump `layoutWake` when the loop is idle (or could be settling)
+      // so the effect is guaranteed to restart and chase all the way to the bottom.
+      if (s.rafId === null && s.delayTimer === null && s.displayHeight < nextH - 0.5) {
+        setLayoutWake((v) => (v + 1) & 0x7fffffff);
       }
     },
     [hasRaf, reducedMotion, s],
@@ -584,7 +587,7 @@ export function StreamingAssistantMessage({
     } else {
       s.rafId = globalThis.requestAnimationFrame(tick);
     }
-  }, [needsLoop, appActive, targetLen]);
+  }, [needsLoop, appActive, targetLen, layoutWake]);
 
   const effectiveCursor = reducedMotion || !hasRaf || !textNeedsLoop ? Number.POSITIVE_INFINITY : s.cursorFloat;
   const effectiveSettled = reducedMotion || !hasRaf || !textNeedsLoop ? targetLen : s.settledFloor;
@@ -779,6 +782,8 @@ export function StreamingAssistantMessage({
   // first layout is measured so new wrapped lines or blocks never cause a
   // 1-frame overshoot jump before `onLayout` reports the taller inner height.
   // Release to natural unconstrained height once streaming and chase settle.
+  // Inner view uses `position: "absolute"` while clipped so Yoga measures its
+  // true unconstrained height without ever clamping against the outer height.
   const keepHeightClip =
     s.everStreamed &&
     !reducedMotion &&
@@ -792,11 +797,19 @@ export function StreamingAssistantMessage({
   return (
     <View
       testID="assistant-message"
-      style={clippedHeight !== undefined ? { height: clippedHeight, overflow: "hidden" } : undefined}
+      style={
+        clippedHeight !== undefined
+          ? { position: "relative", height: clippedHeight, overflow: "hidden" }
+          : undefined
+      }
     >
       <View
         collapsable={false}
-        style={{ flexShrink: 0, paddingVertical: ASSISTANT_PADDING_VERTICAL }}
+        style={
+          clippedHeight !== undefined
+            ? { position: "absolute", top: 0, left: 0, right: 0, paddingVertical: ASSISTANT_PADDING_VERTICAL }
+            : { paddingVertical: ASSISTANT_PADDING_VERTICAL }
+        }
         onLayout={handleInnerLayout}
       >
         {children}

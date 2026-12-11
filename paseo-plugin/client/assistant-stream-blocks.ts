@@ -73,23 +73,23 @@ const PENDING_SYNTAX_PREFIX_RE = /^ {0,3}(?:#+|[-*+]\s*$|\d+[.)]?\s*$|>\s*$)/;
 
 /** Locked 30fps threshold (28ms -> steady 33.3ms on 60Hz/120Hz, zero 50ms skip). */
 export const INK_FRAME_INTERVAL_MS = 28;
-/** Continuous `0 -> 1` smoothstep wave width (UTF-16 units). */
-export const INK_WAVE_WIDTH = 36;
-/** Compact ~1-line transparent lookahead preventing mid-word wrap jumps without +79pt kicks. */
-export const INK_LOOKAHEAD_CHARS = 16;
+/** Continuous `0 -> 1` smoothstep wave width (~2.5-3 CJK lines on phone width). */
+export const INK_WAVE_WIDTH = 72;
+/** Transparent pre-layout lookahead (~1.2 lines) feeding the critically-damped height smoother. */
+export const INK_LOOKAHEAD_CHARS = 28;
 export const PACER_DEJITTER_HORIZON_MS = 440;
 export const PACER_COMPLETE_HORIZON_MS = 800;
-export const PACER_OPENING_RATE_CPS = 30;
-export const PACER_CRUISE_MAX_CPS = 82;
-export const PACER_COMPLETE_MAX_CPS = 165;
-export const INK_TAIL_SETTLE_MS = 620;
+export const PACER_OPENING_RATE_CPS = 36;
+export const PACER_CRUISE_MAX_CPS = 105;
+export const PACER_COMPLETE_MAX_CPS = 210;
+export const INK_TAIL_SETTLE_MS = 760;
 export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
 /** Critically-damped natural angular frequency (rad/s) for streaming height chase (~0.32s settle, zero overshoot). */
 export const SMOOTH_HEIGHT_OMEGA = 14;
 const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
 const SMOOTH_HEIGHT_VEL_EPSILON = 4;
-const INK_ALPHA_MERGE_TOLERANCE = 0.03;
+const INK_ALPHA_MERGE_TOLERANCE = 0.045;
 
 /**
  * Exact discrete critically-damped spring step for streaming container height.
