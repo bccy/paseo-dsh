@@ -336,8 +336,15 @@ function findAll(node, predicate, out = []) {
 function loadComponentWithRnStub(rnStub, hooks) {
   const originalLoad = Module._load;
   // Clear cached compiled modules so each platform test binds its own RN stub.
+  // `shared-native-clock` is imported transitively and captures the RN module at
+  // load time, so it has to be re-bound for every stub environment too.
   for (const key of Object.keys(require.cache)) {
-    if (key.endsWith("row-status-icon.js") || key.endsWith("status-ring.js")) {
+    if (
+      key.endsWith("row-status-icon.js") ||
+      key.endsWith("status-ring.js") ||
+      key.endsWith("shared-native-clock.js") ||
+      key.endsWith("app-active.js")
+    ) {
       delete require.cache[key];
     }
   }

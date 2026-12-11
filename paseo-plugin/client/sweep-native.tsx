@@ -10,14 +10,16 @@
  * The counter-translation is what keeps the copy legible: every band is a
  * clipping window that slides, and the copy inside it slides back by exactly the
  * same amount, so the text stays put while the window passes over it. One
- * `Animated.Value` drives both, on the native driver, so nothing re-renders
- * while the sweep runs.
+ * native-driver phase drives both, and that phase is shared across every active
+ * row (including thinking holds), so N running rows still run one native loop
+ * instead of N. Nothing re-renders while the sweep runs.
  *
  * @module dsh-paseo/client/sweep-native
  */
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { Animated, Easing, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
+import { type ReactNode, useMemo, useState } from "react";
+import { Animated, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
 import { useAppActive } from "./app-active";
+import { useNativeClock } from "./shared-native-clock";
 import {
   SWEEP_ACTIVE_BASE_OPACITY,
   SWEEP_BEAMS,
@@ -52,6 +54,10 @@ interface ConveyorLayer {
   readonly alpha: number;
 }
 
+/** The one phase clock every active sweep shares (see `shared-native-clock`). */
+const SWEEP_CLOCK_KEY = "sweep";
+const SWEEP_CLOCK_PROFILE = { periodMs: SWEEP_PERIOD_MS, startDelayMs: SWEEP_DELAY_MS } as const;
+
 function buildConveyorLayers(peakOpacity: number): ConveyorLayer[] {
   const ringLayers = concentricBeamLayers(peakOpacity);
   const out: ConveyorLayer[] = [];
@@ -81,8 +87,6 @@ export function SweepNative({
   peakOpacity = SWEEP_PEAK_OPACITY_DARK,
 }: SweepNativeProps) {
   const [box, setBox] = useState<Box | null>(null);
-  const progress = useRef(new Animated.Value(0)).current;
-  const loopStartedRef = useRef(false);
   const appActive = useAppActive(active);
   const effectiveActive = active && appActive;
   const conveyorLayers = useMemo(() => buildConveyorLayers(peakOpacity), [peakOpacity]);
@@ -90,60 +94,22 @@ export function SweepNative({
   const width = box?.width ?? 0;
   const height = box?.height ?? 0;
   const periodPx = width / SWEEP_BEAMS;
+  // The clock only runs while the overlay is actually on screen: an unmeasured
+  // row (no overlay yet), a backgrounded app or the last inactive row releases
+  // it, and the phase is kept so a row that joins later lands in step.
+  const phase = useNativeClock(effectiveActive && periodPx > 0, SWEEP_CLOCK_KEY, SWEEP_CLOCK_PROFILE);
   const { sweepX, counterX } = useMemo(
-    () => ({
-      sweepX: progress.interpolate({ inputRange: [0, 1], outputRange: [0, periodPx] }),
-      counterX: progress.interpolate({ inputRange: [0, 1], outputRange: [0, -periodPx] }),
-    }),
-    [progress, periodPx],
+    () =>
+      phase === null
+        ? { sweepX: null, counterX: null }
+        : {
+            sweepX: phase.interpolate({ inputRange: [0, 1], outputRange: [0, periodPx] }),
+            counterX: phase.interpolate({ inputRange: [0, 1], outputRange: [0, -periodPx] }),
+          },
+    [phase, periodPx],
   );
 
-  useEffect(() => {
-    if (!active) {
-      loopStartedRef.current = false;
-      progress.setValue(0);
-      return;
-    }
-    if (!appActive || periodPx <= 0) {
-      progress.setValue(0);
-      return;
-    }
-    // Start the native-driver loop strictly AFTER `box` is measured and the
-    // `Animated.View` conveyor layers are mounted, keeping `sweepX`/`counterX`
-    // memoized across 60fps ink-trail renders and re-binding immediately (0ms)
-    // when `periodPx` resizes so tool commands on Paper/Fabric always shimmer.
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(progress, {
-          toValue: 1,
-          duration: SWEEP_PERIOD_MS,
-          easing: Easing.linear,
-          useNativeDriver: true,
-        }),
-        Animated.timing(progress, {
-          toValue: 0,
-          duration: 0,
-          useNativeDriver: true,
-        }),
-      ]),
-    );
-    if (loopStartedRef.current) {
-      loop.start();
-      return () => {
-        loop.stop();
-      };
-    }
-    const start = setTimeout(() => {
-      loopStartedRef.current = true;
-      loop.start();
-    }, SWEEP_DELAY_MS);
-    return () => {
-      clearTimeout(start);
-      loop.stop();
-    };
-  }, [active, appActive, periodPx, progress]);
-
-  const showOverlay = effectiveActive && box !== null && width > 0;
+  const showOverlay = effectiveActive && box !== null && width > 0 && sweepX !== null;
   // Build the highlight subtree once per render and share it across all 24
   // conveyor slices instead of invoking `children(highlightColor)` 24 times.
   const highlightContent = showOverlay ? children(highlightColor) : null;

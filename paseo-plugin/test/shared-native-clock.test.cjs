@@ -1,0 +1,226 @@
+"use strict";
+
+/**
+ * Offline assertions for `client/shared-native-clock.ts`.
+ *
+ * The shared clock is the power fix (one native loop per profile instead of one
+ * per row), so the things that must not regress are ref-counted start/stop
+ * pairing, the delayed first cycle (the sweep's 120ms lead-in) and the resume
+ * handover that keeps a paused phase from jumping.
+ */
+
+const assert = require("node:assert/strict");
+const Module = require("node:module");
+const path = require("node:path");
+const test = require("node:test");
+
+require("./register-typescript.cjs");
+
+const clockPath = path.resolve(__dirname, "../client/shared-native-clock.ts");
+
+function createClockHarness() {
+  const loops = { starts: 0, stops: 0 };
+  const timings = [];
+  let now = 1_700_000_000_000;
+  let nextTimerId = 0;
+  const timers = new Map();
+
+  class FakeValue {
+    constructor(value) {
+      this.value = value;
+    }
+    setValue(value) {
+      this.value = value;
+    }
+    interpolate(config) {
+      return { config };
+    }
+  }
+
+  const rnStub = {
+    Platform: { OS: "ios" },
+    Animated: {
+      View: "AnimatedView",
+      Value: FakeValue,
+      timing: (_value, config) => {
+        const entry = {
+          config,
+          stopped: false,
+          start(callback) {
+            timings.push(entry);
+            this.callback = callback;
+          },
+          stop() {
+            this.stopped = true;
+          },
+          finish() {
+            this.callback?.({ finished: true });
+          },
+        };
+        return entry;
+      },
+      loop: (animation) => {
+        assert.ok(animation !== undefined, "loop must wrap a timing");
+        return {
+          start() {
+            loops.starts += 1;
+          },
+          stop() {
+            loops.stops += 1;
+          },
+        };
+      },
+    },
+    Easing: { linear: (progress) => progress },
+  };
+
+  return {
+    loops,
+    timings,
+    advance(ms) {
+      now += ms;
+    },
+    get now() {
+      return now;
+    },
+    set now(value) {
+      now = value;
+    },
+    /** Capture/patch the globals the clock uses for its delayed start. */
+    installTimerStub() {
+      const realSetTimeout = global.setTimeout;
+      const realClearTimeout = global.clearTimeout;
+      const scheduled = new Map();
+      global.setTimeout = (callback, delay = 0) => {
+        nextTimerId += 1;
+        scheduled.set(nextTimerId, { callback, delay });
+        return nextTimerId;
+      };
+      global.clearTimeout = (id) => {
+        scheduled.delete(id);
+      };
+      return {
+        scheduled,
+        fire() {
+          for (const [id, entry] of Array.from(scheduled.entries())) {
+            scheduled.delete(id);
+            entry.callback();
+          }
+        },
+        restore() {
+          global.setTimeout = realSetTimeout;
+          global.clearTimeout = realClearTimeout;
+        },
+      };
+    },
+    load() {
+      const realDateNow = Date.now;
+      Date.now = () => now;
+      const originalLoad = Module._load;
+      for (const key of Object.keys(require.cache)) {
+        if (key === clockPath) delete require.cache[key];
+      }
+      Module._load = function load(request, parent, isMain) {
+        if (request === "react") {
+          return { useState: () => [null, () => {}], useEffect: () => {}, useRef: (value) => ({ current: value }) };
+        }
+        if (request === "react-native") return rnStub;
+        return originalLoad.call(this, request, parent, isMain);
+      };
+      let mod;
+      try {
+        mod = require(clockPath);
+      } finally {
+        Module._load = originalLoad;
+        Date.now = realDateNow;
+      }
+      const restoreNow = () => {
+        Date.now = realDateNow;
+      };
+      // Tests that want the fake wall clock re-install it explicitly.
+      const withFakeNow = () => {
+        Date.now = () => now;
+      };
+      return { mod, restoreNow, withFakeNow };
+    },
+  };
+}
+
+test("one loop per profile, ref-counted start and stop", () => {
+  const harness = createClockHarness();
+  const { mod, restoreNow, withFakeNow } = harness.load();
+  try {
+    withFakeNow();
+    const first = mod.acquireNativeClock("ring", { periodMs: 900 });
+    assert.ok(first !== null, "clock available");
+    assert.equal(harness.loops.starts, 1, "first acquire starts one loop");
+    const second = mod.acquireNativeClock("ring", { periodMs: 900 });
+    assert.equal(harness.loops.starts, 1, "second consumer joins the same loop");
+    first.release();
+    assert.equal(harness.loops.stops, 0, "loop keeps running while a consumer remains");
+    second.release();
+    assert.equal(harness.loops.stops, 1, "last release stops the loop");
+    // Idempotent release must not double-stop.
+    second.release();
+    assert.equal(harness.loops.stops, 1);
+  } finally {
+    mod.resetNativeClocksForTests();
+    restoreNow();
+  }
+});
+
+test("a delayed profile starts its first cycle after the lead-in, resuming without it", () => {
+  const harness = createClockHarness();
+  const { mod, restoreNow, withFakeNow } = harness.load();
+  const timer = harness.installTimerStub();
+  try {
+    withFakeNow();
+    const first = mod.acquireNativeClock("sweep", { periodMs: 1500, startDelayMs: 120 });
+    assert.ok(first !== null);
+    assert.equal(harness.loops.starts, 0, "fresh sweep cycle waits for the 120ms lead-in");
+    assert.equal(timer.scheduled.size, 1);
+    assert.equal([...timer.scheduled.values()][0].delay, 120);
+    timer.fire();
+    assert.equal(harness.loops.starts, 1, "loop starts when the lead-in fires");
+
+    // Pause mid-cycle and resume: the frozen phase is > 0, so resumption is
+    // immediate (no second lead-in) and hands over through a partial timing.
+    harness.advance(500);
+    first.release();
+    assert.equal(harness.loops.stops, 1);
+    const before = harness.timings.length;
+    const resumed = mod.acquireNativeClock("sweep", { periodMs: 1500, startDelayMs: 120 });
+    assert.ok(resumed !== null);
+    const partial = harness.timings[before];
+    assert.ok(partial !== undefined, "resume starts a partial timing");
+    assert.equal(partial.config.duration, 1000, "remaining 2/3 of the cycle is finished first");
+    partial.finish();
+    assert.equal(harness.loops.starts, 2, "native loop takes over after the partial");
+    resumed.release();
+    assert.equal(harness.loops.stops, 2);
+  } finally {
+    timer.restore();
+    mod.resetNativeClocksForTests();
+    restoreNow();
+  }
+});
+
+test("stop during the lead-in cancels the pending start", () => {
+  const harness = createClockHarness();
+  const { mod, restoreNow, withFakeNow } = harness.load();
+  const timer = harness.installTimerStub();
+  try {
+    withFakeNow();
+    const handle = mod.acquireNativeClock("sweep2", { periodMs: 1500, startDelayMs: 120 });
+    assert.ok(handle !== null);
+    handle.release();
+    assert.equal(timer.scheduled.size, 0, "lead-in timer is cleared on stop");
+    timer.fire();
+    assert.equal(harness.loops.starts, 0, "a cancelled lead-in never starts a loop");
+    assert.equal(harness.loops.stops, 0);
+  } finally {
+    timer.restore();
+    mod.resetNativeClocksForTests();
+    restoreNow();
+  }
+});

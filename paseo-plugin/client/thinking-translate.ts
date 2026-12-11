@@ -341,6 +341,7 @@ export function useStreamingTranslatedThinking(
   phase: "streaming" | "complete",
   enabled: boolean,
   rowKey?: string,
+  appActive = true,
 ): StreamingThinkingTranslation {
   ensureStorageHydrated();
   const translator = activeTranslator;
@@ -493,6 +494,9 @@ export function useStreamingTranslatedThinking(
 
   const liveTailRef = useRef(liveTail);
   liveTailRef.current = liveTail;
+  const appActiveRef = useRef<boolean>(appActive);
+  appActiveRef.current = appActive;
+  const tailPausedRef = useRef<boolean>(false);
 
   const clearTailTimer = () => {
     if (tailTimerRef.current !== null) {
@@ -564,6 +568,15 @@ export function useStreamingTranslatedThinking(
     };
   }, [eligible, translator, fullCacheHit, useIncremental, segments, text]);
 
+  // Background pause ends: finish the tail that arrived while the app was away.
+  // The live the plugin shows while backgrounded is not visible anyway, so this
+  // only changes *when* the same final translation is asked for.
+  useEffect(() => {
+    if (!appActive || !tailPausedRef.current) return;
+    tailPausedRef.current = false;
+    scheduleLiveTailRef.current();
+  }, [appActive]);
+
   // Effect 2: Fixed-deadline throttle + trailing translation of the live unclosed tail.
   // Never cancels an in-flight RPC merely because more tokens arrived on the same sentence,
   // and always schedules a follow-up in `finally` if newer tokens arrived while in flight.
@@ -571,6 +584,14 @@ export function useStreamingTranslatedThinking(
   scheduleLiveTailRef.current = () => {
     const latest = latestTailRef.current;
     if (!mountedRef.current || !latest.eligible || latest.translator === null || !latest.text) {
+      clearTailTimer();
+      return;
+    }
+    if (!appActiveRef.current) {
+      // Backgrounded: hold the unclosed-tail translation. Nothing is lost — the
+      // target text is read from `latestTailRef` and the resume effect below
+      // schedules the same trailing run when the app is active again.
+      tailPausedRef.current = true;
       clearTailTimer();
       return;
     }
@@ -628,6 +649,13 @@ export function useStreamingTranslatedThinking(
     tailTimerRef.current = setTimeout(() => {
       tailTimerRef.current = null;
       tailDeadlineRef.current = 0;
+      if (!appActiveRef.current) {
+        // The deadline fired after the app went away: pause instead of spending
+        // one RPC the user cannot see. The resume effect reschedules this tail.
+        tailPausedRef.current = true;
+        clearTailTimer();
+        return;
+      }
       const current = latestTailRef.current;
       if (
         !mountedRef.current ||

@@ -29,6 +29,7 @@ import {
   type StepEntry,
 } from "../../shared/antigravity/contracts";
 import { STEPS_SEEN_METADATA_KEY, SUBAGENTS_ARCHIVED_METADATA_KEY } from "../../shared/pill-metadata";
+import { isAppActiveNow, subscribeAppActive } from "../app-active";
 import { CornerRingIcon } from "../corner-ring";
 import { subscribeLocale } from "../locale";
 import { createSeenMetadataStore } from "../seen-metadata";
@@ -261,6 +262,11 @@ export function observeAgents(
     STEPS_SEEN_METADATA_KEY,
   );
   let orchestrator: OrchestratorState | undefined;
+  // Polling timers are created/cleared by the foreground gate below.
+  let orchestratorTimer: ReturnType<typeof setInterval> | null = null;
+  let subagentTimer: ReturnType<typeof setInterval> | null = null;
+  /** Bumped on every foreground transition so stale in-flight responses drop. */
+  let visibilityGeneration = 0;
   const listeners = new Set<() => void>();
   const presenters = new Map<symbol, ToastApi>();
   type PendingNotice = { message: string; options?: ToastOptions; isError?: boolean };
@@ -787,18 +793,33 @@ export function observeAgents(
   }
 
   async function readOrchestrator(refresh = false, background = false) {
+    const generation = visibilityGeneration;
     try {
-      orchestrator = await client.rpc(getOrchestratorRpc, { refresh, background });
+      const next = await client.rpc(getOrchestratorRpc, { refresh, background });
+      // A response that started before the app went to the background must not
+      // overwrite state when it lands after the resume refresh.
+      if (generation !== visibilityGeneration || lifetime.signal.aborted) return;
+      orchestrator = next;
       agents.forEach(renderOrchestratorPill);
     } catch (error) {
       if (!lifetime.signal.aborted) console.warn("[dsh-paseo:antigravity] orchestrator settings unavailable", error);
     }
   }
   void readOrchestrator(false, true);
-  const orchestratorTimer = setInterval(() => void readOrchestrator(false, true), 10 * 60_000);
+  const startOrchestratorTimer = () => {
+    if (orchestratorTimer !== null) return;
+    orchestratorTimer = setInterval(() => void readOrchestrator(false, true), 10 * 60_000);
+  };
+  // A cold start while already backgrounded must not arm the 10-minute poll
+  // until the foreground gate below starts the timers.
+  if (isAppActiveNow()) startOrchestratorTimer();
 
   let polling = false;
   async function pollSubagents(forceAll = false) {
+    // Nothing to refresh for while the app is away; the resume path calls this
+    // again as soon as it is active.
+    if (!isAppActiveNow()) return;
+    const generation = visibilityGeneration;
     const now = Date.now();
     const due: string[] = [];
     for (const agent of agents.values()) {
@@ -815,6 +836,7 @@ export function observeAgents(
       for (const batch of chunk(due, POLL_BATCH_SIZE)) {
         if (lifetime.signal.aborted) break;
         const subagentRes = await client.rpc(subagentCountsRpc, { agentIds: batch });
+        if (generation !== visibilityGeneration || lifetime.signal.aborted) return;
         for (const id of batch) {
           lastPolledAt.set(id, Date.now());
           const found = subagentRes.counts[id];
@@ -846,9 +868,59 @@ export function observeAgents(
   let soon: Timer | undefined;
   function pollSoon(forceAll = false) {
     clearTimeout(soon);
-    soon = setTimeout(() => void pollSubagents(forceAll), 800);
+    soon = setTimeout(() => {
+      soon = undefined;
+      if (!isAppActiveNow()) return;
+      // A refresh requested during an in-flight poll must not be dropped: the
+      // poll can outlive the 800ms retry, so queue it once more behind that poll.
+      if (polling) {
+        pollSoon(forceAll);
+        return;
+      }
+      void pollSubagents(forceAll);
+    }, 800);
   }
-  const subagentTimer = setInterval(() => void pollSubagents(), SUBAGENT_POLL_MS);
+  const startSubagentTimer = () => {
+    if (subagentTimer !== null) return;
+    subagentTimer = setInterval(() => void pollSubagents(), SUBAGENT_POLL_MS);
+  };
+  if (isAppActiveNow()) startSubagentTimer();
+
+  // Foreground gating for every background poll: the app being away is when the
+  // phone should not be woken by this plugin at all. Coming back refreshes once
+  // immediately, and the generation counter drops responses that were started
+  // before backgrounding.
+  const stopVisibilityTimers = () => {
+    if (orchestratorTimer !== null) {
+      clearInterval(orchestratorTimer);
+      orchestratorTimer = null;
+    }
+    if (subagentTimer !== null) {
+      clearInterval(subagentTimer);
+      subagentTimer = null;
+    }
+    if (soon !== undefined) {
+      clearTimeout(soon);
+      soon = undefined;
+    }
+  };
+  const startVisibilityTimers = () => {
+    startOrchestratorTimer();
+    startSubagentTimer();
+  };
+  const unsubscribeAppActive = subscribeAppActive((active) => {
+    if (lifetime.signal.aborted) return;
+    visibilityGeneration += 1;
+    if (!active) {
+      stopVisibilityTimers();
+      return;
+    }
+    startVisibilityTimers();
+    // Refresh once on resume: counts and orchestrator settings may be stale.
+    if (polling) pollSoon();
+    else void pollSubagents(true);
+    void readOrchestrator(false, true);
+  });
 
   // ---- Accounts -----------------------------------------------------------------------------
 
@@ -1216,9 +1288,8 @@ export function observeAgents(
       unsubscribeArchive();
       clearTimeout(retry);
       clearTimeout(reconnect);
-      clearTimeout(soon);
-      clearInterval(subagentTimer);
-      clearInterval(orchestratorTimer);
+      unsubscribeAppActive();
+      stopVisibilityTimers();
       void slashAccount();
       void slashOrchestrator();
       accountPills.forEach((entry) => entry.registration.remove());

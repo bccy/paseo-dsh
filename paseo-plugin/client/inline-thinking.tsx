@@ -22,7 +22,7 @@
  * @module dsh-paseo/client/inline-thinking
  */
 import { useSettings, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import {
   Animated,
   Easing,
@@ -34,6 +34,7 @@ import {
   View,
   type StyleProp,
   type TextStyle,
+  type ViewStyle,
 } from "react-native";
 import {
   EXPANDED_MAX_HEIGHT_DEFAULT,
@@ -41,6 +42,7 @@ import {
   timelineStyleSettings,
 } from "../shared/settings";
 import { useAppActive } from "./app-active";
+import { subscribeDurationTick } from "./shared-duration-ticker";
 import { normalizeRowTimestamp, noteRender, useIsPulseOwner } from "./newest";
 import {
   RowEntrance,
@@ -1683,8 +1685,6 @@ function clearEndDragTimer(tracker: BodyScrollTracker): void {
   }
 }
 
-/** Polling cadence for the live thinking timer (matches 0.1s display granularity). */
-const DURATION_TICK_MS = 100;
 
 /** Bounded cache so virtual-list recycles keep an observed thought's duration. */
 const MAX_DURATION_RECORDS = 500;
@@ -1976,9 +1976,11 @@ function useThinkingDuration(
         }
         const tick = () => recordSample(Date.now());
         tick();
-        const id = setInterval(tick, DURATION_TICK_MS);
+        // One 100ms ticker app-wide (see `shared-duration-ticker`): N live rows
+        // subscribe to one interval, and it drains to zero when none is live.
+        const unsubscribe = subscribeDurationTick(tick);
         return () => {
-          clearInterval(id);
+          unsubscribe();
           const pausingForBackground =
             !unmountedRef.current &&
             !appActiveRef.current &&
@@ -2112,16 +2114,11 @@ export function InlineThinking({
     agentId,
     rowAt,
   );
-  const elapsedMs = useThinkingDuration(
-    growing,
-    phase,
-    durationKey,
-    baseDurationKey,
-    text,
-    lastActivityAt,
-    continuedKeyShift,
-  );
-  const durationText = formatThinkingDuration(elapsedMs);
+  // The duration badge owns its tick state (see `ThinkingDuration`); the row
+  // only mirrors whether it is present and how wide it measured, so neither the
+  // 100ms tick nor a width change repaints the whole thinking row subtree.
+  const [hasDuration, setHasDuration] = useState(false);
+  const [durationWidth, setDurationWidth] = useState(0);
   // The width the preview line has to work with, derived from its ancestors.
   //
   // Measuring the line itself does not work: the sweep container is
@@ -2140,8 +2137,7 @@ export function InlineThinking({
       : EXPANDED_MAX_HEIGHT_DEFAULT;
   const [rowWidth, setRowWidth] = useState(0);
   const [labelWidth, setLabelWidth] = useState(0);
-  const [durationWidth, setDurationWidth] = useState(0);
-  const reservedDurationWidth = durationText !== "" ? durationWidth + style.toolRowGap : 0;
+  const reservedDurationWidth = hasDuration ? durationWidth + style.toolRowGap : 0;
   const lineWidth = Math.max(
     0,
     rowWidth -
@@ -2391,6 +2387,9 @@ export function InlineThinking({
   // changes re-render the label and screen-reader strings live.
   const copy = useLocaleText();
   const isZhLocale = currentLocale() === "zh-CN";
+  // Only live thinking rows need the foreground signal; disabled elsewhere so a
+  // settled row adds no AppState subscription.
+  const translationAppActive = useAppActive(isZhLocale && (phase === "streaming" || growing));
   const settledPreview = reasoningPreview(text, false);
   const isSingleLineThought = text.trim() === settledPreview.trim();
   const effectivePhase: "streaming" | "complete" = growing ? "streaming" : phase;
@@ -2429,6 +2428,7 @@ export function InlineThinking({
     phase,
     streamingTranslateEnabled,
     translateRowKey,
+    translationAppActive,
   );
   const previewReady =
     isZhLocale &&
@@ -2782,19 +2782,19 @@ export function InlineThinking({
               </Text>
             </Pressable>
           ) : null}
-          {durationText !== "" ? (
-            <View
-              style={styles.durationBox}
-              onLayout={(event) => {
-                const w = event.nativeEvent.layout.width;
-                setDurationWidth((prev) => (prev === w ? prev : w));
-              }}
-            >
-              <Text style={styles.duration} numberOfLines={1} testID={THINKING_DURATION_TEST_ID}>
-                {durationText}
-              </Text>
-            </View>
-          ) : null}
+          <ThinkingDuration
+            growing={growing}
+            phase={phase}
+            cacheKey={durationKey}
+            baseKey={baseDurationKey}
+            text={text}
+            lastActivityAt={lastActivityAt}
+            continuedKeyShift={continuedKeyShift}
+            onPresence={setHasDuration}
+            onWidth={(width) => setDurationWidth((prev) => (prev === width ? prev : width))}
+            boxStyle={styles.durationBox}
+            textStyle={styles.duration}
+          />
         </Pressable>
         {open ? (
           // Render the raw source, not the paced reveal: a per-frame re-render of
@@ -2849,6 +2849,72 @@ export function InlineThinking({
         ) : null}
       </View>
     </RowEntrance>
+  );
+}
+
+/**
+ * The right-side thinking duration, isolated in its own component.
+ *
+ * The 100ms tick now lives here instead of in the row: only this leaf re-renders
+ * while the timer runs, and the row re-renders only when the duration appears or
+ * its measured width changes. The duration policy (accumulate, freeze on settle,
+ * pause in background) stays in `useThinkingDuration`; this is its render face.
+ */
+function ThinkingDuration({
+  growing,
+  phase,
+  cacheKey,
+  baseKey,
+  text,
+  lastActivityAt,
+  continuedKeyShift,
+  onPresence,
+  onWidth,
+  boxStyle,
+  textStyle,
+}: {
+  growing: boolean;
+  phase: "streaming" | "complete";
+  cacheKey: string | undefined;
+  baseKey: string | undefined;
+  text: string;
+  lastActivityAt: number;
+  continuedKeyShift: boolean;
+  onPresence: (present: boolean) => void;
+  onWidth: (width: number) => void;
+  boxStyle: StyleProp<ViewStyle>;
+  textStyle: StyleProp<TextStyle>;
+}): ReactElement | null {
+  const elapsedMs = useThinkingDuration(
+    growing,
+    phase,
+    cacheKey,
+    baseKey,
+    text,
+    lastActivityAt,
+    continuedKeyShift,
+  );
+  const durationText = formatThinkingDuration(elapsedMs);
+  const present = durationText !== "";
+  // Report before paint (layout effect) so the row's reserved width is correct
+  // in the same commit the badge first appears, like the old inline measurement.
+  // Node harness stubs expose no `useLayoutEffect`; fall back to `useEffect`.
+  const reportPresence = typeof useLayoutEffect === "function" ? useLayoutEffect : useEffect;
+  reportPresence(() => {
+    onPresence(present);
+  }, [onPresence, present]);
+  if (!present) return null;
+  return (
+    <View
+      style={boxStyle}
+      onLayout={(event) => {
+        onWidth(event.nativeEvent.layout.width);
+      }}
+    >
+      <Text style={textStyle} numberOfLines={1} testID={THINKING_DURATION_TEST_ID}>
+        {durationText}
+      </Text>
+    </View>
   );
 }
 

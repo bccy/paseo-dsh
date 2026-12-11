@@ -167,7 +167,7 @@ test("useAppActive shares one AppState listener, tracks background/foreground, a
   resetAppActiveForTests();
 });
 
-test("SweepNative pauses loop in background and builds highlight subtree once per render (not 24x)", () => {
+test("SweepNative pauses loop in background and builds highlight subtree once per render (not 24x)", async () => {
   const mini = createMiniReact();
   let appStateValue = "active";
   let changeHandler = null;
@@ -207,8 +207,9 @@ test("SweepNative pauses loop in background and builds highlight subtree once pe
     Animated: {
       View: "AnimatedView",
       Value: FakeAnimatedValue,
+      // The shared clock probes `partial.start` and falls back to a fresh loop
+      // when the stub cannot resume mid-cycle; both paths are exercised below.
       timing: () => ({}),
-      sequence: () => ({}),
       loop: () => ({
         start() {
           loopStarts += 1;
@@ -240,28 +241,36 @@ test("SweepNative pauses loop in background and builds highlight subtree once pe
   const firstTree = renderSweep();
   assert.equal(highlightBuilds, 0);
 
-  // Measure layout -> mounts 24 conveyor layers, but builds highlight subtree ONCE.
+  // Measure layout -> mounts the conveyor layers, but builds the highlight
+  // subtree ONCE. The shared clock keeps the sweep's 120ms lead-in before it
+  // starts moving, so the overlay is on screen while the loop is still pending.
   firstTree.props.onLayout({ nativeEvent: { layout: { width: 300, height: 20 } } });
   const measuredTree = renderSweep();
   assert.equal(highlightBuilds, 1, "children(highlightColor) called once, not 24 times");
   assert.ok(measuredTree.props.children[1], "overlay mounted while foreground active");
+  assert.equal(loopStarts, 0, "sweep waits for its 120ms lead-in before animating");
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.equal(loopStarts, 1, "sweep loop runs after the lead-in");
 
-  // Transition to background -> unmounts overlay & skips highlight builds.
+  // Transition to background -> unmounts overlay, stops the shared clock.
   highlightBuilds = 0;
   appStateValue = "background";
   changeHandler("background");
   const bgTree = renderSweep();
   assert.equal(highlightBuilds, 0);
   assert.equal(bgTree.props.children[1], null, "overlay unmounted while backgrounded");
+  assert.equal(loopStops, 1, "shared loop stopped while backgrounded");
 
-  // Return to foreground -> overlay restored cleanly.
+  // Return to foreground -> overlay restored; a frozen phase resumes without
+  // the lead-in (the stub cannot resume mid-cycle, so it restarts the loop).
   appStateValue = "active";
   changeHandler("active");
   const fgTree = renderSweep();
   assert.equal(highlightBuilds, 1);
   assert.ok(fgTree.props.children[1], "overlay restored when foreground resumes");
+  assert.equal(loopStarts, 2, "foreground resume restarts the shared loop");
 
   mini.unmount();
-  assert.ok(loopStops >= loopStarts, "no leaked native animation loops");
+  assert.equal(loopStops, loopStarts, "no leaked native animation loops");
   resetAppActiveForTests();
 });

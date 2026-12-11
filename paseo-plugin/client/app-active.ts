@@ -117,6 +117,21 @@ function releasePlatformListenerIfIdle(): void {
 }
 
 /**
+ * Subscribe a plain callback (non-React code, e.g. the Antigravity polling
+ * controller) to foreground/visibility changes. The platform listener is shared with `useAppActive` and detaches
+ * again when the last subscriber of either kind leaves.
+ */
+export function subscribeAppActive(listener: Listener): () => void {
+  ensurePlatformListener();
+  cachedActive = isAppActiveNow();
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    releasePlatformListenerIfIdle();
+  };
+}
+
+/**
  * Subscribe to foreground/visibility state only while `enabled` is `true` so
  * settled/historic timeline rows incur zero subscription overhead.
  */

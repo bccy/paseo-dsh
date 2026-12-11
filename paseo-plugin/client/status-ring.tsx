@@ -22,9 +22,10 @@
  *
  * @module dsh-paseo/client/status-ring
  */
-import { useEffect, useLayoutEffect, useRef } from "react";
-import { Animated, Easing, Platform, View } from "react-native";
+import { useLayoutEffect, useRef } from "react";
+import { Animated, Platform, View } from "react-native";
 import { useAppActive } from "./app-active";
+import { useNativeClock } from "./shared-native-clock";
 
 /** `STATUS_RING_SIZE`: the ring's outer diameter. Fixed, see the module note. */
 export const STATUS_RING_SIZE = 12;
@@ -37,6 +38,9 @@ export const STATUS_RING_CENTER_DOT_SIZE = 6;
 
 /** `STATUS_RING_PERIOD_MS`: every ring in the host turns on this same period. */
 export const STATUS_RING_PERIOD_MS = 900;
+
+/** The shared native phase every ring interpolates (see `shared-native-clock`). */
+const STATUS_RING_CLOCK_PROFILE = { periodMs: STATUS_RING_PERIOD_MS } as const;
 
 /** `STATUS_RING_TRACK_OPACITY`: low enough that the quarter is the moving part. */
 export const STATUS_RING_TRACK_OPACITY = 0.3;
@@ -105,11 +109,14 @@ function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STRO
     typeof Animated?.Value === "function" &&
     typeof Animated?.loop === "function" &&
     typeof Animated?.timing === "function";
-  const progressRef = useRef<InstanceType<typeof Animated.Value> | null>(null);
-  if (canNative && progressRef.current === null) {
-    progressRef.current = new Animated.Value(0);
-  }
   const appActive = useAppActive(canNative);
+  // Every visible ring turns on one shared native phase, so a whole list of
+  // running marks runs one native loop instead of one per ring.
+  const phase = useNativeClock(
+    canNative && appActive,
+    "status-ring",
+    STATUS_RING_CLOCK_PROFILE,
+  );
 
   useLayoutEffect(() => {
     if (!isWeb) return;
@@ -124,26 +131,6 @@ function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STRO
     };
   }, [isWeb]);
 
-  useEffect(() => {
-    if (!canNative || !appActive || progressRef.current === null) return;
-    const progress = progressRef.current;
-    const loop = Animated.loop(
-      Animated.timing(progress, {
-        toValue: 1,
-        duration: STATUS_RING_PERIOD_MS,
-        ...(Easing?.linear !== undefined ? { easing: Easing.linear } : {}),
-        useNativeDriver: true,
-      }),
-    );
-    loop.start();
-    // Same cleanup as `sweep-native.tsx`: stop the loop so the animation object does not
-    // outlive the component, and reset so a remount starts from 0°.
-    return () => {
-      loop.stop();
-      progress.setValue(0);
-    };
-  }, [canNative, appActive]);
-
   if (isWeb) {
     return (
       <View
@@ -155,8 +142,8 @@ function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STRO
     );
   }
 
-  if (canNative && progressRef.current !== null) {
-    const rotate = progressRef.current.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
+  if (canNative && phase !== null) {
+    const rotate = phase.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
     return (
       <Animated.View
         style={[{ ...ARC_STYLE, width: ring, height: ring, borderRadius: ring / 2, borderWidth: stroke, borderTopColor: color }, { transform: [{ rotate }] }]}

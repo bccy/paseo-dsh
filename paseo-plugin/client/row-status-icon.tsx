@@ -27,6 +27,7 @@ import { type ReactElement, type ReactNode, useEffect, useRef, useState } from "
 import { Animated, Easing, Image, Platform, View } from "react-native";
 import { useAppActive } from "./app-active";
 import { ringColorFor } from "./jobs-popover-layout";
+import { useNativeClock } from "./shared-native-clock";
 import {
   CHECK_BADGE_ICON,
   ERROR_BADGE_ICON,
@@ -170,6 +171,32 @@ function hasNativeAnimatedTiming(): boolean {
   );
 }
 
+/**
+ * The running base glyph's pulse curve, as one seamless native timeline:
+ * `0 -> 1` with the host's in-out ease over the first half, back to `0` with
+ * the same ease over the second half. Composing the two halves into a single
+ * easing curve (instead of `Animated.sequence`) lets the shared native clock
+ * loop without re-arming from JS every half period; the curve is exactly the
+ * old two-timing shape because `inOut` is symmetric.
+ *
+ * The curve ends at 0 while `toValue` is 1, so the native frames driver must
+ * treat the last sampled frame as the loop handover (RN >= 0.81 / current
+ * Fabric hosts). This repo's mobile host is RN 0.86, where the last frame is
+ * `easing(1) = 0`; the old Android driver that looped with `toValue` would flash
+ * the glyph for one frame per cycle and is not a supported host.
+ */
+const PULSE_EASING = (() => {
+  const easing = Easing as unknown as { ease?: unknown; inOut?: (curve: unknown) => unknown } | undefined;
+  if (typeof easing?.inOut !== "function" || easing.ease === undefined) return undefined;
+  const half = easing.inOut(easing.ease);
+  if (typeof half !== "function") return undefined;
+  const curve = half as (progress: number) => number;
+  return (progress: number) => (progress < 0.5 ? curve(progress * 2) : curve(2 - progress * 2));
+})();
+
+const SPIN_CLOCK_PROFILE = { periodMs: ROW_ICON_SPIN_MS } as const;
+const PULSE_CLOCK_PROFILE = { periodMs: ROW_ICON_PULSE_MS, easing: PULSE_EASING } as const;
+
 /** Animated base glyph container while `status === "running"`. */
 function RunningBase({
   size,
@@ -182,60 +209,20 @@ function RunningBase({
 }): ReactElement {
   const web = isWebPlatform();
   const canNative = hasNativeAnimatedLoop();
-  const progressRef = useRef<InstanceType<typeof Animated.Value> | null>(null);
-  if (canNative && progressRef.current === null) {
-    progressRef.current = new Animated.Value(0);
-  }
   const appActive = useAppActive(!web && canNative);
+  // One shared native loop per profile: N running rows (or N corner rings)
+  // share a single phase instead of re-arming N loops every period.
+  const phase = useNativeClock(
+    !web && canNative && appActive,
+    spin ? "row-icon-spin" : "row-icon-pulse",
+    spin ? SPIN_CLOCK_PROFILE : PULSE_CLOCK_PROFILE,
+  );
 
+  // Web still needs the keyframes stylesheet; native no longer starts a loop
+  // here (the shared clock owns it).
   useEffect(() => {
-    if (web) {
-      ensureRowStatusIconStyles();
-      return;
-    }
-    if (!canNative || !appActive || progressRef.current === null) return;
-    const progress = progressRef.current;
-    progress.setValue(0);
-
-    let loop: { start(): void; stop(): void } | null = null;
-    if (spin) {
-      loop = Animated.loop(
-        Animated.timing(progress, {
-          toValue: 1,
-          duration: ROW_ICON_SPIN_MS,
-          ...(Easing?.linear !== undefined ? { easing: Easing.linear } : {}),
-          useNativeDriver: true,
-        }),
-      );
-    } else if (typeof Animated?.sequence === "function") {
-      const half = Math.round(ROW_ICON_PULSE_MS / 2);
-      const ease =
-        typeof Easing?.inOut === "function" && Easing?.ease !== undefined
-          ? Easing.inOut(Easing.ease)
-          : undefined;
-      loop = Animated.loop(
-        Animated.sequence([
-          Animated.timing(progress, {
-            toValue: 1,
-            duration: half,
-            ...(ease !== undefined ? { easing: ease } : {}),
-            useNativeDriver: true,
-          }),
-          Animated.timing(progress, {
-            toValue: 0,
-            duration: half,
-            ...(ease !== undefined ? { easing: ease } : {}),
-            useNativeDriver: true,
-          }),
-        ]),
-      );
-    }
-    loop?.start();
-    return () => {
-      loop?.stop();
-      progress.setValue(0);
-    };
-  }, [web, canNative, spin, appActive]);
+    if (web) ensureRowStatusIconStyles();
+  }, [web]);
 
   const baseStyle = {
     width: size,
@@ -252,15 +239,14 @@ function RunningBase({
     );
   }
 
-  if (canNative && progressRef.current !== null) {
+  if (canNative && phase !== null) {
     const AnimatedView = Animated.View;
-    const progress = progressRef.current;
     if (spin) {
-      const rotate = progress.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
+      const rotate = phase.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
       return <AnimatedView style={[baseStyle, { transform: [{ rotate }] }]}>{children}</AnimatedView>;
     }
-    const opacity = progress.interpolate({ inputRange: [0, 1], outputRange: [1, 0.68] });
-    const scale = progress.interpolate({ inputRange: [0, 1], outputRange: [1, 0.94] });
+    const opacity = phase.interpolate({ inputRange: [0, 1], outputRange: [1, 0.68] });
+    const scale = phase.interpolate({ inputRange: [0, 1], outputRange: [1, 0.94] });
     return (
       <AnimatedView style={[baseStyle, { opacity, transform: [{ scale }] }]}>{children}</AnimatedView>
     );

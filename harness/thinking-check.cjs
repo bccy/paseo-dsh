@@ -8,7 +8,7 @@
  * a pure module (`client/thinking-text.ts`) and is asserted here.
  *
  * Run (from paseo-plugin):
- *   npx tsc client/thinking-text.ts client/inline-thinking.tsx \
+ *   npx tsc client/thinking-text.ts client/inline-thinking.tsx client/settings-screen.tsx \
  *     --outDir .dbg --rootDir . --module commonjs --moduleResolution node \
  *     --target ES2022 --jsx react-jsx --skipLibCheck --noCheck
  *   echo '{"type":"commonjs"}' > .dbg/package.json
@@ -974,7 +974,138 @@ console.log("the row settles when the last frame both grows and completes");
       return Array.isArray(c) ? c.filter(Boolean) : c ? [c] : [];
     }
 
+    // ---- duration leaf renderer --------------------------------------------
+    // The duration moved into its own leaf component (`ThinkingDuration`), so
+    // this block executes that one leaf with its own hook store while the rest of
+    // the tree stays rendered exactly as before (other components are left
+    // unexpanded, like the earlier sections). A hook call outside the leaf falls
+    // through to the original flat store, which is what the later sections keep
+    // using.
+    const leafStores = new Map();
+    let leafCurrent = null;
+    let leafBaseHooks = null;
+
+    function leafStoreFor(key) {
+      let store = leafStores.get(key);
+      if (store === undefined) {
+        store = { slots: [], cursor: 0, effects: [] };
+        leafStores.set(key, store);
+      }
+      return store;
+    }
+
+    function runLeafCleanups(store) {
+      for (const slot of store.slots) {
+        if (slot !== null && typeof slot === "object" && typeof slot.cleanup === "function") {
+          slot.cleanup();
+          slot.cleanup = undefined;
+        }
+      }
+    }
+
+    function patchLeafHooks() {
+      if (leafBaseHooks !== null) return;
+      leafBaseHooks = {
+        useState: hooks.useState,
+        useRef: hooks.useRef,
+        useEffect: hooks.useEffect,
+        useMemo: hooks.useMemo,
+        useSyncExternalStore: hooks.useSyncExternalStore,
+      };
+      hooks.useState = function leafUseState(initial) {
+        if (leafCurrent === null) return leafBaseHooks.useState(initial);
+        const store = leafCurrent;
+        const index = store.cursor++;
+        if (!(index in store.slots)) {
+          store.slots[index] = typeof initial === "function" ? initial() : initial;
+        }
+        return [
+          store.slots[index],
+          (next) => {
+            const value = typeof next === "function" ? next(store.slots[index]) : next;
+            if (!Object.is(value, store.slots[index])) {
+              store.slots[index] = value;
+              changed = true;
+            }
+          },
+        ];
+      };
+      hooks.useRef = function leafUseRef(initial) {
+        if (leafCurrent === null) return leafBaseHooks.useRef(initial);
+        const store = leafCurrent;
+        const index = store.cursor++;
+        if (!(index in store.slots)) store.slots[index] = { current: initial };
+        return store.slots[index];
+      };
+      hooks.useEffect = function leafUseEffect(effect, deps) {
+        if (leafCurrent === null) return leafBaseHooks.useEffect(effect, deps);
+        const store = leafCurrent;
+        const index = store.cursor++;
+        const slot = store.slots[index];
+        if (slot !== undefined && sameDeps(slot.deps, deps)) return;
+        store.slots[index] = { deps, cleanup: slot === undefined ? undefined : slot.cleanup };
+        store.effects.push({ index, effect });
+      };
+      hooks.useMemo = function leafUseMemo(factory, deps) {
+        if (leafCurrent === null) return leafBaseHooks.useMemo(factory, deps);
+        const store = leafCurrent;
+        const index = store.cursor++;
+        if (!(index in store.slots) || !sameDeps(store.slots[index].deps, deps)) {
+          store.slots[index] = { deps, value: factory() };
+        }
+        return store.slots[index].value;
+      };
+      hooks.useSyncExternalStore = function leafUseSyncExternalStore(_subscribe, getSnapshot) {
+        return getSnapshot();
+      };
+    }
+
+    function expandDurationLeaf(node, path, seen) {
+      if (node === null || node === undefined || typeof node !== "object") return node;
+      if (Array.isArray(node)) {
+        return node.map((child, index) => expandDurationLeaf(child, `${path}[${index}]`, seen));
+      }
+      if (typeof node.type === "function") {
+        // Wrappers such as RowEntrance forward the row through props.children;
+        // keep them unexpanded but still walk that raw children tree so the
+        // duration leaf inside is reached.
+        if (node.type.name !== "ThinkingDuration") {
+          if (node.props === undefined || node.props.children === undefined) return node;
+          return {
+            ...node,
+            props: {
+              ...node.props,
+              children: expandDurationLeaf(node.props.children, `${path}/${node.type.name || "fn"}`, seen),
+            },
+          };
+        }
+        const key = `${path}:ThinkingDuration:${node.key ?? ""}`;
+        seen.add(key);
+        const store = leafStoreFor(key);
+        leafCurrent = store;
+        let rendered;
+        try {
+          rendered = node.type(node.props);
+        } finally {
+          leafCurrent = null;
+        }
+        return expandDurationLeaf(rendered, key, seen);
+      }
+      if (node.props !== undefined && node.props.children !== undefined) {
+        return {
+          ...node,
+          props: {
+            ...node.props,
+            children: expandDurationLeaf(node.props.children, `${path}/${String(node.type)}`, seen),
+          },
+        };
+      }
+      return node;
+    }
+
     function resetHooks() {
+      for (const store of leafStores.values()) runLeafCleanups(store);
+      leafStores.clear();
       slots = [];
       cursor = 0;
       effects = [];
@@ -983,29 +1114,73 @@ console.log("the row settles when the last frame both grows and completes");
       intervals.clear();
     }
 
+    function unmount() {
+      // Row-level effects (settle timers, growing state) live in the flat store;
+      // clean them as the original harness did, then the leaf stores.
+      for (const slot of slots) {
+        if (slot !== null && typeof slot === "object" && typeof slot.cleanup === "function") {
+          slot.cleanup();
+          slot.cleanup = undefined;
+        }
+      }
+      for (const store of leafStores.values()) runLeafCleanups(store);
+      leafStores.clear();
+      changed = false;
+    }
+
     function renderRow(props, onBeforeEffects) {
+      patchLeafHooks();
       let tree;
       let passes = 0;
       do {
         changed = false;
-        effects = [];
+        const seen = new Set();
+        // The row itself still runs on the flat store: reset its hook cursor and
+        // effect queue every pass, exactly like the original harness did.
         cursor = 0;
-        tree = InlineThinking({
+        effects = [];
+        for (const store of leafStores.values()) {
+          store.cursor = 0;
+          store.effects = [];
+        }
+        const rendered = InlineThinking({
           theme: {
             colors: { foreground: "#ffffff", foregroundMuted: "#888888", surface0: "#000000" },
           },
           layout: { compact: false },
           ...props,
         });
+        tree = expandDurationLeaf(rendered, "root", seen);
         if (typeof onBeforeEffects === "function") onBeforeEffects(tree);
-        for (const { index, effect } of effects) {
+        for (const [key, store] of Array.from(leafStores.entries())) {
+          if (seen.has(key)) continue;
+          runLeafCleanups(store);
+          leafStores.delete(key);
+        }
+        // Child effects first, then the row's own (React's order): the duration
+        // leaf reports presence/width before the row reads it in the next pass.
+        for (const store of leafStores.values()) {
+          const pending = store.effects;
+          store.effects = [];
+          for (const { index, effect } of pending) {
+            const slot = store.slots[index];
+            if (slot !== undefined && typeof slot.cleanup === "function") slot.cleanup();
+            const cleanup = effect();
+            if (slot === undefined) store.slots[index] = {};
+            store.slots[index].cleanup = typeof cleanup === "function" ? cleanup : undefined;
+          }
+        }
+        const rowEffects = effects;
+        effects = [];
+        for (const { index, effect } of rowEffects) {
           const slot = slots[index];
-          if (typeof slot.cleanup === "function") slot.cleanup();
+          if (slot !== undefined && typeof slot.cleanup === "function") slot.cleanup();
           const cleanup = effect();
-          slot.cleanup = typeof cleanup === "function" ? cleanup : undefined;
+          if (slot === undefined) slots[index] = {};
+          slots[index].cleanup = typeof cleanup === "function" ? cleanup : undefined;
         }
         passes += 1;
-      } while (changed && passes < 10);
+      } while (changed && passes < 12);
       return tree;
     }
 
