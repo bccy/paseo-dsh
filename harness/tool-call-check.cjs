@@ -842,7 +842,18 @@ console.log("high-frequency tools get their own cards (L2)");
     { agent_id: "851a7c1e-e899-4a4e-9b3f-000000000000", message: "steer" },
     "message delivered to agent 851a7c1e-e899-4a4e-9b3f-000000000000",
   );
-  equal("send_message (subagent-control): the head is the agent id", subSend.summary, "851a7c1e-e899-4a4e-9b3f-000000000000");
+  equal("send_message (subagent-control, UUID): the head previews the message instead of the raw UUID", subSend.summary, "steer");
+  equal("…and keeps the full UUID in args", subSend.fields.args[0], {
+    kind: "fact",
+    label: "编号",
+    value: "851a7c1e-e899-4a4e-9b3f-000000000000",
+  });
+  const subSendNamed = row(
+    "send_message",
+    { agent_id: "worker-1", message: "steer" },
+    "message delivered to agent worker-1",
+  );
+  equal("send_message (subagent-control, short id): keeps the readable agent id in the head", subSendNamed.summary, "worker-1");
   equal("…its rendered sentence is the receipt", subSend.fields.receipt, "已投递");
   equal("…the sentence does not stay in the body", subSend.body, "");
   equal("…and the copy control keeps it", subSend.fields.copyText, "message delivered to agent 851a7c1e-e899-4a4e-9b3f-000000000000");

@@ -266,6 +266,48 @@ console.log("the sender half degrades gracefully");
   );
   equal("a blank title is not a title", blankTitle.summary, "agent-123");
 
+  const uuidSender = toolCallData(
+    agentRow({
+      event: "message",
+      sender: { id: "c2dd13e4-58d7-4622-96d6-79faa845898b" },
+      text: "\nLinux dsh-paseo 最终版（ee2164f）热重载完成（exit=0），日志：\n/tmp/reload.log",
+    }),
+    "complete",
+  );
+  equal(
+    "an opaque UUID sender promotes the first readable line of text into the head",
+    uuidSender.summary,
+    "Linux dsh-paseo 最终版（ee2164f）热重载完成（exit=0），日志：",
+  );
+  equal(
+    "…while keeping the full body intact",
+    uuidSender.body,
+    "\nLinux dsh-paseo 最终版（ee2164f）热重载完成（exit=0），日志：\n/tmp/reload.log",
+  );
+
+  const uuidTitle = toolCallData(
+    agentRow({
+      event: "message",
+      sender: {
+        id: "c2dd13e4-58d7-4622-96d6-79faa845898b",
+        title: "c2dd13e4-58d7-4622-96d6-79faa845898b",
+      },
+      text: "构建已通过",
+    }),
+    "complete",
+  );
+  equal("a UUID duplicated in sender.title also yields to the readable text", uuidTitle.summary, "构建已通过");
+
+  const uuidEmptyText = toolCallData(
+    agentRow({ event: "message", sender: { id: "c2dd13e4-58d7-4622-96d6-79faa845898b" }, text: "   " }),
+    "complete",
+  );
+  equal(
+    "a UUID sender with empty text falls back to the id instead of blanking out",
+    uuidEmptyText.summary,
+    "c2dd13e4-58d7-4622-96d6-79faa845898b",
+  );
+
   const noSender = toolCallData(agentRow({ event: "message", text: "t" }), "complete");
   equal("a message without a sender has no second half", noSender.summary, "");
   equal("but still names the event", noSender.label, "Message received");

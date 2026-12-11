@@ -1545,24 +1545,148 @@ function emptyPayload(value: unknown): boolean {
 }
 
 /**
+ * Whether a string looks like an opaque machine identifier (UUID, prefixed UUID,
+ * long pure hex hash, or ULID) rather than a human-readable name or short label.
+ *
+ * Short semantic labels such as `agent-123`, `sess-1`, `host-1`, `lead`, or
+ * `ban-mechanism-researcher` intentionally return `false` so only raw machine
+ * gibberish is displaced by human-readable content in collapsed row headers.
+ */
+const OPAQUE_UUID_RE =
+  /^(?:[a-z][a-z0-9_-]*[:_-])?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const OPAQUE_HEX_RE = /^[0-9a-f]{16,}$/iu;
+const OPAQUE_ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/u;
+
+export function isOpaqueId(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed === "") return false;
+  if (OPAQUE_UUID_RE.test(trimmed)) return true;
+  if (OPAQUE_HEX_RE.test(trimmed)) return true;
+  if (OPAQUE_ULID_RE.test(trimmed) && /\d/u.test(trimmed) && /[A-Z]/u.test(trimmed)) return true;
+  return false;
+}
+
+/** Max code units kept in a single-line header preview extracted from prose. */
+const PREVIEW_LINE_MAX = 120;
+
+/**
+ * Extract the first non-empty readable line from multi-line prose for a row's
+ * collapsed header, collapsing runs of whitespace and clipping surrogate-safely.
+ */
+export function firstReadableLine(text: string | undefined, maxChars = PREVIEW_LINE_MAX): string {
+  if (typeof text !== "string" || text === "") return "";
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const collapsed = rawLine.replace(/\s+/gu, " ").trim();
+    if (collapsed === "") continue;
+    if (collapsed.length <= maxChars) return collapsed;
+    let end = maxChars;
+    const last = collapsed.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+    return `${collapsed.slice(0, end)}…`;
+  }
+  return "";
+}
+
+/**
+ * Ordered human-readable fields preferred over opaque IDs in L1 generic
+ * summaries (`fieldSummary`).
+ */
+const READABLE_SUMMARY_KEYS: readonly string[] = [
+  "title",
+  "agentTitle",
+  "name",
+  "label",
+  "description",
+  "summary",
+  "prompt",
+  "initialPrompt",
+  "message",
+  "text",
+  "query",
+  "command",
+  "url",
+  "path",
+  "filePath",
+];
+
+/** Nested object keys commonly carrying the titled entity in Paseo MCP results. */
+const READABLE_NESTED_KEYS: readonly string[] = [
+  "snapshot",
+  "agent",
+  "workspace",
+  "schedule",
+  "task",
+  "target",
+];
+
+function readableSummaryFromRecord(record: Record<string, unknown>, includeNested: boolean): string {
+  const candidates: Record<string, unknown>[] = [record];
+  if (includeNested) {
+    for (const nestedKey of READABLE_NESTED_KEYS) {
+      const nested = record[nestedKey];
+      if (isRecord(nested)) candidates.push(nested);
+    }
+  }
+  for (const key of READABLE_SUMMARY_KEYS) {
+    for (const candidate of candidates) {
+      const value = candidate[key];
+      if (typeof value !== "string") continue;
+      const line = firstReadableLine(value);
+      if (line !== "" && !isOpaqueId(line)) return line;
+    }
+  }
+  return "";
+}
+
+/**
  * The row's second half for an `unknown` row: the first short single-line string
  * argument as `key: value`, else the first such result field, else "".
  *
- * The point is that the head never prints a JSON blob again: `{"to":"lead",…}`
- * clipped to one line is unreadable on a phone, while `to: lead` names the call.
- * An empty answer leaves the head to the tool's own label, which is what an
- * argument-less call should look like.
+ * When a payload carries opaque machine IDs (e.g. `agentId: <uuid>` on Paseo
+ * MCP calls like `send_agent_prompt` or `create_agent`), prefer a readable
+ * field (`title`, `name`, `prompt`, `message`, …) from input or result (incl.
+ * nested `snapshot` / `workspace` / `schedule`) so the collapsed header shows
+ * human-readable text instead of raw UUIDs. The full ID stays in `fields.args`.
  */
 function fieldSummary(input: unknown, result: unknown): string {
-  for (const source of [input, result]) {
-    if (!isRecord(source)) continue;
+  const sources: Record<string, unknown>[] = [];
+  if (isRecord(input)) sources.push(input);
+  if (isRecord(result)) sources.push(result);
+
+  let sawOpaque = false;
+  let firstRegular = "";
+
+  for (const source of sources) {
     for (const key of Object.keys(source)) {
       const item = source[key];
       if (typeof item !== "string" || item === "" || item.includes("\n")) continue;
       if (item.length > FIELD_FACT_MAX) continue;
-      return `${key}: ${item}`;
+      if (isOpaqueId(item)) {
+        sawOpaque = true;
+        continue;
+      }
+      if (firstRegular === "") firstRegular = `${key}: ${item}`;
     }
   }
+
+  if (sawOpaque) {
+    if (isRecord(input)) {
+      const readableInput = readableSummaryFromRecord(input, false);
+      if (readableInput !== "") return readableInput;
+    }
+    if (isRecord(result)) {
+      const readableResult = readableSummaryFromRecord(result, true);
+      if (readableResult !== "") return readableResult;
+    }
+  }
+
+  if (firstRegular !== "") return firstRegular;
+
+  for (const source of sources) {
+    const readable = readableSummaryFromRecord(source, source === result);
+    if (readable !== "") return readable;
+  }
+
   return "";
 }
 
@@ -1688,9 +1812,15 @@ function sendMessageCard(
   }
   if (typeof input.agent_id === "string" && input.agent_id !== "") {
     if (!/^message delivered to agent\b/u.test(receiptText(output))) return null;
+    // When `agent_id` is an opaque UUID, surface the message's first readable
+    // line in the header and keep the raw ID as the card's first fact so
+    // nothing is lost on expansion.
+    const preview = isOpaqueId(input.agent_id) ? firstReadableLine(message) : "";
+    const subArgs: ToolFieldEntry[] =
+      preview !== "" ? [fieldEntry(cards.labels.id, input.agent_id), ...args] : args;
     return {
-      summary: input.agent_id,
-      args,
+      summary: preview !== "" ? preview : input.agent_id,
+      args: subArgs,
       result: [],
       receipt: cards.delivered,
       // The sentence *is* the receipt; keeping it in the body would print the
@@ -2882,8 +3012,10 @@ function remoteSendMessageCard(input: unknown, output: unknown, failed: boolean)
   if (typeof value.message === "string" && value.message !== "") {
     args.push(proseEntry(cards.labels.message, value.message));
   }
+  const sessionId = String(value.sessionId);
+  const preview = isOpaqueId(sessionId) ? firstReadableLine(String(value.message)) : "";
   return {
-    summary: String(value.sessionId),
+    summary: preview !== "" ? preview : sessionId,
     args,
     result: [],
     receipt: cards.remoteSent,
@@ -3408,30 +3540,61 @@ function antigravityMcpOutputSummary(tool: string, output: string): string {
     bare === "kill_agent"
   ) {
     const snapshot = json !== undefined && isRecord(json.snapshot) ? json.snapshot : undefined;
-    const title = nonEmptyField(snapshot, "title") || nonEmptyField(json, "title");
+    const title =
+      nonEmptyField(snapshot, "title") ||
+      nonEmptyField(json, "title") ||
+      nonEmptyField(json, "agentTitle");
     const id = nonEmptyField(snapshot, "id") || nonEmptyField(json, "agentId") || nonEmptyField(json, "id");
     const status = nonEmptyField(json, "status") || nonEmptyField(snapshot, "status");
-    const subject = title !== "" ? title : id !== "" ? shortId(id) : "";
+    const mode = nonEmptyField(json, "mode") || nonEmptyField(snapshot, "mode");
+    const subject =
+      title !== "" && !isOpaqueId(title)
+        ? title
+        : id !== "" && !isOpaqueId(id)
+          ? shortId(id)
+          : "";
     if (subject !== "" && status !== "" && bare === "get_agent_status") {
       return `${subject} · ${status}`;
     }
+    if (subject !== "" && mode !== "" && bare === "set_agent_mode") {
+      return `${subject} · ${mode}`;
+    }
     if (subject !== "") return subject;
+    if (bare === "set_agent_mode" && mode !== "") return mode;
     if (status !== "") return status;
   }
 
   if (bare === "get_agent_activity" && json !== undefined) {
+    const title = nonEmptyField(json, "title") || nonEmptyField(json, "agentTitle");
     const id = nonEmptyField(json, "agentId");
+    const subject =
+      title !== "" && !isOpaqueId(title)
+        ? title
+        : id !== "" && !isOpaqueId(id)
+          ? shortId(id)
+          : "";
     const count = typeof json.updateCount === "number" ? json.updateCount : undefined;
-    if (id !== "" && count !== undefined) {
-      return isZh ? `${shortId(id)} · ${count} 条` : `${shortId(id)} · ${count}`;
+    if (subject !== "" && count !== undefined) {
+      return isZh ? `${subject} · ${count} 条` : `${subject} · ${count}`;
     }
-    if (id !== "") return shortId(id);
+    if (count !== undefined) {
+      return isZh ? `${count} 条` : String(count);
+    }
+    if (subject !== "") return subject;
   }
 
   if (bare === "send_agent_prompt" && json !== undefined) {
     const title = nonEmptyField(json, "title") || nonEmptyField(json, "agentTitle");
-    if (title !== "") return title;
+    const prompt = firstReadableLine(nonEmptyField(json, "prompt") || nonEmptyField(json, "message"));
     const id = nonEmptyField(json, "agentId");
+    const subject =
+      title !== "" && !isOpaqueId(title)
+        ? title
+        : prompt !== "" && !isOpaqueId(prompt)
+          ? prompt
+          : id !== "" && !isOpaqueId(id)
+            ? shortId(id)
+            : "";
     const delivery = nonEmptyField(json, "deliveryStatus");
     const status = nonEmptyField(json, "status");
     let receipt = "";
@@ -3440,8 +3603,8 @@ function antigravityMcpOutputSummary(tool: string, output: string): string {
     else if (delivery === "queued") receipt = isZh ? "已排队" : "Queued";
     else if (delivery !== "") receipt = delivery;
     else if (status !== "") receipt = status;
-    if (id !== "" && receipt !== "") return `${shortId(id)} · ${receipt}`;
-    return id !== "" ? shortId(id) : receipt;
+    if (subject !== "" && receipt !== "") return `${subject} · ${receipt}`;
+    return subject !== "" ? subject : receipt;
   }
 
   if (bare.startsWith("list_") || bare === "browser_list_hosts" || bare === "browser_list_tabs") {
@@ -3540,6 +3703,14 @@ function agentMessageOf(value: unknown): AgentMessageFacts | undefined {
   if (value.event === undefined && title === "" && id === "" && text === undefined) return undefined;
   return { event: value.event, sender: title !== "" ? title : id, text };
 }
+
+/** Paseo 0.18.1+ plain_text agent lifecycle notifications (`agent-message.js`). */
+const AGENT_NOTIFICATION_TOOLS: ReadonlySet<string> = new Set([
+  "agent_finished",
+  "agent_errored",
+  "agent_needs_permission",
+  "agent_closed",
+]);
 
 /** DSH's three goal tools, whose results share one shape (`dsh-tool-goal` GOAL_VALUE_SCHEMA). */
 const GOAL_TOOLS: ReadonlySet<string> = new Set(["create_goal", "get_goal", "update_goal"]);
@@ -3832,9 +4003,19 @@ export function toolCallData(
       // label" promoted the output into the summary while the block lost it.
       // `todo_write` / `ask_user_question` carry only a label, so they are
       // unaffected — empty is a value here, not an absence.
+      //
+      // Exception: Paseo 0.18.1+ agent lifecycle notifications (`agent_finished`,
+      // `agent_errored`, `agent_needs_permission`, `agent_closed`) put
+      // `sender.title ?? sender.id` in `detail.label`. When the sender has no
+      // title and `label` is a raw UUID, preview the notification's readable
+      // text instead of printing machine gibberish in the collapsed header.
       primary = str(detail, "label");
       body = str(detail, "text");
       bodyLabel = copy.bodyLabels.output;
+      if (AGENT_NOTIFICATION_TOOLS.has(item.name) && isOpaqueId(primary)) {
+        const preview = firstReadableLine(body);
+        if (preview !== "") primary = preview;
+      }
       break;
     default:
       primary = "";
@@ -4071,9 +4252,15 @@ export function toolCallData(
     agentMessage === undefined
       ? toolLabel(item.name, detail, mcp)
       : agentMessageLabel(agentMessage.event);
+  const agentMessageSummary =
+    agentMessage !== undefined
+      ? isOpaqueId(agentMessage.sender)
+        ? firstReadableLine(body) || agentMessage.sender
+        : agentMessage.sender
+      : "";
   const rawSummary = truncate(
     agentMessage !== undefined
-      ? agentMessage.sender
+      ? agentMessageSummary
       : mapped !== null
         ? // A mapped card's head wins over the generic `description` rule: the
           // mapper named the subject the reader wants first (a teammate's name,
