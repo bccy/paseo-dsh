@@ -1,15 +1,16 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
+  INK_CALM_FRAME_INTERVAL_MS,
+  INK_FAST_FRAME_INTERVAL_MS,
   INK_FRAME_INTERVAL_MS,
   INK_LOOKAHEAD_CHARS,
   INK_WAVE_MAX_WIDTH,
   INK_WAVE_MIN_WIDTH,
   INK_WAVE_WIDTH,
-  PACER_COMPLETE_MAX_CPS,
-  PACER_CRUISE_MAX_CPS,
   applyInlineStylesToRuns,
   buildWaveInkRuns,
+  computeBreathingFrameIntervalMs,
   createLiveStreamTracker,
   dynamicLookaheadForWave,
   hasGenUiFence,
@@ -150,30 +151,29 @@ test("sanitizeStreamingMarkdownPrefix withholds partial closing fences and bare 
   assert.equal(sanitizeStreamingMarkdownPrefix("Intro\n\n### 标题"), "Intro\n\n### 标题");
 });
 
-test("stepRevealPacer runs elastic 30fps wave cadence and finishes promptly after complete", () => {
+test("stepRevealPacer self-regulates speed from backlog without caps and is frame-rate invariant", () => {
   assert.equal(INK_FRAME_INTERVAL_MS, 28);
-  const first = stepRevealPacer(0, 0, 800, 33, false, INK_WAVE_WIDTH);
-  assert.ok(first.rateCps > 35 && first.rateCps < 260, `expected smooth opening ramp, got ${first.rateCps}`);
-  let rampRate = first.rateCps;
-  for (let i = 0; i < 40; i += 1) {
-    rampRate = stepRevealPacer(0, rampRate, 800, 33, false, INK_WAVE_WIDTH).rateCps;
+  // Calm opening chunk starts smoothly without jumping.
+  const firstCalm = stepRevealPacer(0, 0, 20, 33, false, INK_WAVE_WIDTH);
+  assert.ok(firstCalm.rateCps >= 40 && firstCalm.rateCps <= 70, `expected calm opening ramp, got ${firstCalm.rateCps}`);
+
+  // Huge burst has no artificial speed cap: scales cleanly past 1500 cps proportional to backlog.
+  let burstRate = 0;
+  for (let i = 0; i < 20; i += 1) {
+    burstRate = stepRevealPacer(0, burstRate, 800, 33, false, INK_WAVE_WIDTH).rateCps;
   }
+  assert.ok(burstRate > 2500, `expected uncapped backlog-proportional burst rate, got ${burstRate}`);
+
+  // Frame-rate invariance: two 16.5ms steps match one 33ms step closely.
+  const oneStep = stepRevealPacer(100, 120, 400, 33, false, INK_WAVE_WIDTH);
+  const half1 = stepRevealPacer(100, 120, 400, 16.5, false, INK_WAVE_WIDTH);
+  const half2 = stepRevealPacer(half1.cursorUtf16, half1.rateCps, 400, 16.5, false, INK_WAVE_WIDTH);
   assert.ok(
-    rampRate > 300 && rampRate <= PACER_CRUISE_MAX_CPS,
-    `expected elastic streaming cruise <= ${PACER_CRUISE_MAX_CPS}, got ${rampRate}`,
+    Math.abs(oneStep.rateCps - half2.rateCps) < 25,
+    `expected frame-rate invariant rate (${oneStep.rateCps} vs ${half2.rateCps})`,
   );
 
-  // Post-complete with unread buffer catches up promptly up to complete cap.
-  let completeRate = rampRate;
-  for (let i = 0; i < 40; i += 1) {
-    completeRate = stepRevealPacer(0, completeRate, 800, 33, true, INK_WAVE_WIDTH).rateCps;
-  }
-  assert.ok(
-    completeRate > PACER_CRUISE_MAX_CPS && completeRate <= PACER_COMPLETE_MAX_CPS,
-    `expected post-complete glide in (${PACER_CRUISE_MAX_CPS}, ${PACER_COMPLETE_MAX_CPS}], got ${completeRate}`,
-  );
-
-  // A 300-char remaining tail after `isComplete` finishes in <= 1.0s (<= 30 frames at 33ms).
+  // A 300-char remaining tail after `isComplete` finishes in <= 0.6s (<= 18 frames at 33ms).
   let tailCursor = 900;
   let tailRate = 300;
   let tailFrames = 0;
@@ -185,7 +185,7 @@ test("stepRevealPacer runs elastic 30fps wave cadence and finishes promptly afte
     if (tailCursor >= 1200 + INK_WAVE_WIDTH) break;
   }
   assert.equal(tailCursor, 1200 + INK_WAVE_WIDTH);
-  assert.ok(tailFrames <= 30, `expected prompt <=1s post-complete settle, got ${tailFrames} frames`);
+  assert.ok(tailFrames <= 18, `expected prompt <=0.6s post-complete settle, got ${tailFrames} frames`);
 
   assert.equal(inkChromeAlpha(10, 10), 0);
   assert.equal(inkChromeAlpha(22, 10, 12), 1);
@@ -374,19 +374,60 @@ test("stepSmoothHeight chases line/block growth monotonically without overshoot 
   assert.deepEqual(shrunk, { height: 80, velocity: 0, settled: true });
 });
 
-test("stepDynamicWaveWidth scales wave lines with speed while staying locked to 30fps", () => {
-  // Slow streaming stays tight (~1.2-1.6 lines) on the strict 30fps cadence.
+test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wave lines and cadence", () => {
+  // Slow streaming converges to a compact ~1.4-1.7 line wave.
   let slowW = INK_WAVE_WIDTH;
   for (let i = 0; i < 40; i += 1) slowW = stepDynamicWaveWidth(slowW, 40, 33);
-  assert.ok(slowW >= INK_WAVE_MIN_WIDTH && slowW <= 40, `expected compact slow wave, got ${slowW}`);
-  assert.equal(INK_FRAME_INTERVAL_MS, 28);
+  assert.ok(slowW >= INK_WAVE_MIN_WIDTH && slowW <= 44, `expected compact slow wave, got ${slowW}`);
 
-  // Fast burst still expands smoothly toward ~5 lines (up to INK_WAVE_MAX_WIDTH) at 30fps.
+  // Fast streaming (~240-380 cps) smoothly blooms to ~3.8-5.5 lines via tanh soft knee.
   let fastW = slowW;
-  for (let i = 0; i < 25; i += 1) fastW = stepDynamicWaveWidth(fastW, 380, 33);
+  for (let i = 0; i < 30; i += 1) fastW = stepDynamicWaveWidth(fastW, 380, 33);
   assert.ok(fastW >= 120 && fastW <= INK_WAVE_MAX_WIDTH, `expected wide burst wave, got ${fastW}`);
+
+  // Extreme burst approaches asymptotic ceiling without blurring the whole screen.
+  let extremeW = fastW;
+  for (let i = 0; i < 40; i += 1) extremeW = stepDynamicWaveWidth(extremeW, 3000, 33);
+  assert.ok(extremeW <= INK_WAVE_MAX_WIDTH && extremeW >= 155, `expected soft ceiling, got ${extremeW}`);
+
+  // Stationary horizontal ink breathes down to battery-friendly 22..30fps.
+  const calmMs = computeBreathingFrameIntervalMs({
+    rateCps: 30,
+    waveWidth: slowW,
+    heightVelPtPerSec: 0,
+    heightGapPt: 0,
+  });
+  assert.ok(
+    calmMs >= 34 && calmMs <= INK_CALM_FRAME_INTERVAL_MS,
+    `expected slow stationary ink to breathe down to ~22-29fps, got ${calmMs}ms`,
+  );
+
+  const normalHorizontalMs = computeBreathingFrameIntervalMs({
+    rateCps: 180,
+    waveWidth: 80,
+    heightVelPtPerSec: 0,
+    heightGapPt: 0,
+  });
+  assert.equal(normalHorizontalMs, INK_FRAME_INTERVAL_MS);
+
+  // Active vertical height glide (new line wrap or upward velocity) automatically wakes 60fps.
+  const wrapWakeMs = computeBreathingFrameIntervalMs({
+    rateCps: 80,
+    waveWidth: 50,
+    heightVelPtPerSec: 0,
+    heightGapPt: 21,
+  });
+  assert.equal(wrapWakeMs, INK_FAST_FRAME_INTERVAL_MS);
+
+  const glideMs = computeBreathingFrameIntervalMs({
+    rateCps: 120,
+    waveWidth: 66,
+    heightVelPtPerSec: 120,
+    heightGapPt: 10,
+  });
+  assert.equal(glideMs, INK_FAST_FRAME_INTERVAL_MS);
 
   // Lookahead scales cleanly within bounds.
   assert.ok(dynamicLookaheadForWave(slowW) < dynamicLookaheadForWave(fastW));
-  assert.ok(dynamicLookaheadForWave(fastW) <= 40);
+  assert.ok(dynamicLookaheadForWave(fastW) <= 44);
 });

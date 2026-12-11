@@ -79,36 +79,49 @@ const BULLET_BODY_RE = /^ {0,3}[-*+]\s+(.+)$/;
 const ORDERED_BODY_RE = /^ {0,3}(\d+[.)])\s+(.+)$/;
 const PENDING_SYNTAX_PREFIX_RE = /^ {0,3}(?:#+|[-*+]\s*$|\d+[.)]?\s*$|>\s*$)/;
 
-/** Strict 30fps frame threshold for battery-friendly streaming (28ms -> steady 33.3ms). */
+/** Nominal 30fps horizontal ink cadence floor (28ms -> steady 33.3ms). */
 export const INK_FRAME_INTERVAL_MS = 28;
-/** Default/reference wave width (~3 CJK lines); live streaming scales dynamically by rate. */
+/** High-motion 60fps floor engaged automatically while vertical height is gliding. */
+export const INK_FAST_FRAME_INTERVAL_MS = 14;
+/** Calm slow-fade ceiling (~22fps) when height is stationary and ink changes slowly. */
+export const INK_CALM_FRAME_INTERVAL_MS = 46;
+/** Default/reference wave width (~3 CJK lines); live streaming derives width from rate × glyph fade time. */
 export const INK_WAVE_WIDTH = 72;
-/** Dynamic wave width bounds (~1.2 lines at slow pace up to ~5.5 lines at burst speed). */
-export const INK_WAVE_MIN_WIDTH = 28;
-export const INK_WAVE_MAX_WIDTH = 144;
-/** Default transparent pre-layout lookahead; scales dynamically with wave width. */
+/** Smooth asymptotic wave-width bounds (~1 line at calm pace up to ~6 lines on extreme bursts). */
+export const INK_WAVE_MIN_WIDTH = 24;
+export const INK_WAVE_MAX_WIDTH = 160;
+/** Target per-glyph ink-bloom fade duration (ms) used to derive wave width and tail settle speed. */
+export const INK_GLYPH_FADE_MS = 360;
+/** Default transparent pre-layout lookahead; scales proportionally with live wave width. */
 export const INK_LOOKAHEAD_CHARS = 28;
 export const INK_LOOKAHEAD_MIN_CHARS = 16;
-export const INK_LOOKAHEAD_MAX_CHARS = 40;
-export const PACER_DEJITTER_HORIZON_MS = 340;
-export const PACER_COMPLETE_HORIZON_MS = 380;
+export const INK_LOOKAHEAD_MAX_CHARS = 44;
+/** Proportional backlog-drain horizons (ms): smooths 100ms bridge packets without lagging fast models. */
+export const PACER_DEJITTER_HORIZON_MS = 220;
+export const PACER_COMPLETE_HORIZON_MS = 240;
 export const PACER_OPENING_RATE_CPS = 42;
-export const PACER_CRUISE_MAX_CPS = 640;
-export const PACER_COMPLETE_MAX_CPS = 1200;
-export const INK_TAIL_SETTLE_MS = 360;
+export const INK_TAIL_SETTLE_MS = INK_GLYPH_FADE_MS;
 export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
-/** Critically-damped natural angular frequency (rad/s) for streaming height chase (~0.30s settle, zero overshoot). */
+/** Critically-damped natural angular frequency (rad/s) for normal line-wrap glides (~0.30s settle, zero overshoot). */
 export const SMOOTH_HEIGHT_OMEGA = 15;
 const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
 const SMOOTH_HEIGHT_VEL_EPSILON = 4;
-/** Keep gradient span count bounded (~21 steps) even at 144-char burst waves so CoreText cost stays flat. */
+/** Keep gradient span count bounded (~21 steps) even on wide burst waves so CoreText cost stays flat. */
 const INK_ALPHA_MERGE_TOLERANCE = 0.048;
 
+export interface BreathingFrameInput {
+  readonly rateCps: number;
+  readonly waveWidth: number;
+  readonly heightVelPtPerSec: number;
+  readonly heightGapPt: number;
+}
+
 /**
- * Smoothly adapt the ink-wave width (~1.2 to ~5.5 lines) to current reveal speed
- * so every glyph gets a consistent ~0.38s soft fade whether the model streams
- * slowly or bursts at 400+ cps.
+ * Self-regulating ink-wave width derived from constant per-glyph fade duration
+ * (`rateCps * INK_GLYPH_FADE_MS`) with a smooth `tanh` soft-knee compression so
+ * slow streams stay compact (~1.2-1.6 lines), fast streams bloom across ~3.5-4.5 lines,
+ * and extreme bursts never blur the whole screen.
  */
 export function stepDynamicWaveWidth(
   currentWidth: number,
@@ -119,19 +132,18 @@ export function stepDynamicWaveWidth(
     ? Math.max(INK_WAVE_MIN_WIDTH, Math.min(INK_WAVE_MAX_WIDTH, currentWidth))
     : INK_WAVE_WIDTH;
   const safeRate = Number.isFinite(rateCps) && rateCps > 0 ? rateCps : 0;
-  const target = Math.max(
-    INK_WAVE_MIN_WIDTH,
-    Math.min(INK_WAVE_MAX_WIDTH, safeRate * 0.38 + 16),
-  );
+  const rawTarget = safeRate * (INK_GLYPH_FADE_MS / 1000);
+  const softSpan = INK_WAVE_MAX_WIDTH - INK_WAVE_MIN_WIDTH;
+  const target = INK_WAVE_MIN_WIDTH + softSpan * Math.tanh(rawTarget / softSpan);
   if (!Number.isFinite(dtMs) || dtMs <= 0) return safeCurrent;
   const clampedDt = Math.min(dtMs, 80);
-  // Smooth ~180ms exponential approach prevents abrupt visual width jumps.
+  // Frame-rate invariant ~180ms exponential approach prevents abrupt visual width jumps.
   const blend = 1 - Math.exp(-clampedDt / 180);
   const next = safeCurrent + (target - safeCurrent) * blend;
   return Number(Math.max(INK_WAVE_MIN_WIDTH, Math.min(INK_WAVE_MAX_WIDTH, next)).toFixed(2));
 }
 
-/** Scale transparent lookahead proportionally to dynamic wave width (~0.7 to ~1.7 lines). */
+/** Scale transparent lookahead proportionally to dynamic wave width (~0.7 to ~1.8 lines). */
 export function dynamicLookaheadForWave(waveWidth: number): number {
   const safeWave = Number.isFinite(waveWidth) ? waveWidth : INK_WAVE_WIDTH;
   return Math.round(
@@ -140,16 +152,56 @@ export function dynamicLookaheadForWave(waveWidth: number): number {
 }
 
 /**
+ * Self-regulating "breathing" frame interval driven purely by visual motion:
+ * - Vertical height glide (line/block wraps pushing content upward): breathes up
+ *   to 60fps (`INK_FAST_FRAME_INTERVAL_MS`) to keep per-frame vertical steps < ~1.5pt.
+ * - Stationary horizontal ink bloom / tail settle: derives cadence from actual
+ *   smoothstep opacity slope (`22..30fps`), avoiding redundant renders when no pixel
+ *   crosses a perceptible alpha step.
+ */
+export function computeBreathingFrameIntervalMs(input: BreathingFrameInput): number {
+  const rateCps = Number.isFinite(input.rateCps) && input.rateCps > 0 ? input.rateCps : 0;
+  const waveWidth =
+    Number.isFinite(input.waveWidth) && input.waveWidth > 0 ? input.waveWidth : INK_WAVE_WIDTH;
+  const heightVel =
+    Number.isFinite(input.heightVelPtPerSec) && input.heightVelPtPerSec > 0
+      ? input.heightVelPtPerSec
+      : 0;
+  const heightGap =
+    Number.isFinite(input.heightGapPt) && input.heightGapPt > 0 ? input.heightGapPt : 0;
+
+  // Channel A: vertical motion (pre-emptively wakes 60fps as soon as a new line wrap lands).
+  const effectiveMotionPtPerSec = Math.max(heightVel, heightGap * 6);
+  const verticalIntervalMs =
+    effectiveMotionPtPerSec > 8 ? (1.5 / effectiveMotionPtPerSec) * 1000 : Number.POSITIVE_INFINITY;
+  const clampedVerticalMs = Math.max(
+    INK_FAST_FRAME_INTERVAL_MS,
+    Math.min(INK_CALM_FRAME_INTERVAL_MS, verticalIntervalMs),
+  );
+
+  // Channel B: horizontal ink opacity slope (peak smoothstep slope = 1.5 * rate / waveWidth).
+  const peakAlphaSlopePerSec = (1.5 * rateCps) / Math.max(1, waveWidth);
+  const inkIntervalMs =
+    peakAlphaSlopePerSec > 0.2 ? (0.055 / peakAlphaSlopePerSec) * 1000 : INK_CALM_FRAME_INTERVAL_MS;
+  const clampedHorizontalMs = Math.max(
+    INK_FRAME_INTERVAL_MS,
+    Math.min(INK_CALM_FRAME_INTERVAL_MS, inkIntervalMs),
+  );
+
+  return Math.round(Math.min(clampedVerticalMs, clampedHorizontalMs));
+}
+
+/**
  * Exact discrete critically-damped spring step for streaming container height.
- * Turns discrete +21pt/+37pt line/block wraps into continuous ~2-4pt/frame
- * upward motion on the existing 30fps wave clock with zero overshoot and zero extra timers.
+ * Automatically tightens natural frequency slightly on huge multi-paragraph jumps
+ * while preserving zero overshoot on every step.
  */
 export function stepSmoothHeight(
   currentHeight: number,
   currentVelocity: number,
   targetHeight: number,
   dtMs: number,
-  omega = SMOOTH_HEIGHT_OMEGA,
+  omega?: number,
 ): SmoothHeightStep {
   if (!Number.isFinite(targetHeight) || targetHeight <= 0) {
     return { height: 0, velocity: 0, settled: true };
@@ -161,13 +213,20 @@ export function stepSmoothHeight(
     return { height: currentHeight, velocity: Number.isFinite(currentVelocity) ? currentVelocity : 0, settled: false };
   }
 
+  const gap = targetHeight - currentHeight;
+  const resolvedOmega =
+    omega !== undefined
+      ? omega
+      : gap > 60
+        ? SMOOTH_HEIGHT_OMEGA + 7 * Math.tanh((gap - 60) / 140)
+        : SMOOTH_HEIGHT_OMEGA;
   const dtSec = Math.min(dtMs, 80) / 1000;
   const vel = Number.isFinite(currentVelocity) && currentVelocity > 0 ? currentVelocity : 0;
   const x = currentHeight - targetHeight; // strictly negative while growing
-  const exp = Math.exp(-omega * dtSec);
-  const coeff = vel + omega * x;
+  const exp = Math.exp(-resolvedOmega * dtSec);
+  const coeff = vel + resolvedOmega * x;
   const nextX = (x + coeff * dtSec) * exp;
-  const nextVel = (vel - omega * coeff * dtSec) * exp;
+  const nextVel = (vel - resolvedOmega * coeff * dtSec) * exp;
   const nextHeight = Math.min(targetHeight, Math.max(currentHeight, targetHeight + nextX));
 
   if (targetHeight - nextHeight <= SMOOTH_HEIGHT_EPSILON_PT && Math.abs(nextVel) <= SMOOTH_HEIGHT_VEL_EPSILON) {
@@ -244,7 +303,11 @@ export function snapUtf16GraphemeBoundary(text: string, desiredIndex: number): n
   return Math.min(len, idx);
 }
 
-/** Dual-phase 30fps continuous wave pacer with calm streaming cruise and smooth tail settle. */
+/**
+ * Self-regulating backlog-driven continuous wave pacer with frame-rate invariant
+ * dynamics: drains backlog proportionally over a fixed ~220ms horizon with no
+ * artificial speed cap, and settles the ink tail smoothly in `INK_GLYPH_FADE_MS`.
+ */
 export function stepRevealPacer(
   currentUtf16: number,
   currentRateCps: number,
@@ -262,9 +325,9 @@ export function stepRevealPacer(
   }
 
   const clampedDt = Math.min(dtMs, 80);
-  const tailRate = Math.max(24, (Math.max(1, waveWidth) * 1000) / INK_TAIL_SETTLE_MS);
+  const tailRate = Math.max(24, (Math.max(1, waveWidth) * 1000) / INK_GLYPH_FADE_MS);
   const unread = targetUtf16 - safeCursor;
-  if (unread <= 0) {
+  if (!isComplete && unread <= 0) {
     const nextCursor = Math.min(settledTarget, safeCursor + (tailRate * clampedDt) / 1000);
     return {
       cursorUtf16: nextCursor,
@@ -272,19 +335,20 @@ export function stepRevealPacer(
     };
   }
 
-  const maxCps = isComplete ? PACER_COMPLETE_MAX_CPS : PACER_CRUISE_MAX_CPS;
   const horizonMs = isComplete ? PACER_COMPLETE_HORIZON_MS : PACER_DEJITTER_HORIZON_MS;
-  // Once the reply is complete, pace directly toward `settledTarget` with a
-  // floor matching `tailRate` so the final ~30 chars never crawl at 22cps.
+  // Proportional backlog drain with no hard ceiling: slow models stay gentle,
+  // fast bursts catch up automatically, and completed replies drain to `settledTarget`.
   const remaining = isComplete ? settledTarget - safeCursor : unread;
-  const minCps = isComplete ? Math.max(180, tailRate) : 22;
-  const desiredRate = Math.max(minCps, Math.min(maxCps, (remaining * 1000) / horizonMs));
+  const minCps = isComplete ? Math.max(120, tailRate) : 18;
+  const desiredRate = Math.max(minCps, (remaining * 1000) / horizonMs);
   const safeRate =
     Number.isFinite(currentRateCps) && currentRateCps > 0
       ? currentRateCps
-      : Math.min(desiredRate, PACER_OPENING_RATE_CPS);
-  const alpha = isComplete ? 0.28 : desiredRate > safeRate ? 0.24 : 0.16;
-  const nextRate = Number((safeRate + (desiredRate - safeRate) * alpha).toFixed(2));
+      : Math.min(desiredRate, Math.max(PACER_OPENING_RATE_CPS, desiredRate * 0.35));
+  // Frame-rate invariant continuous-time EMA so physics stay identical across 22..60fps.
+  const tauMs = isComplete ? 70 : desiredRate > safeRate ? 95 : 160;
+  const blend = 1 - Math.exp(-clampedDt / tauMs);
+  const nextRate = Number((safeRate + (desiredRate - safeRate) * blend).toFixed(2));
   const nextCursor = Math.min(settledTarget, safeCursor + (nextRate * clampedDt) / 1000);
   return { cursorUtf16: nextCursor, rateCps: nextCursor >= settledTarget ? 0 : nextRate };
 }
