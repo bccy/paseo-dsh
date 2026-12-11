@@ -15,14 +15,16 @@ import { claimCascadeDelay } from "./row-cascade";
 import {
   INK_BLOOM_DURATION_MS,
   INK_BLOOM_MIN_ALPHA,
-  INK_FRAME_INTERVAL_MS,
-  INK_LOOKAHEAD_CHARS,
+  INK_WAVE_MIN_WIDTH,
   INK_WAVE_WIDTH,
+  adaptiveFrameIntervalMs,
   applyInlineStylesToRuns,
   buildWaveInkRuns,
+  dynamicLookaheadForWave,
   inkChromeAlpha,
   sanitizeStreamingMarkdownPrefix,
   selectVisibleWaveBlocks,
+  stepDynamicWaveWidth,
   stepRevealPacer,
   stepSmoothHeight,
   updateStreamingMarkdownBlocks,
@@ -373,6 +375,7 @@ export function StreamingAssistantMessage({
     cursorFloat: number;
     settledFloor: number;
     rate: number;
+    waveWidth: number;
     rafId: number | null;
     delayTimer: ReturnType<typeof setTimeout> | null;
     lastFrame: number;
@@ -402,6 +405,7 @@ export function StreamingAssistantMessage({
       cursorFloat: isFresh ? 0 : targetLen + INK_WAVE_WIDTH,
       settledFloor: initialLen,
       rate: 0,
+      waveWidth: isFresh ? INK_WAVE_MIN_WIDTH : INK_WAVE_WIDTH,
       rafId: null,
       delayTimer: null,
       lastFrame: 0,
@@ -424,7 +428,7 @@ export function StreamingAssistantMessage({
     s.prevTargetLen = targetLen;
     s.targetLen = targetLen;
     if (targetLen < prev) {
-      s.cursorFloat = Math.min(s.cursorFloat, targetLen + INK_WAVE_WIDTH);
+      s.cursorFloat = Math.min(s.cursorFloat, targetLen + s.waveWidth);
       s.settledFloor = Math.min(s.settledFloor, targetLen);
       s.rate = 0;
     } else if (s.cursorFloat > prev) {
@@ -440,7 +444,7 @@ export function StreamingAssistantMessage({
   // ALWAYS re-checks and restarts even if `onLayout` batches with the frame that
   // just stopped the rAF (preventing a stuck clipped height after text completes).
   const [layoutWake, setLayoutWake] = useState<number>(0);
-  const textNeedsLoop = targetLen > 0 && s.cursorFloat < targetLen + INK_WAVE_WIDTH - 0.05;
+  const textNeedsLoop = targetLen > 0 && s.cursorFloat < targetLen + s.waveWidth - 0.05;
   const heightNeedsLoop =
     s.everStreamed && s.measuredHeight > 0 && s.displayHeight < s.measuredHeight - 0.5;
   const needsLoop = !reducedMotion && hasRaf && (textNeedsLoop || heightNeedsLoop);
@@ -493,9 +497,9 @@ export function StreamingAssistantMessage({
   useEffect(() => {
     if (!needsLoop || !appActive) {
       cancelPending();
-      if (!appActive && (s.cursorFloat < s.targetLen + INK_WAVE_WIDTH || s.displayHeight < s.measuredHeight)) {
+      if (!appActive && (s.cursorFloat < s.targetLen + s.waveWidth || s.displayHeight < s.measuredHeight)) {
         s.delayPending = false;
-        s.cursorFloat = s.targetLen + INK_WAVE_WIDTH;
+        s.cursorFloat = s.targetLen + s.waveWidth;
         s.settledFloor = s.targetLen;
         s.rate = 0;
         s.displayHeight = s.measuredHeight;
@@ -514,15 +518,24 @@ export function StreamingAssistantMessage({
         return;
       }
       const now = nowMs();
-      if (lastEmitAt !== 0 && now - lastEmitAt < INK_FRAME_INTERVAL_MS) {
+      const frameIntervalMs = adaptiveFrameIntervalMs(s.rate, s.heightVel);
+      if (lastEmitAt !== 0 && now - lastEmitAt < frameIntervalMs) {
         s.rafId = globalThis.requestAnimationFrame(tick);
         return;
       }
-      const dt = s.lastFrame === 0 ? 33 : Math.max(1, now - s.lastFrame);
+      const dt = s.lastFrame === 0 ? 16 : Math.max(1, now - s.lastFrame);
       s.lastFrame = now;
 
-      const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, dt, s.isComplete, INK_WAVE_WIDTH);
+      const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, dt, s.isComplete, s.waveWidth);
       let nextCursor = step.cursorUtf16;
+      // Dynamically expand/contract the ink wave (~1.2 to ~5.5 lines) with live
+      // reveal rate while keeping `settledFloor` strictly monotonic so already-solid
+      // glyphs never dim back down when the wave widens.
+      const nextWaveWidth =
+        nextCursor < s.targetLen
+          ? stepDynamicWaveWidth(s.waveWidth, step.rateCps, dt)
+          : s.waveWidth;
+      s.waveWidth = nextWaveWidth;
 
       // Avoid stalling on already-mounted whole-block `<RichMarkdownBlock>`s
       // (tables, math, links) or stripped inline syntax markers (`**`/`` ` ``):
@@ -548,9 +561,10 @@ export function StreamingAssistantMessage({
 
       s.cursorFloat = nextCursor;
       s.rate = step.rateCps;
-      const textDone = s.cursorFloat >= s.targetLen + INK_WAVE_WIDTH - 0.05;
+      s.settledFloor = Math.max(s.settledFloor, Math.min(s.targetLen, Math.floor(s.cursorFloat - s.waveWidth)));
+      const textDone = s.cursorFloat >= s.targetLen + s.waveWidth - 0.05;
       if (textDone) {
-        s.cursorFloat = s.targetLen + INK_WAVE_WIDTH;
+        s.cursorFloat = s.targetLen + s.waveWidth;
         s.settledFloor = s.targetLen;
         s.rate = 0;
       }
@@ -591,6 +605,8 @@ export function StreamingAssistantMessage({
 
   const effectiveCursor = reducedMotion || !hasRaf || !textNeedsLoop ? Number.POSITIVE_INFINITY : s.cursorFloat;
   const effectiveSettled = reducedMotion || !hasRaf || !textNeedsLoop ? targetLen : s.settledFloor;
+  const activeWaveWidth = s.waveWidth;
+  const activeLookahead = dynamicLookaheadForWave(activeWaveWidth);
 
   // Incremental Markdown block parsing: reuses settled prefix block references
   // across 10Hz streaming deltas instead of re-splitting the entire message.
@@ -658,7 +674,7 @@ export function StreamingAssistantMessage({
         !(b.ink.kind === "code" && b.ink.text.length === 0) &&
         Number.isFinite(effectiveCursor) &&
         b.ink.bodyEnd > effectiveSettled &&
-        effectiveCursor < b.ink.bodyEnd + INK_WAVE_WIDTH
+        effectiveCursor < b.ink.bodyEnd + activeWaveWidth
       ) {
         valid = i;
         break;
@@ -689,7 +705,7 @@ export function StreamingAssistantMessage({
       const isSettled =
         !Number.isFinite(effectiveCursor) ||
         ink.bodyEnd <= effectiveSettled ||
-        effectiveCursor >= ink.bodyEnd + INK_WAVE_WIDTH;
+        effectiveCursor >= ink.bodyEnd + activeWaveWidth;
 
       if (isSettled) {
         let el = cache.elements.get(block);
@@ -725,8 +741,8 @@ export function StreamingAssistantMessage({
         ink.bodyStart,
         effectiveCursor,
         effectiveSettled,
-        INK_WAVE_WIDTH,
-        INK_LOOKAHEAD_CHARS,
+        activeWaveWidth,
+        activeLookahead,
       );
       const runs = applyInlineStylesToRuns(rawRuns, ink.spans);
       const chromeAlpha = inkChromeAlpha(effectiveCursor, ink.bodyStart, ink.kind === "code" ? 10 : 14);

@@ -71,12 +71,19 @@ const BULLET_BODY_RE = /^ {0,3}[-*+]\s+(.+)$/;
 const ORDERED_BODY_RE = /^ {0,3}(\d+[.)])\s+(.+)$/;
 const PENDING_SYNTAX_PREFIX_RE = /^ {0,3}(?:#+|[-*+]\s*$|\d+[.)]?\s*$|>\s*$)/;
 
-/** Locked 30fps threshold (28ms -> steady 33.3ms on 60Hz/120Hz, zero 50ms skip). */
+/** Base 30fps frame threshold for calm/slow streaming (28ms -> steady 33.3ms). */
 export const INK_FRAME_INTERVAL_MS = 28;
-/** Continuous `0 -> 1` smoothstep wave width (~2.5-3 CJK lines on phone width). */
+/** High-motion 60fps frame threshold engaged only during fast scrolling/streaming bursts. */
+export const INK_FAST_FRAME_INTERVAL_MS = 14;
+/** Default/reference wave width (~3 CJK lines); live streaming scales dynamically by rate. */
 export const INK_WAVE_WIDTH = 72;
-/** Transparent pre-layout lookahead (~1.2 lines) feeding the critically-damped height smoother. */
+/** Dynamic wave width bounds (~1.2 lines at slow pace up to ~5.5 lines at burst speed). */
+export const INK_WAVE_MIN_WIDTH = 28;
+export const INK_WAVE_MAX_WIDTH = 144;
+/** Default transparent pre-layout lookahead; scales dynamically with wave width. */
 export const INK_LOOKAHEAD_CHARS = 28;
+export const INK_LOOKAHEAD_MIN_CHARS = 16;
+export const INK_LOOKAHEAD_MAX_CHARS = 40;
 export const PACER_DEJITTER_HORIZON_MS = 340;
 export const PACER_COMPLETE_HORIZON_MS = 380;
 export const PACER_OPENING_RATE_CPS = 42;
@@ -85,11 +92,57 @@ export const PACER_COMPLETE_MAX_CPS = 1200;
 export const INK_TAIL_SETTLE_MS = 360;
 export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
-/** Critically-damped natural angular frequency (rad/s) for streaming height chase (~0.28s settle, zero overshoot). */
-export const SMOOTH_HEIGHT_OMEGA = 16;
+/** Critically-damped natural angular frequency (rad/s) for streaming height chase (~0.30s settle, zero overshoot). */
+export const SMOOTH_HEIGHT_OMEGA = 15;
 const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
 const SMOOTH_HEIGHT_VEL_EPSILON = 4;
-const INK_ALPHA_MERGE_TOLERANCE = 0.045;
+/** Keep gradient span count bounded (~21 steps) even at 144-char burst waves so CoreText cost stays flat. */
+const INK_ALPHA_MERGE_TOLERANCE = 0.048;
+
+/**
+ * Smoothly adapt the ink-wave width (~1.2 to ~5.5 lines) to current reveal speed
+ * so every glyph gets a consistent ~0.38s soft fade whether the model streams
+ * slowly or bursts at 400+ cps.
+ */
+export function stepDynamicWaveWidth(
+  currentWidth: number,
+  rateCps: number,
+  dtMs: number,
+): number {
+  const safeCurrent = Number.isFinite(currentWidth)
+    ? Math.max(INK_WAVE_MIN_WIDTH, Math.min(INK_WAVE_MAX_WIDTH, currentWidth))
+    : INK_WAVE_WIDTH;
+  const safeRate = Number.isFinite(rateCps) && rateCps > 0 ? rateCps : 0;
+  const target = Math.max(
+    INK_WAVE_MIN_WIDTH,
+    Math.min(INK_WAVE_MAX_WIDTH, safeRate * 0.38 + 16),
+  );
+  if (!Number.isFinite(dtMs) || dtMs <= 0) return safeCurrent;
+  const clampedDt = Math.min(dtMs, 80);
+  // Smooth ~180ms exponential approach prevents abrupt visual width jumps.
+  const blend = 1 - Math.exp(-clampedDt / 180);
+  const next = safeCurrent + (target - safeCurrent) * blend;
+  return Number(Math.max(INK_WAVE_MIN_WIDTH, Math.min(INK_WAVE_MAX_WIDTH, next)).toFixed(2));
+}
+
+/** Scale transparent lookahead proportionally to dynamic wave width (~0.7 to ~1.7 lines). */
+export function dynamicLookaheadForWave(waveWidth: number): number {
+  const safeWave = Number.isFinite(waveWidth) ? waveWidth : INK_WAVE_WIDTH;
+  return Math.round(
+    Math.max(INK_LOOKAHEAD_MIN_CHARS, Math.min(INK_LOOKAHEAD_MAX_CHARS, safeWave * 0.35)),
+  );
+}
+
+/**
+ * Adaptive frame interval: run silky 60fps during fast height glides or fast
+ * text bursts, and automatically drop back to battery-friendly 30fps when calm.
+ */
+export function adaptiveFrameIntervalMs(rateCps: number, heightVelocityPtPerSec: number): number {
+  if (heightVelocityPtPerSec >= 35 || rateCps >= 140) {
+    return INK_FAST_FRAME_INTERVAL_MS;
+  }
+  return INK_FRAME_INTERVAL_MS;
+}
 
 /**
  * Exact discrete critically-damped spring step for streaming container height.
