@@ -1591,21 +1591,23 @@ function useExpandedBodyInkReveal(
     }
     if (rafRef.current !== null) return;
 
-    let lastEmitAt = 0;
+    let budgetState: FrameBudgetState | null = null;
     const tick = (now: number) => {
       rafRef.current = null;
       if (!needsAnimRef.current) {
         lastFrameRef.current = 0;
+        budgetState = null;
         return;
       }
-      // Thinking text streams slowly (14–42 chars/sec), so skip intermediate
-      // 60/120Hz VSync frames before running cursor math; next emitted frame
-      // advances by the full accumulated `dt` at ~30fps (~33ms).
-      if (lastEmitAt !== 0 && now - lastEmitAt < EXPANDED_INK_FRAME_INTERVAL_MS) {
+      // Lock expanded thinking ink to exact 30.000Hz (`INDICATOR_STEP_MS = 1000/30`)
+      // via phase-anchor budget with deadline tolerance so 60Hz jitter never drops to 50ms.
+      const frame = advanceFrameBudget(budgetState, now, INDICATOR_STEP_MS);
+      if (!frame) {
         rafRef.current = globalThis.requestAnimationFrame(tick);
         return;
       }
-      const dt = lastFrameRef.current === 0 ? STREAM_FRAME_INTERVAL_MS : Math.max(1, now - lastFrameRef.current);
+      budgetState = frame.state;
+      const dt = lastFrameRef.current === 0 ? Math.round(INDICATOR_STEP_MS) : Math.max(1, now - lastFrameRef.current);
       lastFrameRef.current = now;
       const target = totalCpRef.current;
       const next = advanceExpandedInkCursor(cursorRef.current, target, dt, EXPANDED_BLOOM_WAVE_WIDTH);
@@ -1622,10 +1624,10 @@ function useExpandedBodyInkReveal(
           paragraphIndex: 0,
         };
         lastFrameRef.current = 0;
+        budgetState = null;
         setTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
-      lastEmitAt = now;
       setTick((v) => (v + 1) & 0x7fffffff);
       rafRef.current = globalThis.requestAnimationFrame(tick);
     };
@@ -2443,7 +2445,7 @@ export function InlineThinking({
   // Only live thinking rows need the foreground signal; disabled elsewhere so a
   // settled row adds no AppState subscription.
   const translationAppActive = useAppActive(isZhLocale && (phase === "streaming" || growing));
-  const settledPreview = reasoningPreview(text, false);
+  const settledPreview = useMemo(() => reasoningPreview(text, false), [text]);
   const isSingleLineThought = text.trim() === settledPreview.trim();
   const effectivePhase: "streaming" | "complete" = growing ? "streaming" : phase;
   const wasStreamingTranslateRef = useRef<boolean>(phase === "streaming" || effectivePhase === "streaming");
@@ -2488,10 +2490,13 @@ export function InlineThinking({
     !streamingTranslateEnabled &&
     isPreviewReadyForTranslation(text, settledPreview, phase);
   const fallbackTranslatedPreview = useTranslatedThinking(settledPreview, previewReady);
-  const translatedPreview =
-    liveTranslatedFull !== ""
-      ? reasoningPreview(liveTranslatedFull, false)
-      : fallbackTranslatedPreview;
+  const translatedPreview = useMemo(
+    () =>
+      liveTranslatedFull !== ""
+        ? reasoningPreview(liveTranslatedFull, false)
+        : fallbackTranslatedPreview,
+    [liveTranslatedFull, fallbackTranslatedPreview],
+  );
   const effectiveFullTranslation =
     liveTranslatedFull !== ""
       ? liveTranslatedFull
@@ -2589,10 +2594,13 @@ export function InlineThinking({
     useFallbackLeftScroll && growing,
     translateRowEpoch,
   );
-  const rawLine =
-    growing && phase === "streaming" && lineWidth > 0
-      ? streamingTail(text, lineWidth, ROW_FONT_SIZE)
-      : reasoningPreview(text, growing && phase === "streaming");
+  const rawLine = useMemo(
+    () =>
+      growing && phase === "streaming" && lineWidth > 0
+        ? streamingTail(text, lineWidth, ROW_FONT_SIZE)
+        : reasoningPreview(text, growing && phase === "streaming"),
+    [growing, phase, lineWidth, text],
+  );
   const streamingScrolledLine =
     isLiveCollapsedStream && pacedStream.text !== ""
       ? streamingTail(pacedStream.text, lineWidth, ROW_FONT_SIZE)

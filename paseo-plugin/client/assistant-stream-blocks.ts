@@ -101,10 +101,10 @@ export const INK_WAVE_MIN_WIDTH = 24;
 export const INK_WAVE_MAX_WIDTH = 160;
 /** Target per-glyph ink-bloom fade duration (ms) used to derive wave width and tail settle speed. */
 export const INK_GLYPH_FADE_MS = 360;
-/** Default transparent pre-layout lookahead; scales proportionally with live wave width. */
-export const INK_LOOKAHEAD_CHARS = 28;
-export const INK_LOOKAHEAD_MIN_CHARS = 16;
-export const INK_LOOKAHEAD_MAX_CHARS = 44;
+/** Default transparent pre-layout lookahead; scales proportionally (~1.2 to ~2.2 lines) to cushion smooth height chase. */
+export const INK_LOOKAHEAD_CHARS = 36;
+export const INK_LOOKAHEAD_MIN_CHARS = 24;
+export const INK_LOOKAHEAD_MAX_CHARS = 58;
 /** Proportional backlog-drain horizons (ms): smooths 100ms bridge packets and glides gently to a finish. */
 export const PACER_DEJITTER_HORIZON_MS = 220;
 export const PACER_COMPLETE_HORIZON_MS = 460;
@@ -113,11 +113,14 @@ export const INK_TAIL_SETTLE_MS = INK_GLYPH_FADE_MS;
 export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
 /**
- * Critically-damped natural angular frequency (rad/s) for streaming height chase
- * (~0.42s settle, zero overshoot) — matches consecutive line-wrap cadence so
- * upward motion flows continuously across wraps instead of starting and stopping.
+ * Critically-damped natural angular frequency (rad/s) for normal single-line wraps
+ * (`gap <= 1 line`, zero overshoot) plus smoothstep high-throughput chase ceiling
+ * (`SMOOTH_HEIGHT_MAX_OMEGA`) engaged smoothly between 1 and 2 lines of lag so
+ * fast bursts stay inside the transparent lookahead cushion without clipping visible lines.
  */
 export const SMOOTH_HEIGHT_OMEGA = 10.5;
+export const SMOOTH_HEIGHT_MAX_OMEGA = 26;
+export const SMOOTH_HEIGHT_LINE_PX = 21;
 export const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
 export const SMOOTH_HEIGHT_VEL_EPSILON = 4;
 /** Keep gradient span count bounded (~21 steps) while preserving full silky ink-wave smoothness. */
@@ -156,11 +159,11 @@ export function stepDynamicWaveWidth(
   return Number(Math.max(INK_WAVE_MIN_WIDTH, Math.min(INK_WAVE_MAX_WIDTH, next)).toFixed(2));
 }
 
-/** Scale transparent lookahead proportionally to dynamic wave width (~0.7 to ~1.8 lines). */
+/** Scale transparent lookahead proportionally to dynamic wave width (~1.2 to ~2.2 lines). */
 export function dynamicLookaheadForWave(waveWidth: number): number {
   const safeWave = Number.isFinite(waveWidth) ? waveWidth : INK_WAVE_WIDTH;
   return Math.round(
-    Math.max(INK_LOOKAHEAD_MIN_CHARS, Math.min(INK_LOOKAHEAD_MAX_CHARS, safeWave * 0.35)),
+    Math.max(INK_LOOKAHEAD_MIN_CHARS, Math.min(INK_LOOKAHEAD_MAX_CHARS, safeWave * 0.5)),
   );
 }
 
@@ -218,12 +221,19 @@ export function stepSmoothHeight(
   }
 
   const gap = targetHeight - currentHeight;
-  const resolvedOmega =
-    omega !== undefined
-      ? omega
-      : gap > 60
-        ? SMOOTH_HEIGHT_OMEGA + 7 * Math.tanh((gap - 60) / 140)
-        : SMOOTH_HEIGHT_OMEGA;
+  let resolvedOmega: number;
+  if (omega !== undefined) {
+    resolvedOmega = omega;
+  } else if (gap > SMOOTH_HEIGHT_LINE_PX) {
+    // C1-continuous smoothstep between 1 line (21pt) and 2 lines (42pt) of lag:
+    // preserves the calm 10.5 rad/s single-line feel while tightening smoothly
+    // on fast multi-line bursts so height never falls past the transparent buffer.
+    const u = Math.max(0, Math.min(1, (gap - SMOOTH_HEIGHT_LINE_PX) / SMOOTH_HEIGHT_LINE_PX));
+    const s = u * u * (3 - 2 * u);
+    resolvedOmega = SMOOTH_HEIGHT_OMEGA + (SMOOTH_HEIGHT_MAX_OMEGA - SMOOTH_HEIGHT_OMEGA) * s;
+  } else {
+    resolvedOmega = SMOOTH_HEIGHT_OMEGA;
+  }
   const dtSec = Math.min(dtMs, 80) / 1000;
   const vel = Number.isFinite(currentVelocity) && currentVelocity > 0 ? currentVelocity : 0;
   const x = currentHeight - targetHeight; // strictly negative while growing
@@ -843,20 +853,20 @@ export function createLiveStreamTracker() {
       }
     },
     has(messageId: string | undefined, text: string): boolean {
-      if (typeof messageId === "string" && messageId.length > 0 && liveIds.has(messageId)) {
+      const hasId = typeof messageId === "string" && messageId.length > 0;
+      if (hasId && liveIds.has(messageId)) {
         return true;
       }
       const trimmed = text.trimStart();
       if (trimmed.length === 0) return false;
+      // Short live texts (<12 chars) ONLY match exact short replies (never prefix-match
+      // unrelated long historical messages that happen to share a first character like "我").
       if (trimmed.length < 12) {
         return liveShortTexts.has(trimmed);
       }
       if (livePrefixes.has(trimmed.slice(0, LIVE_STREAM_PREFIX_LEN))) return true;
       for (const candidate of livePrefixes) {
         if (trimmed.startsWith(candidate)) return true;
-      }
-      for (const shortCandidate of liveShortTexts) {
-        if (trimmed.startsWith(shortCandidate)) return true;
       }
       return false;
     },

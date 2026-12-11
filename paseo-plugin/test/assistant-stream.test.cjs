@@ -473,15 +473,37 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
     }
   }
 
-  // Short live messages (<12 chars) stay tracked across streaming -> complete even if messageId arrives late.
+  // Short live messages (<12 chars) stay tracked ONLY for exact short matches and
+  // MUST NEVER prefix-match unrelated long historical messages sharing a first char.
   const tracker = createLiveStreamTracker();
-  tracker.remember(undefined, "就绪");
-  assert.equal(tracker.has("late-short-id", "就绪"), true);
+  tracker.remember(undefined, "我");
+  assert.equal(tracker.has("late-short-id", "我"), true);
   assert.equal(tracker.has("late-short-id", "其他"), false);
+  assert.equal(
+    tracker.has("unrelated-hist-id", "我们之前讨论过很多历史消息，不能因为首字相同就被错误接管"),
+    false,
+    "short live text must never prefix-match long historical messages",
+  );
 
-  // Lookahead scales cleanly within bounds.
+  // Lookahead scales cleanly within ~1.2..2.2 lines (`[24, 58]`).
   assert.ok(dynamicLookaheadForWave(slowW) < dynamicLookaheadForWave(fastW));
-  assert.ok(dynamicLookaheadForWave(fastW) <= 44);
+  assert.ok(dynamicLookaheadForWave(slowW) >= 24);
+  assert.ok(dynamicLookaheadForWave(fastW) <= 58);
+
+  // Adaptive smoothstep spring keeps fast 340px/s steady-state lag compact (< 32px)
+  // while preserving gentle single-line wrap acceleration.
+  let chaseH = 24;
+  let chaseV = 0;
+  let targetH = 24;
+  let maxLag = 0;
+  for (let f = 0; f < 120; f += 1) {
+    targetH += 340 / 60;
+    const st = stepSmoothHeight(chaseH, chaseV, targetH, 1000 / 60);
+    chaseH = st.height;
+    chaseV = st.velocity;
+    maxLag = Math.max(maxLag, targetH - chaseH);
+  }
+  assert.ok(maxLag < 32, `adaptive spring steady-state lag at 340px/s should stay < 32px, got ${maxLag.toFixed(1)}px`);
 });
 
 test("complete-state Markdown fidelity preserves unmatched syntax and routes formatted links/dunder bold to host", () => {
@@ -771,13 +793,25 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
     assert.equal(canceledRafs.length, 0, "timestamp drift on same messageId must not cancel active loop");
     assert.ok(activeRafs.has(rafA), "msg-A rAF must remain active across timestamp update");
 
-    // 2b. Losing messageId on completion with same raw prefix must adopt without snapping.
+    // 2b. Losing messageId on completion with same raw prefix must adopt without snapping,
+    //     and regaining the EXACT same messageId (`msg-A -> undefined -> msg-A`) also stays continuous.
+    renderMsg({
+      ...baseProps,
+      item: { data: { text: "Hello! world", phase: "streaming" } },
+    });
+    assert.equal(canceledRafs.length, 0, "losing messageId on same stream prefix must adopt key without snapping");
+    assert.ok(activeRafs.has(rafA), "existing rAF keeps gliding softly through ID-less intermediate");
+    renderMsg({
+      ...baseProps,
+      item: { data: { text: "Hello! world", phase: "complete", messageId: "msg-A" } },
+    });
+    assert.equal(canceledRafs.length, 0, "regaining exact same msg-A after ID-less intermediate must stay continuous");
+    assert.ok(activeRafs.has(rafA), "existing rAF stays alive when msg-A is restored");
     renderMsg({
       ...baseProps,
       item: { data: { text: "Hello! world", phase: "complete" } },
     });
-    assert.equal(canceledRafs.length, 0, "losing messageId on same stream prefix must adopt key without snapping");
-    assert.ok(activeRafs.has(rafA), "existing rAF keeps gliding softly through completion");
+    assert.equal(canceledRafs.length, 0, "dropping back to undefined on same msg-A prefix keeps rAF alive");
 
     // 2c. A DIFFERENT known messageId arriving after the ID-less intermediate state MUST NOT bridge msg-A -> msg-B,
     //     even if it shares the same leading character ("H")!
@@ -889,6 +923,19 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       const c3 = t3?.props?.children?.props?.children?.props?.effectiveCursor;
       assert.ok(h3 > h2, `expected height to keep advancing at frame 3 (h2=${h2}, h3=${h3})`);
       assert.ok(c3 > c2, `expected prose cursor to advance at exact 30Hz (c2=${c2}, c3=${c3})`);
+
+      // Native visible-bottom safety floor: if the lowest visible line reaches 96pt while
+      // spring displayHeight is still < 96pt, rendered clippedHeight MUST lift to >= 96pt.
+      const reportVisibleBottom = t3?.props?.children?.props?.children?.props?.onNativeVisibleBottom;
+      assert.equal(typeof reportVisibleBottom, "function");
+      reportVisibleBottom(96);
+      const t4 = renderMsg({
+        ...baseProps,
+        agentId: "ag-decoupled",
+        item: { data: { text: "第一段测试文字正在流式输出中，高度将从40增长到120", phase: "streaming", messageId: "msg-dec" } },
+      });
+      const h4 = t4?.props?.style?.height;
+      assert.ok(h4 >= 96, `visible-bottom floor must lift clippedHeight >= 96pt, got ${h4}`);
     } finally {
       performance.now = prevPerfNow;
     }

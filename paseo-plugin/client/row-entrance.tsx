@@ -932,7 +932,8 @@ export function useInkStreamReveal({
     let cancelled = false;
     let rafId: number | null = null;
     let timerId: ReturnType<typeof setTimeout> | null = null;
-    const startAt = nowMs() + delayMs + targetRef.current.leadDelayMs;
+    let startAt = nowMs() + delayMs + targetRef.current.leadDelayMs;
+    let rafDomainAligned = false;
     let budgetState: FrameBudgetState | null = null;
     let cachedLabel = "";
     let cachedSummary = "";
@@ -956,27 +957,42 @@ export function useInkStreamReveal({
     };
     cancelPendingRef.current = cancelScheduled;
 
-    const scheduleNext = (fn: () => void): void => {
+    const scheduleNext = (fn: (ts?: number) => void): void => {
       if (cancelled) return;
       if (typeof raf === "function") {
         rafId = raf(fn);
       } else {
-        timerId = setTimeout(fn, STREAM_FRAME_INTERVAL_MS);
+        timerId = setTimeout(() => fn(), STREAM_FRAME_INTERVAL_MS);
       }
     };
 
-    const tick = (): void => {
+    const tick = (rafTs?: number): void => {
       rafId = null;
       timerId = null;
       if (cancelled) return;
-      const now = nowMs();
+      let now: number;
+      if (typeof rafTs === "number" && Number.isFinite(rafTs) && rafTs >= 0) {
+        if (!rafDomainAligned) {
+          rafDomainAligned = true;
+          const domainOffset = rafTs - nowMs();
+          if (Math.abs(domainOffset) > 100) {
+            startAt += domainOffset;
+          }
+        }
+        now = rafTs;
+      } else {
+        now = nowMs();
+      }
       const elapsed = now - startAt;
       if (elapsed < 0) {
         // Sleep via one timer instead of spinning 60/120fps rAF callbacks during
         // multi-row cascade delay windows (`delayMs > 0`).
         const waitMs = -elapsed;
         if (delayMs > 0 && waitMs > 16) {
-          timerId = setTimeout(tick, Math.ceil(waitMs));
+          timerId = setTimeout(() => {
+            timerId = null;
+            scheduleNext(tick);
+          }, Math.ceil(waitMs));
         } else {
           scheduleNext(tick);
         }
@@ -1039,7 +1055,10 @@ export function useInkStreamReveal({
 
     const initialWait = startAt - nowMs();
     if (delayMs > 0 && initialWait > 16) {
-      timerId = setTimeout(tick, Math.ceil(initialWait));
+      timerId = setTimeout(() => {
+        timerId = null;
+        scheduleNext(tick);
+      }, Math.ceil(initialWait));
     } else {
       scheduleNext(tick);
     }

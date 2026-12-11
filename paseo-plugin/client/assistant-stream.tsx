@@ -8,14 +8,16 @@
  */
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { Animated, Easing, PixelRatio, Platform, Text, View, type LayoutChangeEvent, type TextStyle } from "react-native";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { Animated, Easing, PixelRatio, Platform, Text, View, type LayoutChangeEvent, type TextLayoutEventData, type TextStyle } from "react-native";
 import { useAppActive } from "./app-active";
 import { claimCascadeDelay } from "./row-cascade";
 import { advanceFrameBudget, type FrameBudgetState } from "./stream-reveal";
 import {
   INK_BLOOM_DURATION_MS,
   INK_BLOOM_MIN_ALPHA,
+  INK_CALM_FRAME_INTERVAL_MS,
+  INK_FAST_FRAME_INTERVAL_MS,
   INK_FRAME_INTERVAL_MS,
   INK_WAVE_MIN_WIDTH,
   INK_WAVE_WIDTH,
@@ -24,7 +26,6 @@ import {
   applyInlineStylesToRuns,
   buildWaveInkRuns,
   commonDisplayPrefixLen,
-  computeBreathingFrameIntervalMs,
   countVisibleWaveBlocks,
   dynamicLookaheadForWave,
   inkChromeAlpha,
@@ -54,6 +55,11 @@ const CONTENT_LINE_HEIGHT = Math.round(CONTENT_FONT_SIZE * 1.4);
 const CODE_FONT_SIZE = 12;
 const CODE_LINE_HEIGHT = 19;
 const ASSISTANT_CASCADE_MAX_DELAY_MS = 220;
+const VISIBLE_BOTTOM_SAFETY_PX = 4;
+const BOLD_TEXT_STYLE: TextStyle = { fontWeight: "600" };
+const TRANSPARENT_TEXT_STYLE: TextStyle = { color: "transparent" };
+const FLEX_ONE_STYLE: TextStyle = { flex: 1 };
+const useCommitLayoutEffect = typeof useLayoutEffect === "function" ? useLayoutEffect : useEffect;
 const HEADING_SCALES: Record<1 | 2 | 3 | 4 | 5 | 6, number> = {
   1: 1.6,
   2: 1.4,
@@ -112,6 +118,67 @@ function scaleColorAlpha(color: string, factor: number): string {
   return withAlpha(color, clamped);
 }
 
+function parseSpanAlpha(color: string, opacity: string): number {
+  if (color === "transparent") return 0;
+  if (color) {
+    const match = RGBA_ALPHA_RE.exec(color.trim());
+    if (match !== null) {
+      const parsed = Number.parseFloat(match[4]!);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  if (opacity) {
+    const parsed = Number.parseFloat(opacity);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 1;
+}
+
+/**
+ * Web-only synchronous pre-paint visible-bottom measurement (0 layout thrash:
+ * at most 2 `getBoundingClientRect` calls on 30Hz prose ticks). Returns the
+ * inner-relative bottom Y of the lowest non-transparent glyph (`alpha >= 0.05`)
+ * plus a small descent cushion, or `null` when unavailable.
+ */
+function measureWebVisibleBottom(
+  innerNode: unknown,
+): { innerHeight: number; visibleBottom: number } | null {
+  if (Platform?.OS !== "web" || !innerNode || typeof innerNode !== "object") return null;
+  const el = innerNode as {
+    getBoundingClientRect?: () => { top: number; height: number };
+    querySelectorAll?: (selector: string) => ArrayLike<{
+      children?: { length?: number };
+      style?: { color?: string; opacity?: string };
+      textContent?: string | null;
+      getBoundingClientRect?: () => { bottom: number; height: number };
+    }>;
+  };
+  if (typeof el.getBoundingClientRect !== "function" || typeof el.querySelectorAll !== "function") {
+    return null;
+  }
+  const innerRect = el.getBoundingClientRect();
+  if (!Number.isFinite(innerRect.height) || innerRect.height <= 0) return null;
+  const spans = el.querySelectorAll("span");
+  const start = Math.max(0, spans.length - 64);
+  for (let i = spans.length - 1; i >= start; i -= 1) {
+    const sp = spans[i];
+    if (!sp || (sp.children && (sp.children.length ?? 0) > 0)) continue;
+    if (!sp.textContent || sp.textContent.length === 0) continue;
+    const alpha = parseSpanAlpha(sp.style?.color ?? "", sp.style?.opacity ?? "");
+    if (alpha < 0.05) continue;
+    if (typeof sp.getBoundingClientRect !== "function") continue;
+    const sr = sp.getBoundingClientRect();
+    if (sr.height > 0 && Number.isFinite(sr.bottom)) {
+      const visibleBottom = Math.min(
+        innerRect.height,
+        Math.ceil(sr.bottom - innerRect.top) + VISIBLE_BOTTOM_SAFETY_PX,
+      );
+      return { innerHeight: innerRect.height, visibleBottom };
+    }
+  }
+  return { innerHeight: innerRect.height, visibleBottom: 0 };
+}
+
 function renderAlphaRuns(
   runs: readonly InkAlphaRun[],
   baseColor: string,
@@ -126,6 +193,20 @@ function renderAlphaRuns(
     const isTransparent = run.alpha <= INK_BLOOM_MIN_ALPHA;
     const isFull = run.alpha >= 0.995;
     if (isFull && styleKind === "plain") return run.text;
+    if (isTransparent && styleKind === "plain") {
+      return (
+        <Text key={idx} style={TRANSPARENT_TEXT_STYLE}>
+          {run.text}
+        </Text>
+      );
+    }
+    if (isFull && styleKind === "bold") {
+      return (
+        <Text key={idx} style={BOLD_TEXT_STYLE}>
+          {run.text}
+        </Text>
+      );
+    }
 
     const styleObj: TextStyle = {};
     if (isTransparent) {
@@ -163,7 +244,7 @@ function renderSettledInlineSpans(
     if (span.style === "plain") return span.text;
     if (span.style === "bold") {
       return (
-        <Text key={idx} style={{ fontWeight: "600" }}>
+        <Text key={idx} style={BOLD_TEXT_STYLE}>
           {span.text}
         </Text>
       );
@@ -198,6 +279,8 @@ interface InkBlockViewProps {
   surface1Color: string;
   surface2Color: string;
   borderColor: string;
+  /** Native-only visible-bottom reporter attached ONLY to the single trailing active block. */
+  onNativeVisibleBottom?: (bottomPt: number) => void;
 }
 
 const InkBlockView = memo(function InkBlockView({
@@ -215,7 +298,46 @@ const InkBlockView = memo(function InkBlockView({
   surface1Color,
   surface2Color,
   borderColor,
+  onNativeVisibleBottom,
 }: InkBlockViewProps): ReactElement {
+  const blockTopRef = useRef<number>(0);
+  const trackNativeVisible = onNativeVisibleBottom !== undefined && runs !== null && Platform?.OS !== "web";
+  const visibleCharsRef = useRef<number>(0);
+  if (trackNativeVisible && runs !== null) {
+    let count = 0;
+    for (let i = 0; i < runs.length; i += 1) {
+      if (runs[i]!.alpha >= 0.05) count += runs[i]!.text.length;
+    }
+    visibleCharsRef.current = count;
+  }
+  const handleBlockLayout = trackNativeVisible
+    ? (e: LayoutChangeEvent) => {
+        const y = e?.nativeEvent?.layout?.y;
+        if (Number.isFinite(y)) blockTopRef.current = y;
+      }
+    : undefined;
+  const handleTextLayout = trackNativeVisible
+    ? (e: { nativeEvent?: TextLayoutEventData }) => {
+        const lines = e?.nativeEvent?.lines;
+        const visChars = visibleCharsRef.current;
+        if (!Array.isArray(lines) || lines.length === 0 || visChars <= 0) return;
+        let acc = 0;
+        let targetLine = lines[lines.length - 1]!;
+        for (let i = 0; i < lines.length; i += 1) {
+          const ln = lines[i]!;
+          acc += typeof ln.text === "string" ? ln.text.length : 0;
+          targetLine = ln;
+          if (acc >= visChars) break;
+        }
+        if (Number.isFinite(targetLine.y) && Number.isFinite(targetLine.height)) {
+          const padExtra = kind === "code" || kind === "blockquote" ? 12 : 0;
+          onNativeVisibleBottom(
+            Math.ceil(blockTopRef.current + padExtra + targetLine.y + targetLine.height) +
+              VISIBLE_BOTTOM_SAFETY_PX,
+          );
+        }
+      }
+    : undefined;
   const baseColor =
     kind === "heading" && level === 6
       ? mutedColor
@@ -230,6 +352,7 @@ const InkBlockView = memo(function InkBlockView({
   if (kind === "code") {
     return (
       <View
+        onLayout={handleBlockLayout}
         style={{
           ...gapStyle,
           ...fadeStyle,
@@ -242,6 +365,7 @@ const InkBlockView = memo(function InkBlockView({
       >
         <Text
           selectable={selectable}
+          onTextLayout={handleTextLayout}
           style={{
             color: foregroundColor,
             fontFamily: MONO_FONT_FAMILY,
@@ -263,6 +387,7 @@ const InkBlockView = memo(function InkBlockView({
   if (kind === "blockquote") {
     return (
       <View
+        onLayout={handleBlockLayout}
         style={{
           ...gapStyle,
           ...fadeStyle,
@@ -274,6 +399,7 @@ const InkBlockView = memo(function InkBlockView({
       >
         <Text
           selectable={selectable}
+          onTextLayout={handleTextLayout}
           style={{ color: baseColor, fontSize: CONTENT_FONT_SIZE, lineHeight: CONTENT_LINE_HEIGHT }}
         >
           {content}
@@ -300,7 +426,10 @@ const InkBlockView = memo(function InkBlockView({
           ? "transparent"
           : withAlpha(mutedColor, chromeAlpha);
     return (
-      <View style={{ ...gapStyle, flexDirection: "row", alignItems: "flex-start", paddingLeft: 6 }}>
+      <View
+        onLayout={handleBlockLayout}
+        style={{ ...gapStyle, flexDirection: "row", alignItems: "flex-start", paddingLeft: 6 }}
+      >
         <Text
           style={{
             color: markerColor,
@@ -312,7 +441,7 @@ const InkBlockView = memo(function InkBlockView({
         >
           {marker}
         </Text>
-        <Text selectable={selectable} style={[textStyle, { flex: 1 }]}>
+        <Text selectable={selectable} onTextLayout={handleTextLayout} style={[textStyle, FLEX_ONE_STYLE]}>
           {content}
         </Text>
       </View>
@@ -320,8 +449,8 @@ const InkBlockView = memo(function InkBlockView({
   }
 
   return (
-    <View style={gapStyle ?? undefined}>
-      <Text selectable={selectable} style={textStyle}>
+    <View onLayout={handleBlockLayout} style={gapStyle ?? undefined}>
+      <Text selectable={selectable} onTextLayout={handleTextLayout} style={textStyle}>
         {content}
       </Text>
     </View>
@@ -401,6 +530,7 @@ interface ProseBlocksContentProps {
   surface2Color: string;
   borderColor: string;
   paragraphGap: number;
+  onNativeVisibleBottom?: (bottomPt: number) => void;
 }
 
 interface SettledBlockCache {
@@ -440,6 +570,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
   surface2Color,
   borderColor,
   paragraphGap,
+  onNativeVisibleBottom,
 }: ProseBlocksContentProps): ReactElement {
   const settledCacheRef = useRef<SettledBlockCache | null>(null);
   if (settledCacheRef.current === null) {
@@ -576,6 +707,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
           surface1Color={surface1Color}
           surface2Color={surface2Color}
           borderColor={borderColor}
+          onNativeVisibleBottom={i === visibleCount - 1 ? onNativeVisibleBottom : undefined}
         />,
       );
       continue;
@@ -675,8 +807,8 @@ export function StreamingAssistantMessage({
     waveWidth: number;
     rafId: number | null;
     delayTimer: ReturnType<typeof setTimeout> | null;
-    lastFrame: number;
-    lastInkStepMs: number;
+    lastFrame: number | null;
+    lastInkStepMs: number | null;
     lastRenderedHeight: number;
     loopActive: boolean;
     seenRich: Set<number>;
@@ -684,6 +816,7 @@ export function StreamingAssistantMessage({
     everStreamed: boolean;
     heightSettledAfterComplete: boolean;
     measuredHeight: number;
+    visibleBottomHeight: number;
     displayHeight: number;
     heightVel: number;
   }
@@ -698,22 +831,25 @@ export function StreamingAssistantMessage({
       globalThis.cancelAnimationFrame(st.rafId);
       st.rafId = null;
     }
-    st.lastFrame = 0;
-    st.lastInkStepMs = 0;
+    st.lastFrame = null;
+    st.lastInkStepMs = null;
   };
 
   const stateRef = useRef<StreamLoopState | null>(null);
+  const outerDomRef = useRef<unknown>(null);
+  const innerDomRef = useRef<unknown>(null);
 
   if (stateRef.current === null || stateRef.current.rowKey !== rowKey) {
     // Adopt an updated `rowKey` in-place ONLY when the exact same live stream
-    // on the same agent acquires or loses its `messageId` with full raw-text
-    // prefix continuity, and NEVER bridge two different known `messageId`s
-    // through an ID-less intermediate state.
+    // on the same agent acquires, loses, or regains the SAME `messageId` with
+    // full raw-text prefix continuity, and NEVER bridge two different known
+    // `messageId`s (`A -> undefined -> B`).
     const prevState = stateRef.current;
     const idTransitionCompatible =
       prevState !== null &&
       ((prevState.knownMessageId === undefined && messageId !== undefined) ||
-        (prevState.knownMessageId !== undefined && messageId === undefined));
+        (prevState.knownMessageId !== undefined && messageId === undefined) ||
+        (prevState.knownMessageId !== undefined && prevState.knownMessageId === messageId));
     const rawPrefixContinuous =
       prevState !== null &&
       prevState.prevRawText.length > 0 &&
@@ -756,8 +892,8 @@ export function StreamingAssistantMessage({
         waveWidth: isFresh ? INK_WAVE_MIN_WIDTH : INK_WAVE_WIDTH,
         rafId: null,
         delayTimer: null,
-        lastFrame: 0,
-        lastInkStepMs: 0,
+        lastFrame: null,
+        lastInkStepMs: null,
         lastRenderedHeight: 0,
         loopActive: false,
         seenRich: new Set<number>(),
@@ -765,6 +901,7 @@ export function StreamingAssistantMessage({
         everStreamed: !isComplete,
         heightSettledAfterComplete: isComplete,
         measuredHeight: 0,
+        visibleBottomHeight: 0,
         displayHeight: 0,
         heightVel: 0,
       };
@@ -814,6 +951,7 @@ export function StreamingAssistantMessage({
         s.cursorFloat = common;
       }
       s.richScanIdx = 0;
+      s.visibleBottomHeight = 0;
     } else if (targetLen > prev && s.cursorFloat > prev) {
       s.settledFloor = Math.max(s.settledFloor, prev);
       s.cursorFloat = prev;
@@ -877,6 +1015,25 @@ export function StreamingAssistantMessage({
     [hasRaf, reducedMotion, s],
   );
 
+  const handleNativeVisibleBottom = useCallback(
+    (bottomPt: number) => {
+      if (!Number.isFinite(bottomPt) || bottomPt <= 0) return;
+      s.visibleBottomHeight = bottomPt;
+      if (
+        s.everStreamed &&
+        !s.heightSettledAfterComplete &&
+        s.measuredHeight > 0 &&
+        s.displayHeight < Math.min(s.measuredHeight, bottomPt)
+      ) {
+        s.displayHeight = Math.min(s.measuredHeight, bottomPt);
+        if (s.rafId === null && s.delayTimer === null) {
+          setLayoutWake((v) => (v + 1) & 0x7fffffff);
+        }
+      }
+    },
+    [s],
+  );
+
   const cancelPending = () => stopStreamState(s);
 
   // Bind cleanup directly to the active state instance so both unmount and
@@ -892,6 +1049,7 @@ export function StreamingAssistantMessage({
         s.settledFloor = s.targetLen;
         s.rate = 0;
         s.displayHeight = s.measuredHeight;
+        s.visibleBottomHeight = 0;
         s.heightVel = 0;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
       }
@@ -902,61 +1060,78 @@ export function StreamingAssistantMessage({
     // (which runs without a new render) never leaves the restarted rAF dead on frame 1.
     s.loopActive = true;
 
-    let budgetState: FrameBudgetState | null = null;
-    let lastIntervalMs = 0;
-    const tick = () => {
+    // Single rAF loop with two independent phase-anchored budgets sharing the exact
+    // same VSync timestamp `rafTs`:
+    // - `heightBudget`: locks outer container height glide to exact 60.000Hz (`1000/60`)
+    // - `proseBudget`: locks prose ink-wave updates to exact 30.000Hz (`1000/30`, or
+    //   20.000Hz when slow) without either budget ever perturbing the other's anchor.
+    let heightBudget: FrameBudgetState | null = null;
+    let proseBudget: FrameBudgetState | null = null;
+    let lastProseIntervalMs = 0;
+    const tick = (rafTs?: number) => {
       s.rafId = null;
       if (!s.loopActive) {
-        s.lastFrame = 0;
+        s.lastFrame = null;
+        s.lastInkStepMs = null;
         return;
       }
-      const now = nowMs();
+      const now =
+        typeof rafTs === "number" && Number.isFinite(rafTs) && rafTs >= 0 ? rafTs : nowMs();
       const heightGap =
         s.everStreamed && !s.heightSettledAfterComplete && s.measuredHeight > 0
           ? Math.max(0, s.measuredHeight - s.displayHeight)
           : 0;
-      const frameIntervalMs = computeBreathingFrameIntervalMs({
-        rateCps: s.rate,
-        waveWidth: s.waveWidth,
-        heightVelPtPerSec: s.heightVel,
-        heightGapPt: heightGap,
-      });
-      // When breathing cadence switches cleanly between 60Hz (height glide) and
-      // 30Hz (stationary horizontal ink), re-anchor at `lastActualMs` so the old
-      // interval's remainder never causes a 3:2 pulldown skip while still keeping
-      // `lastActualMs` to prevent sub-16ms emits on 120Hz displays.
-      if (budgetState !== null && lastIntervalMs !== 0 && lastIntervalMs !== frameIntervalMs) {
-        budgetState = { anchorMs: budgetState.lastActualMs, lastActualMs: budgetState.lastActualMs };
-      }
-      const frame = advanceFrameBudget(budgetState, now, frameIntervalMs);
-      if (!frame) {
-        s.rafId = globalThis.requestAnimationFrame(tick);
-        return;
-      }
-      lastIntervalMs = frameIntervalMs;
-      const dt = s.lastFrame === 0 ? Math.min(33, frameIntervalMs) : Math.max(1, now - s.lastFrame);
-      s.lastFrame = now;
-
-      const heightMoving =
+      const heightActive =
         s.everStreamed &&
         !s.heightSettledAfterComplete &&
         s.measuredHeight > 0 &&
-        (heightGap >= 0.8 || s.heightVel >= 10);
+        (heightGap > SMOOTH_HEIGHT_EPSILON_PT || Math.abs(s.heightVel) > SMOOTH_HEIGHT_VEL_EPSILON);
+      const heightMoving = heightActive && (heightGap >= 0.8 || s.heightVel >= 10);
       const textAlreadyDone = s.targetLen <= 0 || s.cursorFloat >= s.targetLen + s.waveWidth - 0.05;
-      const inkElapsed = s.lastInkStepMs === 0 ? INK_FRAME_INTERVAL_MS : now - s.lastInkStepMs;
-      // Decoupled single-clock cadence: glide outer container height at exact 60Hz
-      // while advancing prose ink-wave text at exact 30Hz (odd 60Hz ticks skip
-      // prose work completely via `React.memo(ProseBlocksContent)`).
-      const shouldStepProse =
-        !textAlreadyDone &&
-        (!heightMoving || s.lastInkStepMs === 0 || inkElapsed < 0 || inkElapsed >= INK_FRAME_INTERVAL_MS - 2.0);
+
+      const peakAlphaSlopePerSec = (1.5 * Math.max(0, s.rate)) / Math.max(1, s.waveWidth);
+      const proseIntervalMs =
+        !heightMoving && peakAlphaSlopePerSec <= 1.45
+          ? INK_CALM_FRAME_INTERVAL_MS
+          : INK_FRAME_INTERVAL_MS;
+
+      let heightFrame = null;
+      if (heightActive) {
+        const heightIntervalMs = heightMoving ? INK_FAST_FRAME_INTERVAL_MS : proseIntervalMs;
+        heightFrame = advanceFrameBudget(heightBudget, now, heightIntervalMs);
+      } else {
+        heightBudget = null;
+        s.lastFrame = null;
+      }
+
+      let proseFrame = null;
+      if (!textAlreadyDone) {
+        if (proseBudget !== null && lastProseIntervalMs !== 0 && lastProseIntervalMs !== proseIntervalMs) {
+          proseBudget = { anchorMs: proseBudget.lastActualMs, lastActualMs: proseBudget.lastActualMs };
+        }
+        proseFrame = advanceFrameBudget(proseBudget, now, proseIntervalMs);
+      } else {
+        // Reset prose phase/timestamp immediately once text finishes so a subsequent
+        // resumed chunk never consumes a stale multi-second `dt`.
+        proseBudget = null;
+        s.lastInkStepMs = null;
+        lastProseIntervalMs = 0;
+      }
+
+      if (heightFrame === null && proseFrame === null) {
+        s.rafId = globalThis.requestAnimationFrame(tick);
+        return;
+      }
 
       let textDone = textAlreadyDone;
-      if (shouldStepProse) {
+      const shouldStepProse = proseFrame !== null;
+      if (proseFrame !== null) {
+        proseBudget = proseFrame.state;
+        lastProseIntervalMs = proseIntervalMs;
         const inkDt =
-          s.lastInkStepMs === 0 || inkElapsed <= 0
-            ? Math.min(34, frameIntervalMs)
-            : Math.min(80, Math.max(1, inkElapsed));
+          s.lastInkStepMs === null
+            ? Math.min(34, proseIntervalMs)
+            : Math.min(80, Math.max(1, now - s.lastInkStepMs));
         s.lastInkStepMs = now;
 
         const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, inkDt, s.isComplete, s.waveWidth);
@@ -994,47 +1169,63 @@ export function StreamingAssistantMessage({
           s.cursorFloat = s.targetLen + s.waveWidth;
           s.settledFloor = s.targetLen;
           s.rate = 0;
+          proseBudget = null;
+          s.lastInkStepMs = null;
+          lastProseIntervalMs = 0;
         }
       }
 
-      let heightDone = true;
+      let heightDone = !heightActive;
       let heightVisiblyChanged = false;
-      if (
-        s.everStreamed &&
-        !s.heightSettledAfterComplete &&
-        s.measuredHeight > 0 &&
-        (s.displayHeight < s.measuredHeight - SMOOTH_HEIGHT_EPSILON_PT ||
-          Math.abs(s.heightVel) > SMOOTH_HEIGHT_VEL_EPSILON)
-      ) {
-        const hStep = stepSmoothHeight(s.displayHeight, s.heightVel, s.measuredHeight, dt);
-        s.displayHeight = hStep.height;
-        s.heightVel = hStep.velocity;
-        heightDone = hStep.settled;
+      if (heightFrame !== null) {
+        heightBudget = heightFrame.state;
+        const hDt =
+          s.lastFrame === null ? Math.min(34, INK_FAST_FRAME_INTERVAL_MS) : Math.max(1, now - s.lastFrame);
+        s.lastFrame = now;
+        const hStep = stepSmoothHeight(s.displayHeight, s.heightVel, s.measuredHeight, hDt);
+        let nextHeight = hStep.height;
+        const safeFloor =
+          s.visibleBottomHeight > 0 && s.measuredHeight > 0
+            ? Math.min(s.measuredHeight, s.visibleBottomHeight)
+            : 0;
+        if (nextHeight < safeFloor) {
+          nextHeight = safeFloor;
+        }
+        s.displayHeight = nextHeight;
+        s.heightVel = nextHeight >= s.measuredHeight ? 0 : hStep.velocity;
+        heightDone =
+          hStep.settled ||
+          (s.measuredHeight - s.displayHeight <= SMOOTH_HEIGHT_EPSILON_PT &&
+            Math.abs(s.heightVel) <= SMOOTH_HEIGHT_VEL_EPSILON);
+        if (heightDone) {
+          s.displayHeight = s.measuredHeight;
+          s.heightVel = 0;
+        }
         const nextRenderedHeight = roundToPhysicalPixel(s.displayHeight);
         if (nextRenderedHeight !== s.lastRenderedHeight) {
           s.lastRenderedHeight = nextRenderedHeight;
           heightVisiblyChanged = true;
         }
-      } else {
+      } else if (!heightActive) {
         s.displayHeight = s.measuredHeight;
         s.heightVel = 0;
       }
 
       if (textDone && heightDone) {
         if (s.isComplete) s.heightSettledAfterComplete = true;
-        s.lastFrame = 0;
-        s.lastInkStepMs = 0;
+        s.lastFrame = null;
+        s.lastInkStepMs = null;
+        s.visibleBottomHeight = 0;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
-      budgetState = frame.state;
       if (shouldStepProse || heightVisiblyChanged) {
         setFrameTick((v) => (v + 1) & 0x7fffffff);
       }
       s.rafId = globalThis.requestAnimationFrame(tick);
     };
 
-    s.lastFrame = 0;
+    s.lastFrame = null;
     const waitMs = s.delayPending ? s.leadDelayMs : 0;
     if (waitMs > 0) {
       s.delayTimer = setTimeout(() => {
@@ -1075,13 +1266,49 @@ export function StreamingAssistantMessage({
     hasRaf &&
     s.measuredHeight > 0 &&
     (!isComplete || textNeedsLoop || heightNeedsLoop);
-  const clippedHeight = keepHeightClip ? roundToPhysicalPixel(s.displayHeight) : undefined;
+  const safeFloorNow =
+    keepHeightClip && s.visibleBottomHeight > 0
+      ? Math.min(s.measuredHeight, s.visibleBottomHeight)
+      : 0;
+  const effectiveDisplayHeight = Math.max(s.displayHeight, safeFloorNow);
+  const clippedHeight = keepHeightClip ? roundToPhysicalPixel(effectiveDisplayHeight) : undefined;
   if (clippedHeight !== undefined) {
     s.lastRenderedHeight = clippedHeight;
   }
 
+  // Web pre-paint safety floor: runs ONLY on 30Hz prose commits (never on odd 60Hz
+  // height-only ticks) to measure exact visible glyph bottom before paint, preventing
+  // half-line slicing even when transparent lookahead runs out at paragraph ends.
+  useCommitLayoutEffect(() => {
+    if (!keepHeightClip || Platform?.OS !== "web") return;
+    const trailingBlock = visibleCount > 0 ? fullBlocks[visibleCount - 1] : undefined;
+    if (!trailingBlock || trailingBlock.ink === null) {
+      s.visibleBottomHeight = 0;
+      return;
+    }
+    const measured = measureWebVisibleBottom(innerDomRef.current);
+    if (!measured) return;
+    if (measured.innerHeight > s.measuredHeight) {
+      s.measuredHeight = measured.innerHeight;
+    }
+    s.visibleBottomHeight = measured.visibleBottom;
+    const floor = Math.min(s.measuredHeight, measured.visibleBottom);
+    if (floor > s.displayHeight) {
+      s.displayHeight = floor;
+      const snapped = roundToPhysicalPixel(floor);
+      s.lastRenderedHeight = snapped;
+      const outerEl = outerDomRef.current as { style?: { height?: string } } | null;
+      if (outerEl && outerEl.style) {
+        outerEl.style.height = `${snapped}px`;
+      }
+    }
+  }, [keepHeightClip, visibleCount, effectiveCursor, effectiveSettled, fullBlocks, isComplete, s]);
+
   return (
     <View
+      ref={(node: unknown) => {
+        outerDomRef.current = node;
+      }}
       testID="assistant-message"
       style={
         clippedHeight !== undefined
@@ -1090,6 +1317,9 @@ export function StreamingAssistantMessage({
       }
     >
       <View
+        ref={(node: unknown) => {
+          innerDomRef.current = node;
+        }}
         collapsable={false}
         style={
           clippedHeight !== undefined
@@ -1116,6 +1346,7 @@ export function StreamingAssistantMessage({
           surface2Color={surface2Color}
           borderColor={borderColor}
           paragraphGap={paragraphGap}
+          onNativeVisibleBottom={keepHeightClip ? handleNativeVisibleBottom : undefined}
         />
       </View>
     </View>

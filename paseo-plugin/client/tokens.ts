@@ -483,9 +483,14 @@ export function diffStatColor(colors: TokenColors, kind: "added" | "removed"): s
   return kind === "added" ? colors.statusSuccess : colors.statusDanger;
 }
 
-/** `alpha` of `color`, as `rgba(...)`. */
-export function withAlpha(color: string, alpha: number): string {
+const WITH_ALPHA_RGB_CACHE_MAX = 64;
+const withAlphaRgbCache = new Map<string, string | null>();
+
+function resolveRgbPrefix(color: string): string | null {
+  const cached = withAlphaRgbCache.get(color);
+  if (cached !== undefined) return cached;
   const trimmed = color.trim();
+  let prefix: string | null = null;
   const hex = /^#([0-9a-f]{3,8})$/i.exec(trimmed);
   if (hex !== null) {
     const digits = hex[1];
@@ -496,16 +501,38 @@ export function withAlpha(color: string, alpha: number): string {
             .map((digit) => digit + digit)
             .join("")
         : digits;
-    if (full.length !== 6 && full.length !== 8) return trimmed;
-    const value = Number.parseInt(full.slice(0, 6), 16);
-    return `rgba(${(value >> 16) & 0xff}, ${(value >> 8) & 0xff}, ${value & 0xff}, ${alpha})`;
+    if (full.length === 6 || full.length === 8) {
+      const value = Number.parseInt(full.slice(0, 6), 16);
+      prefix = `rgba(${(value >> 16) & 0xff}, ${(value >> 8) & 0xff}, ${value & 0xff}, `;
+    } else {
+      // Preserve exact legacy fallback for malformed hex lengths (5/7 digits -> returns trimmed).
+      prefix = "";
+    }
+  } else {
+    const rgb = /^rgba?\(\s*(\d+)\s*[,\s]\s*(\d+)\s*[,\s]\s*(\d+)/i.exec(trimmed);
+    if (rgb !== null) {
+      prefix = `rgba(${rgb[1]}, ${rgb[2]}, ${rgb[3]}, `;
+    }
   }
-  const rgb = /^rgba?\(\s*(\d+)\s*[,\s]\s*(\d+)\s*[,\s]\s*(\d+)/i.exec(trimmed);
-  if (rgb !== null) return `rgba(${rgb[1]}, ${rgb[2]}, ${rgb[3]}, ${alpha})`;
-  // A colour we cannot take apart (a CSS variable, an `oklch()`, a named
-  // colour) keeps the bar and the coloured text but drops the wash: painting
-  // the line in the solid semantic colour would swallow the text on top of it.
-  return "transparent";
+  if (withAlphaRgbCache.size >= WITH_ALPHA_RGB_CACHE_MAX) {
+    const oldest = withAlphaRgbCache.keys().next().value;
+    if (oldest !== undefined) withAlphaRgbCache.delete(oldest);
+  }
+  withAlphaRgbCache.set(color, prefix);
+  return prefix;
+}
+
+/** `alpha` of `color`, as `rgba(...)`. */
+export function withAlpha(color: string, alpha: number): string {
+  const prefix = resolveRgbPrefix(color);
+  if (prefix === null) {
+    // A colour we cannot take apart (a CSS variable, an `oklch()`, a named
+    // colour) keeps the bar and the coloured text but drops the wash: painting
+    // the line in the solid semantic colour would swallow the text on top of it.
+    return "transparent";
+  }
+  if (prefix === "") return color.trim();
+  return `${prefix}${alpha})`;
 }
 
 /** The added/removed line wash for one theme. */

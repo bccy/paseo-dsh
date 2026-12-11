@@ -1719,11 +1719,11 @@ export function InlineToolCall({
     [colors, style, commandMaxHeight, expandedMaxHeight],
   );
 
-  const plainDiffLang = data.diff ? extensionOf(data.headline) : undefined;
-  const plainDiffMode = data.diff ? highlightModeFor(plainDiffLang) : "plain";
+  const plainDiffLang = expanded && canExpand && data.diff ? extensionOf(data.headline) : undefined;
+  const plainDiffMode = expanded && canExpand && data.diff ? highlightModeFor(plainDiffLang) : "plain";
   const plainDiffRows = useMemo(
     () =>
-      data.diff && hasBody
+      expanded && canExpand && data.diff && hasBody
         ? data.body.split("\n").map((line) => {
             const added = line.startsWith("+");
             const removed = line.startsWith("-");
@@ -1733,10 +1733,12 @@ export function InlineToolCall({
             };
           })
         : [],
-    [data.diff, hasBody, data.body],
+    [expanded, canExpand, data.diff, hasBody, data.body],
   );
   const genericLang = useMemo(
     () =>
+      expanded &&
+      canExpand &&
       !terminal &&
       data.search === null &&
       data.read === null &&
@@ -1746,7 +1748,7 @@ export function InlineToolCall({
       hasBody
         ? inferLang(data.headline, data.body)
         : undefined,
-    [terminal, data.search, data.read, data.diffBlock, data.web, data.diff, hasBody, data.headline, data.body],
+    [expanded, canExpand, terminal, data.search, data.read, data.diffBlock, data.web, data.diff, hasBody, data.headline, data.body],
   );
 
   const statusLabel = iconStatus === "idle" ? "" : text.rowStatus[iconStatus];
