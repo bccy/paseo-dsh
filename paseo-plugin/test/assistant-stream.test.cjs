@@ -6,13 +6,14 @@ const {
   INK_WAVE_WIDTH,
   PACER_COMPLETE_MAX_CPS,
   PACER_CRUISE_MAX_CPS,
-  buildStreamingCodeLines,
+  applyInlineStylesToRuns,
   buildWaveInkRuns,
   createLiveStreamTracker,
   hasGenUiFence,
   inkChromeAlpha,
   isStandaloneMarkdownImage,
   parseInkBlock,
+  parseSimpleInlineSpans,
   sanitizeStreamingMarkdownPrefix,
   selectVisibleWaveBlocks,
   shouldStreamAssistantMessage,
@@ -82,7 +83,21 @@ test("parseInkBlock tracks exact bodyStart/bodyEnd for headings, lists, blockquo
     bodyEnd: 48,
   });
 
-  assert.equal(parseInkBlock("包含 **加粗** 的行", 0), null);
+  const boldLine = parseInkBlock("包含 **加粗** 和 `code` 的行", 0);
+  assert.deepEqual(boldLine, {
+    kind: "paragraph",
+    text: "包含 加粗 和 code 的行",
+    bodyStart: 0,
+    bodyEnd: 15,
+    spans: [
+      { text: "包含 ", style: "plain", start: 0, end: 3 },
+      { text: "加粗", style: "bold", start: 3, end: 5 },
+      { text: " 和 ", style: "plain", start: 5, end: 8 },
+      { text: "code", style: "code", start: 8, end: 12 },
+      { text: " 的行", style: "plain", start: 12, end: 15 },
+    ],
+  });
+  assert.equal(parseInkBlock("包含 [链接](https://example.com) 的行", 0), null);
   assert.equal(parseInkBlock("| a | b |", 0), null);
 });
 
@@ -268,40 +283,38 @@ test("updateStreamingMarkdownBlocks matches full splitStreamingMarkdownBlocks ac
   );
 });
 
-test("buildStreamingCodeLines marks settled lines with null runs and matches wave progression without trailing unreached lines", () => {
-  const code = [
-    "const firstLine = 100;",
-    "const secondLine = 200;",
-    "",
-    "function compute(a, b) {",
-    "  return a + b;",
-    "}",
-  ].join("\n");
-  const bodyStart = 10;
-  // Place cursor inside line 4 ("function compute(a, b) {") well past line 1 so line 1 is settled.
-  const line4Start = bodyStart + code.indexOf("function compute");
-  const cursor = line4Start + 10;
-  const lines = buildStreamingCodeLines(code, bodyStart, cursor, 0, 16, 12);
+test("parseSimpleInlineSpans and applyInlineStylesToRuns stream bold/code spans without falling back to whole-block jumps", () => {
+  // Unclosed mid-stream bold/code still streams smoothly instead of flipping to RichMarkdownBlock.
+  const midBold = parseSimpleInlineSpans("前面 **正在输");
+  assert.deepEqual(midBold, {
+    text: "前面 正在输",
+    spans: [
+      { text: "前面 ", style: "plain", start: 0, end: 3 },
+      { text: "正在输", style: "bold", start: 3, end: 6 },
+    ],
+  });
+  const midCode = parseSimpleInlineSpans("查看 `assistant-str");
+  assert.deepEqual(midCode, {
+    text: "查看 assistant-str",
+    spans: [
+      { text: "查看 ", style: "plain", start: 0, end: 3 },
+      { text: "assistant-str", style: "code", start: 3, end: 16 },
+    ],
+  });
 
-  assert.ok(lines.length >= 4 && lines.length <= 6);
-  // Early lines well behind `cursor - waveWidth` are settled (`runs === null`, memo-friendly).
-  assert.equal(lines[0].settled, true);
-  assert.equal(lines[0].runs, null);
-  assert.equal(lines[0].text, "const firstLine = 100;");
-  // Active line carries smoothstep gradient runs (`alpha` strictly monotonic).
-  const activeLine = lines.find((l) => l.index === 3);
-  assert.ok(activeLine && !activeLine.settled && activeLine.runs && activeLine.runs.length >= 2);
-  for (let i = 1; i < activeLine.runs.length; i += 1) {
-    assert.ok(activeLine.runs[i].alpha < activeLine.runs[i - 1].alpha);
-  }
-  // Once settled past end + waveWidth, every line is settled with null runs.
-  const allSettled = buildStreamingCodeLines(code, bodyStart, bodyStart + code.length + 20, 0, 16, 12);
-  assert.equal(allSettled.length, 6);
-  assert.equal(allSettled.every((l) => l.settled && l.runs === null), true);
+  // Complex inline Markdown (links, math, underscores, pipes) still delegates to host Markdown.
+  assert.equal(parseSimpleInlineSpans("看 [文档](https://a.b)"), null);
+  assert.equal(parseSimpleInlineSpans("公式 $x+1$"), null);
 
-  // Trailing blank line in code block stays present once cursor reaches it (avoids 1-line settle jump).
-  const trailingBlank = "const x = 1;\n";
-  const tbLines = buildStreamingCodeLines(trailingBlank, 0, trailingBlank.length, 0, 16, 12);
-  assert.equal(tbLines.length, 2);
-  assert.equal(tbLines[1].text, "");
+  // Applying inline styles onto alpha runs preserves exact text and monotonic alphas.
+  const parsed = parseSimpleInlineSpans("这是 **重点强调** 与 `code` 示例段落");
+  assert.ok(parsed);
+  const rawRuns = buildWaveInkRuns(parsed.text, 0, 10, 0, 12, INK_LOOKAHEAD_CHARS);
+  const styledRuns = applyInlineStylesToRuns(rawRuns, parsed.spans);
+  assert.equal(
+    styledRuns.map((r) => r.text).join(""),
+    rawRuns.map((r) => r.text).join(""),
+  );
+  assert.ok(styledRuns.some((r) => r.style === "bold"));
+  assert.ok(styledRuns.some((r) => r.style === "code"));
 });

@@ -18,7 +18,7 @@ import {
   INK_FRAME_INTERVAL_MS,
   INK_LOOKAHEAD_CHARS,
   INK_WAVE_WIDTH,
-  buildStreamingCodeLines,
+  applyInlineStylesToRuns,
   buildWaveInkRuns,
   inkChromeAlpha,
   sanitizeStreamingMarkdownPrefix,
@@ -28,6 +28,7 @@ import {
   type InkAlphaRun,
   type InkBlockKind,
   type StreamingMarkdownBlock,
+  type StyledInlineSpan,
 } from "./assistant-stream-blocks";
 import { withAlpha } from "./tokens";
 
@@ -75,66 +76,82 @@ function nowMs(): number {
   return typeof perf?.now === "function" ? perf.now() : Date.now();
 }
 
-function renderAlphaRuns(runs: readonly InkAlphaRun[], baseColor: string) {
+function renderAlphaRuns(
+  runs: readonly InkAlphaRun[],
+  baseColor: string,
+  inlineCodeBg: string,
+) {
   if (runs.length === 0) return "";
-  if (runs.length === 1 && runs[0]!.alpha >= 0.995) return runs[0]!.text;
+  if (runs.length === 1 && runs[0]!.alpha >= 0.995 && (!runs[0]!.style || runs[0]!.style === "plain")) {
+    return runs[0]!.text;
+  }
   return runs.map((run, idx) => {
-    if (run.alpha >= 0.995) return run.text;
-    if (run.alpha <= INK_BLOOM_MIN_ALPHA) {
-      return (
-        <Text key={idx} style={{ color: "transparent" }}>
-          {run.text}
-        </Text>
-      );
+    const styleKind = run.style ?? "plain";
+    const isTransparent = run.alpha <= INK_BLOOM_MIN_ALPHA;
+    const isFull = run.alpha >= 0.995;
+    if (isFull && styleKind === "plain") return run.text;
+
+    const styleObj: TextStyle = {};
+    if (isTransparent) {
+      styleObj.color = "transparent";
+    } else if (!isFull) {
+      const tinted = withAlpha(baseColor, run.alpha);
+      if (tinted !== "transparent") styleObj.color = tinted;
+      else styleObj.opacity = run.alpha;
     }
-    const tinted = withAlpha(baseColor, run.alpha);
+    if (styleKind === "bold") {
+      styleObj.fontWeight = "600";
+    } else if (styleKind === "code") {
+      styleObj.fontFamily = MONO_FONT_FAMILY;
+      styleObj.fontSize = Math.max(12, CONTENT_FONT_SIZE - 2);
+      if (!isTransparent) {
+        const bg = isFull ? inlineCodeBg : withAlpha(inlineCodeBg, run.alpha);
+        if (bg !== "transparent") styleObj.backgroundColor = bg;
+      }
+    }
     return (
-      <Text key={idx} style={tinted !== "transparent" ? { color: tinted } : { opacity: run.alpha }}>
+      <Text key={idx} style={styleObj}>
         {run.text}
       </Text>
     );
   });
 }
 
-interface CodeLineViewProps {
-  text: string;
-  runs: readonly InkAlphaRun[] | null;
-  foregroundColor: string;
+function renderSettledInlineSpans(
+  text: string,
+  spans: readonly StyledInlineSpan[] | undefined,
+  inlineCodeBg: string,
+) {
+  if (!spans || spans.length === 0) return text;
+  return spans.map((span, idx) => {
+    if (span.style === "plain") return span.text;
+    if (span.style === "bold") {
+      return (
+        <Text key={idx} style={{ fontWeight: "600" }}>
+          {span.text}
+        </Text>
+      );
+    }
+    return (
+      <Text
+        key={idx}
+        style={{
+          fontFamily: MONO_FONT_FAMILY,
+          fontSize: Math.max(12, CONTENT_FONT_SIZE - 2),
+          backgroundColor: inlineCodeBg,
+        }}
+      >
+        {span.text}
+      </Text>
+    );
+  });
 }
-
-const CodeLineView = memo(function CodeLineView({
-  text,
-  runs,
-  foregroundColor,
-}: CodeLineViewProps): ReactElement {
-  const content =
-    runs === null
-      ? (text.length === 0 ? "\u200B" : text)
-      : (runs.length === 0 ? "\u200B" : renderAlphaRuns(runs, foregroundColor));
-  return (
-    <Text
-      selectable={false}
-      style={{
-        color: foregroundColor,
-        fontFamily: MONO_FONT_FAMILY,
-        fontSize: CODE_FONT_SIZE,
-        lineHeight: CODE_LINE_HEIGHT,
-      }}
-    >
-      {content}
-    </Text>
-  );
-});
 
 interface InkBlockViewProps {
   kind: InkBlockKind;
   text: string;
+  spans?: readonly StyledInlineSpan[];
   runs: readonly InkAlphaRun[] | null;
-  codeLines: readonly {
-    readonly index: number;
-    readonly text: string;
-    readonly runs: readonly InkAlphaRun[] | null;
-  }[] | null;
   selectable: boolean;
   marker: string;
   chromeAlpha: number;
@@ -150,8 +167,8 @@ interface InkBlockViewProps {
 const InkBlockView = memo(function InkBlockView({
   kind,
   text,
+  spans,
   runs,
-  codeLines,
   selectable,
   marker,
   chromeAlpha,
@@ -187,33 +204,25 @@ const InkBlockView = memo(function InkBlockView({
           padding: 12,
         }}
       >
-        {codeLines !== null ? (
-          codeLines.map((line) => (
-            <CodeLineView
-              key={line.index}
-              text={line.text}
-              runs={line.runs}
-              foregroundColor={foregroundColor}
-            />
-          ))
-        ) : (
-          <Text
-            selectable={selectable}
-            style={{
-              color: foregroundColor,
-              fontFamily: MONO_FONT_FAMILY,
-              fontSize: CODE_FONT_SIZE,
-              lineHeight: CODE_LINE_HEIGHT,
-            }}
-          >
-            {runs === null ? text : renderAlphaRuns(runs, baseColor)}
-          </Text>
-        )}
+        <Text
+          selectable={selectable}
+          style={{
+            color: foregroundColor,
+            fontFamily: MONO_FONT_FAMILY,
+            fontSize: CODE_FONT_SIZE,
+            lineHeight: CODE_LINE_HEIGHT,
+          }}
+        >
+          {runs === null ? text : renderAlphaRuns(runs, baseColor, surface2Color)}
+        </Text>
       </View>
     );
   }
 
-  const content = runs === null ? text : renderAlphaRuns(runs, baseColor);
+  const content =
+    runs === null
+      ? renderSettledInlineSpans(text, spans, surface2Color)
+      : renderAlphaRuns(runs, baseColor, surface2Color);
 
   if (kind === "blockquote") {
     return (
@@ -368,6 +377,7 @@ export function StreamingAssistantMessage({
     lastFrame: number;
     loopActive: boolean;
     seenRich: Set<number>;
+    fullBlocks: readonly StreamingMarkdownBlock[];
   } | null>(null);
 
   if (stateRef.current === null) {
@@ -392,6 +402,7 @@ export function StreamingAssistantMessage({
       lastFrame: 0,
       loopActive: false,
       seenRich: new Set<number>(),
+      fullBlocks: [],
     };
   }
   const s = stateRef.current;
@@ -464,10 +475,34 @@ export function StreamingAssistantMessage({
       s.lastFrame = now;
 
       const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, dt, s.isComplete, INK_WAVE_WIDTH);
-      s.cursorFloat = step.cursorUtf16;
+      let nextCursor = step.cursorUtf16;
+
+      // Avoid stalling on already-mounted whole-block `<RichMarkdownBlock>`s
+      // (tables, math, links) or stripped inline syntax markers (`**`/`` ` ``):
+      // glide across rich blocks in ~320ms and skip invisible marker slack.
+      const blocksNow = s.fullBlocks;
+      if (blocksNow.length > 0 && nextCursor < s.targetLen) {
+        for (let bi = 0; bi < blocksNow.length; bi += 1) {
+          const b = blocksNow[bi]!;
+          if (b.endOffset <= s.cursorFloat) continue;
+          if (b.startOffset >= s.cursorFloat) break;
+          if (b.ink === null) {
+            const spanLen = Math.max(1, b.endOffset - b.startOffset);
+            const richStep = (spanLen * Math.min(dt, 80)) / 320;
+            nextCursor = Math.min(b.endOffset + 1, Math.max(nextCursor, s.cursorFloat + richStep));
+          } else if (b.ink.bodyEnd < b.endOffset && nextCursor >= b.ink.bodyEnd) {
+            // All visible characters in this styled ink block are revealed;
+            // skip the stripped syntax-marker length so the next block starts immediately.
+            nextCursor = Math.max(nextCursor, b.endOffset);
+          }
+          break;
+        }
+      }
+
+      s.cursorFloat = nextCursor;
       s.rate = step.rateCps;
 
-      if (step.cursorUtf16 >= s.targetLen + INK_WAVE_WIDTH - 0.05) {
+      if (s.cursorFloat >= s.targetLen + INK_WAVE_WIDTH - 0.05) {
         s.cursorFloat = s.targetLen + INK_WAVE_WIDTH;
         s.settledFloor = s.targetLen;
         s.rate = 0;
@@ -508,6 +543,7 @@ export function StreamingAssistantMessage({
     blocksCacheRef.current = { text: fullText, blocks: next };
     return next;
   }, [fullText]);
+  s.fullBlocks = fullBlocks;
   const blocks = useMemo(
     () => selectVisibleWaveBlocks(fullBlocks, effectiveCursor, targetLen),
     [fullBlocks, effectiveCursor, targetLen],
@@ -527,14 +563,12 @@ export function StreamingAssistantMessage({
   const styleSig = `${foregroundColor}|${mutedColor}|${surface1Color}|${surface2Color}|${borderColor}|${paragraphGap}|${isComplete ? 1 : 0}`;
   const settledCacheRef = useRef<{
     styleSig: string;
-    lastCursor: number;
     elements: WeakMap<StreamingMarkdownBlock, ReactElement | null>;
     prefixCount: number;
     prefixBlocks: readonly StreamingMarkdownBlock[];
     prefixNodes: Array<ReactElement | null>;
   }>({
     styleSig: "",
-    lastCursor: -1,
     elements: new WeakMap(),
     prefixCount: 0,
     prefixBlocks: [],
@@ -543,32 +577,35 @@ export function StreamingAssistantMessage({
   const cache = settledCacheRef.current;
   if (cache.styleSig !== styleSig) {
     cache.styleSig = styleSig;
-    cache.lastCursor = effectiveCursor;
     cache.elements = new WeakMap();
     cache.prefixCount = 0;
     cache.prefixBlocks = [];
     cache.prefixNodes = [];
-  } else if (effectiveCursor < cache.lastCursor) {
-    // Cursor retreated (e.g. target shrank): re-evaluate settled status from index 0.
-    cache.lastCursor = effectiveCursor;
-    cache.prefixCount = 0;
-    cache.prefixBlocks = [];
-    cache.prefixNodes = [];
-  } else {
-    cache.lastCursor = effectiveCursor;
-    if (cache.prefixCount > 0) {
-      // Keep the cached settled prefix while its leading block references match.
-      let valid = Math.min(cache.prefixCount, blocks.length);
-      for (let i = 0; i < valid; i += 1) {
-        if (cache.prefixBlocks[i] !== blocks[i]) {
-          valid = i;
-          break;
-        }
+  } else if (cache.prefixCount > 0) {
+    // Keep every leading cached block whose reference still matches AND stays settled.
+    // Checking per-block settled status avoids wiping the whole prefix when
+    // pause/growth protection pulls `cursorFloat` back to `prev` while raising `settledFloor`.
+    let valid = Math.min(cache.prefixCount, blocks.length);
+    for (let i = 0; i < valid; i += 1) {
+      const b = blocks[i]!;
+      if (cache.prefixBlocks[i] !== b) {
+        valid = i;
+        break;
       }
-      if (valid !== cache.prefixCount) {
-        cache.prefixCount = valid;
-        cache.prefixNodes = cache.prefixNodes.slice(0, valid);
+      if (
+        b.ink !== null &&
+        !(b.ink.kind === "code" && b.ink.text.length === 0) &&
+        Number.isFinite(effectiveCursor) &&
+        b.ink.bodyEnd > effectiveSettled &&
+        effectiveCursor < b.ink.bodyEnd + INK_WAVE_WIDTH
+      ) {
+        valid = i;
+        break;
       }
+    }
+    if (valid !== cache.prefixCount) {
+      cache.prefixCount = valid;
+      cache.prefixNodes = cache.prefixNodes.slice(0, valid);
     }
   }
 
@@ -601,8 +638,8 @@ export function StreamingAssistantMessage({
               key={block.startOffset}
               kind={ink.kind}
               text={ink.text}
+              spans={ink.spans}
               runs={null}
-              codeLines={null}
               selectable={isComplete}
               marker={ink.marker ?? ""}
               chromeAlpha={1}
@@ -622,27 +659,15 @@ export function StreamingAssistantMessage({
         continue;
       }
 
-      const useLineSplitCode = ink.kind === "code" && ink.text.includes("\n");
-      const codeLines = useLineSplitCode
-        ? buildStreamingCodeLines(
-            ink.text,
-            ink.bodyStart,
-            effectiveCursor,
-            effectiveSettled,
-            INK_WAVE_WIDTH,
-            INK_LOOKAHEAD_CHARS,
-          )
-        : null;
-      const runs = useLineSplitCode
-        ? null
-        : buildWaveInkRuns(
-            ink.text,
-            ink.bodyStart,
-            effectiveCursor,
-            effectiveSettled,
-            INK_WAVE_WIDTH,
-            INK_LOOKAHEAD_CHARS,
-          );
+      const rawRuns = buildWaveInkRuns(
+        ink.text,
+        ink.bodyStart,
+        effectiveCursor,
+        effectiveSettled,
+        INK_WAVE_WIDTH,
+        INK_LOOKAHEAD_CHARS,
+      );
+      const runs = applyInlineStylesToRuns(rawRuns, ink.spans);
       const chromeAlpha = inkChromeAlpha(effectiveCursor, ink.bodyStart, ink.kind === "code" ? 10 : 14);
 
       children.push(
@@ -650,8 +675,8 @@ export function StreamingAssistantMessage({
           key={block.startOffset}
           kind={ink.kind}
           text={ink.text}
+          spans={ink.spans}
           runs={runs}
-          codeLines={codeLines}
           selectable={false}
           marker={ink.marker ?? ""}
           chromeAlpha={chromeAlpha}

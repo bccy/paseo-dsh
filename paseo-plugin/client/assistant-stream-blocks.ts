@@ -11,6 +11,15 @@
 
 export type InkBlockKind = "paragraph" | "heading" | "bullet" | "ordered" | "blockquote" | "code";
 
+export type InlineSpanStyle = "plain" | "bold" | "code";
+
+export interface StyledInlineSpan {
+  readonly text: string;
+  readonly style: InlineSpanStyle;
+  readonly start: number;
+  readonly end: number;
+}
+
 export interface ParsedInkBlock {
   readonly kind: InkBlockKind;
   readonly text: string;
@@ -18,6 +27,7 @@ export interface ParsedInkBlock {
   readonly bodyEnd: number;
   readonly level?: 1 | 2 | 3 | 4 | 5 | 6;
   readonly marker?: string;
+  readonly spans?: readonly StyledInlineSpan[];
 }
 
 export interface StreamingMarkdownBlock {
@@ -31,15 +41,7 @@ export interface StreamingMarkdownBlock {
 export interface InkAlphaRun {
   readonly text: string;
   readonly alpha: number;
-}
-
-export interface StreamingCodeLine {
-  readonly index: number;
-  readonly startOffset: number;
-  readonly endOffset: number;
-  readonly text: string;
-  readonly settled: boolean;
-  readonly runs: readonly InkAlphaRun[] | null;
+  readonly style?: InlineSpanStyle;
 }
 
 export interface RevealPacerStep {
@@ -56,7 +58,8 @@ const HEADING_RE = /^ {0,3}#{1,6}(?:\s|$)/;
 const HR_RE = /^ {0,3}(?:[-*_]\s*){3,}$/;
 const BLOCKQUOTE_RE = /^ {0,3}>/;
 const MATH_FENCE_RE = /^ {0,3}\$\$\s*$/;
-const INLINE_MD_RE = /[`*_[\]$<~\\|]/;
+const COMPLEX_INLINE_MD_RE = /[_[\]$<~\\|]/;
+const SIMPLE_INLINE_MD_RE = /[`*]/;
 const ATX_HEADING_BODY_RE = /^ {0,3}(#{1,6})\s+(.+)$/;
 const BULLET_BODY_RE = /^ {0,3}[-*+]\s+(.+)$/;
 const ORDERED_BODY_RE = /^ {0,3}(\d+[.)])\s+(.+)$/;
@@ -279,103 +282,123 @@ export function buildWaveInkRuns(
 }
 
 /**
- * Split a multi-line streaming code block into line-scoped wave descriptors so
- * already-settled lines skip React/CoreText work while preserving exact char
- * offsets and lookahead height with `buildWaveInkRuns`.
+ * Parse lightweight inline `**bold**` and `` `code` `` spans so normal prose,
+ * headings, lists, and blockquotes stream smoothly character-by-character
+ * instead of popping in as whole-block `<RichMarkdownBlock>` jumps.
+ *
+ * Returns `null` for complex inline Markdown (links, images, italics, math,
+ * escapes, pipes) so the host `<Markdown>` owns those faithfully.
  */
-export function buildStreamingCodeLines(
-  bodyText: string,
-  bodyStart: number,
-  cursorUtf16: number,
-  settledFloorUtf16 = 0,
-  waveWidth = INK_WAVE_WIDTH,
-  lookaheadChars = INK_LOOKAHEAD_CHARS,
-): StreamingCodeLine[] {
-  const len = bodyText.length;
-  if (len === 0) return [];
-  const rawLines = bodyText.split("\n");
-  const isAllSettled =
-    !Number.isFinite(cursorUtf16) || bodyStart + len <= settledFloorUtf16 || cursorUtf16 >= bodyStart + len + waveWidth;
+export function parseSimpleInlineSpans(
+  rawBody: string,
+): { text: string; spans: readonly StyledInlineSpan[] } | null {
+  if (rawBody.length === 0) return null;
+  if (COMPLEX_INLINE_MD_RE.test(rawBody)) return null;
+  if (!SIMPLE_INLINE_MD_RE.test(rawBody)) return { text: rawBody, spans: [] };
 
-  let globalLookEnd = bodyStart + len;
-  if (!isAllSettled) {
-    const localCursor = cursorUtf16 - bodyStart;
-    const localFloor = Math.max(0, Math.min(len, Math.floor(settledFloorUtf16 - bodyStart)));
-    const waveEnd = Math.min(
-      len,
-      Math.max(localFloor, snapUtf16GraphemeBoundary(bodyText, Math.ceil(localCursor))),
-    );
-    let lookEnd = waveEnd;
-    if (lookaheadChars > 0 && waveEnd < len) {
-      lookEnd = Math.min(len, waveEnd + lookaheadChars);
-      const maxSnap = Math.min(len, lookEnd + 6);
-      while (lookEnd < maxSnap && !/[\s\n.,!?;:，。！？；：]/.test(bodyText[lookEnd]!)) {
-        lookEnd += 1;
-      }
-      lookEnd = snapUtf16GraphemeBoundary(bodyText, lookEnd);
+  const spans: StyledInlineSpan[] = [];
+  let out = "";
+  let i = 0;
+  const len = rawBody.length;
+  const appendSpan = (seg: string, style: InlineSpanStyle) => {
+    if (seg.length === 0) return;
+    const prev = spans[spans.length - 1];
+    if (prev !== undefined && prev.style === style) {
+      spans[spans.length - 1] = {
+        text: prev.text + seg,
+        style,
+        start: prev.start,
+        end: prev.end + seg.length,
+      };
+    } else {
+      const start = out.length;
+      spans.push({ text: seg, style, start, end: start + seg.length });
     }
-    globalLookEnd = bodyStart + lookEnd;
+    out += seg;
+  };
+
+  while (i < len) {
+    const ch = rawBody[i]!;
+    if (ch === "`") {
+      // Multi-backtick inline code stays on host Markdown.
+      if (rawBody[i + 1] === "`") return null;
+      const close = rawBody.indexOf("`", i + 1);
+      if (close === -1) {
+        // Streaming mid-span: render inner text as code without jumping the block.
+        appendSpan(rawBody.slice(i + 1), "code");
+        break;
+      }
+      if (close === i + 1) return null;
+      appendSpan(rawBody.slice(i + 1, close), "code");
+      i = close + 1;
+      continue;
+    }
+    if (ch === "*") {
+      if (rawBody[i + 1] !== "*") {
+        // Single `*` italic/emphasis or bare trailing `*`: let host Markdown handle closed italic,
+        // or withhold a bare trailing `*` at the very end of a streaming line.
+        if (i === len - 1) break;
+        return null;
+      }
+      if (rawBody[i + 2] === "*") return null;
+      const close = rawBody.indexOf("**", i + 2);
+      if (close === -1) {
+        // Streaming mid-bold: render already-arrived bold chars smoothly.
+        let end = len;
+        if (rawBody[end - 1] === "*") end -= 1;
+        appendSpan(rawBody.slice(i + 2, end), "bold");
+        break;
+      }
+      const inner = rawBody.slice(i + 2, close);
+      if (inner.length === 0 || inner.includes("`") || inner.includes("*")) return null;
+      appendSpan(inner, "bold");
+      i = close + 2;
+      continue;
+    }
+    let next = i + 1;
+    while (next < len && rawBody[next] !== "`" && rawBody[next] !== "*") next += 1;
+    appendSpan(rawBody.slice(i, next), "plain");
+    i = next;
   }
 
-  const out: StreamingCodeLine[] = [];
-  let offset = bodyStart;
-  for (let i = 0; i < rawLines.length; i += 1) {
-    const lineText = rawLines[i]!;
-    const startOffset = offset;
-    const endOffset = offset + lineText.length;
-    offset = endOffset + 1;
+  if (out.length === 0) return null;
+  return { text: out, spans };
+}
 
-    if (!isAllSettled) {
-      if (startOffset > globalLookEnd) break;
-      if (startOffset === globalLookEnd && (lineText.length > 0 || cursorUtf16 < startOffset)) break;
+/**
+ * Intersect alpha runs with inline `bold`/`code` spans so styled paragraphs
+ * keep the exact same 0->1 smoothstep ink wave without falling back to whole-block pops.
+ */
+export function applyInlineStylesToRuns(
+  runs: readonly InkAlphaRun[],
+  spans: readonly StyledInlineSpan[] | undefined,
+): readonly InkAlphaRun[] {
+  if (!spans || spans.length === 0 || runs.length === 0) return runs;
+  const out: InkAlphaRun[] = [];
+  let spanIdx = 0;
+  let offset = 0;
+
+  for (let r = 0; r < runs.length; r += 1) {
+    const run = runs[r]!;
+    let pos = 0;
+    const runLen = run.text.length;
+    while (pos < runLen) {
+      const globalPos = offset + pos;
+      while (spanIdx < spans.length && spans[spanIdx]!.end <= globalPos) {
+        spanIdx += 1;
+      }
+      const span = spans[spanIdx];
+      if (span === undefined || span.start > globalPos) {
+        const nextBoundary = span !== undefined ? Math.min(runLen, span.start - offset) : runLen;
+        out.push({ text: run.text.slice(pos, nextBoundary), alpha: run.alpha, style: "plain" });
+        pos = nextBoundary;
+      } else {
+        const takeEnd = Math.min(runLen, span.end - offset);
+        out.push({ text: run.text.slice(pos, takeEnd), alpha: run.alpha, style: span.style });
+        pos = takeEnd;
+      }
     }
-
-    const settled =
-      isAllSettled ||
-      endOffset <= settledFloorUtf16 ||
-      cursorUtf16 >= endOffset + waveWidth;
-
-    if (settled) {
-      out.push({ index: i, startOffset, endOffset, text: lineText, settled: true, runs: null });
-      continue;
-    }
-
-    if (lineText.length === 0) {
-      out.push({
-        index: i,
-        startOffset,
-        endOffset,
-        text: lineText,
-        settled: false,
-        runs: [],
-      });
-      continue;
-    }
-
-    const lineLookCap = Math.max(0, Math.min(lineText.length, globalLookEnd - startOffset));
-    const localCursor = cursorUtf16 - startOffset;
-    if (localCursor <= 0) {
-      out.push({
-        index: i,
-        startOffset,
-        endOffset,
-        text: lineText,
-        settled: false,
-        runs: lineLookCap > 0 ? [{ text: lineText.slice(0, lineLookCap), alpha: 0 }] : [],
-      });
-      continue;
-    }
-
-    const lineVisibleText = lineLookCap < lineText.length ? lineText.slice(0, lineLookCap) : lineText;
-    const runs = buildWaveInkRuns(
-      lineVisibleText,
-      startOffset,
-      cursorUtf16,
-      settledFloorUtf16,
-      waveWidth,
-      lineLookCap,
-    );
-    out.push({ index: i, startOffset, endOffset, text: lineText, settled: false, runs });
+    offset += runLen;
   }
   return out;
 }
@@ -413,9 +436,16 @@ export function parseInkBlock(rawBlockText: string, blockStartOffset: number): P
   if (lines.every((l) => BLOCKQUOTE_RE.test(l))) {
     const stripped = lines.map((l) => l.replace(/^ {0,3}>\s?/, ""));
     const body = stripped.join("\n").trim();
-    if (body.length === 0 || INLINE_MD_RE.test(body)) return null;
+    const parsed = parseSimpleInlineSpans(body);
+    if (parsed === null) return null;
     const bodyStart = blockStartOffset + ((lines[0]?.length ?? 0) - (stripped[0]?.length ?? 0));
-    return { kind: "blockquote", text: body, bodyStart, bodyEnd: bodyStart + body.length };
+    return {
+      kind: "blockquote",
+      text: parsed.text,
+      bodyStart,
+      bodyEnd: bodyStart + parsed.text.length,
+      ...(parsed.spans.length > 0 ? { spans: parsed.spans } : {}),
+    };
   }
 
   if (lines.length > 1 || HR_RE.test(rawBlockText) || MATH_FENCE_RE.test(rawBlockText)) return null;
@@ -425,9 +455,17 @@ export function parseInkBlock(rawBlockText: string, blockStartOffset: number): P
     body: string,
     extra: Partial<ParsedInkBlock>,
   ): ParsedInkBlock | null => {
-    if (body.length === 0 || INLINE_MD_RE.test(body)) return null;
+    const parsed = parseSimpleInlineSpans(body);
+    if (parsed === null) return null;
     const bodyStart = blockStartOffset + Math.max(0, rawBlockText.indexOf(body));
-    return { kind, text: body, bodyStart, bodyEnd: bodyStart + body.length, ...extra };
+    return {
+      kind,
+      text: parsed.text,
+      bodyStart,
+      bodyEnd: bodyStart + parsed.text.length,
+      ...(parsed.spans.length > 0 ? { spans: parsed.spans } : {}),
+      ...extra,
+    };
   };
 
   const heading = ATX_HEADING_BODY_RE.exec(rawBlockText);
@@ -440,12 +478,15 @@ export function parseInkBlock(rawBlockText: string, blockStartOffset: number): P
   const ordered = ORDERED_BODY_RE.exec(rawBlockText);
   if (ordered !== null) return mkInline("ordered", ordered[2] ?? "", { marker: ordered[1] ?? "1." });
 
-  if (PENDING_SYNTAX_PREFIX_RE.test(rawBlockText) || INLINE_MD_RE.test(rawBlockText)) return null;
+  if (PENDING_SYNTAX_PREFIX_RE.test(rawBlockText)) return null;
+  const parsedPara = parseSimpleInlineSpans(rawBlockText);
+  if (parsedPara === null) return null;
   return {
     kind: "paragraph",
-    text: rawBlockText,
+    text: parsedPara.text,
     bodyStart: blockStartOffset,
-    bodyEnd: blockStartOffset + rawBlockText.length,
+    bodyEnd: blockStartOffset + parsedPara.text.length,
+    ...(parsedPara.spans.length > 0 ? { spans: parsedPara.spans } : {}),
   };
 }
 
