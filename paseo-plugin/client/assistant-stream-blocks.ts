@@ -84,21 +84,25 @@ const BULLET_BODY_RE = /^ {0,3}[-*+]\s+(.+)$/;
 const ORDERED_BODY_RE = /^ {0,3}(\d+[.)])\s+(.+)$/;
 const PENDING_SYNTAX_PREFIX_RE = /^ {0,3}(?:#+|[-*+]\s*$|\d+[.)]?\s*$|>\s*$)/;
 
-/** Official 30Hz horizontal ink cadence floor (1000/30 ms). */
-export const INK_FRAME_INTERVAL_MS = 1000 / 30;
-/** High-motion 60Hz hard floor (1000/60 ms) engaged automatically while vertical height is gliding. */
+/**
+ * Clean 30Hz horizontal ink cadence threshold (28ms gives ~5ms vsync jitter
+ * headroom on 60/120Hz displays so it locks steadily onto 33.33ms = 30.0fps
+ * without ever dropping to 50ms / 20fps).
+ */
+export const INK_FRAME_INTERVAL_MS = 28;
+/** High-motion 60Hz hard floor (1000/60 ms) engaged cleanly while vertical height is gliding. */
 export const INK_FAST_FRAME_INTERVAL_MS = 1000 / 60;
-/** Calm slow-fade ceiling (~22fps) when height is stationary and ink changes slowly. */
+/** Calm slow-fade ceiling (~22fps) for very slow stationary horizontal fades. */
 export const INK_CALM_FRAME_INTERVAL_MS = 46;
-/** Default/reference wave width (~2.4 CJK lines); live streaming derives width from rate × glyph fade time. */
-export const INK_WAVE_WIDTH = 56;
-/** Smooth asymptotic wave-width bounds (~0.8 line at calm pace up to ~6 lines on extreme bursts). */
-export const INK_WAVE_MIN_WIDTH = 18;
+/** Default/reference wave width (~3 CJK lines); live streaming scales smoothly across ~1.5..5.5 lines. */
+export const INK_WAVE_WIDTH = 72;
+/** Smooth asymptotic wave-width bounds (~1.2 lines calm, ~3.5-4.5 lines cruising, ~6 lines extreme bursts). */
+export const INK_WAVE_MIN_WIDTH = 24;
 export const INK_WAVE_MAX_WIDTH = 160;
 /** Target per-glyph ink-bloom fade duration (ms) used to derive wave width and tail settle speed. */
 export const INK_GLYPH_FADE_MS = 360;
 /** Default transparent pre-layout lookahead; scales proportionally with live wave width. */
-export const INK_LOOKAHEAD_CHARS = 24;
+export const INK_LOOKAHEAD_CHARS = 28;
 export const INK_LOOKAHEAD_MIN_CHARS = 16;
 export const INK_LOOKAHEAD_MAX_CHARS = 44;
 /** Proportional backlog-drain horizons (ms): smooths 100ms bridge packets and glides gently to a finish. */
@@ -138,10 +142,8 @@ export function stepDynamicWaveWidth(
     : INK_WAVE_WIDTH;
   const safeRate = Number.isFinite(rateCps) && rateCps > 0 ? rateCps : 0;
   const rawTarget = safeRate * (INK_GLYPH_FADE_MS / 1000);
-  const target = Math.max(
-    INK_WAVE_MIN_WIDTH,
-    INK_WAVE_MAX_WIDTH * Math.tanh(rawTarget / INK_WAVE_MAX_WIDTH),
-  );
+  const softSpan = INK_WAVE_MAX_WIDTH - INK_WAVE_MIN_WIDTH;
+  const target = INK_WAVE_MIN_WIDTH + softSpan * Math.tanh(rawTarget / softSpan);
   if (!Number.isFinite(dtMs) || dtMs <= 0) return safeCurrent;
   const clampedDt = Math.min(dtMs, 80);
   // Frame-rate invariant ~180ms exponential approach prevents abrupt visual width jumps.
@@ -159,12 +161,14 @@ export function dynamicLookaheadForWave(waveWidth: number): number {
 }
 
 /**
- * Self-regulating "breathing" frame interval driven purely by visual motion:
- * - Vertical height glide (line/block wraps pushing content upward): breathes up
- *   to 60fps (`INK_FAST_FRAME_INTERVAL_MS`) to keep per-frame vertical steps < ~1.5pt.
- * - Stationary horizontal ink bloom / tail settle: derives cadence from actual
- *   smoothstep opacity slope (`22..30fps`), avoiding redundant renders when no pixel
- *   crosses a perceptible alpha step.
+ * Self-regulating "breathing" frame interval snapped strictly to clean 60Hz/120Hz
+ * divisors to eliminate 3:2 pulldown judder (`16.7ms / 33.3ms` alternation):
+ * - Whenever vertical container height is actively gliding (`heightGap >= 0.8pt`
+ *   or `heightVel >= 10pt/s`), hold steady 60Hz (`INK_FAST_FRAME_INTERVAL_MS`)
+ *   so upward motion is completely uniform from start to finish.
+ * - Once height is stationary (horizontal ink bloom / tail settle), drop cleanly
+ *   to steady 30Hz (`INK_FRAME_INTERVAL_MS = 28ms`, zero 50ms jitter drops) or
+ *   calm ~22fps (`INK_CALM_FRAME_INTERVAL_MS`) on very slow streams.
  */
 export function computeBreathingFrameIntervalMs(input: BreathingFrameInput): number {
   const rateCps = Number.isFinite(input.rateCps) && input.rateCps > 0 ? input.rateCps : 0;
@@ -177,28 +181,19 @@ export function computeBreathingFrameIntervalMs(input: BreathingFrameInput): num
   const heightGap =
     Number.isFinite(input.heightGapPt) && input.heightGapPt > 0 ? input.heightGapPt : 0;
 
-  // Channel A: vertical motion (pre-emptively wakes 60fps as soon as a new line wrap lands).
-  const effectiveMotionPtPerSec = Math.max(heightVel, heightGap * 6);
-  const verticalIntervalMs =
-    effectiveMotionPtPerSec > 8 ? (1.5 / effectiveMotionPtPerSec) * 1000 : Number.POSITIVE_INFINITY;
-  const clampedVerticalMs = Math.max(
-    INK_FAST_FRAME_INTERVAL_MS,
-    Math.min(INK_CALM_FRAME_INTERVAL_MS, verticalIntervalMs),
-  );
+  // Clean 60Hz throughout the entire vertical height glide (no intermediate
+  // 20-27ms non-divisor intervals that cause 3:2 pulldown stutter).
+  if (heightGap >= 0.8 || heightVel >= 10) {
+    return INK_FAST_FRAME_INTERVAL_MS;
+  }
 
-  // Channel B: horizontal ink opacity slope (peak smoothstep slope = 1.5 * rate / waveWidth).
+  // Stationary horizontal ink: steady 30Hz normally, breathing down to ~22fps
+  // only when opacity changes slowly enough to be indistinguishable.
   const peakAlphaSlopePerSec = (1.5 * rateCps) / Math.max(1, waveWidth);
-  const inkIntervalMs =
-    peakAlphaSlopePerSec > 0.2 ? (0.055 / peakAlphaSlopePerSec) * 1000 : INK_CALM_FRAME_INTERVAL_MS;
-  const clampedHorizontalMs = Math.max(
-    INK_FRAME_INTERVAL_MS,
-    Math.min(INK_CALM_FRAME_INTERVAL_MS, inkIntervalMs),
-  );
-
-  const raw = Math.min(clampedVerticalMs, clampedHorizontalMs);
-  if (raw <= INK_FAST_FRAME_INTERVAL_MS) return INK_FAST_FRAME_INTERVAL_MS;
-  if (Math.abs(raw - INK_FRAME_INTERVAL_MS) < 0.5) return INK_FRAME_INTERVAL_MS;
-  return Math.round(raw);
+  if (peakAlphaSlopePerSec <= 1.45) {
+    return INK_CALM_FRAME_INTERVAL_MS;
+  }
+  return INK_FRAME_INTERVAL_MS;
 }
 
 /**

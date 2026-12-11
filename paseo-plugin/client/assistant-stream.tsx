@@ -623,6 +623,7 @@ export function StreamingAssistantMessage({
     s.loopActive = true;
 
     let budgetState: FrameBudgetState | null = null;
+    let lastIntervalMs = 0;
     const tick = () => {
       s.rafId = null;
       if (!s.loopActive) {
@@ -640,11 +641,19 @@ export function StreamingAssistantMessage({
         heightVelPtPerSec: s.heightVel,
         heightGapPt: heightGap,
       });
+      // When breathing cadence switches cleanly between 60Hz (height glide) and
+      // 30Hz (stationary horizontal ink), re-anchor at `lastActualMs` so the old
+      // interval's remainder never causes a 3:2 pulldown skip while still keeping
+      // `lastActualMs` to prevent sub-16ms emits on 120Hz displays.
+      if (budgetState !== null && lastIntervalMs !== 0 && lastIntervalMs !== frameIntervalMs) {
+        budgetState = { anchorMs: budgetState.lastActualMs, lastActualMs: budgetState.lastActualMs };
+      }
       const frame = advanceFrameBudget(budgetState, now, frameIntervalMs);
       if (!frame) {
         s.rafId = globalThis.requestAnimationFrame(tick);
         return;
       }
+      lastIntervalMs = frameIntervalMs;
       const dt = s.lastFrame === 0 ? Math.min(33, frameIntervalMs) : Math.max(1, now - s.lastFrame);
       s.lastFrame = now;
 
