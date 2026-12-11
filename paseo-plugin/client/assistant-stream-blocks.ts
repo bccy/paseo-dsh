@@ -77,16 +77,16 @@ export const INK_FRAME_INTERVAL_MS = 28;
 export const INK_WAVE_WIDTH = 72;
 /** Transparent pre-layout lookahead (~1.2 lines) feeding the critically-damped height smoother. */
 export const INK_LOOKAHEAD_CHARS = 28;
-export const PACER_DEJITTER_HORIZON_MS = 440;
-export const PACER_COMPLETE_HORIZON_MS = 800;
-export const PACER_OPENING_RATE_CPS = 36;
-export const PACER_CRUISE_MAX_CPS = 105;
-export const PACER_COMPLETE_MAX_CPS = 210;
-export const INK_TAIL_SETTLE_MS = 760;
+export const PACER_DEJITTER_HORIZON_MS = 340;
+export const PACER_COMPLETE_HORIZON_MS = 380;
+export const PACER_OPENING_RATE_CPS = 42;
+export const PACER_CRUISE_MAX_CPS = 640;
+export const PACER_COMPLETE_MAX_CPS = 1200;
+export const INK_TAIL_SETTLE_MS = 360;
 export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
-/** Critically-damped natural angular frequency (rad/s) for streaming height chase (~0.32s settle, zero overshoot). */
-export const SMOOTH_HEIGHT_OMEGA = 14;
+/** Critically-damped natural angular frequency (rad/s) for streaming height chase (~0.28s settle, zero overshoot). */
+export const SMOOTH_HEIGHT_OMEGA = 16;
 const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
 const SMOOTH_HEIGHT_VEL_EPSILON = 4;
 const INK_ALPHA_MERGE_TOLERANCE = 0.045;
@@ -214,9 +214,9 @@ export function stepRevealPacer(
   }
 
   const clampedDt = Math.min(dtMs, 80);
+  const tailRate = Math.max(24, (Math.max(1, waveWidth) * 1000) / INK_TAIL_SETTLE_MS);
   const unread = targetUtf16 - safeCursor;
   if (unread <= 0) {
-    const tailRate = Math.max(24, (Math.max(1, waveWidth) * 1000) / INK_TAIL_SETTLE_MS);
     const nextCursor = Math.min(settledTarget, safeCursor + (tailRate * clampedDt) / 1000);
     return {
       cursorUtf16: nextCursor,
@@ -226,12 +226,16 @@ export function stepRevealPacer(
 
   const maxCps = isComplete ? PACER_COMPLETE_MAX_CPS : PACER_CRUISE_MAX_CPS;
   const horizonMs = isComplete ? PACER_COMPLETE_HORIZON_MS : PACER_DEJITTER_HORIZON_MS;
-  const desiredRate = Math.max(22, Math.min(maxCps, (unread * 1000) / horizonMs));
+  // Once the reply is complete, pace directly toward `settledTarget` with a
+  // floor matching `tailRate` so the final ~30 chars never crawl at 22cps.
+  const remaining = isComplete ? settledTarget - safeCursor : unread;
+  const minCps = isComplete ? Math.max(180, tailRate) : 22;
+  const desiredRate = Math.max(minCps, Math.min(maxCps, (remaining * 1000) / horizonMs));
   const safeRate =
     Number.isFinite(currentRateCps) && currentRateCps > 0
       ? currentRateCps
       : Math.min(desiredRate, PACER_OPENING_RATE_CPS);
-  const alpha = isComplete ? 0.08 : desiredRate > safeRate ? 0.12 : 0.10;
+  const alpha = isComplete ? 0.28 : desiredRate > safeRate ? 0.24 : 0.16;
   const nextRate = Number((safeRate + (desiredRate - safeRate) * alpha).toFixed(2));
   const nextCursor = Math.min(settledTarget, safeCursor + (nextRate * clampedDt) / 1000);
   return { cursorUtf16: nextCursor, rateCps: nextCursor >= settledTarget ? 0 : nextRate };

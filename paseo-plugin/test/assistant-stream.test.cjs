@@ -146,20 +146,20 @@ test("sanitizeStreamingMarkdownPrefix withholds partial closing fences and bare 
   assert.equal(sanitizeStreamingMarkdownPrefix("Intro\n\n### 标题"), "Intro\n\n### 标题");
 });
 
-test("stepRevealPacer runs calm 30fps wave cadence and smoothly settles across final waveWidth", () => {
+test("stepRevealPacer runs elastic 30fps wave cadence and finishes promptly after complete", () => {
   assert.equal(INK_FRAME_INTERVAL_MS, 28);
   const first = stepRevealPacer(0, 0, 800, 33, false, INK_WAVE_WIDTH);
-  assert.ok(first.rateCps > 25 && first.rateCps < 55, `expected calm opening ramp, got ${first.rateCps}`);
+  assert.ok(first.rateCps > 35 && first.rateCps < 260, `expected smooth opening ramp, got ${first.rateCps}`);
   let rampRate = first.rateCps;
   for (let i = 0; i < 40; i += 1) {
     rampRate = stepRevealPacer(0, rampRate, 800, 33, false, INK_WAVE_WIDTH).rateCps;
   }
   assert.ok(
-    rampRate > 70 && rampRate <= PACER_CRUISE_MAX_CPS,
-    `expected unhurried streaming cruise <= ${PACER_CRUISE_MAX_CPS}, got ${rampRate}`,
+    rampRate > 300 && rampRate <= PACER_CRUISE_MAX_CPS,
+    `expected elastic streaming cruise <= ${PACER_CRUISE_MAX_CPS}, got ${rampRate}`,
   );
 
-  // Post-complete with large unread buffer eases gently above streaming cruise up to complete cap.
+  // Post-complete with unread buffer catches up promptly up to complete cap.
   let completeRate = rampRate;
   for (let i = 0; i < 40; i += 1) {
     completeRate = stepRevealPacer(0, completeRate, 800, 33, true, INK_WAVE_WIDTH).rateCps;
@@ -168,6 +168,20 @@ test("stepRevealPacer runs calm 30fps wave cadence and smoothly settles across f
     completeRate > PACER_CRUISE_MAX_CPS && completeRate <= PACER_COMPLETE_MAX_CPS,
     `expected post-complete glide in (${PACER_CRUISE_MAX_CPS}, ${PACER_COMPLETE_MAX_CPS}], got ${completeRate}`,
   );
+
+  // A 300-char remaining tail after `isComplete` finishes in <= 1.0s (<= 30 frames at 33ms).
+  let tailCursor = 900;
+  let tailRate = 300;
+  let tailFrames = 0;
+  for (let i = 0; i < 40; i += 1) {
+    const next = stepRevealPacer(tailCursor, tailRate, 1200, 33, true, INK_WAVE_WIDTH);
+    tailCursor = next.cursorUtf16;
+    tailRate = next.rateCps;
+    tailFrames += 1;
+    if (tailCursor >= 1200 + INK_WAVE_WIDTH) break;
+  }
+  assert.equal(tailCursor, 1200 + INK_WAVE_WIDTH);
+  assert.ok(tailFrames <= 30, `expected prompt <=1s post-complete settle, got ${tailFrames} frames`);
 
   assert.equal(inkChromeAlpha(10, 10), 0);
   assert.equal(inkChromeAlpha(22, 10, 12), 1);
