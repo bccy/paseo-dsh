@@ -26,6 +26,7 @@ import { useLayoutEffect, useRef } from "react";
 import { Animated, Platform, View } from "react-native";
 import { useAppActive } from "./app-active";
 import { useNativeClock } from "./shared-native-clock";
+import { getIndicatorSteps } from "./stream-reveal";
 
 /** `STATUS_RING_SIZE`: the ring's outer diameter. Fixed, see the module note. */
 export const STATUS_RING_SIZE = 12;
@@ -71,11 +72,12 @@ function isWebAnimatedElement(value: unknown): value is WebAnimatedElement {
   );
 }
 
-/** The host's `STATUS_RING_KEYFRAMES` / `STATUS_RING_TIMING`, verbatim. */
+/** The host's `STATUS_RING_KEYFRAMES` / `STATUS_RING_TIMING`, aligned to its 30Hz step grid. */
+const STATUS_RING_STEPS = getIndicatorSteps(STATUS_RING_PERIOD_MS);
 const WEB_KEYFRAMES = { transform: ["rotate(0deg)", "rotate(360deg)"] } as const;
 const WEB_TIMING = {
   duration: STATUS_RING_PERIOD_MS,
-  easing: "linear",
+  easing: `steps(${STATUS_RING_STEPS}, end)`,
   iterations: Number.POSITIVE_INFINITY,
 } as const;
 

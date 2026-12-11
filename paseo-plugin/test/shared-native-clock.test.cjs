@@ -224,3 +224,29 @@ test("stop during the lead-in cancels the pending start", () => {
     restoreNow();
   }
 });
+
+test("quantizeIndicatorEasing steps native clocks onto the official 30Hz grid and preserves endpoints", () => {
+  const harness = createClockHarness();
+  const { mod, restoreNow } = harness.load();
+  try {
+    // 900ms status ring -> 27 distinct steps @ 30Hz; sampling at 120Hz produces plateaus.
+    const ringCurve = mod.quantizeIndicatorEasing(undefined, 900);
+    const seen = new Set();
+    for (let i = 0; i < 108; i += 1) {
+      seen.add(Number(ringCurve(i / 108).toFixed(6)));
+    }
+    assert.equal(seen.size, 27, "900ms loop must sit on 27 even 30Hz positions");
+    assert.equal(ringCurve(0), 0);
+    assert.equal(ringCurve(1), 1);
+
+    // Custom symmetric pulse curve keeps 0 -> peak -> 0 loop endpoints intact after 30Hz stepping.
+    const pulseBase = (p) => (p < 0.5 ? p * 2 : (1 - p) * 2);
+    const pulseCurve = mod.quantizeIndicatorEasing(pulseBase, 1600);
+    assert.equal(pulseCurve(0), 0);
+    assert.equal(pulseCurve(0.5), 1);
+    assert.equal(pulseCurve(1), 0);
+  } finally {
+    mod.resetNativeClocksForTests();
+    restoreNow();
+  }
+});

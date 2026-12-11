@@ -34,6 +34,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { Animated, Easing } from "react-native";
+import { getIndicatorSteps } from "./stream-reveal";
 
 export interface NativeClockProfile {
   /** Full cycle duration in milliseconds. */
@@ -83,15 +84,33 @@ function canAnimate(): boolean {
   );
 }
 
-function linearEasing(): { easing?: (progress: number) => number } {
-  return typeof Easing?.linear === "function" ? { easing: Easing.linear } : {};
+/**
+ * Quantize an easing curve onto Paseo's official 30Hz indicator step grid
+ * (`INDICATOR_STEP_MS = 1000 / 30`). Because React Native pre-samples the
+ * easing into its native frame table, holding each step constant across
+ * consecutive vsync ticks avoids 60/120Hz layer invalidation on ProMotion
+ * displays while keeping exact endpoints (`0` and `1`) for seamless loops.
+ */
+export function quantizeIndicatorEasing(
+  baseEasing: ((progress: number) => number) | undefined,
+  durationMs: number,
+): (progress: number) => number {
+  const steps = getIndicatorSteps(durationMs);
+  const base =
+    baseEasing ??
+    (typeof Easing?.linear === "function" ? Easing.linear : (progress: number) => progress);
+  return (progress: number) => {
+    if (progress <= 0) return base(0);
+    if (progress >= 1) return base(1);
+    return base(Math.floor(progress * steps) / steps);
+  };
 }
 
 function makeLoop(channel: ChannelState): { start(): void; stop(): void } {
   const timing = Animated.timing(channel.value, {
     toValue: 1,
     duration: channel.periodMs,
-    ...(channel.easing === undefined ? linearEasing() : { easing: channel.easing }),
+    easing: quantizeIndicatorEasing(channel.easing, channel.periodMs),
     useNativeDriver: true,
   });
   return Animated.loop(timing);
@@ -122,10 +141,11 @@ function beginChannel(channel: ChannelState): void {
   // from the frozen phase, then hand over to the native loop from 0.
   channel.anchorMs = Date.now() - phase * channel.periodMs;
   channel.value.setValue(phase);
+  const remainingMs = Math.max(1, Math.round((1 - phase) * channel.periodMs));
   const timing = Animated.timing(channel.value, {
     toValue: 1,
-    duration: Math.max(1, Math.round((1 - phase) * channel.periodMs)),
-    ...linearEasing(),
+    duration: remainingMs,
+    easing: quantizeIndicatorEasing(undefined, remainingMs),
     useNativeDriver: true,
   });
   const partial = timing as unknown as ChannelState["partial"];

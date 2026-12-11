@@ -1,6 +1,13 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
+  INDICATOR_STEP_MS,
+  MAX_60HZ_FRAME_INTERVAL_MS,
+  advanceFrameBudget,
+  getIndicatorSteps,
+} = require("../client/stream-reveal.ts");
+
+const {
   INK_CALM_FRAME_INTERVAL_MS,
   INK_FAST_FRAME_INTERVAL_MS,
   INK_FRAME_INTERVAL_MS,
@@ -430,4 +437,51 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
   // Lookahead scales cleanly within bounds.
   assert.ok(dynamicLookaheadForWave(slowW) < dynamicLookaheadForWave(fastW));
   assert.ok(dynamicLookaheadForWave(fastW) <= 44);
+});
+
+test("advanceFrameBudget strictly caps all display refresh rates at <= 60Hz without 60Hz jitter drops", () => {
+  // Across 60/70/90/120/144/240Hz displays, 1 second of vsync ticks emits <= 61 frames (t=0..1000ms inclusive -> <=60 intervals/sec).
+  for (const hz of [60, 70, 90, 120, 144, 240]) {
+    const stepMs = 1000 / hz;
+    let lastEmit = null;
+    let emitted = 0;
+    for (let t = 0; t < 1000; t += stepMs) {
+      const frame = advanceFrameBudget(lastEmit, t, 8); // even an aggressive 8ms caller is capped to 60Hz
+      if (frame) {
+        lastEmit = frame.frameAtMs;
+        emitted += 1;
+      }
+    }
+    assert.ok(
+      emitted >= 55 && emitted <= 61,
+      `expected 60Hz cap on ${hz}Hz display, got ${emitted} frames/sec`,
+    );
+  }
+
+  // Standard 60Hz display with minor -0.4ms vsync jitter must not drop frames.
+  let jitterEmit = null;
+  let jitterCount = 0;
+  const jitterStep = MAX_60HZ_FRAME_INTERVAL_MS - 0.35;
+  for (let i = 0; i < 30; i += 1) {
+    const frame = advanceFrameBudget(jitterEmit, i * jitterStep, MAX_60HZ_FRAME_INTERVAL_MS);
+    if (frame) {
+      jitterEmit = frame.frameAtMs;
+      jitterCount += 1;
+    }
+  }
+  assert.equal(jitterCount, 30, "minor 60Hz vsync jitter must not drop frames");
+
+  // 30Hz indicator cadence emits ~30 frames/sec on a 120Hz ProMotion display.
+  let calmEmit = null;
+  let calmCount = 0;
+  for (let t = 0; t < 1000; t += 1000 / 120) {
+    const frame = advanceFrameBudget(calmEmit, t, INDICATOR_STEP_MS);
+    if (frame) {
+      calmEmit = frame.frameAtMs;
+      calmCount += 1;
+    }
+  }
+  assert.ok(calmCount >= 29 && calmCount <= 31, `expected 30Hz cadence on 120Hz screen, got ${calmCount}`);
+  assert.equal(getIndicatorSteps(900), 27);
+  assert.equal(getIndicatorSteps(1500), 45);
 });

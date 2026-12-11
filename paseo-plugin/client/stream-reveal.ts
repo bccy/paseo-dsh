@@ -26,6 +26,50 @@ export const STREAM_MAX_DURATION_MS = 760;
 export const STREAM_MAX_VISIBLE_CHARS = 48;
 /** Minimum interval between rendered stream ticks (~60fps cap). */
 export const STREAM_FRAME_INTERVAL_MS = 16;
+/** Official 60Hz hard frame interval ceiling (16.6667ms), matching Paseo's `text-reveal.ts`. */
+export const MAX_60HZ_FRAME_INTERVAL_MS = 1000 / 60;
+/** Official 30Hz indicator step grid (33.3333ms), matching Paseo's `indicator-motion/steps.ts`. */
+export const INDICATOR_STEP_MS = 1000 / 30;
+
+/** Whole number of 30Hz indicator steps closest to `periodMs` (at least 1). */
+export function getIndicatorSteps(periodMs: number): number {
+  return Math.max(1, Math.round(periodMs / INDICATOR_STEP_MS));
+}
+
+export interface FrameBudgetStep {
+  readonly elapsedMs: number;
+  readonly frameAtMs: number;
+}
+
+/**
+ * Phase-remainder frame gate enforcing a strict ceiling (never faster than
+ * `Math.max(MAX_60HZ_FRAME_INTERVAL_MS, minIntervalMs)`). Carries timing
+ * remainder forward so high-refresh displays (70/90/120/144/240Hz) stay
+ * mathematically <= 60.0Hz while standard 60Hz screens never drop frames on
+ * minor ±0.5ms vsync jitter.
+ */
+export function advanceFrameBudget(
+  previousFrameAtMs: number | null,
+  timestampMs: number,
+  minIntervalMs = MAX_60HZ_FRAME_INTERVAL_MS,
+): FrameBudgetStep | null {
+  const intervalMs = Math.max(
+    MAX_60HZ_FRAME_INTERVAL_MS,
+    Number.isFinite(minIntervalMs) ? minIntervalMs : MAX_60HZ_FRAME_INTERVAL_MS,
+  );
+  if (previousFrameAtMs === null) {
+    return { elapsedMs: intervalMs, frameAtMs: timestampMs };
+  }
+  const elapsedMs = timestampMs - previousFrameAtMs;
+  if (elapsedMs < intervalMs - 0.5) {
+    return null;
+  }
+  const remainder = elapsedMs >= intervalMs ? elapsedMs % intervalMs : 0;
+  return {
+    elapsedMs: Math.max(1, elapsedMs),
+    frameAtMs: timestampMs - remainder,
+  };
+}
 
 export interface InkTrailSegment {
   readonly text: string;

@@ -81,7 +81,12 @@ import {
   splitNativeMarqueeChunks,
   streamingTail,
 } from "./thinking-text";
-import { STREAM_FRAME_INTERVAL_MS } from "./stream-reveal";
+import {
+  INDICATOR_STEP_MS,
+  MAX_60HZ_FRAME_INTERVAL_MS,
+  STREAM_FRAME_INTERVAL_MS,
+  advanceFrameBudget,
+} from "./stream-reveal";
 import { BODY_INDENT, ROW_FONT_SIZE, ROW_GAP, ROW_LINE_HEIGHT, withAlpha } from "./tokens";
 import { useLocaleText } from "./use-locale";
 
@@ -376,7 +381,7 @@ function setDomMask(node: WebMarqueeDomNode, mask: string): void {
 }
 
 /**
- * Drives 60/120fps sub-pixel GPU `translate3d` leftward marquee scrolling on
+ * Drives up-to-60fps sub-pixel GPU `translate3d` leftward marquee scrolling on
  * Web/Safari with ZERO React re-renders per frame. Both layers rendered by
  * `TextShimmer` register their DOM refs here and stay sub-pixel synchronized.
  */
@@ -402,6 +407,7 @@ function useSmoothWebMarquee(
   const revealedPxRef = useRef<number>(0);
   const velocityPxRef = useRef<number>(0);
   const lastFrameRef = useRef<number>(0);
+  const lastEmitRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
   const lineWidthRef = useRef<number>(lineWidth);
   lineWidthRef.current = lineWidth;
@@ -533,11 +539,19 @@ function useSmoothWebMarquee(
       rafRef.current = null;
       if (!activeRef.current) {
         lastFrameRef.current = 0;
+        lastEmitRef.current = null;
         return;
       }
+      const frame = advanceFrameBudget(lastEmitRef.current, now, MAX_60HZ_FRAME_INTERVAL_MS);
+      if (!frame) {
+        rafRef.current = globalThis.requestAnimationFrame(tick);
+        return;
+      }
+      lastEmitRef.current = frame.frameAtMs;
       const curTargetW = maxContentWRef.current > 0 ? maxContentWRef.current : measureAllSlots();
       if (curTargetW <= 0) {
         lastFrameRef.current = 0;
+        lastEmitRef.current = null;
         return;
       }
       if (revealedPxRef.current > curTargetW) {
@@ -562,9 +576,11 @@ function useSmoothWebMarquee(
           applyToSlot(slot, metrics, curTargetW);
         }
         lastFrameRef.current = 0;
+        lastEmitRef.current = null;
       }
     };
     lastFrameRef.current = 0;
+    lastEmitRef.current = null;
     rafRef.current = globalThis.requestAnimationFrame(tick);
   };
 
@@ -1198,10 +1214,13 @@ function useLeftScrollText(
   const chars = useMemo(() => (normalized ? Array.from(normalized) : []), [normalized]);
   const targetLen = chars.length;
 
+  const appActive = useAppActive(active);
+  const effectiveActive = active && appActive;
   const cursorRef = useRef<number>(0);
   const targetRef = useRef<number>(targetLen);
-  const activeRef = useRef<boolean>(active);
+  const activeRef = useRef<boolean>(effectiveActive);
   const lastFrameRef = useRef<number>(0);
+  const lastEmitRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
   const prevResetKeyRef = useRef<string | number>(resetKey);
   const prevKeepAliveRef = useRef<boolean>(keepAlive);
@@ -1213,6 +1232,7 @@ function useLeftScrollText(
     prevKeepAliveRef.current = keepAlive;
     cursorRef.current = 0;
     lastFrameRef.current = 0;
+    lastEmitRef.current = null;
   } else {
     prevKeepAliveRef.current = keepAlive;
     // Never rewind to 0 mid-thought when markdown markers (`**`) or liveTail
@@ -1222,7 +1242,7 @@ function useLeftScrollText(
     }
   }
   targetRef.current = targetLen;
-  activeRef.current = active;
+  activeRef.current = effectiveActive;
 
   // Effect 1: Cancel any running rAF only on unmount or row switch (never on chunk arrival!).
   useEffect(() => {
@@ -1232,17 +1252,19 @@ function useLeftScrollText(
         rafRef.current = null;
       }
       lastFrameRef.current = 0;
+      lastEmitRef.current = null;
     };
   }, [resetKey]);
 
   // Effect 2: Start or pause the persistent rAF loop without tearing it down on new chunks.
   useEffect(() => {
-    if (!hasRaf || !active || targetLen === 0) {
+    if (!hasRaf || !effectiveActive || targetLen === 0) {
       if (rafRef.current !== null && typeof globalThis.cancelAnimationFrame === "function") {
         globalThis.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
       lastFrameRef.current = 0;
+      lastEmitRef.current = null;
       if (!keepAlive || targetLen === 0) {
         cursorRef.current = 0;
         setShownLen(0);
@@ -1260,9 +1282,17 @@ function useLeftScrollText(
       rafRef.current = null;
       if (!activeRef.current) {
         lastFrameRef.current = 0;
+        lastEmitRef.current = null;
         return;
       }
-      const dt = lastFrameRef.current === 0 ? 16 : Math.max(1, now - lastFrameRef.current);
+      // Cap fallback React-state left-scroll loop to Paseo's 30Hz step cadence.
+      const frame = advanceFrameBudget(lastEmitRef.current, now, INDICATOR_STEP_MS);
+      if (!frame) {
+        rafRef.current = globalThis.requestAnimationFrame(tick);
+        return;
+      }
+      lastEmitRef.current = frame.frameAtMs;
+      const dt = lastFrameRef.current === 0 ? 33 : Math.max(1, now - lastFrameRef.current);
       lastFrameRef.current = now;
 
       const nextCursor = advanceLeftScrollCursor(cursorRef.current, targetRef.current, dt);
@@ -1274,17 +1304,19 @@ function useLeftScrollText(
         rafRef.current = globalThis.requestAnimationFrame(tick);
       } else {
         lastFrameRef.current = 0;
+        lastEmitRef.current = null;
       }
     };
 
     if (cursorRef.current < targetRef.current && rafRef.current === null) {
       lastFrameRef.current = 0;
+      lastEmitRef.current = null;
       rafRef.current = globalThis.requestAnimationFrame(tick);
     } else if (cursorRef.current >= targetRef.current) {
       const clamped = Math.min(targetLen, Math.max(1, Math.floor(cursorRef.current)));
       setShownLen((prev) => (prev === clamped ? prev : clamped));
     }
-  }, [hasRaf, active, keepAlive, targetLen, normalized, resetKey]);
+  }, [hasRaf, effectiveActive, keepAlive, targetLen, normalized, resetKey]);
 
   if (!active || targetLen === 0) {
     return { text: "", active: false };

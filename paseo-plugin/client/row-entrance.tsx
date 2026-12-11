@@ -35,11 +35,13 @@ import {
 } from "./newest";
 import { claimCascadeDelay } from "./row-cascade";
 import {
+  MAX_60HZ_FRAME_INTERVAL_MS,
   STREAM_FRAME_INTERVAL_MS,
   STREAM_LEAD_DELAY_MS,
   STREAM_MAX_VISIBLE_CHARS,
   STREAM_TAIL_SETTLE_MS,
   STREAM_TRAIL_WIDTH,
+  advanceFrameBudget,
   buildInkTrailSegments,
   calcStreamDurationMs,
   splitRowStreamProgress,
@@ -927,7 +929,7 @@ export function useInkStreamReveal({
     let rafId: number | null = null;
     let timerId: ReturnType<typeof setTimeout> | null = null;
     const startAt = nowMs() + delayMs + targetRef.current.leadDelayMs;
-    let lastEmitAt = 0;
+    let lastEmitAt: number | null = null;
     let cachedLabel = "";
     let cachedSummary = "";
     let cachedStreamSummary = false;
@@ -977,7 +979,8 @@ export function useInkStreamReveal({
         return;
       }
 
-      if (lastEmitAt !== 0 && now - lastEmitAt < STREAM_FRAME_INTERVAL_MS) {
+      const frame = advanceFrameBudget(lastEmitAt, now, MAX_60HZ_FRAME_INTERVAL_MS);
+      if (!frame) {
         scheduleNext(tick);
         return;
       }
@@ -1017,7 +1020,7 @@ export function useInkStreamReveal({
         return;
       }
 
-      lastEmitAt = now;
+      lastEmitAt = frame.frameAtMs;
       setCursor(
         streamCursorAt(
           elapsed,

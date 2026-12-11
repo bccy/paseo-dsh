@@ -12,6 +12,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElem
 import { Animated, Easing, Platform, Text, View, type LayoutChangeEvent, type TextStyle } from "react-native";
 import { useAppActive } from "./app-active";
 import { claimCascadeDelay } from "./row-cascade";
+import { advanceFrameBudget } from "./stream-reveal";
 import {
   INK_BLOOM_DURATION_MS,
   INK_BLOOM_MIN_ALPHA,
@@ -510,7 +511,7 @@ export function StreamingAssistantMessage({
     }
     if (s.rafId !== null || s.delayTimer !== null) return;
 
-    let lastEmitAt = 0;
+    let lastEmitAt: number | null = null;
     const tick = () => {
       s.rafId = null;
       if (!s.loopActive) {
@@ -528,7 +529,8 @@ export function StreamingAssistantMessage({
         heightVelPtPerSec: s.heightVel,
         heightGapPt: heightGap,
       });
-      if (lastEmitAt !== 0 && now - lastEmitAt < frameIntervalMs) {
+      const frame = advanceFrameBudget(lastEmitAt, now, frameIntervalMs);
+      if (!frame) {
         s.rafId = globalThis.requestAnimationFrame(tick);
         return;
       }
@@ -594,7 +596,7 @@ export function StreamingAssistantMessage({
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
-      lastEmitAt = now;
+      lastEmitAt = frame.frameAtMs;
       setFrameTick((v) => (v + 1) & 0x7fffffff);
       s.rafId = globalThis.requestAnimationFrame(tick);
     };

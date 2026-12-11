@@ -81,8 +81,8 @@ const PENDING_SYNTAX_PREFIX_RE = /^ {0,3}(?:#+|[-*+]\s*$|\d+[.)]?\s*$|>\s*$)/;
 
 /** Nominal 30fps horizontal ink cadence floor (28ms -> steady 33.3ms). */
 export const INK_FRAME_INTERVAL_MS = 28;
-/** High-motion 60fps floor engaged automatically while vertical height is gliding. */
-export const INK_FAST_FRAME_INTERVAL_MS = 14;
+/** High-motion 60Hz hard floor (1000/60 ms) engaged automatically while vertical height is gliding. */
+export const INK_FAST_FRAME_INTERVAL_MS = 1000 / 60;
 /** Calm slow-fade ceiling (~22fps) when height is stationary and ink changes slowly. */
 export const INK_CALM_FRAME_INTERVAL_MS = 46;
 /** Default/reference wave width (~3 CJK lines); live streaming derives width from rate × glyph fade time. */
@@ -188,7 +188,8 @@ export function computeBreathingFrameIntervalMs(input: BreathingFrameInput): num
     Math.min(INK_CALM_FRAME_INTERVAL_MS, inkIntervalMs),
   );
 
-  return Math.round(Math.min(clampedVerticalMs, clampedHorizontalMs));
+  const raw = Math.min(clampedVerticalMs, clampedHorizontalMs);
+  return raw <= INK_FAST_FRAME_INTERVAL_MS ? INK_FAST_FRAME_INTERVAL_MS : Math.round(raw);
 }
 
 /**
