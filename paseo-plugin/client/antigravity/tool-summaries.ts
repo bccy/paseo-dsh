@@ -27,6 +27,13 @@ interface AgentCacheEntry {
   fetchedAt: number;
   inflight: Promise<void> | null;
   pendingForce: boolean;
+  /**
+   * A refresh was requested while the app was backgrounded. The resume bridge
+   * must run it once even when no running watcher is left (a `run_command`
+   * that finished in the background settles its watcher, but its row still
+   * needs the model-written summary).
+   */
+  pendingRefresh: boolean;
   listeners: Set<() => void>;
   runningWatchers: number;
   pollTimer: ReturnType<typeof setInterval> | null;
@@ -55,15 +62,15 @@ function detachAppActiveBridge(): void {
   }
 }
 
-function hasAnyRunningWatchers(): boolean {
+function hasAnyActiveWork(): boolean {
   for (const entry of agentCache.values()) {
-    if (entry.runningWatchers > 0) return true;
+    if (entry.runningWatchers > 0 || entry.pendingRefresh) return true;
   }
   return false;
 }
 
 function ensureAppActiveBridgeSubscription(): void {
-  if (unsubscribeAppActiveBridge !== null || appActiveBridge === null || !hasAnyRunningWatchers()) return;
+  if (unsubscribeAppActiveBridge !== null || appActiveBridge === null || !hasAnyActiveWork()) return;
   unsubscribeAppActiveBridge = appActiveBridge.subscribeAppActive((active) => {
     if (!active) {
       for (const entry of agentCache.values()) {
@@ -74,13 +81,30 @@ function ensureAppActiveBridgeSubscription(): void {
       }
       return;
     }
-    for (const [agentId, entry] of agentCache) {
-      if (entry.runningWatchers <= 0) continue;
-      if (entry.pollTimer === null) {
-        entry.pollTimer = setInterval(() => fetchSummaries(agentId, false), RUNNING_POLL_MS);
+    // Snapshot before refreshing: `fetchSummaries` -> `getEntry` deletes and
+    // re-inserts the touched entry to refresh its LRU position, and iterating a
+    // live Map while it is being reordered can visit the same entries forever
+    // (the P0 foreground-resume hang).
+    for (const [agentId, entry] of Array.from(agentCache.entries())) {
+      const pendingRefresh = entry.pendingRefresh;
+      const force = entry.pendingForce;
+      entry.pendingRefresh = false;
+      entry.pendingForce = false;
+      if (entry.runningWatchers > 0) {
+        if (entry.pollTimer === null) {
+          entry.pollTimer = setInterval(() => fetchSummaries(agentId, false), RUNNING_POLL_MS);
+        }
+        fetchSummaries(agentId, force);
+        continue;
       }
-      fetchSummaries(agentId, false);
+      // A refresh deferred while backgrounded still has to run once, but a
+      // finished tool must not resurrect a poll timer.
+      if (pendingRefresh) fetchSummaries(agentId, force);
     }
+    // Once deferred work is done and no watcher is left there is nothing to
+    // listen for; releasing here keeps the bridge from staying attached after
+    // a tool that finished in the background.
+    if (!hasAnyActiveWork()) detachAppActiveBridge();
   });
 }
 
@@ -96,6 +120,8 @@ function clearAgentCache(): void {
       entry.pollTimer = null;
     }
     entry.runningWatchers = 0;
+    entry.pendingRefresh = false;
+    entry.pendingForce = false;
   }
   agentCache.clear();
 }
@@ -132,6 +158,7 @@ function getEntry(agentId: string): AgentCacheEntry {
     fetchedAt: 0,
     inflight: null,
     pendingForce: false,
+    pendingRefresh: false,
     listeners: new Set(),
     runningWatchers: 0,
     pollTimer: null,
@@ -179,8 +206,17 @@ function summariesEqual(
 
 function fetchSummaries(agentId: string, force = false): void {
   const reader = activeReader;
-  if (!reader || !isSummariesAppActive()) return;
+  if (!reader) return;
   const entry = getEntry(agentId);
+  if (!isSummariesAppActive()) {
+    // Backgrounded: remember the work instead of the old silent drop, and keep
+    // the visibility bridge alive so the resume callback can run it. A tool
+    // that finished in the background has already released its watcher.
+    entry.pendingRefresh = true;
+    if (force) entry.pendingForce = true;
+    ensureAppActiveBridgeSubscription();
+    return;
+  }
   if (entry.inflight) {
     if (force) entry.pendingForce = true;
     return;
@@ -188,6 +224,7 @@ function fetchSummaries(agentId: string, force = false): void {
   if (!force && entry.fetchedAt > 0 && Date.now() - entry.fetchedAt < STALE_MS) return;
 
   entry.pendingForce = false;
+  entry.pendingRefresh = false;
   entry.inflight = reader(agentId)
     .then((data) => {
       if (activeReader !== reader) return;
@@ -222,7 +259,7 @@ function retainRunningPoll(agentId: string): () => void {
       clearInterval(entry.pollTimer);
       entry.pollTimer = null;
     }
-    if (!hasAnyRunningWatchers()) detachAppActiveBridge();
+    if (!hasAnyActiveWork()) detachAppActiveBridge();
   };
 }
 

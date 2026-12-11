@@ -86,10 +86,10 @@ function canAnimate(): boolean {
 
 /**
  * Quantize an easing curve onto Paseo's official 30Hz indicator step grid
- * (`INDICATOR_STEP_MS = 1000 / 30`). Because React Native pre-samples the
- * easing into its native frame table, holding each step constant across
- * consecutive vsync ticks avoids 60/120Hz layer invalidation on ProMotion
- * displays while keeping exact endpoints (`0` and `1`) for seamless loops.
+ * (`INDICATOR_STEP_MS = 1000 / 30`). This aligns indicator phase positions with
+ * the host's 30Hz step grid and preserves exact endpoints (`0` and `1`) for
+ * seamless loops (note: React Native's frame driver still samples the table at
+ * its native tick cadence, so actual power savings should be measured on device).
  */
 export function quantizeIndicatorEasing(
   baseEasing: ((progress: number) => number) | undefined,
@@ -156,9 +156,9 @@ function beginChannel(channel: ChannelState): void {
   }
   channel.partial = partial;
   partial.start((result) => {
-    if (channel.partial === partial) {
-      channel.partial = null;
-    }
+    // Ignore stale callbacks from an already-replaced or stopped partial run.
+    if (channel.partial !== partial) return;
+    channel.partial = null;
     if (!channel.running || result?.finished === false) return;
     startLoopFromZero(channel);
   });
@@ -183,11 +183,15 @@ function startChannel(channel: ChannelState): void {
 function stopChannel(channel: ChannelState): void {
   if (!channel.running) return;
   channel.running = false;
+  const wasPendingLeadIn = channel.startTimer !== null;
   if (channel.startTimer !== null) {
     clearTimeout(channel.startTimer);
     channel.startTimer = null;
   }
-  if (channel.easing === undefined) {
+  if (wasPendingLeadIn) {
+    // Stopped before the lead-in delay fired: nothing has moved yet, so freeze at 0.
+    channel.frozenPhase = 0;
+  } else if (channel.easing === undefined) {
     channel.frozenPhase = phaseAt(channel, Date.now());
   } else {
     channel.frozenPhase = 0;

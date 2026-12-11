@@ -1699,10 +1699,11 @@ export function InlineToolCall({
   const TOOL_BLOOM_TRAIL_WIDTH = 9;
   const isSubagentRow = data.subagent !== null;
   const stream = useInkStreamReveal({
+    enabled: !isSubagentRow,
     agentId,
     timestamp,
     rowKey,
-    liveHint: !isSubagentRow && liveArrivalHint,
+    liveHint: liveArrivalHint,
     label: isSubagentRow ? "" : effectiveLabel,
     summary: !isSubagentRow && showSummary ? headSummary : "",
     // Let fast completed tools finish their gentle rgba bloom instead of

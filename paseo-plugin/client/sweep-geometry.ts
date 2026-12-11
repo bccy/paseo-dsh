@@ -85,8 +85,13 @@ export function sweepOffset(elapsedMs: number, cycleMs: number = SWEEP_CYCLE_MS)
   return phase / SWEEP_BEAMS;
 }
 
-/** Concentric nested highlight layers per beam (zero adjacent slice seams on iOS Retina). */
-export const SWEEP_CONCENTRIC_LAYERS = 6;
+/**
+ * Concentric nested highlight layers per beam (zero adjacent slice seams on iOS Retina).
+ * Reduced from 6 to 4 equal-luminance rings (33% fewer native Animated.View containers
+ * and highlight subtrees per active row) while preserving peak opacity, beam width,
+ * and gentle <= 0.21 per-ring alpha steps via inverse raised-cosine placement.
+ */
+export const SWEEP_CONCENTRIC_LAYERS = 4;
 
 export interface ConcentricBeamLayer {
   /** Left inset within a single `[0, 1]` beam period. */
@@ -114,18 +119,24 @@ export function concentricBeamLayers(
   if (clampedPeak <= 0 || layerCount <= 0) return [];
   const layers: ConcentricBeamLayer[] = [];
   let prevCumulative = 0;
-  // Widths shrink smoothly from 86% (outer mist) to 16% (velvet core).
-  const outerW = 0.86;
-  const innerW = 0.16;
+  // Keep the full 86% soft outer shoulder on layer 0 (`left = 0.07, width = 0.86`)
+  // and place inner rings via the inverse raised-cosine bell with uniform equal
+  // cumulative-opacity increments (<= 0.21) so 4 layers preserve both beam width
+  // and exact peak opacity with zero seams.
   for (let i = 0; i < layerCount; i += 1) {
-    const frac = layerCount === 1 ? 1 : i / (layerCount - 1);
-    const widthInPeriod = outerW - (outerW - innerW) * frac;
-    const leftInPeriod = (1 - widthInPeriod) / 2;
-    // Sample our smooth raised-cosine bell at the midpoint of this concentric ring
-    // (or exact peak at the innermost core).
-    const u = i === layerCount - 1 ? 0.5 : leftInPeriod + (outerW - innerW) / (2 * Math.max(1, layerCount - 1));
-    const profile = i === layerCount - 1 ? 1 : beamPeriodProfile(u);
-    const targetCumulative = Math.max(prevCumulative, Math.min(clampedPeak, profile * clampedPeak));
+    let leftInPeriod: number;
+    let widthInPeriod: number;
+    if (i === 0 && layerCount > 1) {
+      leftInPeriod = 0.07;
+      widthInPeriod = 0.86;
+    } else {
+      const edgeProfile = (i + 0.5) / layerCount;
+      const wave = Math.pow(edgeProfile, 1 / 1.6);
+      const cosArg = Math.max(-1, Math.min(1, 1 - 2 * wave));
+      leftInPeriod = Number((Math.acos(cosArg) / (2 * Math.PI)).toFixed(4));
+      widthInPeriod = Number(Math.max(0.05, 1 - 2 * leftInPeriod).toFixed(4));
+    }
+    const targetCumulative = ((i + 1) / layerCount) * clampedPeak;
     const denom = Math.max(1e-6, 1 - prevCumulative);
     const layerAlpha = Math.max(0, Math.min(1, (targetCumulative - prevCumulative) / denom));
     layers.push({

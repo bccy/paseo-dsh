@@ -217,6 +217,8 @@ type Timer = ReturnType<typeof setTimeout>;
 const SUBAGENT_POLL_MS = 5000;
 const IDLE_POLL_MS = 30_000;
 const POLL_BATCH_SIZE = 100;
+/** Debounce for status-change driven refreshes; failure backoff can push it out. */
+const SOON_POLL_MS = 800;
 
 function chunk<T>(items: readonly T[], size: number): T[][] {
   const result: T[][] = [];
@@ -867,22 +869,36 @@ export function observeAgents(
   };
 
   let polling = false;
+  /**
+   * A forced refresh (manual button, foreground resume) requested while a poll
+   * is in flight. OR-merged so a burst of requests runs exactly one more poll
+   * after the in-flight one settles instead of being dropped or fanned out.
+   */
+  let pendingForceAll = false;
   async function pollSubagents(forceAll = false) {
     // Nothing to refresh for while the app is away; the resume path calls this
     // again as soon as it is active.
     if (!isAppActiveNow()) return;
+    if (polling || lifetime.signal.aborted) {
+      if (forceAll) pendingForceAll = true;
+      return;
+    }
     const generation = visibilityGeneration;
     const now = Date.now();
     const due: string[] = [];
     for (const agent of agents.values()) {
       if (!agent.workspace) continue;
       const prev = lastPolledAt.get(agent.id) ?? 0;
-      const hasRunningSubagents = (subagentCounts.get(agent.id)?.running ?? 0) > 0;
-      if (forceAll || agent.running || hasRunningSubagents || prev === 0 || now - prev >= IDLE_POLL_MS) {
+      if (forceAll) {
         due.push(agent.id);
+        continue;
       }
+      // Automatic polling is due-time driven per agent: a status-change burst
+      // must not drag every running agent into every poll.
+      const hasRunningSubagents = (subagentCounts.get(agent.id)?.running ?? 0) > 0;
+      const interval = agent.running || hasRunningSubagents ? SUBAGENT_POLL_MS : IDLE_POLL_MS;
+      if (prev === 0 || now - prev >= interval) due.push(agent.id);
     }
-    if (polling || lifetime.signal.aborted) return;
     if (due.length === 0) {
       scheduleSubagentPoll();
       return;
@@ -892,6 +908,8 @@ export function observeAgents(
       for (const batch of chunk(due, POLL_BATCH_SIZE)) {
         if (lifetime.signal.aborted) break;
         const subagentRes = await client.rpc(subagentCountsRpc, { agentIds: batch });
+        // A response started before the last background/foreground transition
+        // is stale: drop it without touching state, backoff, or scheduling.
         if (generation !== visibilityGeneration || lifetime.signal.aborted) return;
         for (const id of batch) {
           lastPolledAt.set(id, Date.now());
@@ -917,30 +935,44 @@ export function observeAgents(
       subagentRetryAfterAt = 0;
       publishWorkspaceSubagents();
     } catch (error) {
+      // Stale failures must not poison the new generation's backoff window.
+      if (generation !== visibilityGeneration || lifetime.signal.aborted) return;
       subagentPollFailures = Math.min(subagentPollFailures + 1, 4);
       const backoffMs = Math.min(IDLE_POLL_MS, SUBAGENT_POLL_MS * 2 ** (subagentPollFailures - 1));
       subagentRetryAfterAt = Date.now() + backoffMs;
       if (!lifetime.signal.aborted) console.warn("[dsh-paseo:antigravity] subagent count refresh failed", error);
     } finally {
       polling = false;
-      scheduleSubagentPoll();
+      if (pendingForceAll) {
+        pendingForceAll = false;
+        void pollSubagents(true);
+      } else if (generation === visibilityGeneration && !lifetime.signal.aborted) {
+        scheduleSubagentPoll();
+      }
     }
   }
 
   let soon: Timer | undefined;
   function pollSoon(forceAll = false) {
     clearTimeout(soon);
+    const backoffMs = Math.max(0, subagentRetryAfterAt - Date.now());
     soon = setTimeout(() => {
       soon = undefined;
       if (!isAppActiveNow()) return;
-      // A refresh requested during an in-flight poll must not be dropped: the
-      // poll can outlive the 800ms retry, so queue it once more behind that poll.
-      if (polling) {
+      // The backoff may have been extended after this timer was armed (another
+      // failure); re-arm instead of bypassing the fresher window.
+      if (!forceAll && subagentRetryAfterAt > Date.now()) {
+        pollSoon(forceAll);
+        return;
+      }
+      // A non-forced refresh requested during an in-flight poll waits for it to
+      // settle instead of racing a second sweep against the same agents.
+      if (!forceAll && polling) {
         pollSoon(forceAll);
         return;
       }
       void pollSubagents(forceAll);
-    }, 800);
+    }, Math.max(SOON_POLL_MS, backoffMs));
   }
   const startSubagentTimer = () => {
     scheduleSubagentPoll();
@@ -975,8 +1007,9 @@ export function observeAgents(
     }
     startVisibilityTimers();
     // Refresh once on resume: counts and orchestrator settings may be stale.
-    if (polling) pollSoon();
-    else void pollSubagents(true);
+    // `pollSubagents` merges a forced request into `pendingForceAll` when a
+    // pre-background poll is still in flight, so the refresh is never dropped.
+    void pollSubagents(true);
     void readOrchestrator(false, true);
   });
 

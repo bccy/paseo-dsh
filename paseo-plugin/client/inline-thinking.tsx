@@ -86,6 +86,7 @@ import {
   MAX_60HZ_FRAME_INTERVAL_MS,
   STREAM_FRAME_INTERVAL_MS,
   advanceFrameBudget,
+  type FrameBudgetState,
 } from "./stream-reveal";
 import { BODY_INDENT, ROW_FONT_SIZE, ROW_GAP, ROW_LINE_HEIGHT, withAlpha } from "./tokens";
 import { useLocaleText } from "./use-locale";
@@ -407,7 +408,7 @@ function useSmoothWebMarquee(
   const revealedPxRef = useRef<number>(0);
   const velocityPxRef = useRef<number>(0);
   const lastFrameRef = useRef<number>(0);
-  const lastEmitRef = useRef<number | null>(null);
+  const lastEmitRef = useRef<FrameBudgetState | null>(null);
   const rafRef = useRef<number | null>(null);
   const lineWidthRef = useRef<number>(lineWidth);
   lineWidthRef.current = lineWidth;
@@ -547,7 +548,7 @@ function useSmoothWebMarquee(
         rafRef.current = globalThis.requestAnimationFrame(tick);
         return;
       }
-      lastEmitRef.current = frame.frameAtMs;
+      lastEmitRef.current = frame.state;
       const curTargetW = maxContentWRef.current > 0 ? maxContentWRef.current : measureAllSlots();
       if (curTargetW <= 0) {
         lastFrameRef.current = 0;
@@ -584,14 +585,16 @@ function useSmoothWebMarquee(
     rafRef.current = globalThis.requestAnimationFrame(tick);
   };
 
-  // Cancel running rAF only on unmount or row switch.
-  useEffect(() => {
+  // Cancel running rAF in the same layout phase as startLoop so switching
+  // `resetKey` never lets a deferred passive cleanup cancel the newly started loop.
+  useCommitLayoutEffect(() => {
     return () => {
       if (rafRef.current !== null && typeof globalThis.cancelAnimationFrame === "function") {
         globalThis.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
       lastFrameRef.current = 0;
+      lastEmitRef.current = null;
     };
   }, [resetKey]);
 
@@ -1220,7 +1223,7 @@ function useLeftScrollText(
   const targetRef = useRef<number>(targetLen);
   const activeRef = useRef<boolean>(effectiveActive);
   const lastFrameRef = useRef<number>(0);
-  const lastEmitRef = useRef<number | null>(null);
+  const lastEmitRef = useRef<FrameBudgetState | null>(null);
   const rafRef = useRef<number | null>(null);
   const prevResetKeyRef = useRef<string | number>(resetKey);
   const prevKeepAliveRef = useRef<boolean>(keepAlive);
@@ -1291,7 +1294,7 @@ function useLeftScrollText(
         rafRef.current = globalThis.requestAnimationFrame(tick);
         return;
       }
-      lastEmitRef.current = frame.frameAtMs;
+      lastEmitRef.current = frame.state;
       const dt = lastFrameRef.current === 0 ? 33 : Math.max(1, now - lastFrameRef.current);
       lastFrameRef.current = now;
 
@@ -1386,7 +1389,12 @@ function useExpandedBodyInkReveal(
   const prevResetKeyRef = useRef<string | number>(resetKey);
   const prevTextRef = useRef<string>(text);
   const prevPlaceholderRef = useRef<boolean>(isPlaceholder);
-  const totalCpRef = useRef<number>(countCodePoints(text));
+  // Lazily initialize code-point count so collapsed/settled re-renders never
+  // scan the full thinking body on every React render.
+  const totalCpRef = useRef<number>(-1);
+  if (totalCpRef.current === -1) {
+    totalCpRef.current = open ? countCodePoints(text) : text.length;
+  }
   const cursorRef = useRef<number>(totalCpRef.current + EXPANDED_BLOOM_WAVE_WIDTH);
   const settledFloorRef = useRef<number>(totalCpRef.current);
   const frozenRef = useRef<{
@@ -1400,8 +1408,8 @@ function useExpandedBodyInkReveal(
   const lastFrameRef = useRef<number>(0);
   const [, setTick] = useState(0);
 
-  const snapSettled = (nextText: string) => {
-    const total = countCodePoints(nextText);
+  const snapSettled = (nextText: string, computeExact = true) => {
+    const total = computeExact ? countCodePoints(nextText) : nextText.length;
     totalCpRef.current = total;
     cursorRef.current = total + EXPANDED_BLOOM_WAVE_WIDTH;
     settledFloorRef.current = total;
@@ -1419,17 +1427,21 @@ function useExpandedBodyInkReveal(
     prevOpenRef.current = open;
     prevTextRef.current = text;
     prevPlaceholderRef.current = isPlaceholder;
-    snapSettled(text);
+    snapSettled(text, open);
   } else if (!open) {
+    const wasOpen = prevOpenRef.current;
+    const textChanged = text !== prevTextRef.current;
     prevOpenRef.current = false;
     prevTextRef.current = text;
     prevPlaceholderRef.current = isPlaceholder;
-    snapSettled(text);
+    if (wasOpen || textChanged) {
+      snapSettled(text, false);
+    }
   } else if (!prevOpenRef.current && open) {
     prevOpenRef.current = true;
     prevTextRef.current = text;
     prevPlaceholderRef.current = isPlaceholder;
-    snapSettled(text);
+    snapSettled(text, true);
   } else if (text !== prevTextRef.current) {
     const prevText = prevTextRef.current;
     const wasPlaceholder = prevPlaceholderRef.current;

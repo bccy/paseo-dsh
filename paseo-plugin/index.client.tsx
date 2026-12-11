@@ -335,7 +335,11 @@ function buildContributions(client: PluginClientContext): () => void {
             type: "plugin",
             kind: "dsh-assistant-stream",
             version: 1,
-            data: { text: item.text, phase },
+            data: {
+              text: item.text,
+              phase,
+              ...(messageId !== undefined ? { messageId } : {}),
+            },
           },
         ],
       };
@@ -345,7 +349,11 @@ function buildContributions(client: PluginClientContext): () => void {
   const unregisterAssistantStreamRenderer = client.addTimelineRenderer({
     kind: "dsh-assistant-stream",
     version: 1,
-    schema: z.object({ text: z.string(), phase: z.enum(["streaming", "complete"]) }),
+    schema: z.object({
+      text: z.string(),
+      phase: z.enum(["streaming", "complete"]),
+      messageId: z.string().optional(),
+    }),
     Component: StreamingAssistantMessage,
   });
 

@@ -75,9 +75,6 @@ interface WebDocument {
 }
 
 const ROW_ICON_SPIN_STEPS = getIndicatorSteps(ROW_ICON_SPIN_MS);
-// CSS applies `steps()` per keyframe segment (`0%->50%` and `50%->100%`), so
-// each half-period uses half the cycle's 30Hz step count to stay at 30Hz.
-const ROW_ICON_PULSE_HALF_STEPS = getIndicatorSteps(ROW_ICON_PULSE_MS / 2);
 
 const ROW_STATUS_ICON_CSS = `
 [data-testid="${ROW_ICON_SPIN_TEST_ID}"] {
@@ -91,7 +88,7 @@ const ROW_STATUS_ICON_CSS = `
 }
 
 [data-testid="${ROW_ICON_PULSE_TEST_ID}"] {
-  animation: dsh-row-icon-pulse ${ROW_ICON_PULSE_MS}ms steps(${ROW_ICON_PULSE_HALF_STEPS}, end) infinite;
+  animation: dsh-row-icon-pulse ${ROW_ICON_PULSE_MS}ms ease-in-out infinite;
   will-change: opacity, transform;
 }
 

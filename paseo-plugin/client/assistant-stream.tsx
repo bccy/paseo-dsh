@@ -12,14 +12,17 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElem
 import { Animated, Easing, Platform, Text, View, type LayoutChangeEvent, type TextStyle } from "react-native";
 import { useAppActive } from "./app-active";
 import { claimCascadeDelay } from "./row-cascade";
-import { advanceFrameBudget } from "./stream-reveal";
+import { advanceFrameBudget, type FrameBudgetState } from "./stream-reveal";
 import {
   INK_BLOOM_DURATION_MS,
   INK_BLOOM_MIN_ALPHA,
   INK_WAVE_MIN_WIDTH,
   INK_WAVE_WIDTH,
+  SMOOTH_HEIGHT_EPSILON_PT,
+  SMOOTH_HEIGHT_VEL_EPSILON,
   applyInlineStylesToRuns,
   buildWaveInkRuns,
+  commonDisplayPrefixLen,
   computeBreathingFrameIntervalMs,
   dynamicLookaheadForWave,
   inkChromeAlpha,
@@ -28,6 +31,7 @@ import {
   stepDynamicWaveWidth,
   stepRevealPacer,
   stepSmoothHeight,
+  totalBlockDisplayLength,
   updateStreamingMarkdownBlocks,
   type InkAlphaRun,
   type InkBlockKind,
@@ -39,6 +43,8 @@ import { withAlpha } from "./tokens";
 export interface AssistantStreamData {
   text: string;
   phase: "streaming" | "complete";
+  /** Stable host message identifier so timestamp merges never reset an active stream. */
+  messageId?: string;
 }
 
 const ASSISTANT_PADDING_VERTICAL = 12;
@@ -80,6 +86,22 @@ function nowMs(): number {
   return typeof perf?.now === "function" ? perf.now() : Date.now();
 }
 
+const RGBA_ALPHA_RE = /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/i;
+
+/** Scale an existing color's alpha multiplicatively so translucent surfaces never flash opaque mid-fade. */
+function scaleColorAlpha(color: string, factor: number): string {
+  const clamped = Math.max(0, Math.min(1, factor));
+  const match = RGBA_ALPHA_RE.exec(color.trim());
+  if (match !== null) {
+    const baseAlpha = Number.parseFloat(match[4]!);
+    if (Number.isFinite(baseAlpha)) {
+      const nextAlpha = Number(Math.max(0, Math.min(1, baseAlpha * clamped)).toFixed(3));
+      return nextAlpha <= 0 ? "transparent" : `rgba(${match[1]}, ${match[2]}, ${match[3]}, ${nextAlpha})`;
+    }
+  }
+  return withAlpha(color, clamped);
+}
+
 function renderAlphaRuns(
   runs: readonly InkAlphaRun[],
   baseColor: string,
@@ -109,7 +131,7 @@ function renderAlphaRuns(
       styleObj.fontFamily = MONO_FONT_FAMILY;
       styleObj.fontSize = Math.max(12, CONTENT_FONT_SIZE - 2);
       if (!isTransparent) {
-        const bg = isFull ? inlineCodeBg : withAlpha(inlineCodeBg, run.alpha);
+        const bg = isFull ? inlineCodeBg : scaleColorAlpha(inlineCodeBg, run.alpha);
         if (bg !== "transparent") styleObj.backgroundColor = bg;
       }
     }
@@ -358,20 +380,53 @@ export function StreamingAssistantMessage({
   layout,
 }: PluginTimelineItemProps<AssistantStreamData>): ReactElement {
   const isComplete = item.data.phase === "complete";
+  const streaming = !isComplete;
   const fullText = useMemo(() => {
     const norm = item.data.text.replace(/\r\n?/g, "\n");
     return isComplete ? norm : sanitizeStreamingMarkdownPrefix(norm);
   }, [item.data.text, isComplete]);
-  const targetLen = fullText.length;
+
+  // Incremental Markdown block parsing: reuses settled prefix block references
+  // across 10Hz streaming deltas, and re-parses on `streaming -> complete` even
+  // when `fullText` is unchanged so complete-state verbatim fidelity always holds.
+  const blocksCacheRef = useRef<{
+    text: string;
+    streaming: boolean;
+    blocks: readonly StreamingMarkdownBlock[];
+  }>({ text: "", streaming: true, blocks: [] });
+  const fullBlocks = useMemo(() => {
+    const prev = blocksCacheRef.current;
+    const next = updateStreamingMarkdownBlocks(prev.text, prev.blocks, fullText, streaming, prev.streaming);
+    blocksCacheRef.current = { text: fullText, streaming, blocks: next };
+    return next;
+  }, [fullText, streaming]);
+
+  // Unified display coordinates: every pacer/wave/settled offset lives in display
+  // space so stripped inline markers (`**`/` `) never make appended text skip fade-in.
+  const targetLen = totalBlockDisplayLength(fullBlocks);
   const reducedMotion = prefersReducedMotion();
   const hasRaf = typeof globalThis.requestAnimationFrame === "function";
+  // Prefer the stable `messageId` forwarded by the transformer so host timestamp
+  // updates during stream merges never restart a live reveal; fall back to a
+  // stable agent-scoped identity when `messageId` is absent.
+  const messageId =
+    typeof item.data.messageId === "string" && item.data.messageId.length > 0
+      ? item.data.messageId
+      : undefined;
+  const rowKey = messageId !== undefined ? `assistant:${agentId}:id:${messageId}` : `assistant:${agentId}`;
+  const cascadeKey =
+    messageId !== undefined
+      ? `assistant:${agentId}:id:${messageId}`
+      : `assistant:${timestamp instanceof Date ? timestamp.getTime() : String(timestamp)}`;
 
-  const stateRef = useRef<{
-    initialLen: number;
+  interface StreamLoopState {
+    rowKey: string;
+    initialRawLen: number;
     leadDelayMs: number;
     delayPending: boolean;
     targetLen: number;
     prevTargetLen: number;
+    prevBlocks: readonly StreamingMarkdownBlock[];
     isComplete: boolean;
     cursorFloat: number;
     settledFloor: number;
@@ -384,27 +439,48 @@ export function StreamingAssistantMessage({
     seenRich: Set<number>;
     fullBlocks: readonly StreamingMarkdownBlock[];
     everStreamed: boolean;
+    heightSettledAfterComplete: boolean;
     measuredHeight: number;
     displayHeight: number;
     heightVel: number;
-  } | null>(null);
+  }
 
-  if (stateRef.current === null) {
-    const isFresh = !isComplete && !reducedMotion && hasRaf && targetLen <= 120;
-    const initialLen = isFresh ? 0 : targetLen;
-    const rowKey = `assistant:${timestamp instanceof Date ? timestamp.getTime() : String(timestamp)}`;
+  const stopStreamState = (st: StreamLoopState) => {
+    st.loopActive = false;
+    if (st.delayTimer !== null) {
+      clearTimeout(st.delayTimer);
+      st.delayTimer = null;
+    }
+    if (st.rafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+      globalThis.cancelAnimationFrame(st.rafId);
+      st.rafId = null;
+    }
+    st.lastFrame = 0;
+  };
+
+  const stateRef = useRef<StreamLoopState | null>(null);
+
+  if (stateRef.current === null || stateRef.current.rowKey !== rowKey) {
+    if (stateRef.current !== null) {
+      stopStreamState(stateRef.current);
+    }
+    const isFresh = !isComplete && !reducedMotion && hasRaf && fullText.length <= 120;
+    const initialRawLen = isFresh ? 0 : fullText.length;
+    const initialDisplayLen = isFresh ? 0 : targetLen;
     const leadDelayMs = isFresh
-      ? Math.min(ASSISTANT_CASCADE_MAX_DELAY_MS, claimCascadeDelay(agentId, rowKey))
+      ? Math.min(ASSISTANT_CASCADE_MAX_DELAY_MS, claimCascadeDelay(agentId, cascadeKey))
       : 0;
     stateRef.current = {
-      initialLen,
+      rowKey,
+      initialRawLen,
       leadDelayMs,
       delayPending: leadDelayMs > 0,
       targetLen,
       prevTargetLen: targetLen,
+      prevBlocks: fullBlocks,
       isComplete,
       cursorFloat: isFresh ? 0 : targetLen + INK_WAVE_WIDTH,
-      settledFloor: initialLen,
+      settledFloor: initialDisplayLen,
       rate: 0,
       waveWidth: isFresh ? INK_WAVE_MIN_WIDTH : INK_WAVE_WIDTH,
       rafId: null,
@@ -412,8 +488,9 @@ export function StreamingAssistantMessage({
       lastFrame: 0,
       loopActive: false,
       seenRich: new Set<number>(),
-      fullBlocks: [],
+      fullBlocks,
       everStreamed: !isComplete,
+      heightSettledAfterComplete: isComplete,
       measuredHeight: 0,
       displayHeight: 0,
       heightVel: 0,
@@ -421,18 +498,30 @@ export function StreamingAssistantMessage({
   }
   const s = stateRef.current;
   s.isComplete = isComplete;
-  if (!isComplete) s.everStreamed = true;
+  s.fullBlocks = fullBlocks;
+  if (!isComplete) {
+    s.everStreamed = true;
+    s.heightSettledAfterComplete = false;
+  }
 
-  // Pause/growth protection (`inline-thinking.tsx`): never dim already-revealed text back down.
-  if (targetLen !== s.prevTargetLen) {
+  // Pause/growth protection in unified display coordinates: never dim already-revealed
+  // glyphs back down, and reposition both `settledFloor` and `cursorFloat` to the
+  // longest common display prefix if a non-append rewrite changes earlier text.
+  if (fullBlocks !== s.prevBlocks) {
     const prev = s.prevTargetLen;
+    const common = commonDisplayPrefixLen(s.prevBlocks, fullBlocks);
+    s.prevBlocks = fullBlocks;
     s.prevTargetLen = targetLen;
     s.targetLen = targetLen;
-    if (targetLen < prev) {
-      s.cursorFloat = Math.min(s.cursorFloat, targetLen + s.waveWidth);
-      s.settledFloor = Math.min(s.settledFloor, targetLen);
-      s.rate = 0;
-    } else if (s.cursorFloat > prev) {
+    if (targetLen < prev || common < prev) {
+      s.settledFloor = Math.min(s.settledFloor, common);
+      if (targetLen < prev) {
+        s.cursorFloat = Math.min(s.cursorFloat, targetLen + s.waveWidth);
+        s.rate = 0;
+      } else if (s.cursorFloat > common) {
+        s.cursorFloat = common;
+      }
+    } else if (targetLen > prev && s.cursorFloat > prev) {
       s.settledFloor = Math.max(s.settledFloor, prev);
       s.cursorFloat = prev;
     }
@@ -447,7 +536,14 @@ export function StreamingAssistantMessage({
   const [layoutWake, setLayoutWake] = useState<number>(0);
   const textNeedsLoop = targetLen > 0 && s.cursorFloat < targetLen + s.waveWidth - 0.05;
   const heightNeedsLoop =
-    s.everStreamed && s.measuredHeight > 0 && s.displayHeight < s.measuredHeight - 0.5;
+    s.everStreamed &&
+    !s.heightSettledAfterComplete &&
+    s.measuredHeight > 0 &&
+    (s.displayHeight < s.measuredHeight - SMOOTH_HEIGHT_EPSILON_PT ||
+      Math.abs(s.heightVel) > SMOOTH_HEIGHT_VEL_EPSILON);
+  if (isComplete && !textNeedsLoop && !heightNeedsLoop && s.everStreamed) {
+    s.heightSettledAfterComplete = true;
+  }
   const needsLoop = !reducedMotion && hasRaf && (textNeedsLoop || heightNeedsLoop);
   const appActive = useAppActive(needsLoop);
   s.loopActive = needsLoop && appActive;
@@ -456,7 +552,13 @@ export function StreamingAssistantMessage({
     (event: LayoutChangeEvent) => {
       const nextH = event?.nativeEvent?.layout?.height;
       if (!Number.isFinite(nextH) || nextH <= 0) return;
-      if (!s.everStreamed || reducedMotion || !hasRaf || s.measuredHeight === 0) {
+      if (
+        !s.everStreamed ||
+        s.heightSettledAfterComplete ||
+        reducedMotion ||
+        !hasRaf ||
+        s.measuredHeight === 0
+      ) {
         s.measuredHeight = nextH;
         s.displayHeight = nextH;
         s.heightVel = 0;
@@ -474,26 +576,18 @@ export function StreamingAssistantMessage({
       s.measuredHeight = nextH;
       // Always bump `layoutWake` when the loop is idle (or could be settling)
       // so the effect is guaranteed to restart and chase all the way to the bottom.
-      if (s.rafId === null && s.delayTimer === null && s.displayHeight < nextH - 0.5) {
+      if (s.rafId === null && s.delayTimer === null && s.displayHeight < nextH - SMOOTH_HEIGHT_EPSILON_PT) {
         setLayoutWake((v) => (v + 1) & 0x7fffffff);
       }
     },
     [hasRaf, reducedMotion, s],
   );
 
-  const cancelPending = () => {
-    if (s.delayTimer !== null) {
-      clearTimeout(s.delayTimer);
-      s.delayTimer = null;
-    }
-    if (s.rafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
-      globalThis.cancelAnimationFrame(s.rafId);
-      s.rafId = null;
-    }
-    s.lastFrame = 0;
-  };
+  const cancelPending = () => stopStreamState(s);
 
-  useEffect(() => cancelPending, []);
+  // Bind cleanup directly to the active state instance so both unmount and
+  // in-place `rowKey` swaps cleanly cancel the previous loop.
+  useEffect(() => () => stopStreamState(s), [s]);
 
   useEffect(() => {
     if (!needsLoop || !appActive) {
@@ -510,8 +604,11 @@ export function StreamingAssistantMessage({
       return;
     }
     if (s.rafId !== null || s.delayTimer !== null) return;
+    // Restore `loopActive` before starting so React StrictMode cleanup -> replay
+    // (which runs without a new render) never leaves the restarted rAF dead on frame 1.
+    s.loopActive = true;
 
-    let lastEmitAt: number | null = null;
+    let budgetState: FrameBudgetState | null = null;
     const tick = () => {
       s.rafId = null;
       if (!s.loopActive) {
@@ -520,7 +617,7 @@ export function StreamingAssistantMessage({
       }
       const now = nowMs();
       const heightGap =
-        s.everStreamed && s.measuredHeight > 0
+        s.everStreamed && !s.heightSettledAfterComplete && s.measuredHeight > 0
           ? Math.max(0, s.measuredHeight - s.displayHeight)
           : 0;
       const frameIntervalMs = computeBreathingFrameIntervalMs({
@@ -529,7 +626,7 @@ export function StreamingAssistantMessage({
         heightVelPtPerSec: s.heightVel,
         heightGapPt: heightGap,
       });
-      const frame = advanceFrameBudget(lastEmitAt, now, frameIntervalMs);
+      const frame = advanceFrameBudget(budgetState, now, frameIntervalMs);
       if (!frame) {
         s.rafId = globalThis.requestAnimationFrame(tick);
         return;
@@ -539,7 +636,7 @@ export function StreamingAssistantMessage({
 
       const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, dt, s.isComplete, s.waveWidth);
       let nextCursor = step.cursorUtf16;
-      // Dynamically expand/contract the ink wave (~1.2 to ~5.5 lines) with live
+      // Dynamically expand/contract the ink wave (~0.8 to ~5.5 lines) with live
       // reveal rate while keeping `settledFloor` strictly monotonic so already-solid
       // glyphs never dim back down when the wave widens.
       const nextWaveWidth =
@@ -549,22 +646,17 @@ export function StreamingAssistantMessage({
       s.waveWidth = nextWaveWidth;
 
       // Avoid stalling on already-mounted whole-block `<RichMarkdownBlock>`s
-      // (tables, math, links) or stripped inline syntax markers (`**`/`` ` ``):
-      // glide across rich blocks in ~320ms and skip invisible marker slack.
+      // (tables, math, links): glide across rich blocks in ~320ms in unified display space.
       const blocksNow = s.fullBlocks;
       if (blocksNow.length > 0 && nextCursor < s.targetLen) {
         for (let bi = 0; bi < blocksNow.length; bi += 1) {
           const b = blocksNow[bi]!;
-          if (b.endOffset <= s.cursorFloat) continue;
-          if (b.startOffset >= s.cursorFloat) break;
+          if (b.displayEnd <= s.cursorFloat) continue;
+          if (b.displayStart >= s.cursorFloat) break;
           if (b.ink === null) {
-            const spanLen = Math.max(1, b.endOffset - b.startOffset);
+            const spanLen = Math.max(1, b.displayEnd - b.displayStart);
             const richStep = (spanLen * Math.min(dt, 80)) / 320;
-            nextCursor = Math.min(b.endOffset + 1, Math.max(nextCursor, s.cursorFloat + richStep));
-          } else if (b.ink.bodyEnd < b.endOffset && nextCursor >= b.ink.bodyEnd) {
-            // All visible characters in this styled ink block are revealed;
-            // skip the stripped syntax-marker length so the next block starts immediately.
-            nextCursor = Math.max(nextCursor, b.endOffset);
+            nextCursor = Math.min(b.displayEnd, Math.max(nextCursor, s.cursorFloat + richStep));
           }
           break;
         }
@@ -581,7 +673,13 @@ export function StreamingAssistantMessage({
       }
 
       let heightDone = true;
-      if (s.everStreamed && s.measuredHeight > 0 && s.displayHeight < s.measuredHeight - 0.5) {
+      if (
+        s.everStreamed &&
+        !s.heightSettledAfterComplete &&
+        s.measuredHeight > 0 &&
+        (s.displayHeight < s.measuredHeight - SMOOTH_HEIGHT_EPSILON_PT ||
+          Math.abs(s.heightVel) > SMOOTH_HEIGHT_VEL_EPSILON)
+      ) {
         const hStep = stepSmoothHeight(s.displayHeight, s.heightVel, s.measuredHeight, dt);
         s.displayHeight = hStep.height;
         s.heightVel = hStep.velocity;
@@ -592,11 +690,12 @@ export function StreamingAssistantMessage({
       }
 
       if (textDone && heightDone) {
+        if (s.isComplete) s.heightSettledAfterComplete = true;
         s.lastFrame = 0;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
-      lastEmitAt = frame.frameAtMs;
+      budgetState = frame.state;
       setFrameTick((v) => (v + 1) & 0x7fffffff);
       s.rafId = globalThis.requestAnimationFrame(tick);
     };
@@ -612,26 +711,13 @@ export function StreamingAssistantMessage({
     } else {
       s.rafId = globalThis.requestAnimationFrame(tick);
     }
-  }, [needsLoop, appActive, targetLen, layoutWake]);
+  }, [s, needsLoop, appActive, targetLen, layoutWake]);
 
   const effectiveCursor = reducedMotion || !hasRaf || !textNeedsLoop ? Number.POSITIVE_INFINITY : s.cursorFloat;
   const effectiveSettled = reducedMotion || !hasRaf || !textNeedsLoop ? targetLen : s.settledFloor;
   const activeWaveWidth = s.waveWidth;
   const activeLookahead = dynamicLookaheadForWave(activeWaveWidth);
 
-  // Incremental Markdown block parsing: reuses settled prefix block references
-  // across 10Hz streaming deltas instead of re-splitting the entire message.
-  const blocksCacheRef = useRef<{
-    text: string;
-    blocks: readonly StreamingMarkdownBlock[];
-  }>({ text: "", blocks: [] });
-  const fullBlocks = useMemo(() => {
-    const prev = blocksCacheRef.current;
-    const next = updateStreamingMarkdownBlocks(prev.text, prev.blocks, fullText);
-    blocksCacheRef.current = { text: fullText, blocks: next };
-    return next;
-  }, [fullText]);
-  s.fullBlocks = fullBlocks;
   const blocks = useMemo(
     () => selectVisibleWaveBlocks(fullBlocks, effectiveCursor, targetLen),
     [fullBlocks, effectiveCursor, targetLen],
@@ -684,8 +770,8 @@ export function StreamingAssistantMessage({
         b.ink !== null &&
         !(b.ink.kind === "code" && b.ink.text.length === 0) &&
         Number.isFinite(effectiveCursor) &&
-        b.ink.bodyEnd > effectiveSettled &&
-        effectiveCursor < b.ink.bodyEnd + activeWaveWidth
+        b.displayEnd > effectiveSettled &&
+        effectiveCursor < b.displayEnd + activeWaveWidth
       ) {
         valid = i;
         break;
@@ -715,8 +801,8 @@ export function StreamingAssistantMessage({
       s.seenRich.add(block.startOffset);
       const isSettled =
         !Number.isFinite(effectiveCursor) ||
-        ink.bodyEnd <= effectiveSettled ||
-        effectiveCursor >= ink.bodyEnd + activeWaveWidth;
+        block.displayEnd <= effectiveSettled ||
+        effectiveCursor >= block.displayEnd + activeWaveWidth;
 
       if (isSettled) {
         let el = cache.elements.get(block);
@@ -749,14 +835,14 @@ export function StreamingAssistantMessage({
 
       const rawRuns = buildWaveInkRuns(
         ink.text,
-        ink.bodyStart,
+        block.displayStart,
         effectiveCursor,
         effectiveSettled,
         activeWaveWidth,
         activeLookahead,
       );
       const runs = applyInlineStylesToRuns(rawRuns, ink.spans);
-      const chromeAlpha = inkChromeAlpha(effectiveCursor, ink.bodyStart, ink.kind === "code" ? 10 : 14);
+      const chromeAlpha = inkChromeAlpha(effectiveCursor, block.displayStart, ink.kind === "code" ? 10 : 14);
 
       children.push(
         <InkBlockView
@@ -789,7 +875,7 @@ export function StreamingAssistantMessage({
           key={block.startOffset}
           text={block.text}
           gapPx={gapPx}
-          animate={!reducedMotion && !seen && block.startOffset >= s.initialLen}
+          animate={!reducedMotion && !seen && block.startOffset >= s.initialRawLen}
           fallbackColor={foregroundColor}
         />
       );
@@ -813,6 +899,7 @@ export function StreamingAssistantMessage({
   // true unconstrained height without ever clamping against the outer height.
   const keepHeightClip =
     s.everStreamed &&
+    !s.heightSettledAfterComplete &&
     !reducedMotion &&
     hasRaf &&
     s.measuredHeight > 0 &&

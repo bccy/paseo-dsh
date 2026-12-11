@@ -250,3 +250,47 @@ test("quantizeIndicatorEasing steps native clocks onto the official 30Hz grid an
     restoreNow();
   }
 });
+
+test("stale partial callback is ignored and stop during lead-in preserves zero phase", () => {
+  const harness = createClockHarness();
+  const { mod, restoreNow, withFakeNow } = harness.load();
+  const timer = harness.installTimerStub();
+  try {
+    withFakeNow();
+    // 1. Stop during lead-in after advancing wall clock: must NOT freeze a phantom phase.
+    const h0 = mod.acquireNativeClock("lead-zero", { periodMs: 1500, startDelayMs: 120 });
+    harness.advance(80);
+    h0.release();
+    assert.equal(timer.scheduled.size, 0);
+    const h1 = mod.acquireNativeClock("lead-zero", { periodMs: 1500, startDelayMs: 120 });
+    assert.equal(timer.scheduled.size, 1, "re-acquiring after cancelled lead-in must still run fresh lead-in (frozenPhase === 0)");
+    timer.fire();
+    assert.equal(harness.loops.starts, 1);
+
+    // 2. Pause mid-cycle -> resume (starts partial1) -> pause -> resume (starts partial2):
+    // a late finish callback from partial1 must NOT start a loop or clobber partial2.
+    harness.advance(500);
+    h1.release();
+    const beforeP1 = harness.timings.length;
+    const h2 = mod.acquireNativeClock("lead-zero", { periodMs: 1500, startDelayMs: 120 });
+    const partial1 = harness.timings[beforeP1];
+    assert.ok(partial1 !== undefined);
+    harness.advance(200);
+    h2.release();
+    const beforeP2 = harness.timings.length;
+    const h3 = mod.acquireNativeClock("lead-zero", { periodMs: 1500, startDelayMs: 120 });
+    const partial2 = harness.timings[beforeP2];
+    assert.ok(partial2 !== undefined);
+
+    const startsBeforeStale = harness.loops.starts;
+    partial1.finish(); // stale callback from replaced partial1
+    assert.equal(harness.loops.starts, startsBeforeStale, "stale partial callback must not start a loop");
+    partial2.finish(); // active partial2 completes normally
+    assert.equal(harness.loops.starts, startsBeforeStale + 1, "active partial callback hands over to loop");
+    h3.release();
+  } finally {
+    timer.restore();
+    mod.resetNativeClocksForTests();
+    restoreNow();
+  }
+});

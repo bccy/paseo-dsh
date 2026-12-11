@@ -36,38 +36,78 @@ export function getIndicatorSteps(periodMs: number): number {
   return Math.max(1, Math.round(periodMs / INDICATOR_STEP_MS));
 }
 
+export interface FrameBudgetState {
+  /** Theoretical phase anchor advanced by exact `intervalMs` steps (enforces long-term <= 60.0Hz). */
+  readonly anchorMs: number;
+  /** Actual timestamp of the most recently emitted frame (prevents duplicate/backwards emits). */
+  readonly lastActualMs: number;
+}
+
 export interface FrameBudgetStep {
   readonly elapsedMs: number;
   readonly frameAtMs: number;
+  readonly state: FrameBudgetState;
 }
 
+const MAX_BUDGET_STALL_MS = 250;
+
 /**
- * Phase-remainder frame gate enforcing a strict ceiling (never faster than
- * `Math.max(MAX_60HZ_FRAME_INTERVAL_MS, minIntervalMs)`). Carries timing
- * remainder forward so high-refresh displays (70/90/120/144/240Hz) stay
- * mathematically <= 60.0Hz while standard 60Hz screens never drop frames on
- * minor ±0.5ms vsync jitter.
+ * Phase-anchor frame gate enforcing a strict long-term ceiling (never faster
+ * than `Math.max(MAX_60HZ_FRAME_INTERVAL_MS, minIntervalMs)`).
+ *
+ * Unlike naive remainder resets, advancing `anchorMs` by whole theoretical
+ * intervals preserves negative jitter error so continuous slightly-fast ticks
+ * (e.g. 16.3ms) cannot exceed 60.0Hz long-term, while genuine 60Hz screens with
+ * zero-mean ±0.5ms vsync jitter drop zero frames. Duplicate timestamps are
+ * rejected, and backwards clock jumps or long stalls cleanly re-anchor.
  */
 export function advanceFrameBudget(
-  previousFrameAtMs: number | null,
+  previous: FrameBudgetState | null,
   timestampMs: number,
   minIntervalMs = MAX_60HZ_FRAME_INTERVAL_MS,
 ): FrameBudgetStep | null {
+  if (!Number.isFinite(timestampMs)) return null;
   const intervalMs = Math.max(
     MAX_60HZ_FRAME_INTERVAL_MS,
     Number.isFinite(minIntervalMs) ? minIntervalMs : MAX_60HZ_FRAME_INTERVAL_MS,
   );
-  if (previousFrameAtMs === null) {
-    return { elapsedMs: intervalMs, frameAtMs: timestampMs };
+  if (previous === null) {
+    const state: FrameBudgetState = { anchorMs: timestampMs, lastActualMs: timestampMs };
+    return { elapsedMs: intervalMs, frameAtMs: timestampMs, state };
   }
-  const elapsedMs = timestampMs - previousFrameAtMs;
-  if (elapsedMs < intervalMs - 0.5) {
+
+  const actualDelta = timestampMs - previous.lastActualMs;
+  // Forbid emitting two frames on the exact same timestamp.
+  if (actualDelta === 0) return null;
+  // Clock went backwards (e.g. Date.now fallback NTP adjustment): re-anchor cleanly.
+  if (actualDelta < 0) {
+    const state: FrameBudgetState = { anchorMs: timestampMs, lastActualMs: timestampMs };
+    return { elapsedMs: intervalMs, frameAtMs: timestampMs, state };
+  }
+  // Reject sub-frame double-emits on 120/144/240Hz screens (~10.3ms) while
+  // letting 90Hz (11.11ms) and zero-mean ±0.5ms 60Hz jitter stay smooth;
+  // long-term <= 60.0Hz average is strictly enforced by `anchorMs` below.
+  if (actualDelta < MAX_60HZ_FRAME_INTERVAL_MS * 0.62) {
     return null;
   }
-  const remainder = elapsedMs >= intervalMs ? elapsedMs % intervalMs : 0;
+
+  // Long stall / foreground resume: re-anchor cleanly without bursting catch-up frames.
+  if (actualDelta > MAX_BUDGET_STALL_MS || timestampMs - previous.anchorMs > intervalMs * 4) {
+    const state: FrameBudgetState = { anchorMs: timestampMs, lastActualMs: timestampMs };
+    return { elapsedMs: Math.min(actualDelta, MAX_BUDGET_STALL_MS), frameAtMs: timestampMs, state };
+  }
+
+  const sinceAnchor = timestampMs - previous.anchorMs;
+  if (sinceAnchor < intervalMs - 0.5) {
+    return null;
+  }
+  const steps = Math.max(1, Math.floor((sinceAnchor + 0.5) / intervalMs));
+  const nextAnchor = previous.anchorMs + steps * intervalMs;
+  const state: FrameBudgetState = { anchorMs: nextAnchor, lastActualMs: timestampMs };
   return {
-    elapsedMs: Math.max(1, elapsedMs),
-    frameAtMs: timestampMs - remainder,
+    elapsedMs: Math.max(1, actualDelta),
+    frameAtMs: nextAnchor,
+    state,
   };
 }
 

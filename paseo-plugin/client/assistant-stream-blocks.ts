@@ -33,6 +33,10 @@ export interface ParsedInkBlock {
 export interface StreamingMarkdownBlock {
   readonly startOffset: number;
   readonly endOffset: number;
+  /** Monotonic start offset in unified display coordinates across all blocks. */
+  readonly displayStart: number;
+  /** Monotonic end offset in unified display coordinates across all blocks. */
+  readonly displayEnd: number;
   readonly text: string;
   readonly gapBefore: "none" | "paragraph";
   readonly ink: ParsedInkBlock | null;
@@ -66,34 +70,35 @@ const BLOCKQUOTE_RE = /^ {0,3}>/;
 const MATH_FENCE_RE = /^ {0,3}\$\$\s*$/;
 /**
  * Only treat genuine non-trivial inline Markdown OUTSIDE backticks as needing
- * host `<Markdown>`: links/images (`[...](...)`, `![`), LaTeX (`$`), GFM
- * strikethrough (`~~`), backslash escapes (`\`), real HTML/autolinks (`<tag`,
- * `<https://`), and boundary-delimited `_italic_` / `__bold__`.
+ * host `<Markdown>`: links/images (`[...](...)`, `[...][...]`, `![`), LaTeX (`$`),
+ * GFM strikethrough (`~~`), backslash escapes (`\`), real HTML/autolinks (`<tag`,
+ * `<https://`), and boundary-delimited `_italic_` or `__bold__`.
  * Plain tildes (`0 ~ 300ms`), intra-word underscores (`foo_bar`), bare `<`,
- * and ANY punctuation inside `` `code` `` stay on the smooth ink-wave path.
+ * and ANY punctuation inside closed `` `code` `` stay on the smooth ink-wave path.
  */
-const PLAIN_COMPLEX_MD_RE = /!\[|\[[^\]]*\]\(|~~|\$|\\|<(?:https?:\/\/|[A-Za-z/])|(?:^|[\s(\[（【])_[^_\s]/;
+const PLAIN_COMPLEX_MD_RE =
+  /!\[|\[[^\]]*\]\(|\[[^\]]+\]\[|~~|\$|\\|<(?:https?:\/\/|[A-Za-z/])|(?:^|[\s(\[（【])(?:__[^\s_]|_[^_\s])/;
 const SIMPLE_INLINE_MD_RE = /[`*]/;
 const ATX_HEADING_BODY_RE = /^ {0,3}(#{1,6})\s+(.+)$/;
 const BULLET_BODY_RE = /^ {0,3}[-*+]\s+(.+)$/;
 const ORDERED_BODY_RE = /^ {0,3}(\d+[.)])\s+(.+)$/;
 const PENDING_SYNTAX_PREFIX_RE = /^ {0,3}(?:#+|[-*+]\s*$|\d+[.)]?\s*$|>\s*$)/;
 
-/** Nominal 30fps horizontal ink cadence floor (28ms -> steady 33.3ms). */
-export const INK_FRAME_INTERVAL_MS = 28;
+/** Official 30Hz horizontal ink cadence floor (1000/30 ms). */
+export const INK_FRAME_INTERVAL_MS = 1000 / 30;
 /** High-motion 60Hz hard floor (1000/60 ms) engaged automatically while vertical height is gliding. */
 export const INK_FAST_FRAME_INTERVAL_MS = 1000 / 60;
 /** Calm slow-fade ceiling (~22fps) when height is stationary and ink changes slowly. */
 export const INK_CALM_FRAME_INTERVAL_MS = 46;
-/** Default/reference wave width (~3 CJK lines); live streaming derives width from rate × glyph fade time. */
-export const INK_WAVE_WIDTH = 72;
-/** Smooth asymptotic wave-width bounds (~1 line at calm pace up to ~6 lines on extreme bursts). */
-export const INK_WAVE_MIN_WIDTH = 24;
+/** Default/reference wave width (~2.4 CJK lines); live streaming derives width from rate × glyph fade time. */
+export const INK_WAVE_WIDTH = 56;
+/** Smooth asymptotic wave-width bounds (~0.8 line at calm pace up to ~6 lines on extreme bursts). */
+export const INK_WAVE_MIN_WIDTH = 18;
 export const INK_WAVE_MAX_WIDTH = 160;
 /** Target per-glyph ink-bloom fade duration (ms) used to derive wave width and tail settle speed. */
 export const INK_GLYPH_FADE_MS = 360;
 /** Default transparent pre-layout lookahead; scales proportionally with live wave width. */
-export const INK_LOOKAHEAD_CHARS = 28;
+export const INK_LOOKAHEAD_CHARS = 24;
 export const INK_LOOKAHEAD_MIN_CHARS = 16;
 export const INK_LOOKAHEAD_MAX_CHARS = 44;
 /** Proportional backlog-drain horizons (ms): smooths 100ms bridge packets without lagging fast models. */
@@ -105,8 +110,8 @@ export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
 /** Critically-damped natural angular frequency (rad/s) for normal line-wrap glides (~0.30s settle, zero overshoot). */
 export const SMOOTH_HEIGHT_OMEGA = 15;
-const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
-const SMOOTH_HEIGHT_VEL_EPSILON = 4;
+export const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
+export const SMOOTH_HEIGHT_VEL_EPSILON = 4;
 /** Keep gradient span count bounded (~21 steps) even on wide burst waves so CoreText cost stays flat. */
 const INK_ALPHA_MERGE_TOLERANCE = 0.048;
 
@@ -120,8 +125,8 @@ export interface BreathingFrameInput {
 /**
  * Self-regulating ink-wave width derived from constant per-glyph fade duration
  * (`rateCps * INK_GLYPH_FADE_MS`) with a smooth `tanh` soft-knee compression so
- * slow streams stay compact (~1.2-1.6 lines), fast streams bloom across ~3.5-4.5 lines,
- * and extreme bursts never blur the whole screen.
+ * slow streams stay crisp (~18 chars / ~0.45s at 40cps), fast streams bloom across
+ * ~3.5-4.5 lines, and extreme bursts never blur the whole screen.
  */
 export function stepDynamicWaveWidth(
   currentWidth: number,
@@ -133,8 +138,10 @@ export function stepDynamicWaveWidth(
     : INK_WAVE_WIDTH;
   const safeRate = Number.isFinite(rateCps) && rateCps > 0 ? rateCps : 0;
   const rawTarget = safeRate * (INK_GLYPH_FADE_MS / 1000);
-  const softSpan = INK_WAVE_MAX_WIDTH - INK_WAVE_MIN_WIDTH;
-  const target = INK_WAVE_MIN_WIDTH + softSpan * Math.tanh(rawTarget / softSpan);
+  const target = Math.max(
+    INK_WAVE_MIN_WIDTH,
+    INK_WAVE_MAX_WIDTH * Math.tanh(rawTarget / INK_WAVE_MAX_WIDTH),
+  );
   if (!Number.isFinite(dtMs) || dtMs <= 0) return safeCurrent;
   const clampedDt = Math.min(dtMs, 80);
   // Frame-rate invariant ~180ms exponential approach prevents abrupt visual width jumps.
@@ -189,7 +196,9 @@ export function computeBreathingFrameIntervalMs(input: BreathingFrameInput): num
   );
 
   const raw = Math.min(clampedVerticalMs, clampedHorizontalMs);
-  return raw <= INK_FAST_FRAME_INTERVAL_MS ? INK_FAST_FRAME_INTERVAL_MS : Math.round(raw);
+  if (raw <= INK_FAST_FRAME_INTERVAL_MS) return INK_FAST_FRAME_INTERVAL_MS;
+  if (Math.abs(raw - INK_FRAME_INTERVAL_MS) < 0.5) return INK_FRAME_INTERVAL_MS;
+  return Math.round(raw);
 }
 
 /**
@@ -446,19 +455,62 @@ export function buildWaveInkRuns(
 }
 
 /**
+ * Code-span-aware whole-block check for complex Markdown constructs.
+ * Replaces valid inline code spans with a harmless placeholder before testing
+ * the full block so links spanning formatted text (e.g. `[**文档**](url)` or
+ * `` [`code`](url) ``) and `__bold__` are always detected and routed to host `<Markdown>`.
+ */
+function hasComplexMarkdownOutsideCode(rawBody: string, streaming: boolean): boolean {
+  let outside = "";
+  let i = 0;
+  const len = rawBody.length;
+  while (i < len) {
+    if (rawBody[i] === "`") {
+      if (rawBody[i + 1] === "`") return true;
+      const close = rawBody.indexOf("`", i + 1);
+      if (close === -1) {
+        if (streaming) {
+          outside += "X";
+          break;
+        }
+        outside += "`";
+        i += 1;
+        continue;
+      }
+      if (close === i + 1) return true;
+      outside += "X";
+      i = close + 1;
+      continue;
+    }
+    const nextTick = rawBody.indexOf("`", i);
+    if (nextTick === -1) {
+      outside += rawBody.slice(i);
+      break;
+    }
+    outside += rawBody.slice(i, nextTick);
+    i = nextTick;
+  }
+  return PLAIN_COMPLEX_MD_RE.test(outside);
+}
+
+/**
  * Parse lightweight inline `**bold**` and `` `code` `` spans so normal prose,
  * headings, lists, and blockquotes stream smoothly character-by-character
  * instead of popping in as whole-block `<RichMarkdownBlock>` jumps.
  *
  * Returns `null` for complex inline Markdown (links, images, italics, math,
- * escapes, pipes) so the host `<Markdown>` owns those faithfully.
+ * escapes, multi-backtick code, `__bold__`) so host `<Markdown>` owns those faithfully.
+ * When `streaming` is `false` (complete), unmatched `` ` ``, `*`, or `**` are
+ * preserved verbatim so completed replies never drop source characters.
  */
 export function parseSimpleInlineSpans(
   rawBody: string,
+  streaming = true,
 ): { text: string; spans: readonly StyledInlineSpan[] } | null {
   if (rawBody.length === 0) return null;
+  if (hasComplexMarkdownOutsideCode(rawBody, streaming)) return null;
   if (!SIMPLE_INLINE_MD_RE.test(rawBody)) {
-    return PLAIN_COMPLEX_MD_RE.test(rawBody) ? null : { text: rawBody, spans: [] };
+    return { text: rawBody, spans: [] };
   }
 
   const spans: StyledInlineSpan[] = [];
@@ -489,6 +541,12 @@ export function parseSimpleInlineSpans(
       if (rawBody[i + 1] === "`") return null;
       const close = rawBody.indexOf("`", i + 1);
       if (close === -1) {
+        if (!streaming) {
+          // Completed message: an unmatched backtick is literal text in CommonMark.
+          appendSpan("`", "plain");
+          i += 1;
+          continue;
+        }
         // Streaming mid-span: render inner text as code without jumping the block.
         appendSpan(rawBody.slice(i + 1), "code");
         break;
@@ -501,24 +559,46 @@ export function parseSimpleInlineSpans(
     }
     if (ch === "*") {
       if (rawBody[i + 1] !== "*") {
-        // Single `*` italic/emphasis or bare trailing `*`: let host Markdown handle closed italic,
-        // or withhold a bare trailing `*` at the very end of a streaming line.
-        if (i === len - 1) break;
+        // Bare trailing `*`: withhold mid-stream, preserve verbatim once complete (`src/*`).
+        if (i === len - 1) {
+          if (!streaming) {
+            appendSpan("*", "plain");
+            i += 1;
+            continue;
+          }
+          break;
+        }
         return null;
       }
       if (rawBody[i + 2] === "*") return null;
+      // CommonMark flanking rule: `**` followed by whitespace (e.g. Python `x ** 2 + y ** 2`
+      // or `** foo **`) is never a bold opener — delegate to host Markdown so operators are preserved.
+      if (i + 2 < len && /\s/.test(rawBody[i + 2]!)) {
+        return null;
+      }
       const close = rawBody.indexOf("**", i + 2);
       if (close === -1) {
+        if (!streaming) {
+          // Completed message: unmatched `**` (`abc**`) stays literal verbatim.
+          appendSpan("**", "plain");
+          i += 2;
+          continue;
+        }
         // Streaming mid-bold: render already-arrived bold chars smoothly.
         let end = len;
         if (rawBody[end - 1] === "*") end -= 1;
         const innerOpen = rawBody.slice(i + 2, end);
-        if (PLAIN_COMPLEX_MD_RE.test(innerOpen)) return null;
         appendSpan(innerOpen, "bold");
         break;
       }
       const inner = rawBody.slice(i + 2, close);
-      if (inner.length === 0 || inner.includes("`") || inner.includes("*") || PLAIN_COMPLEX_MD_RE.test(inner)) {
+      if (
+        inner.length === 0 ||
+        inner.includes("`") ||
+        inner.includes("*") ||
+        /\s/.test(inner[0]!) ||
+        /\s/.test(inner[inner.length - 1]!)
+      ) {
         return null;
       }
       appendSpan(inner, "bold");
@@ -528,7 +608,6 @@ export function parseSimpleInlineSpans(
     let next = i + 1;
     while (next < len && rawBody[next] !== "`" && rawBody[next] !== "*") next += 1;
     const plainChunk = rawBody.slice(i, next);
-    if (PLAIN_COMPLEX_MD_RE.test(plainChunk)) return null;
     appendSpan(plainChunk, "plain");
     i = next;
   }
@@ -588,7 +667,11 @@ function isFenceClose(line: string, markerChar: string, markerLen: number): bool
 }
 
 /** Parse one block into a lightweight `ParsedInkBlock`, or `null` when host `<Markdown>` is needed. */
-export function parseInkBlock(rawBlockText: string, blockStartOffset: number): ParsedInkBlock | null {
+export function parseInkBlock(
+  rawBlockText: string,
+  blockStartOffset: number,
+  streaming = true,
+): ParsedInkBlock | null {
   if (rawBlockText.length === 0) return null;
   const lines = rawBlockText.split("\n");
 
@@ -608,7 +691,7 @@ export function parseInkBlock(rawBlockText: string, blockStartOffset: number): P
   if (lines.every((l) => BLOCKQUOTE_RE.test(l))) {
     const stripped = lines.map((l) => l.replace(/^ {0,3}>\s?/, ""));
     const body = stripped.join("\n").trim();
-    const parsed = parseSimpleInlineSpans(body);
+    const parsed = parseSimpleInlineSpans(body, streaming);
     if (parsed === null) return null;
     const bodyStart = blockStartOffset + ((lines[0]?.length ?? 0) - (stripped[0]?.length ?? 0));
     return {
@@ -627,7 +710,7 @@ export function parseInkBlock(rawBlockText: string, blockStartOffset: number): P
     body: string,
     extra: Partial<ParsedInkBlock>,
   ): ParsedInkBlock | null => {
-    const parsed = parseSimpleInlineSpans(body);
+    const parsed = parseSimpleInlineSpans(body, streaming);
     if (parsed === null) return null;
     const bodyStart = blockStartOffset + Math.max(0, rawBlockText.indexOf(body));
     return {
@@ -651,7 +734,7 @@ export function parseInkBlock(rawBlockText: string, blockStartOffset: number): P
   if (ordered !== null) return mkInline("ordered", ordered[2] ?? "", { marker: ordered[1] ?? "1." });
 
   if (PENDING_SYNTAX_PREFIX_RE.test(rawBlockText) || TABLE_ROW_RE.test(rawBlockText)) return null;
-  const parsedPara = parseSimpleInlineSpans(rawBlockText);
+  const parsedPara = parseSimpleInlineSpans(rawBlockText, streaming);
   if (parsedPara === null) return null;
   return {
     kind: "paragraph",
@@ -785,11 +868,18 @@ function isTableStart(lines: readonly string[], index: number): boolean {
   );
 }
 
+function displayLengthOfBlock(text: string, ink: ParsedInkBlock | null): number {
+  if (ink !== null) return ink.text.length;
+  return Math.max(1, text.length);
+}
+
 function splitMarkdownBlocksFrom(
   normalizedText: string,
   baseOffset: number,
+  baseDisplayOffset: number,
   hasPreviousBlocks: boolean,
   initialPendingBlank: boolean,
+  streaming: boolean,
 ): StreamingMarkdownBlock[] {
   const lines = normalizedText.split("\n");
   const lineStarts: number[] = [];
@@ -800,6 +890,7 @@ function splitMarkdownBlocksFrom(
 
   const blocks: StreamingMarkdownBlock[] = [];
   let pendingBlank = initialPendingBlank;
+  let displayCursor = baseDisplayOffset;
   const pushBlock = (startLine: number, endLine: number, text: string, structural: boolean) => {
     if (text.trim().length === 0) return;
     const startOffset = lineStarts[startLine] ?? baseOffset;
@@ -811,7 +902,11 @@ function splitMarkdownBlocksFrom(
         : pendingBlank || structural
           ? "paragraph"
           : "none";
-    blocks.push({ startOffset, endOffset, text, gapBefore, ink: parseInkBlock(text, startOffset) });
+    const ink = parseInkBlock(text, startOffset, streaming);
+    const displayStart = displayCursor;
+    const displayEnd = displayStart + displayLengthOfBlock(text, ink);
+    displayCursor = displayEnd;
+    blocks.push({ startOffset, endOffset, displayStart, displayEnd, text, gapBefore, ink });
     pendingBlank = false;
   };
 
@@ -914,10 +1009,13 @@ function splitMarkdownBlocksFrom(
   return blocks;
 }
 
-/** Split a Markdown message into offset-keyed blocks with pre-parsed `ink` metadata. */
-export function splitStreamingMarkdownBlocks(rawText: string): StreamingMarkdownBlock[] {
+/** Split a Markdown message into offset-keyed blocks with pre-parsed `ink` and unified display coordinates. */
+export function splitStreamingMarkdownBlocks(
+  rawText: string,
+  streaming = true,
+): StreamingMarkdownBlock[] {
   const normalized = rawText.replace(/\r\n?/g, "\n");
-  return splitMarkdownBlocksFrom(normalized, 0, false, false);
+  return splitMarkdownBlocksFrom(normalized, 0, 0, false, false, streaming);
 }
 
 function hasBlankLineBetween(text: string, prevEndOffset: number, nextStartOffset: number): boolean {
@@ -927,48 +1025,101 @@ function hasBlankLineBetween(text: string, prevEndOffset: number, nextStartOffse
 }
 
 /**
+ * Total length of the message in unified display coordinates (stripped display
+ * text for ink blocks + stable advance length for rich blocks).
+ */
+export function totalBlockDisplayLength(blocks: readonly StreamingMarkdownBlock[]): number {
+  return blocks.length > 0 ? blocks[blocks.length - 1]!.displayEnd : 0;
+}
+
+/**
+ * Longest common prefix length in unified display coordinates between two block
+ * lists (O(changed blocks) via reference identity skip on settled prefixes).
+ */
+export function commonDisplayPrefixLen(
+  prevBlocks: readonly StreamingMarkdownBlock[],
+  nextBlocks: readonly StreamingMarkdownBlock[],
+): number {
+  const count = Math.min(prevBlocks.length, nextBlocks.length);
+  let common = 0;
+  for (let i = 0; i < count; i += 1) {
+    const a = prevBlocks[i]!;
+    const b = nextBlocks[i]!;
+    if (a === b) {
+      common = a.displayEnd;
+      continue;
+    }
+    if (a.displayStart !== b.displayStart || (a.ink === null) !== (b.ink === null)) {
+      return common;
+    }
+    const aStr = a.ink !== null ? a.ink.text : a.text;
+    const bStr = b.ink !== null ? b.ink.text : b.text;
+    const minLen = Math.min(aStr.length, bStr.length);
+    let k = 0;
+    while (k < minLen && aStr.charCodeAt(k) === bStr.charCodeAt(k)) k += 1;
+    common = a.displayStart + k;
+    if (k < aStr.length || k < bStr.length) return common;
+    common = a.displayEnd;
+  }
+  return common;
+}
+
+/**
  * Incrementally update streaming Markdown blocks when `nextText` appends to
  * `prevText`, reusing settled prefix block references (O(tail) instead of O(n))
  * while producing results strictly identical to `splitStreamingMarkdownBlocks`.
+ *
+ * Switching `streaming` -> `complete` always re-parses so complete-state
+ * verbatim fidelity applies even when `nextText === prevText`.
  */
 export function updateStreamingMarkdownBlocks(
   prevText: string,
   prevBlocks: readonly StreamingMarkdownBlock[],
   nextText: string,
+  streaming = true,
+  prevStreaming = streaming,
 ): readonly StreamingMarkdownBlock[] {
-  if (nextText === prevText) return prevBlocks;
+  if (nextText === prevText && streaming === prevStreaming) return prevBlocks;
   if (nextText.length === 0) return [];
   if (
+    streaming !== prevStreaming ||
     prevBlocks.length < 2 ||
     prevText.length === 0 ||
     prevText.includes("\r") ||
     nextText.includes("\r") ||
     !nextText.startsWith(prevText)
   ) {
-    return splitStreamingMarkdownBlocks(nextText);
+    return splitStreamingMarkdownBlocks(nextText, streaming);
   }
 
   // Re-parse from the last existing block so unfinished fences, tables, lists,
-  // or blockquotes absorb appended lines. Step back one more block if the
-  // preceding block contains `|` without an intervening blank line (the new
-  // suffix could complete a Markdown table separator row directly beneath it).
+  // or blockquotes absorb appended lines. Step back past preceding blocks that
+  // can absorb contiguous next lines (table headers with `|`, list items that
+  // may absorb indented continuations such as `  $$x$$`, or blockquotes).
   let keepCount = prevBlocks.length - 1;
   while (keepCount > 0) {
     const tailAnchor = prevBlocks[keepCount]!;
     const prevBlock = prevBlocks[keepCount - 1]!;
     if (tailAnchor.startOffset <= prevBlock.endOffset || nextText[tailAnchor.startOffset - 1] !== "\n") {
-      return splitStreamingMarkdownBlocks(nextText);
+      return splitStreamingMarkdownBlocks(nextText, streaming);
     }
     const blankBetween = hasBlankLineBetween(prevText, prevBlock.endOffset, tailAnchor.startOffset);
-    if (!blankBetween && prevBlock.text.includes("|")) {
+    if (
+      !blankBetween &&
+      (prevBlock.text.includes("|") ||
+        LIST_ITEM_START_RE.test(prevBlock.text) ||
+        BLOCKQUOTE_RE.test(prevBlock.text))
+    ) {
       keepCount -= 1;
       continue;
     }
     const tailBlocks = splitMarkdownBlocksFrom(
       nextText.slice(tailAnchor.startOffset),
       tailAnchor.startOffset,
+      prevBlock.displayEnd,
       true,
       blankBetween,
+      streaming,
     );
     if (tailBlocks.length === 0) return prevBlocks.slice(0, keepCount);
     const merged = prevBlocks.slice(0, keepCount);
@@ -976,18 +1127,18 @@ export function updateStreamingMarkdownBlocks(
     return merged;
   }
 
-  return splitStreamingMarkdownBlocks(nextText);
+  return splitStreamingMarkdownBlocks(nextText, streaming);
 }
 
-/** O(log N) prefix selector returning all blocks reached by `cursorUtf16` with zero re-parsing. */
+/** O(log N) prefix selector returning all blocks reached by `cursorDisplay` with zero re-parsing. */
 export function selectVisibleWaveBlocks(
   fullBlocks: readonly StreamingMarkdownBlock[],
-  cursorUtf16: number,
-  targetUtf16: number,
+  cursorDisplay: number,
+  targetDisplay: number,
 ): readonly StreamingMarkdownBlock[] {
-  if (fullBlocks.length === 0 || targetUtf16 <= 0) return [];
-  if (!Number.isFinite(cursorUtf16) || cursorUtf16 >= targetUtf16) return fullBlocks;
-  const reached = Math.ceil(cursorUtf16);
+  if (fullBlocks.length === 0 || targetDisplay <= 0) return [];
+  if (!Number.isFinite(cursorDisplay) || cursorDisplay >= targetDisplay) return fullBlocks;
+  const reached = Math.ceil(cursorDisplay);
   if (reached <= 0) return [];
 
   let lo = 0;
@@ -995,8 +1146,7 @@ export function selectVisibleWaveBlocks(
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
     const block = fullBlocks[mid]!;
-    const trigger = block.ink !== null ? block.ink.bodyStart : block.startOffset;
-    if (trigger < reached) lo = mid + 1;
+    if (block.displayStart < reached) lo = mid + 1;
     else hi = mid;
   }
   return lo >= fullBlocks.length ? fullBlocks : lo === 0 ? [] : fullBlocks.slice(0, lo);

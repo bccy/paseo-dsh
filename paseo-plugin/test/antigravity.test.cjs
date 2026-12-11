@@ -8043,3 +8043,637 @@ test("v0.6.2 upstream fixes: gemini-4-neon executor, same-email exclusion, and A
     controller.dispose();
   }
 });
+
+// ---- P0-01 / P2-15: Antigravity tool-summary foreground recovery -------------
+
+/** Deterministic clock covering both `setTimeout`/`setInterval` and `Date.now`. */
+function installFakeTimerHarness(t) {
+  const realNow = Date.now;
+  const realSetTimeout = global.setTimeout;
+  const realClearTimeout = global.clearTimeout;
+  const realSetInterval = global.setInterval;
+  const realClearInterval = global.clearInterval;
+  const realSetImmediate = global.setImmediate;
+  let now = 1_000_000;
+  let nextId = 1;
+  const timeouts = new Map();
+  const intervals = new Map();
+  Date.now = () => now;
+  global.setTimeout = (fn, ms = 0, ...args) => {
+    const id = nextId++;
+    timeouts.set(id, { at: now + Math.max(0, ms), fn, args });
+    return id;
+  };
+  global.clearTimeout = (id) => {
+    timeouts.delete(id);
+  };
+  global.setInterval = (fn, ms = 0, ...args) => {
+    const id = nextId++;
+    intervals.set(id, { at: now + Math.max(1, ms), every: Math.max(1, ms), fn, args });
+    return id;
+  };
+  global.clearInterval = (id) => {
+    intervals.delete(id);
+  };
+  const flush = async () => {
+    for (let i = 0; i < 24; i += 1) await new Promise((resolve) => realSetImmediate(resolve));
+  };
+  const advance = async (ms) => {
+    const target = now + ms;
+    await flush();
+    for (;;) {
+      let pick = null;
+      for (const [id, timer] of timeouts) {
+        if (timer.at <= target && (pick === null || timer.at < pick.at)) pick = { kind: "timeout", id, at: timer.at };
+      }
+      for (const [id, timer] of intervals) {
+        if (timer.at <= target && (pick === null || timer.at < pick.at)) pick = { kind: "interval", id, at: timer.at };
+      }
+      if (pick === null) break;
+      now = pick.at;
+      if (pick.kind === "timeout") {
+        const entry = timeouts.get(pick.id);
+        timeouts.delete(pick.id);
+        entry.fn(...entry.args);
+      } else {
+        const entry = intervals.get(pick.id);
+        if (entry === undefined) continue;
+        entry.at = now + entry.every;
+        entry.fn(...entry.args);
+      }
+      await flush();
+    }
+    now = target;
+    await flush();
+  };
+  t.after(() => {
+    Date.now = realNow;
+    global.setTimeout = realSetTimeout;
+    global.clearTimeout = realClearTimeout;
+    global.setInterval = realSetInterval;
+    global.clearInterval = realClearInterval;
+  });
+  return { advance, flush, intervals, timeouts, now: () => now };
+}
+
+/** Minimal isolated React hook harness for `useAntigravityCommandSummary`. */
+function loadToolSummariesHookHarness(t) {
+  let activeInst = null;
+  const stub = {
+    useState(init) {
+      const inst = activeInst;
+      const idx = inst.cursor++;
+      if (!(idx in inst.states)) inst.states[idx] = typeof init === "function" ? init() : init;
+      const setState = (next) => {
+        inst.states[idx] = typeof next === "function" ? next(inst.states[idx]) : next;
+      };
+      return [inst.states[idx], setState];
+    },
+    useRef(init) {
+      const inst = activeInst;
+      const idx = inst.cursor++;
+      if (!(idx in inst.refs)) inst.refs[idx] = { current: init };
+      return inst.refs[idx];
+    },
+    useEffect(fn, deps) {
+      const inst = activeInst;
+      const idx = inst.cursor++;
+      const prev = inst.effects[idx];
+      const changed =
+        !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      if (changed) inst.pendingEffects.push({ idx, fn, deps, prevCleanup: prev?.cleanup });
+    },
+  };
+  function mount(renderFn) {
+    const inst = { cursor: 0, states: [], refs: [], effects: [], pendingEffects: [], lastResult: undefined };
+    const render = () => {
+      inst.cursor = 0;
+      inst.pendingEffects = [];
+      activeInst = inst;
+      try {
+        inst.lastResult = renderFn();
+      } finally {
+        activeInst = null;
+      }
+      for (const eff of inst.pendingEffects) {
+        eff.prevCleanup?.();
+        const cleanup = eff.fn();
+        inst.effects[eff.idx] = { deps: eff.deps, cleanup: typeof cleanup === "function" ? cleanup : undefined };
+      }
+      return inst.lastResult;
+    };
+    const unmount = () => {
+      for (const eff of inst.effects) eff?.cleanup?.();
+      inst.effects = [];
+    };
+    render();
+    return { render, unmount, get result() { return inst.lastResult; } };
+  }
+  const originalLoad = Module._load;
+  const modPath = require.resolve("../client/antigravity/tool-summaries.ts");
+  delete require.cache[modPath];
+  Module._load = function patchedLoad(id, parent, isMain) {
+    if (id === "react") return stub;
+    return originalLoad.call(this, id, parent, isMain);
+  };
+  let mod;
+  try {
+    mod = require(modPath);
+  } finally {
+    Module._load = originalLoad;
+  }
+  t.after(() => {
+    delete require.cache[modPath];
+  });
+  return { mod, mount };
+}
+
+function createAppActiveBridgeStub() {
+  let active = true;
+  const listeners = new Set();
+  return {
+    bridge: {
+      isAppActiveNow: () => active,
+      subscribeAppActive(listener) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    },
+    setActive(next) {
+      if (next === active) return;
+      active = next;
+      for (const listener of Array.from(listeners)) listener(next);
+    },
+    listenerCount: () => listeners.size,
+  };
+}
+
+test("tool-summaries foreground resume walks a cache snapshot: single/multi/in-flight/fresh-cache refreshes stay bounded (P0-01)", async (t) => {
+  const clock = installFakeTimerHarness(t);
+  const { mod, mount } = loadToolSummariesHookHarness(t);
+  const { bridge, setActive, listenerCount } = createAppActiveBridgeStub();
+  const calls = new Map();
+  const deferred = [];
+  let holdNextFetch = false;
+  // While a foreground-resume window is open the old buggy live-Map walk kept
+  // revisiting reordered entries synchronously; trip a loud failure instead of
+  // hanging the test runner.
+  let resumeGuard = false;
+  let resumeCalls = 0;
+  const unregister = mod.registerAntigravityToolSummariesReader((agentId) => {
+    calls.set(agentId, (calls.get(agentId) ?? 0) + 1);
+    if (resumeGuard) {
+      resumeCalls += 1;
+      if (resumeCalls > 2) throw new Error("tool-summary resume refresh storm: cache iteration is not snapshot-based (P0-01)");
+    }
+    if (holdNextFetch) {
+      return new Promise((resolve) => {
+        deferred.push(() => resolve({ byCommand: {}, prefixes: [] }));
+      });
+    }
+    return Promise.resolve({ byCommand: {}, prefixes: [] });
+  }, bridge);
+  t.after(() => unregister());
+  const callsFor = (id) => calls.get(id) ?? 0;
+
+  // 1) Single watcher: background -> foreground refreshes exactly once and
+  //    restores exactly one poll timer.
+  const single = mount(() => mod.useAntigravityCommandSummary("ag-resume-single", "run-single", "running", "r-single", true));
+  await clock.flush();
+  assert.equal(callsFor("ag-resume-single"), 1);
+  assert.equal(clock.intervals.size, 1);
+  setActive(false);
+  assert.equal(clock.intervals.size, 0, "background stops the running poll timer");
+  await clock.advance(2_000);
+  resumeCalls = 0;
+  resumeGuard = true;
+  try {
+    setActive(true);
+  } finally {
+    resumeGuard = false;
+  }
+  await clock.flush();
+  assert.equal(callsFor("ag-resume-single"), 2, "single watcher refreshes exactly once on resume");
+  assert.equal(clock.intervals.size, 1, "resume restores exactly one poll timer");
+  single.unmount();
+  assert.equal(clock.intervals.size, 0);
+  assert.equal(listenerCount(), 0, "bridge detaches when the last watcher unmounts");
+
+  // 2) Multiple agents with running watchers: each agent refreshes at most once
+  //    (the old live-Map iteration could revisit reordered entries).
+  const multiA = mount(() => mod.useAntigravityCommandSummary("ag-resume-multi-a", "run-a", "running", "r-multi-a", true));
+  const multiB = mount(() => mod.useAntigravityCommandSummary("ag-resume-multi-b", "run-b", "running", "r-multi-b", true));
+  await clock.flush();
+  assert.equal(callsFor("ag-resume-multi-a"), 1);
+  assert.equal(callsFor("ag-resume-multi-b"), 1);
+  assert.equal(clock.intervals.size, 2);
+  setActive(false);
+  await clock.advance(2_000);
+  resumeCalls = 0;
+  resumeGuard = true;
+  try {
+    setActive(true);
+  } finally {
+    resumeGuard = false;
+  }
+  await clock.flush();
+  assert.equal(callsFor("ag-resume-multi-a"), 2, "multi-agent resume refreshes each agent at most once");
+  assert.equal(callsFor("ag-resume-multi-b"), 2);
+  assert.equal(clock.intervals.size, 2, "both running watchers get their poll timer back");
+  multiA.unmount();
+  multiB.unmount();
+  assert.equal(clock.intervals.size, 0);
+  assert.equal(listenerCount(), 0, "bridge detaches after the multi-watcher rows unmount");
+
+  // 3) In-flight request: the resume must join it instead of firing a second one.
+  const inflightRow = mount(() => mod.useAntigravityCommandSummary("ag-resume-inflight", "run-inflight", "running", "r-inflight", true));
+  await clock.flush();
+  assert.equal(callsFor("ag-resume-inflight"), 1);
+  holdNextFetch = true;
+  await clock.advance(2_000);
+  assert.equal(callsFor("ag-resume-inflight"), 2, "stale poll timer requests one refresh");
+  setActive(false);
+  setActive(true);
+  await clock.flush();
+  assert.equal(callsFor("ag-resume-inflight"), 2, "resume while a request is in flight must not fire a second one");
+  holdNextFetch = false;
+  for (const resolve of deferred.splice(0)) resolve();
+  await clock.flush();
+  assert.equal(callsFor("ag-resume-inflight"), 2, "settled in-flight response is not requested again");
+  inflightRow.unmount();
+  assert.equal(listenerCount(), 0);
+
+  // 4) Cache still inside STALE_MS: resume keeps it without a fetch.
+  const freshRow = mount(() => mod.useAntigravityCommandSummary("ag-resume-fresh", "run-fresh", "running", "r-fresh", true));
+  await clock.flush();
+  assert.equal(callsFor("ag-resume-fresh"), 1);
+  setActive(false);
+  setActive(true);
+  await clock.flush();
+  assert.equal(callsFor("ag-resume-fresh"), 1, "fresh cache inside STALE_MS skips the resume fetch");
+  assert.equal(clock.intervals.size, 1, "the running watcher still gets its poll timer back");
+  freshRow.unmount();
+  setActive(false);
+  setActive(true);
+  await clock.flush();
+  assert.equal(listenerCount(), 0, "no bridge listener survives after all watchers unmount");
+});
+
+test("tool-summaries keeps a pending refresh for a tool that finished in the background and fetches it once on resume (P2-15)", async (t) => {
+  const clock = installFakeTimerHarness(t);
+  const { mod, mount } = loadToolSummariesHookHarness(t);
+  const { bridge, setActive, listenerCount } = createAppActiveBridgeStub();
+  const calls = [];
+  const unregister = mod.registerAntigravityToolSummariesReader(async (agentId) => {
+    calls.push(agentId);
+    return { byCommand: {}, prefixes: [] };
+  }, bridge);
+  t.after(() => unregister());
+  const countFor = (id) => calls.filter((entry) => entry === id).length;
+  const agentId = "ag-bg-complete";
+  const renderRow = () => mod.useAntigravityCommandSummary(agentId, "run-bg", rowStatus.current, "r-bg", true);
+  const rowStatus = { current: "running" };
+
+  const row = mount(renderRow);
+  await clock.flush();
+  assert.equal(countFor(agentId), 1, "the running row starts its poll");
+  assert.equal(clock.intervals.size, 1);
+
+  // Background the app, then let the run finish: its watcher drops to zero and
+  // the effect for the completed phase asks for a refresh while backgrounded.
+  setActive(false);
+  rowStatus.current = "completed";
+  row.render();
+  await clock.advance(2_000);
+  assert.equal(countFor(agentId), 1, "backgrounded refresh must not call the reader");
+  assert.equal(clock.intervals.size, 0, "no poll timer is running while backgrounded");
+  assert.equal(listenerCount(), 1, "pending refresh keeps the foreground bridge attached after the watcher drops");
+
+  // Foreground: the deferred refresh runs exactly once and must not resurrect a poll timer.
+  setActive(true);
+  await clock.flush();
+  assert.equal(countFor(agentId), 2, "resume fetches the background-completed summary exactly once");
+  assert.equal(clock.intervals.size, 0, "a finished tool must not restart a poll timer");
+  assert.equal(listenerCount(), 0, "bridge detaches again after the deferred refresh is consumed");
+
+  // A second background/foreground round must not fetch again: pendingRefresh was cleared.
+  setActive(false);
+  setActive(true);
+  await clock.flush();
+  assert.equal(countFor(agentId), 2, "consumed pendingRefresh is not replayed on later resumes");
+  row.unmount();
+});
+
+// ---- P2-16 / P2-17: Antigravity subagent polling backoff & generations ------
+
+function createObserveAgentsHarness(t, agentRows) {
+  const noop = () => {};
+  const clientState = {
+    countCalls: [],
+    counts: new Map(),
+    countsMode: "resolve",
+    deferredCounts: [],
+    pillEntries: [],
+    handlers: {},
+  };
+  const fakeClient = {
+    addComposerPill(spec) {
+      const entry = { spec, current: { ...spec.button }, updates: [], removed: false };
+      clientState.pillEntries.push(entry);
+      return {
+        update(patch) {
+          entry.updates.push(patch);
+          entry.current = { ...entry.current, ...patch };
+        },
+        remove() {
+          entry.removed = true;
+        },
+      };
+    },
+    addSlashCommand: () => noop,
+    subscribe: () => ({ ready: Promise.resolve(), close: noop, unsubscribe: noop }),
+    async rpc(def, input) {
+      if (def.name === "subagents.counts") {
+        clientState.countCalls.push(input.agentIds.slice());
+        if (clientState.countsMode === "defer") {
+          return new Promise((resolve, reject) => {
+            clientState.deferredCounts.push({ resolve, reject });
+          });
+        }
+        if (clientState.countsMode === "reject") throw new Error("subagents.counts transport failure");
+        const counts = {};
+        for (const id of input.agentIds) {
+          counts[id] = { ...(clientState.counts.get(id) ?? { total: 1, running: 1, failed: 0 }) };
+        }
+        return { counts };
+      }
+      if (def.name === "orchestrator.get") {
+        return { planner: null, executor: null, overrides: {}, planners: [], executors: [], error: null };
+      }
+      if (def.name === "accounts.list") {
+        return {
+          accounts: [],
+          defaultAccountId: "default",
+          agyPath: null,
+          agyVersion: null,
+          problems: [],
+          fallback: { enabled: false, retries: 0, strategy: "order" },
+          revision: 1,
+        };
+      }
+      return {};
+    },
+    paseo: {
+      agents: {
+        async list() {
+          return {
+            entries: agentRows.map((agent) => ({ agent })),
+            subscription: {
+              subscribe(handlers) {
+                clientState.handlers = handlers;
+                handlers.snapshot({ entries: agentRows.map((agent) => ({ agent })) });
+                return noop;
+              },
+            },
+          };
+        },
+      },
+    },
+  };
+
+  // react-native stub whose AppState drives `client/app-active.ts`.
+  const appState = { currentState: "active", listeners: new Set() };
+  const rnStub = new Proxy(
+    {
+      Platform: { OS: "ios", select: (obj) => obj.default ?? obj.ios },
+      AppState: {
+        get currentState() {
+          return appState.currentState;
+        },
+        addEventListener(_type, listener) {
+          appState.listeners.add(listener);
+          return {
+            remove() {
+              appState.listeners.delete(listener);
+            },
+          };
+        },
+      },
+      StyleSheet: { create: (styles) => styles },
+      Animated: { View: noop, Value: class {}, timing: () => ({ start: noop }), loop: () => ({ start: noop, stop: noop }) },
+    },
+    {
+      get(target, key) {
+        if (key in target) return target[key];
+        return noop;
+      },
+    },
+  );
+  const reactStub = {
+    createElement: () => null,
+    useEffect: () => undefined,
+    useLayoutEffect: () => undefined,
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+    useRef: (value) => ({ current: value }),
+    useState: (value) => [typeof value === "function" ? value() : value, () => undefined],
+    useSyncExternalStore: (_subscribe, get) => get(),
+  };
+  const clientPluginStub = {
+    defineTranslations: (spec) => ({ ...spec, message: () => "" }),
+    useRpc: () => async () => ({}),
+    usePluginClient: () => ({}),
+    usePluginRpc: () => ({ data: undefined }),
+    useAgent: () => ({ agent: null }),
+  };
+  const uiStub = new Proxy({}, { get: () => () => null });
+  const queryStub = {
+    useQuery: () => ({ data: undefined }),
+    useMutation: () => ({ mutate: noop }),
+    useQueryClient: () => ({ invalidateQueries: noop }),
+  };
+
+  const originalLoad = Module._load;
+  const agentsPath = require.resolve("../client/antigravity/agents.ts");
+  const appActivePath = require.resolve("../client/app-active.ts");
+  delete require.cache[agentsPath];
+  delete require.cache[appActivePath];
+  Module._load = function patchedLoad(id, parent, isMain) {
+    if (id === "react-native") return rnStub;
+    if (id === "react") return reactStub;
+    if (id === "@getpaseo/plugin/client") return clientPluginStub;
+    if (id === "@getpaseo/plugin/client/ui") return uiStub;
+    if (id === "@tanstack/react-query") return queryStub;
+    return originalLoad.call(this, id, parent, isMain);
+  };
+  let mod;
+  try {
+    mod = require(agentsPath);
+  } finally {
+    Module._load = originalLoad;
+  }
+  const observation = mod.observeAgents(fakeClient, noop, undefined, { consoleScreenId: "dsh-console" });
+  t.after(() => {
+    observation.stop();
+    delete require.cache[agentsPath];
+    delete require.cache[appActivePath];
+  });
+  return {
+    clientState,
+    observation,
+    setAppActive(active) {
+      const next = active ? "active" : "background";
+      if (appState.currentState === next) return;
+      appState.currentState = next;
+      for (const listener of Array.from(appState.listeners)) listener(next);
+    },
+    rows: agentRows,
+    subagentPills: () => clientState.pillEntries.filter((entry) => entry.spec.id === "subagents"),
+  };
+}
+
+function agentsRow(id, status = "running") {
+  return {
+    id,
+    workspaceId: "ws-1",
+    provider: "antigravity",
+    model: "gemini-4-neon-high",
+    title: id,
+    status,
+    metadata: {},
+  };
+}
+
+function pushAgentUpdate(harness, agent) {
+  harness.clientState.handlers.update({ type: "agent_update", payload: { kind: "update", agent } });
+}
+
+test("agents.ts pollSoon honors the subagent failure backoff while a manual refresh bypasses it (P2-16)", async (t) => {
+  const clock = installFakeTimerHarness(t);
+  const harness = createObserveAgentsHarness(t, [agentsRow("ag-a")]);
+  const { clientState } = harness;
+  await clock.flush();
+  await clock.advance(1_200); // armed 800ms debounce poll runs and succeeds
+  assert.equal(clientState.countCalls.length, 1);
+  assert.deepEqual(clientState.countCalls[0], ["ag-a"]);
+
+  // A poll failure arms the 5s backoff ladder.
+  clientState.countsMode = "reject";
+  pushAgentUpdate(harness, agentsRow("ag-a", "completed"));
+  await clock.advance(800);
+  assert.equal(clientState.countCalls.length, 2, "status change poll fires once");
+  const failureAt = clock.now();
+
+  // Another status change must not bypass the active backoff with its 800ms debounce.
+  pushAgentUpdate(harness, agentsRow("ag-a", "running"));
+  await clock.advance(800);
+  assert.equal(clientState.countCalls.length, 2, "pollSoon must wait out the backoff window");
+  await clock.advance(4_200);
+  assert.ok(clientState.countCalls.length >= 3, "poll retries after the backoff deadline");
+  assert.ok(clock.now() - failureAt >= 5_000, "retry was not scheduled before the backoff deadline");
+
+  // Explicit manual refresh is allowed to skip the backoff (and the RPC is healthy again).
+  clientState.deferredCounts.length = 0;
+  clientState.countsMode = "resolve";
+  const beforeManual = clientState.countCalls.length;
+  await harness.observation.refreshSubagents();
+  assert.equal(clientState.countCalls.length, beforeManual + 1, "manual refresh bypasses the failure backoff");
+});
+
+test("agents.ts automatic polling is per-agent due-time driven, not a running-agent-wide sweep (P2-16)", async (t) => {
+  const clock = installFakeTimerHarness(t);
+  const harness = createObserveAgentsHarness(t, [agentsRow("ag-a"), agentsRow("ag-b")]);
+  const { clientState } = harness;
+  await clock.flush();
+  await clock.advance(900);
+  assert.equal(clientState.countCalls.length, 1);
+  assert.deepEqual(clientState.countCalls[0], ["ag-a", "ag-b"]);
+
+  // Only agent A is due: its status changed, B was polled 100ms ago.
+  pushAgentUpdate(harness, agentsRow("ag-a", "completed"));
+  await clock.advance(800);
+  assert.equal(clientState.countCalls.length, 2);
+  assert.deepEqual(clientState.countCalls[1], ["ag-a"], "recently polled running agents are not dragged into the sweep");
+
+  // A status-change burst on the same agent coalesces into one due-time poll.
+  pushAgentUpdate(harness, agentsRow("ag-a", "running"));
+  pushAgentUpdate(harness, agentsRow("ag-a", "completed"));
+  await clock.advance(850);
+  assert.equal(clientState.countCalls.length, 3);
+  assert.deepEqual(clientState.countCalls[2], ["ag-a"]);
+});
+
+test("agents.ts merges forced refreshes requested during an in-flight poll into one continuation (P2-17)", async (t) => {
+  const clock = installFakeTimerHarness(t);
+  const harness = createObserveAgentsHarness(t, [agentsRow("ag-a")]);
+  const { clientState } = harness;
+  await clock.flush();
+  await clock.advance(1_200);
+  assert.equal(clientState.countCalls.length, 1);
+
+  clientState.countsMode = "defer";
+  void harness.observation.refreshSubagents();
+  assert.equal(clientState.countCalls.length, 2, "forced refresh starts immediately");
+  void harness.observation.refreshSubagents();
+  void harness.observation.refreshSubagents();
+  assert.equal(clientState.countCalls.length, 2, "further forced refreshes join pendingForceAll, not the wire");
+
+  // Foreground resume while the poll is in flight must also merge, not drop.
+  harness.setAppActive(false);
+  harness.setAppActive(true);
+  assert.equal(clientState.countCalls.length, 2);
+
+  clientState.deferredCounts[0].resolve({ counts: { "ag-a": { total: 1, running: 1, failed: 0 } } });
+  await clock.flush();
+  assert.equal(clientState.countCalls.length, 3, "exactly one continuation runs after the in-flight poll settles");
+  assert.deepEqual(clientState.countCalls[2], ["ag-a"], "the continuation is a forced (all-agents) refresh");
+
+  clientState.countsMode = "resolve";
+  clientState.deferredCounts[1].resolve({ counts: { "ag-a": { total: 1, running: 1, failed: 0 } } });
+  await clock.flush();
+  assert.equal(clientState.countCalls.length, 3, "pendingForceAll was cleared after the continuation");
+});
+
+test("agents.ts drops stale-generation successes and failures without poisoning the new backoff (P2-17)", async (t) => {
+  const clock = installFakeTimerHarness(t);
+  const harness = createObserveAgentsHarness(t, [agentsRow("ag-a")]);
+  const { clientState } = harness;
+  await clock.flush();
+
+  // In-flight request from the first generation.
+  clientState.countsMode = "defer";
+  await clock.advance(800);
+  assert.equal(clientState.countCalls.length, 1);
+  assert.equal(harness.subagentPills().length, 0);
+
+  // Background -> foreground bumps the generation; the resume asks for a forced refresh.
+  harness.setAppActive(false);
+  harness.setAppActive(true);
+
+  // Stale SUCCESS must be discarded: it would have created the subagents pill.
+  clientState.counts.set("ag-a", { total: 7, running: 5, failed: 0 });
+  clientState.deferredCounts[0].resolve({ counts: { "ag-a": { total: 7, running: 5, failed: 0 } } });
+  await clock.flush();
+  assert.equal(harness.subagentPills().length, 0, "stale generation success must not be applied");
+  assert.equal(clientState.countCalls.length, 2, "the pending forced refresh now runs");
+
+  // Stale FAILURE from the same generation switch must not touch the new backoff.
+  clientState.countsMode = "reject";
+  harness.setAppActive(false);
+  harness.setAppActive(true);
+  clientState.deferredCounts[1].reject(new Error("stale transport failure"));
+  await clock.flush();
+  assert.equal(clientState.countCalls.length, 3, "new-generation forced refresh runs after the stale failure");
+  // Call 3 is the current generation: its failure arms the FIRST backoff step (5s),
+  // not an escalated 10s step polluted by the dropped stale failure.
+  pushAgentUpdate(harness, agentsRow("ag-a", "completed"));
+  clientState.countsMode = "resolve";
+  clientState.counts.set("ag-a", { total: 2, running: 0, failed: 0 });
+  await clock.advance(800);
+  assert.equal(clientState.countCalls.length, 3, "stale failure did not escalate the retry window");
+  await clock.advance(4_200);
+  assert.ok(clientState.countCalls.length >= 4, "the new-generation retry uses the 5s first backoff step");
+  assert.equal(harness.subagentPills().length, 1, "the current-generation response renders the subagents pill");
+});

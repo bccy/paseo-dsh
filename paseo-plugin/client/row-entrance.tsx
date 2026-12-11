@@ -46,6 +46,7 @@ import {
   calcStreamDurationMs,
   splitRowStreamProgress,
   streamCursorAt,
+  type FrameBudgetState,
 } from "./stream-reveal";
 import { withAlpha } from "./tokens";
 
@@ -809,6 +810,8 @@ function nowMs(): number {
 }
 
 export interface InkStreamOptions {
+  /** When false, skips mount-candidate registration and all reveal timers while keeping Hook order stable. */
+  enabled?: boolean;
   agentId?: string;
   timestamp?: Date | string | number;
   rowKey?: string;
@@ -847,6 +850,7 @@ export interface InkStreamState {
  * timers or animation frames.
  */
 export function useInkStreamReveal({
+  enabled = true,
   agentId,
   timestamp,
   rowKey,
@@ -863,7 +867,7 @@ export function useInkStreamReveal({
   const live = liveHint === true;
   const cascadeKey = rowKey !== undefined && rowKey !== "" ? rowKey : String(at);
   const committedRef = useRef(false);
-  if (!committedRef.current && agentId !== undefined && agentId !== "") {
+  if (enabled && !committedRef.current && agentId !== undefined && agentId !== "") {
     noteMountCandidate(agentId, at, rowKey, undefined, live);
   }
 
@@ -881,7 +885,7 @@ export function useInkStreamReveal({
   targetRef.current = { label, summary, streamSummary, trailWidth, leadDelayMs };
 
   useCommitEffect(() => {
-    if (committedRef.current) return;
+    if (!enabled || committedRef.current) return;
     committedRef.current = true;
     if (agentId === undefined || agentId === "") return;
     const allowed = commitMountEntrance(agentId, at, live, rowKey, undefined, live);
@@ -891,7 +895,7 @@ export function useInkStreamReveal({
       setAnimate(true);
       setCursor(0);
     }
-  }, []);
+  }, [enabled]);
 
   // Immediately snap to `Infinity` when required (error/cancel via `snapNow`,
   // or terminal transition when `snapOnSettle` is enabled). Normal fast tool
@@ -901,7 +905,7 @@ export function useInkStreamReveal({
     const wasSnapNow = prevSnapNowRef.current;
     prevLiveHintRef.current = live;
     prevSnapNowRef.current = snapNow;
-    const shouldSnap = (snapOnSettle && wasLive && !live) || (!wasSnapNow && snapNow);
+    const shouldSnap = !enabled || (snapOnSettle && wasLive && !live) || (!wasSnapNow && snapNow);
     if (shouldSnap) {
       settledRef.current = true;
       cancelPendingRef.current?.();
@@ -909,12 +913,12 @@ export function useInkStreamReveal({
       setAnimate(false);
       setCursor(Number.POSITIVE_INFINITY);
     }
-  }, [live, snapOnSettle, snapNow]);
+  }, [enabled, live, snapOnSettle, snapNow]);
 
-  const appActive = useAppActive(animate);
+  const appActive = useAppActive(enabled && animate);
 
   useEffect(() => {
-    if (!animate || settledRef.current) return;
+    if (!enabled || !animate || settledRef.current) return;
     if (!appActive) {
       // Backgrounding mid-reveal settles immediately instead of pausing and
       // replaying from character 0 when the user switches back to the app.
@@ -929,7 +933,7 @@ export function useInkStreamReveal({
     let rafId: number | null = null;
     let timerId: ReturnType<typeof setTimeout> | null = null;
     const startAt = nowMs() + delayMs + targetRef.current.leadDelayMs;
-    let lastEmitAt: number | null = null;
+    let budgetState: FrameBudgetState | null = null;
     let cachedLabel = "";
     let cachedSummary = "";
     let cachedStreamSummary = false;
@@ -979,7 +983,7 @@ export function useInkStreamReveal({
         return;
       }
 
-      const frame = advanceFrameBudget(lastEmitAt, now, MAX_60HZ_FRAME_INTERVAL_MS);
+      const frame = advanceFrameBudget(budgetState, now, MAX_60HZ_FRAME_INTERVAL_MS);
       if (!frame) {
         scheduleNext(tick);
         return;
@@ -1020,7 +1024,7 @@ export function useInkStreamReveal({
         return;
       }
 
-      lastEmitAt = frame.frameAtMs;
+      budgetState = frame.state;
       setCursor(
         streamCursorAt(
           elapsed,
@@ -1046,7 +1050,17 @@ export function useInkStreamReveal({
         cancelPendingRef.current = null;
       }
     };
-  }, [animate, delayMs, appActive]);
+  }, [enabled, animate, delayMs, appActive]);
+
+  if (!enabled) {
+    return {
+      active: false,
+      labelProgress: Number.POSITIVE_INFINITY,
+      summaryProgress: Number.POSITIVE_INFINITY,
+      showSeparator: true,
+      showStat: true,
+    };
+  }
 
   const snapped =
     (snapOnSettle && prevLiveHintRef.current && !live) || (!prevSnapNowRef.current && snapNow);

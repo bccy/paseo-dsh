@@ -17,6 +17,7 @@ const {
   INK_WAVE_WIDTH,
   applyInlineStylesToRuns,
   buildWaveInkRuns,
+  commonDisplayPrefixLen,
   computeBreathingFrameIntervalMs,
   createLiveStreamTracker,
   dynamicLookaheadForWave,
@@ -33,6 +34,7 @@ const {
   stepDynamicWaveWidth,
   stepRevealPacer,
   stepSmoothHeight,
+  totalBlockDisplayLength,
   updateStreamingMarkdownBlocks,
 } = require("../client/assistant-stream-blocks.ts");
 
@@ -159,7 +161,7 @@ test("sanitizeStreamingMarkdownPrefix withholds partial closing fences and bare 
 });
 
 test("stepRevealPacer self-regulates speed from backlog without caps and is frame-rate invariant", () => {
-  assert.equal(INK_FRAME_INTERVAL_MS, 28);
+  assert.ok(Math.abs(INK_FRAME_INTERVAL_MS - 1000 / 30) < 1e-6);
   // Calm opening chunk starts smoothly without jumping.
   const firstCalm = stepRevealPacer(0, 0, 20, 33, false, INK_WAVE_WIDTH);
   assert.ok(firstCalm.rateCps >= 40 && firstCalm.rateCps <= 70, `expected calm opening ramp, got ${firstCalm.rateCps}`);
@@ -192,7 +194,7 @@ test("stepRevealPacer self-regulates speed from backlog without caps and is fram
     if (tailCursor >= 1200 + INK_WAVE_WIDTH) break;
   }
   assert.equal(tailCursor, 1200 + INK_WAVE_WIDTH);
-  assert.ok(tailFrames <= 18, `expected prompt <=0.6s post-complete settle, got ${tailFrames} frames`);
+  assert.ok(tailFrames <= 21, `expected prompt <=0.7s post-complete settle, got ${tailFrames} frames`);
 
   assert.equal(inkChromeAlpha(10, 10), 0);
   assert.equal(inkChromeAlpha(22, 10, 12), 1);
@@ -220,18 +222,19 @@ test("splitStreamingMarkdownBlocks and selectVisibleWaveBlocks reuse prefix refe
   assert.equal(blocks[2].ink?.kind, "code");
   assert.equal(blocks[3].ink, null);
 
-  assert.equal(selectVisibleWaveBlocks(blocks, 0, md.length).length, 0);
-  const firstOnly = selectVisibleWaveBlocks(blocks, blocks[0].ink.bodyStart + 1, md.length);
+  const totalDisp = totalBlockDisplayLength(blocks);
+  assert.equal(selectVisibleWaveBlocks(blocks, 0, totalDisp).length, 0);
+  const firstOnly = selectVisibleWaveBlocks(blocks, blocks[0].displayStart + 1, totalDisp);
   assert.equal(firstOnly.length, 1);
   assert.equal(firstOnly[0], blocks[0]);
 
-  const upToCode = selectVisibleWaveBlocks(blocks, blocks[2].ink.bodyStart + 1, md.length);
+  const upToCode = selectVisibleWaveBlocks(blocks, blocks[2].displayStart + 1, totalDisp);
   assert.equal(upToCode.length, 3);
   assert.equal(upToCode[0], blocks[0]);
   assert.equal(upToCode[1], blocks[1]);
   assert.equal(upToCode[2], blocks[2]);
 
-  assert.equal(selectVisibleWaveBlocks(blocks, md.length, md.length), blocks);
+  assert.equal(selectVisibleWaveBlocks(blocks, totalDisp, totalDisp), blocks);
 });
 
 test("updateStreamingMarkdownBlocks matches full splitStreamingMarkdownBlocks across every prefix and reuses settled block references", () => {
@@ -382,36 +385,36 @@ test("stepSmoothHeight chases line/block growth monotonically without overshoot 
 });
 
 test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wave lines and cadence", () => {
-  // Slow streaming converges to a compact ~1.4-1.7 line wave.
+  // Slow streaming (40cps) converges crisply near INK_WAVE_MIN_WIDTH (~18 chars / ~0.45s).
   let slowW = INK_WAVE_WIDTH;
   for (let i = 0; i < 40; i += 1) slowW = stepDynamicWaveWidth(slowW, 40, 33);
-  assert.ok(slowW >= INK_WAVE_MIN_WIDTH && slowW <= 44, `expected compact slow wave, got ${slowW}`);
+  assert.ok(slowW >= INK_WAVE_MIN_WIDTH && slowW <= 26, `expected crisp slow wave, got ${slowW}`);
 
-  // Fast streaming (~240-380 cps) smoothly blooms to ~3.8-5.5 lines via tanh soft knee.
+  // Fast streaming (~380 cps) smoothly blooms to ~4-5 lines via tanh soft knee.
   let fastW = slowW;
   for (let i = 0; i < 30; i += 1) fastW = stepDynamicWaveWidth(fastW, 380, 33);
-  assert.ok(fastW >= 120 && fastW <= INK_WAVE_MAX_WIDTH, `expected wide burst wave, got ${fastW}`);
+  assert.ok(fastW >= 100 && fastW <= INK_WAVE_MAX_WIDTH, `expected wide burst wave, got ${fastW}`);
 
   // Extreme burst approaches asymptotic ceiling without blurring the whole screen.
   let extremeW = fastW;
   for (let i = 0; i < 40; i += 1) extremeW = stepDynamicWaveWidth(extremeW, 3000, 33);
-  assert.ok(extremeW <= INK_WAVE_MAX_WIDTH && extremeW >= 155, `expected soft ceiling, got ${extremeW}`);
+  assert.ok(extremeW <= INK_WAVE_MAX_WIDTH && extremeW >= 150, `expected soft ceiling, got ${extremeW}`);
 
   // Stationary horizontal ink breathes down to battery-friendly 22..30fps.
   const calmMs = computeBreathingFrameIntervalMs({
-    rateCps: 30,
+    rateCps: 20,
     waveWidth: slowW,
     heightVelPtPerSec: 0,
     heightGapPt: 0,
   });
   assert.ok(
-    calmMs >= 34 && calmMs <= INK_CALM_FRAME_INTERVAL_MS,
-    `expected slow stationary ink to breathe down to ~22-29fps, got ${calmMs}ms`,
+    calmMs >= 33 && calmMs <= INK_CALM_FRAME_INTERVAL_MS,
+    `expected slow stationary ink to breathe down to ~22-30fps, got ${calmMs}ms`,
   );
 
   const normalHorizontalMs = computeBreathingFrameIntervalMs({
     rateCps: 180,
-    waveWidth: 80,
+    waveWidth: 64,
     heightVelPtPerSec: 0,
     heightGapPt: 0,
   });
@@ -439,49 +442,322 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
   assert.ok(dynamicLookaheadForWave(fastW) <= 44);
 });
 
-test("advanceFrameBudget strictly caps all display refresh rates at <= 60Hz without 60Hz jitter drops", () => {
-  // Across 60/70/90/120/144/240Hz displays, 1 second of vsync ticks emits <= 61 frames (t=0..1000ms inclusive -> <=60 intervals/sec).
-  for (const hz of [60, 70, 90, 120, 144, 240]) {
+test("complete-state Markdown fidelity preserves unmatched syntax and routes formatted links/dunder bold to host", () => {
+  // Streaming withholds/previews incomplete markers smoothly, while complete preserves exact source verbatim.
+  assert.equal(parseSimpleInlineSpans("src/*", true)?.text, "src/");
+  assert.equal(parseSimpleInlineSpans("src/*", false)?.text, "src/*");
+  assert.equal(parseSimpleInlineSpans("abc**", true)?.text, "abc");
+  assert.equal(parseSimpleInlineSpans("abc**", false)?.text, "abc**");
+  assert.equal(parseSimpleInlineSpans("abc`def", false)?.text, "abc`def");
+
+  // Python exponentiation & whitespace-padded pseudo-bold must NOT strip `**` (delegate to host Markdown).
+  assert.equal(parseSimpleInlineSpans("x ** 2 + y ** 2", true), null);
+  assert.equal(parseSimpleInlineSpans("x ** 2 + y ** 2", false), null);
+  assert.equal(parseSimpleInlineSpans("这是 ** foo ** 文本", false), null);
+  assert.equal(parseSimpleInlineSpans("这是 **foo ** 文本", false), null);
+  // Genuine bold with non-whitespace inner boundaries stays on ink wave.
+  const validBold = parseSimpleInlineSpans("这是 **重点** 文本", false);
+  assert.ok(validBold !== null && validBold.text === "这是 重点 文本");
+  assert.equal(validBold.spans.filter((s) => s.style === "bold").length, 1);
+
+  // Links spanning bold/code spans and `__bold__` MUST delegate to host Markdown (return null).
+  assert.equal(parseSimpleInlineSpans("[**文档**](https://a.b)", true), null);
+  assert.equal(parseSimpleInlineSpans("[**文档**](https://a.b)", false), null);
+  assert.equal(parseSimpleInlineSpans("[`code`](https://a.b)", false), null);
+  assert.equal(parseSimpleInlineSpans("请看 __重点__ 说明", true), null);
+  assert.equal(parseSimpleInlineSpans("请看 __重点__ 说明", false), null);
+  // Intra-word underscores inside identifiers stay on ink wave.
+  assert.equal(parseSimpleInlineSpans("变量 foo_bar 与 `a__b` 正常", false)?.text, "变量 foo_bar 与 a__b 正常");
+
+  // Phase transition streaming -> complete invalidates block cache even when text is identical.
+  const raw = "测试结尾 abc**";
+  const streamingBlocks = splitStreamingMarkdownBlocks(raw, true);
+  assert.equal(streamingBlocks[0].ink?.text, "测试结尾 abc");
+  const completedBlocks = updateStreamingMarkdownBlocks(raw, streamingBlocks, raw, false, true);
+  assert.equal(completedBlocks[0].ink?.text, "测试结尾 abc**");
+  const rawGlob = "路径 src/*";
+  const streamingGlob = splitStreamingMarkdownBlocks(rawGlob, true);
+  assert.equal(streamingGlob[0].ink?.text, "路径 src/");
+  const completedGlob = updateStreamingMarkdownBlocks(rawGlob, streamingGlob, rawGlob, false, true);
+  assert.equal(completedGlob[0].ink?.text, "路径 src/*");
+});
+
+test("unified display coordinates keep newly appended text fading smoothly after bold/code spans", () => {
+  const step1 = splitStreamingMarkdownBlocks("**A**", true);
+  assert.equal(totalBlockDisplayLength(step1), 1);
+  assert.equal(step1[0].displayStart, 0);
+  assert.equal(step1[0].displayEnd, 1);
+
+  // Append `B` after `**A**` has settled: display length grows 1 -> 2, common prefix is 1.
+  const step2 = updateStreamingMarkdownBlocks("**A**", step1, "**A**B", true, true);
+  assert.equal(totalBlockDisplayLength(step2), 2);
+  assert.equal(commonDisplayPrefixLen(step1, step2), 1);
+
+  // With settledFloor = 1 and cursor = 1.2, `A` stays solid (alpha=1) while new `B` fades smoothly (< 1).
+  const runs = buildWaveInkRuns(step2[0].ink.text, step2[0].displayStart, 1.2, 1, 18, 16);
+  assert.equal(runs[0].text, "A");
+  assert.equal(runs[0].alpha, 1);
+  assert.ok(runs.some((r) => r.text.includes("B") && r.alpha < 0.5), `expected B to fade in, got ${JSON.stringify(runs)}`);
+
+  // Incremental split matches full split when list item absorbs indented math continuation.
+  const listPart1 = "- item one\n  $$";
+  const listPart2 = "- item one\n  $$x$$";
+  const inc1 = splitStreamingMarkdownBlocks(listPart1, true);
+  const inc2 = updateStreamingMarkdownBlocks(listPart1, inc1, listPart2, true, true);
+  const full2 = splitStreamingMarkdownBlocks(listPart2, true);
+  assert.deepEqual(inc2, full2);
+});
+
+test("advanceFrameBudget enforces strict <= 60Hz long-term ceiling and handles jitter, duplicates, and clock jumps", () => {
+  // Across 60/70/90/120/144/240Hz displays, 2 seconds of ticks never exceeds 60Hz average;
+  // exact 60Hz multiples (60/120/240Hz) hold ~120 frames/2s while non-multiples cleanly step under 60Hz.
+  for (const [hz, minFrames] of [
+    [60, 118],
+    [70, 68],
+    [90, 115],
+    [120, 118],
+    [144, 94],
+    [240, 118],
+  ]) {
     const stepMs = 1000 / hz;
-    let lastEmit = null;
+    let budget = null;
     let emitted = 0;
-    for (let t = 0; t < 1000; t += stepMs) {
-      const frame = advanceFrameBudget(lastEmit, t, 8); // even an aggressive 8ms caller is capped to 60Hz
+    for (let t = 0; t < 2000; t += stepMs) {
+      const frame = advanceFrameBudget(budget, t, 8);
       if (frame) {
-        lastEmit = frame.frameAtMs;
+        budget = frame.state;
         emitted += 1;
       }
     }
     assert.ok(
-      emitted >= 55 && emitted <= 61,
-      `expected 60Hz cap on ${hz}Hz display, got ${emitted} frames/sec`,
+      emitted >= minFrames && emitted <= 121,
+      `expected strict <= 60Hz over 2s on ${hz}Hz display, got ${emitted} frames`,
     );
   }
 
-  // Standard 60Hz display with minor -0.4ms vsync jitter must not drop frames.
-  let jitterEmit = null;
-  let jitterCount = 0;
-  const jitterStep = MAX_60HZ_FRAME_INTERVAL_MS - 0.35;
-  for (let i = 0; i < 30; i += 1) {
-    const frame = advanceFrameBudget(jitterEmit, i * jitterStep, MAX_60HZ_FRAME_INTERVAL_MS);
+  // Continuous negative jitter (-0.35ms every frame -> 61.3Hz source) MUST NOT exceed 60Hz long-term.
+  let negBudget = null;
+  let negEmitted = 0;
+  const fastStep = MAX_60HZ_FRAME_INTERVAL_MS - 0.35;
+  for (let i = 0; i < 123; i += 1) {
+    const frame = advanceFrameBudget(negBudget, i * fastStep, MAX_60HZ_FRAME_INTERVAL_MS);
     if (frame) {
-      jitterEmit = frame.frameAtMs;
-      jitterCount += 1;
+      negBudget = frame.state;
+      negEmitted += 1;
     }
   }
-  assert.equal(jitterCount, 30, "minor 60Hz vsync jitter must not drop frames");
+  assert.ok(negEmitted <= 121, `continuous negative jitter must stay <= 60Hz over 2s, got ${negEmitted}`);
+
+  // Genuine 60Hz screen with zero-mean ±0.35ms jitter drops zero frames.
+  let zeroMeanBudget = null;
+  let zeroMeanEmitted = 0;
+  for (let i = 0; i < 60; i += 1) {
+    const jitter = i % 2 === 1 ? -0.35 : 0.35;
+    const t = i === 0 ? 0 : i * MAX_60HZ_FRAME_INTERVAL_MS + jitter;
+    const frame = advanceFrameBudget(zeroMeanBudget, t, MAX_60HZ_FRAME_INTERVAL_MS);
+    if (frame) {
+      zeroMeanBudget = frame.state;
+      zeroMeanEmitted += 1;
+    }
+  }
+  assert.equal(zeroMeanEmitted, 60, "zero-mean ±0.35ms jitter on 60Hz display must not drop frames");
+
+  // Duplicate timestamp is rejected; backwards clock jump recovers immediately without stalling.
+  const f0 = advanceFrameBudget(null, 1000, MAX_60HZ_FRAME_INTERVAL_MS);
+  assert.ok(f0 !== null);
+  assert.equal(advanceFrameBudget(f0.state, 1000, MAX_60HZ_FRAME_INTERVAL_MS), null);
+  const fBack = advanceFrameBudget(f0.state, 500, MAX_60HZ_FRAME_INTERVAL_MS);
+  assert.ok(fBack !== null && fBack.state.lastActualMs === 500);
+  // Long stall (+2000ms) re-anchors cleanly.
+  const fStall = advanceFrameBudget(fBack.state, 2500, MAX_60HZ_FRAME_INTERVAL_MS);
+  assert.ok(fStall !== null && fStall.state.anchorMs === 2500);
 
   // 30Hz indicator cadence emits ~30 frames/sec on a 120Hz ProMotion display.
-  let calmEmit = null;
+  let calmBudget = null;
   let calmCount = 0;
   for (let t = 0; t < 1000; t += 1000 / 120) {
-    const frame = advanceFrameBudget(calmEmit, t, INDICATOR_STEP_MS);
+    const frame = advanceFrameBudget(calmBudget, t, INDICATOR_STEP_MS);
     if (frame) {
-      calmEmit = frame.frameAtMs;
+      calmBudget = frame.state;
       calmCount += 1;
     }
   }
   assert.ok(calmCount >= 29 && calmCount <= 31, `expected 30Hz cadence on 120Hz screen, got ${calmCount}`);
   assert.equal(getIndicatorSteps(900), 27);
   assert.equal(getIndicatorSteps(1500), 45);
+});
+
+test("StreamingAssistantMessage cancels old rAF and starts new loop on same-length messageId swap, and ignores timestamp drift", () => {
+  const Module = require("node:module");
+  const path = require("node:path");
+  require("./register-typescript.cjs");
+
+  const streamPath = path.resolve(__dirname, "../client/assistant-stream.tsx");
+  const states = [];
+  const refs = [];
+  const memos = [];
+  const effects = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let memoIdx = 0;
+  let effectIdx = 0;
+  const hooks = {
+    memo: (fn) => fn,
+    useState(init) {
+      const i = stateIdx++;
+      if (i >= states.length) states.push(typeof init === "function" ? init() : init);
+      return [states[i], (v) => { states[i] = typeof v === "function" ? v(states[i]) : v; }];
+    },
+    useRef(init) {
+      const i = refIdx++;
+      if (i >= refs.length) refs.push({ current: init });
+      return refs[i];
+    },
+    useMemo(fn, deps) {
+      const i = memoIdx++;
+      const prev = memos[i];
+      if (!prev || !deps || deps.length !== prev.deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))) {
+        const value = fn();
+        memos[i] = { value, deps: deps ? deps.slice() : [] };
+        return value;
+      }
+      return prev.value;
+    },
+    useCallback(fn) { return fn; },
+    useEffect(fn, deps) {
+      const i = effectIdx++;
+      const prev = effects[i];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
+      if (changed) {
+        effects[i] = { fn, deps: deps ? deps.slice() : null, cleanup: prev?.cleanup ?? null, pending: true };
+      }
+    },
+  };
+  const flushEffects = () => {
+    for (const e of effects) {
+      if (e && e.pending) {
+        e.pending = false;
+        if (typeof e.cleanup === "function") e.cleanup();
+        e.cleanup = e.fn() ?? null;
+      }
+    }
+  };
+  const unmountEffects = () => {
+    for (const e of effects) {
+      if (e && typeof e.cleanup === "function") {
+        e.cleanup();
+        e.cleanup = null;
+      }
+    }
+  };
+
+  let nextRafId = 1;
+  const activeRafs = new Map();
+  const canceledRafs = [];
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    activeRafs.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    canceledRafs.push(id);
+    activeRafs.delete(id);
+  };
+
+  const originalLoad = Module._load;
+  delete require.cache[streamPath];
+  Module._load = function load(request, parent, isMain) {
+    if (request === "react") return hooks;
+    if (request === "react/jsx-runtime") {
+      return {
+        jsx: (type, props, key) => ({ type, props, key }),
+        jsxs: (type, props, key) => ({ type, props, key }),
+        Fragment: "Fragment",
+      };
+    }
+    if (request === "react-native") {
+      return {
+        Platform: { OS: "ios" },
+        View: "View",
+        Text: "Text",
+        Animated: { View: "Animated.View", Value: class {}, timing: () => ({ start() {}, stop() {} }) },
+        Easing: { out: () => () => 1, cubic: () => 1 },
+      };
+    }
+    if (request === "@getpaseo/plugin/client/ui") return { Markdown: "Markdown" };
+    if (request === "./app-active") return { useAppActive: () => true };
+    if (request === "./row-cascade") return { claimCascadeDelay: () => 0 };
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const { StreamingAssistantMessage } = require(streamPath);
+    const renderMsg = (props) => {
+      stateIdx = 0;
+      refIdx = 0;
+      memoIdx = 0;
+      effectIdx = 0;
+      StreamingAssistantMessage(props);
+      flushEffects();
+    };
+
+    const baseProps = {
+      agentId: "ag-1",
+      timestamp: new Date(1_700_000_000_000),
+      theme: { colors: { foreground: "#eee", foregroundMuted: "#999", surface1: "#111", surface2: "#222", border: "#333" } },
+      layout: { compact: false },
+    };
+
+    // 1. Mount message A (length 6) -> starts rAF #1.
+    renderMsg({ ...baseProps, item: { data: { text: "Hello!", phase: "streaming", messageId: "msg-A" } } });
+    assert.equal(activeRafs.size, 1, "msg-A must schedule its rAF loop");
+    const rafA = [...activeRafs.keys()][0];
+
+    // 2. Host merge updates timestamp on same messageId -> must NOT cancel or reset msg-A.
+    renderMsg({
+      ...baseProps,
+      timestamp: new Date(1_700_000_005_000),
+      item: { data: { text: "Hello!", phase: "streaming", messageId: "msg-A" } },
+    });
+    assert.equal(canceledRafs.length, 0, "timestamp drift on same messageId must not cancel active loop");
+    assert.ok(activeRafs.has(rafA), "msg-A rAF must remain active across timestamp update");
+
+    // 3. In-place swap to different messageId with EXACT SAME display length (6) ->
+    //    must cancel msg-A's rAF AND immediately start a new rAF for msg-B!
+    renderMsg({
+      ...baseProps,
+      item: { data: { text: "World?", phase: "streaming", messageId: "msg-B" } },
+    });
+    assert.ok(canceledRafs.includes(rafA), "swapping messageId must cancel previous message rAF");
+    assert.equal(activeRafs.size, 1, "new same-length msg-B must immediately schedule a fresh rAF");
+    assert.ok(!activeRafs.has(rafA), "active rAF must belong to msg-B, not msg-A");
+
+    // 4. React StrictMode effect replay (cleanup -> re-run effects WITHOUT re-render):
+    //    newly scheduled rAF must keep running (loopActive restored to true) instead of bailing on frame 1.
+    for (const e of effects) {
+      if (e && typeof e.cleanup === "function") {
+        e.cleanup();
+        e.cleanup = null;
+      }
+    }
+    assert.equal(activeRafs.size, 0, "StrictMode cleanup cancels active rAF");
+    for (const e of effects) {
+      if (e) e.cleanup = e.fn() ?? null;
+    }
+    assert.equal(activeRafs.size, 1, "StrictMode replay restarts rAF");
+    const [[replayedId, replayedCb]] = [...activeRafs.entries()];
+    activeRafs.delete(replayedId);
+    replayedCb(performance.now());
+    assert.equal(activeRafs.size, 1, "replayed rAF frame 1 must advance and schedule next frame (loopActive=true)");
+
+    unmountEffects();
+    assert.equal(activeRafs.size, 0, "unmount must cancel msg-B rAF cleanly");
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[streamPath];
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
 });

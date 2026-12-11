@@ -396,3 +396,194 @@ test("useInkStreamReveal disarms animate on completion and backgrounding so app 
     globalThis.performance = origPerf;
   }
 });
+
+// ---- P2-18: DSH Plugins page job polling (single-flight + transport retry) ---
+
+function loadDshPluginsPageWithMocks() {
+  const pagePath = path.resolve(__dirname, "../client/dsh-plugins-page.tsx");
+  const originalLoad = Module._load;
+  const noop = () => null;
+  const rnStub = new Proxy(
+    { Platform: { OS: "web", select: (obj) => obj.default ?? obj.web } },
+    { get: (target, key) => (key in target ? target[key] : noop) },
+  );
+  const clientStub = {
+    useRpc: () => async () => ({}),
+    usePluginClient: () => ({}),
+    usePluginRpc: () => ({ data: undefined }),
+    useAgent: () => ({ agent: null }),
+    defineTranslations: (spec) => ({ ...spec, message: () => "" }),
+    defineMessages: (spec) => ({ ...spec, message: () => "" }),
+  };
+  const uiStub = new Proxy({}, { get: () => () => null });
+  delete require.cache[pagePath];
+  Module._load = function patchedLoad(id, parent, isMain) {
+    if (id === "react-native") return rnStub;
+    if (id === "@getpaseo/plugin/client") return clientStub;
+    if (id === "@getpaseo/plugin/client/ui") return uiStub;
+    return originalLoad.call(this, id, parent, isMain);
+  };
+  try {
+    return require(pagePath);
+  } finally {
+    Module._load = originalLoad;
+  }
+}
+
+/** Deterministic `setTimeout`/`Date.now` clock for the job poller. */
+function installPollClock(t) {
+  const realNow = Date.now;
+  const realSetTimeout = global.setTimeout;
+  const realClearTimeout = global.clearTimeout;
+  let now = 5_000_000;
+  let nextId = 1;
+  const timeouts = new Map();
+  Date.now = () => now;
+  global.setTimeout = (fn, ms = 0, ...args) => {
+    const id = nextId++;
+    timeouts.set(id, { at: now + Math.max(0, ms), fn, args });
+    return id;
+  };
+  global.clearTimeout = (id) => {
+    timeouts.delete(id);
+  };
+  const flush = async () => {
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const advance = async (ms) => {
+    const target = now + ms;
+    await flush();
+    for (;;) {
+      let pick = null;
+      for (const [id, timer] of timeouts) {
+        if (timer.at <= target && (pick === null || timer.at < pick.at)) pick = { id, at: timer.at };
+      }
+      if (pick === null) break;
+      now = pick.at;
+      const entry = timeouts.get(pick.id);
+      timeouts.delete(pick.id);
+      entry.fn(...entry.args);
+      await flush();
+    }
+    now = target;
+    await flush();
+  };
+  t.after(() => {
+    Date.now = realNow;
+    global.setTimeout = realSetTimeout;
+    global.clearTimeout = realClearTimeout;
+  });
+  return { advance, flush, now: () => now };
+}
+
+test("createJobStatusPoller single-flights a job across resume restarts and retries transport failures with bounded backoff (P2-18)", async (t) => {
+  const clock = installPollClock(t);
+  const { createJobStatusPoller } = loadDshPluginsPageWithMocks();
+
+  const attempts = [];
+  const pending = [];
+  let active = 0;
+  let maxConcurrent = 0;
+  const fetchStatus = (jobId) => {
+    attempts.push(jobId);
+    active += 1;
+    maxConcurrent = Math.max(maxConcurrent, active);
+    return new Promise((resolve, reject) => {
+      pending.push({
+        resolve(status) {
+          active -= 1;
+          resolve(status);
+        },
+        reject(error) {
+          active -= 1;
+          reject(error);
+        },
+      });
+    });
+  };
+  const poller = createJobStatusPoller({ fetchStatus });
+  const statuses = [];
+  const failureDelays = [];
+  const handlers = {
+    onStatus: (status) => statuses.push(status),
+    onTransportFailure: (_error, retryDelayMs) => failureDelays.push(retryDelayMs),
+  };
+
+  // 1) A foreground-resume restart while the first request is in flight must not
+  //    issue a second concurrent jobStatus call.
+  poller.start("job-1", handlers);
+  assert.equal(attempts.length, 1);
+  poller.start("job-1", handlers);
+  assert.equal(attempts.length, 1, "single-flight keeps one jobStatus call at a time");
+  pending[0].resolve({ id: "job-1", kind: "install", state: "running", output: "", startedAt: 1 });
+  await clock.flush();
+  assert.equal(attempts.length, 2, "the raced resume refresh replays after the in-flight request settles");
+  assert.equal(maxConcurrent, 1, "the jobStatus RPC was never issued twice concurrently");
+
+  // 2) A running response keeps the 1s cadence.
+  pending[1].resolve({ id: "job-1", kind: "install", state: "running", output: "", startedAt: 1 });
+  await clock.flush();
+  await clock.advance(1_000);
+  assert.equal(attempts.length, 3);
+
+  // 3) Transport failures climb the 2s -> 4s -> 8s -> 15s ladder and only then
+  //    report a terminal failure; the job itself is never frozen earlier.
+  const retryDelays = [];
+  for (const expectedDelay of [2_000, 4_000, 8_000, 15_000]) {
+    pending[attempts.length - 1].reject(new Error("network down"));
+    await clock.flush();
+    retryDelays.push(failureDelays.at(-1));
+    assert.equal(failureDelays.at(-1), expectedDelay);
+    await clock.advance(expectedDelay - 1);
+    assert.equal(attempts.length, retryDelays.length + 2, `no retry before the ${expectedDelay}ms delay`);
+    await clock.advance(1);
+    assert.equal(attempts.length, retryDelays.length + 3, `retry after the ${expectedDelay}ms delay`);
+  }
+  pending[attempts.length - 1].reject(new Error("network down"));
+  await clock.flush();
+  assert.equal(failureDelays.at(-1), null, "retry ladder is exhausted and reports a terminal failure");
+  const attemptsAtGiveUp = attempts.length;
+  await clock.advance(60_000);
+  assert.equal(attempts.length, attemptsAtGiveUp, "no further polling after the retry ladder is exhausted");
+
+  // 4) A fresh start after a successful response resets the ladder: the next
+  //    transport failure waits 2s again instead of the last 15s step.
+  poller.start("job-2", handlers);
+  assert.equal(attempts.length, attemptsAtGiveUp + 1);
+  pending[attempts.length - 1].reject(new Error("network down"));
+  await clock.flush();
+  assert.equal(failureDelays.at(-1), 2_000, "retry ladder restarts at 2s for a new poll session");
+  await clock.advance(2_000);
+  pending[attempts.length - 1].resolve({ id: "job-2", kind: "install", state: "running", output: "", startedAt: 2 });
+  await clock.flush();
+  await clock.advance(1_000);
+  pending[attempts.length - 1].reject(new Error("network down"));
+  await clock.flush();
+  assert.equal(failureDelays.at(-1), 2_000, "a successful response resets the retry ladder");
+
+  // 5) A server-reported terminal `failed` is not a transport error: it is
+  //    delivered straight to onStatus and stops the poller (no retries).
+  const terminalStatuses = [];
+  const terminalFailures = [];
+  poller.start("job-3", {
+    onStatus: (status) => terminalStatuses.push(status),
+    onTransportFailure: (_error, delay) => terminalFailures.push(delay),
+  });
+  pending[attempts.length - 1].resolve({
+    id: "job-3",
+    kind: "install",
+    state: "failed",
+    output: "",
+    startedAt: 3,
+    errorCode: "command-failed",
+  });
+  await clock.flush();
+  assert.equal(terminalStatuses.length, 1);
+  assert.equal(terminalStatuses[0].state, "failed", "server-terminal failure reaches onStatus immediately");
+  assert.equal(terminalFailures.length, 0, "terminal job failure is not treated as a transport retry");
+  const terminalAttempts = attempts.length;
+  await clock.advance(60_000);
+  assert.equal(attempts.length, terminalAttempts, "terminal job state stops the poller");
+
+  poller.stop();
+});

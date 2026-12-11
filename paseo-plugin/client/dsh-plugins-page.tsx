@@ -74,6 +74,137 @@ const MODAL_TRANSITION_MS = 180;
 /** Maximum targets listed individually in the batch-update modal before summarizing the rest. */
 const MAX_MODAL_TARGETS = 8;
 
+/** Cadence of the plugin-job progress poll while the foreground is active. */
+const JOB_POLL_INTERVAL_MS = 1_000;
+
+/**
+ * Transport-failure retry ladder. A background install/update can be in flight
+ * while the network is still reconnecting after a foreground resume, so a
+ * single failed `jobStatus` call must not freeze the table as a failed job.
+ */
+const JOB_POLL_RETRY_DELAYS_MS: readonly number[] = [2_000, 4_000, 8_000, 15_000];
+
+export interface JobStatusPollHandlers {
+  readonly onStatus: (status: JobStatus) => void;
+  /**
+   * `retryDelayMs` is the delay before the next attempt, or `null` once the
+   * ladder is exhausted and the caller should mark the local job failed.
+   */
+  readonly onTransportFailure: (error: unknown, retryDelayMs: number | null) => void;
+}
+
+export interface JobStatusPollController {
+  start: (jobId: string, handlers: JobStatusPollHandlers) => void;
+  stop: () => void;
+}
+
+export interface JobStatusPollOptions {
+  readonly fetchStatus: (jobId: string) => Promise<JobStatus>;
+  readonly intervalMs?: number;
+  readonly retryDelaysMs?: readonly number[];
+}
+
+/**
+ * Foreground job-status poller with a single in-flight request per job.
+ *
+ * The page's `useEffect` restarts on every foreground transition and on job
+ * state changes; a plain interval would then race the resume refresh and issue
+ * two `jobStatus` calls for the same job. This controller keeps one request in
+ * flight, drops responses from a stopped/restarted generation, and retries
+ * transport failures with a bounded backoff before reporting them as terminal.
+ */
+export function createJobStatusPoller(options: JobStatusPollOptions): JobStatusPollController {
+  const intervalMs = options.intervalMs ?? JOB_POLL_INTERVAL_MS;
+  const retryDelays = options.retryDelaysMs ?? JOB_POLL_RETRY_DELAYS_MS;
+  let generation = 0;
+  let jobId: string | null = null;
+  let handlers: JobStatusPollHandlers | null = null;
+  let inflight: Promise<void> | null = null;
+  let replayWhenIdle = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let retryIndex = 0;
+
+  const clearTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const schedule = (delayMs: number): void => {
+    clearTimer();
+    const scheduledGeneration = generation;
+    timer = setTimeout(() => {
+      timer = null;
+      if (scheduledGeneration !== generation) return;
+      void tick();
+    }, delayMs);
+  };
+
+  async function tick(): Promise<void> {
+    if (jobId === null || handlers === null) return;
+    if (inflight !== null) {
+      // A resume refresh or a timer tick arrived while the previous call is
+      // still running: replay it once the request settles, never concurrently.
+      replayWhenIdle = true;
+      return;
+    }
+    const requestedGeneration = generation;
+    const requestedJobId = jobId;
+    const requestedHandlers = handlers;
+    const request = (async (): Promise<void> => {
+      try {
+        const next = await options.fetchStatus(requestedJobId);
+        if (requestedGeneration !== generation) return;
+        retryIndex = 0;
+        requestedHandlers.onStatus(next);
+        if (next.state !== "running") {
+          clearTimer();
+          return;
+        }
+        schedule(intervalMs);
+      } catch (error) {
+        if (requestedGeneration !== generation) return;
+        const retryDelayMs = retryIndex < retryDelays.length ? retryDelays[retryIndex]! : null;
+        if (retryDelayMs === null) clearTimer();
+        else {
+          retryIndex += 1;
+          schedule(retryDelayMs);
+        }
+        requestedHandlers.onTransportFailure(error, retryDelayMs);
+      }
+    })();
+    inflight = request;
+    try {
+      await request;
+    } finally {
+      if (inflight === request) inflight = null;
+      if (replayWhenIdle && jobId !== null) {
+        replayWhenIdle = false;
+        void tick();
+      }
+    }
+  }
+
+  return {
+    start(nextJobId, nextHandlers) {
+      generation += 1;
+      clearTimer();
+      jobId = nextJobId;
+      handlers = nextHandlers;
+      retryIndex = 0;
+      void tick();
+    },
+    stop() {
+      generation += 1;
+      clearTimer();
+      jobId = null;
+      handlers = null;
+      replayWhenIdle = false;
+    },
+  };
+}
+
 interface UiFailure {
   code: DshPluginsFailureCode;
   detail?: string;
@@ -1507,6 +1638,17 @@ function DshPluginsBody({
   const lastToastedJobIdRef = useRef<string | null>(null);
   const modalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+  // One job-status poll controller for the page's lifetime. The effect below
+  // restarts on foreground/job changes; the controller itself keeps a single
+  // request in flight and replays a raced resume refresh once it settles.
+  const jobStatusRef = useRef(jobStatus);
+  jobStatusRef.current = jobStatus;
+  const jobPollRef = useRef<JobStatusPollController | null>(null);
+  if (jobPollRef.current === null) {
+    jobPollRef.current = createJobStatusPoller({
+      fetchStatus: (id) => jobStatusRef.current({ id }),
+    });
+  }
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1592,70 +1734,60 @@ function DshPluginsBody({
   const jobPollingAppActive = useAppActive(job?.state === "running");
 
   useEffect(() => {
+    const controller = jobPollRef.current;
+    if (controller === null) return;
     if (!jobPollingAppActive || job === null || job.state !== "running") return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setInterval> | undefined;
+    const polledJobId = job.id;
 
-    const tick = async () => {
-      try {
-        const next = await jobStatus({ id: job.id });
-        if (cancelled) return;
-        setJob(next);
-        if (next.state !== "running") {
-          if (lastToastedJobIdRef.current !== next.id) {
-            lastToastedJobIdRef.current = next.id;
-            const currentText = textRef.current;
-            const currentExtra = extraRef.current;
-            if (next.state === "succeeded") {
-              if (next.kind === "check") {
-                const count = next.updates !== undefined ? Object.keys(next.updates).length : 0;
-                if (count > 0) {
-                  toastRef.current.show(currentText.job.updatesFound(count));
-                } else {
-                  toastRef.current.show(currentExtra.toastUpToDate, { variant: "success" });
-                }
-              } else {
-                toastRef.current.show(jobTitle(next, currentText), { variant: "success" });
-              }
+    const onStatus = (next: JobStatus): void => {
+      if (!mountedRef.current) return;
+      setJob(next);
+      if (next.state === "running") return;
+      if (lastToastedJobIdRef.current !== next.id) {
+        lastToastedJobIdRef.current = next.id;
+        const currentText = textRef.current;
+        const currentExtra = extraRef.current;
+        if (next.state === "succeeded") {
+          if (next.kind === "check") {
+            const count = next.updates !== undefined ? Object.keys(next.updates).length : 0;
+            if (count > 0) {
+              toastRef.current.show(currentText.job.updatesFound(count));
             } else {
-              const title = jobTitle(next, currentText);
-              const detail = next.errorCode !== undefined
-                ? currentText.errors[next.errorCode]
-                : undefined;
-              toastRef.current.error(detail === undefined ? title : `${title}: ${detail}`);
+              toastRef.current.show(currentExtra.toastUpToDate, { variant: "success" });
             }
+          } else {
+            toastRef.current.show(jobTitle(next, currentText), { variant: "success" });
           }
-          await refresh(false);
+        } else {
+          const title = jobTitle(next, currentText);
+          const detail = next.errorCode !== undefined
+            ? currentText.errors[next.errorCode]
+            : undefined;
+          toastRef.current.error(detail === undefined ? title : `${title}: ${detail}`);
         }
-      } catch (error) {
-        if (cancelled) return;
-        const failure = failureOf(error);
-        setActionError(failure);
-        if (lastToastedJobIdRef.current !== job.id) {
-          lastToastedJobIdRef.current = job.id;
-          toastRef.current.error(failureParts(textRef.current, failure).headline);
-        }
-        setJob((current) => current === null
-          ? current
-          : {
-            ...current,
-            state: "failed",
-            errorCode: failure.code === "render" ? "request-failed" : failure.code,
-            errorDetail: failure.detail,
-            finishedAt: Date.now(),
-          });
       }
+      void refresh(false);
     };
 
-    void tick();
-    timer = setInterval(() => {
-      void tick();
-    }, 1000);
-
-    return () => {
-      cancelled = true;
-      if (timer !== undefined) clearInterval(timer);
+    const onTransportFailure = (error: unknown, retryDelayMs: number | null): void => {
+      if (!mountedRef.current) return;
+      // Retrying: the daemon is still running the job, so keep the table live
+      // and quiet instead of freezing it on a transient network error.
+      if (retryDelayMs !== null) return;
+      const failure = failureOf(error);
+      setActionError(failure);
+      if (lastToastedJobIdRef.current !== polledJobId) {
+        lastToastedJobIdRef.current = polledJobId;
+        toastRef.current.error(failureParts(textRef.current, failure).headline);
+      }
+      // Do NOT fabricate `state: "failed"` for a transient transport outage:
+      // clear local polling state so the user sees the transport error and a
+      // subsequent `refresh()` can cleanly re-adopt the still-running daemon job.
+      setJob((current) => (current !== null && current.id === polledJobId ? null : current));
     };
+
+    controller.start(polledJobId, { onStatus, onTransportFailure });
+    return () => controller.stop();
   }, [jobPollingAppActive, job?.id, job?.state, jobStatus, refresh]);
 
   useEffect(() => {
