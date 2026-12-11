@@ -9,6 +9,8 @@ require("./register-typescript.cjs");
 
 const appActivePath = path.resolve(__dirname, "../client/app-active.ts");
 const sweepNativePath = path.resolve(__dirname, "../client/sweep-native.tsx");
+const rowEntrancePath = path.resolve(__dirname, "../client/row-entrance.tsx");
+const newestPath = path.resolve(__dirname, "../client/newest.ts");
 
 function createMiniReact() {
   const slots = [];
@@ -94,7 +96,12 @@ function createMiniReact() {
 function loadWithStubs(targetPath, rnStub, reactHooks) {
   const originalLoad = Module._load;
   for (const key of Object.keys(require.cache)) {
-    if (key === appActivePath || key === sweepNativePath) {
+    if (
+      key === appActivePath ||
+      key === sweepNativePath ||
+      key === rowEntrancePath ||
+      key === newestPath
+    ) {
       delete require.cache[key];
     }
   }
@@ -273,4 +280,119 @@ test("SweepNative pauses loop in background and builds highlight subtree once pe
   mini.unmount();
   assert.equal(loopStops, loopStarts, "no leaked native animation loops");
   resetAppActiveForTests();
+});
+
+test("useInkStreamReveal disarms animate on completion and backgrounding so app foreground switches never replay rows", () => {
+  const liveListeners = new Set();
+  const appState = {
+    currentState: "active",
+    addEventListener(event, cb) {
+      assert.equal(event, "change");
+      liveListeners.add(cb);
+      return {
+        remove() {
+          liveListeners.delete(cb);
+        },
+      };
+    },
+  };
+  const rnStub = {
+    Platform: { OS: "ios" },
+    AppState: appState,
+    Animated: {},
+    Easing: {},
+    Text: "Text",
+    View: "View",
+  };
+  const react = createMiniReact();
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  const origPerf = globalThis.performance;
+  let fakeNow = 1000;
+  let rafCallbacks = [];
+  globalThis.performance = { now: () => fakeNow };
+  globalThis.requestAnimationFrame = (cb) => {
+    rafCallbacks.push(cb);
+    return rafCallbacks.length;
+  };
+  globalThis.cancelAnimationFrame = () => {
+    rafCallbacks = [];
+  };
+
+  try {
+    const rowEntrance = loadWithStubs(rowEntrancePath, rnStub, react.hooks);
+    const { resetAppActiveForTests } = require(appActivePath);
+    resetAppActiveForTests();
+
+    const renderRow = () =>
+      react.render(() =>
+        rowEntrance.useInkStreamReveal({
+          agentId: "agent-fg-replay",
+          timestamp: 1000,
+          rowKey: "tool:1",
+          liveHint: true,
+          label: "读取文件",
+          summary: "README.md",
+          snapOnSettle: false,
+        }),
+      );
+
+    // 1. Live row starts animating and subscribes to AppState.
+    let state = renderRow();
+    assert.equal(state.active, true, "live row starts streaming");
+    assert.equal(liveListeners.size, 1, "active row holds shared AppState listener");
+
+    // 2. Advance past stream + tail settle: row finishes and MUST detach AppState listener.
+    fakeNow += 2000;
+    const queued = rafCallbacks.splice(0);
+    for (const cb of queued) cb(fakeNow);
+    state = renderRow();
+    assert.equal(state.active, false, "completed row settles cleanly");
+    assert.equal(liveListeners.size, 0, "settled row must disarm animate and release AppState");
+
+    // 3. Background -> Foreground switch must NEVER restart or replay the completed row.
+    appState.currentState = "background";
+    for (const cb of Array.from(liveListeners)) cb("background");
+    state = renderRow();
+    appState.currentState = "active";
+    for (const cb of Array.from(liveListeners)) cb("active");
+    state = renderRow();
+    assert.equal(state.active, false, "foreground resume must never replay settled row");
+    assert.equal(rafCallbacks.length, 0, "no rAF scheduled on foreground resume");
+    assert.equal(liveListeners.size, 0, "no AppState listener re-attached");
+
+    react.unmount();
+
+    // 4. Backgrounding MID-reveal settles immediately instead of replaying from char 0 on return.
+    const reactMid = createMiniReact();
+    const rowEntranceMid = loadWithStubs(rowEntrancePath, rnStub, reactMid.hooks);
+    const renderMid = () =>
+      reactMid.render(() =>
+        rowEntranceMid.useInkStreamReveal({
+          agentId: "agent-fg-mid",
+          timestamp: 2000,
+          rowKey: "tool:2",
+          liveHint: true,
+          label: "运行命令",
+          summary: "git status",
+          snapOnSettle: false,
+        }),
+      );
+    let midState = renderMid();
+    assert.equal(midState.active, true);
+    appState.currentState = "background";
+    for (const cb of Array.from(liveListeners)) cb("background");
+    midState = renderMid();
+    assert.equal(midState.active, false, "backgrounding mid-reveal settles immediately");
+    appState.currentState = "active";
+    for (const cb of Array.from(liveListeners)) cb("active");
+    midState = renderMid();
+    assert.equal(midState.active, false, "returning to foreground does not replay interrupted row");
+    assert.equal(liveListeners.size, 0, "AppState listener released after background settle");
+    reactMid.unmount();
+  } finally {
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+    globalThis.performance = origPerf;
+  }
 });

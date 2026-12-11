@@ -873,6 +873,7 @@ export function useInkStreamReveal({
   const [cursor, setCursor] = useState<number>(Number.POSITIVE_INFINITY);
   const prevLiveHintRef = useRef<boolean>(live);
   const prevSnapNowRef = useRef<boolean>(snapNow);
+  const settledRef = useRef<boolean>(false);
   const cancelPendingRef = useRef<(() => void) | null>(null);
   const targetRef = useRef({ label, summary, streamSummary, trailWidth, leadDelayMs });
   targetRef.current = { label, summary, streamSummary, trailWidth, leadDelayMs };
@@ -900,6 +901,7 @@ export function useInkStreamReveal({
     prevSnapNowRef.current = snapNow;
     const shouldSnap = (snapOnSettle && wasLive && !live) || (!wasSnapNow && snapNow);
     if (shouldSnap) {
+      settledRef.current = true;
       cancelPendingRef.current?.();
       cancelPendingRef.current = null;
       setAnimate(false);
@@ -910,7 +912,17 @@ export function useInkStreamReveal({
   const appActive = useAppActive(animate);
 
   useEffect(() => {
-    if (!animate || !appActive) return;
+    if (!animate || settledRef.current) return;
+    if (!appActive) {
+      // Backgrounding mid-reveal settles immediately instead of pausing and
+      // replaying from character 0 when the user switches back to the app.
+      settledRef.current = true;
+      cancelPendingRef.current?.();
+      cancelPendingRef.current = null;
+      setAnimate(false);
+      setCursor(Number.POSITIVE_INFINITY);
+      return;
+    }
     let cancelled = false;
     let rafId: number | null = null;
     let timerId: ReturnType<typeof setTimeout> | null = null;
@@ -992,11 +1004,15 @@ export function useInkStreamReveal({
       }
 
       if (cachedTotalChars === 0) {
+        settledRef.current = true;
+        setAnimate(false);
         setCursor(Number.POSITIVE_INFINITY);
         return;
       }
 
       if (elapsed >= cachedStreamMs + STREAM_TAIL_SETTLE_MS) {
+        settledRef.current = true;
+        setAnimate(false);
         setCursor(Number.POSITIVE_INFINITY);
         return;
       }
