@@ -20,6 +20,7 @@ const {
   snapUtf16GraphemeBoundary,
   splitStreamingMarkdownBlocks,
   stepRevealPacer,
+  stepSmoothHeight,
   updateStreamingMarkdownBlocks,
 } = require("../client/assistant-stream-blocks.ts");
 
@@ -317,4 +318,31 @@ test("parseSimpleInlineSpans and applyInlineStylesToRuns stream bold/code spans 
   );
   assert.ok(styledRuns.some((r) => r.style === "bold"));
   assert.ok(styledRuns.some((r) => r.style === "code"));
+});
+
+test("stepSmoothHeight chases line/block growth monotonically without overshoot and settles smoothly", () => {
+  let h = 42;
+  let v = 0;
+  const target = 63; // +21pt line wrap
+  let frames = 0;
+  for (let i = 0; i < 40; i += 1) {
+    const step = stepSmoothHeight(h, v, target, 33);
+    assert.ok(step.height >= h, `height must be monotonic at frame ${i}`);
+    assert.ok(step.height <= target, `height must never overshoot target at frame ${i}`);
+    if (i === 0) {
+      // First frame should ease in smoothly instead of jumping +21pt at once.
+      assert.ok(step.height - h > 0.5 && step.height - h < 6, `unexpected first-frame delta=${step.height - h}`);
+    }
+    h = step.height;
+    v = step.velocity;
+    frames += 1;
+    if (step.settled) break;
+  }
+  assert.equal(h, target);
+  assert.equal(v, 0);
+  assert.ok(frames >= 5 && frames <= 20, `expected smooth ~0.2-0.6s settle, got ${frames} frames`);
+
+  // Shrink or zero-delta snaps immediately without lingering.
+  const shrunk = stepSmoothHeight(120, 40, 80, 33);
+  assert.deepEqual(shrunk, { height: 80, velocity: 0, settled: true });
 });

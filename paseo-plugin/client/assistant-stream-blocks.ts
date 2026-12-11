@@ -49,6 +49,12 @@ export interface RevealPacerStep {
   readonly rateCps: number;
 }
 
+export interface SmoothHeightStep {
+  readonly height: number;
+  readonly velocity: number;
+  readonly settled: boolean;
+}
+
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})\s*([A-Za-z0-9_-]*)/;
 const STANDALONE_IMAGE_RE = /^\s*!\[[^\]]*\]\([^)\s]+(?:\s+"[^"]*")?\)\s*$/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
@@ -79,7 +85,48 @@ export const PACER_COMPLETE_MAX_CPS = 165;
 export const INK_TAIL_SETTLE_MS = 620;
 export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
+/** Critically-damped natural angular frequency (rad/s) for streaming height chase (~0.32s settle, zero overshoot). */
+export const SMOOTH_HEIGHT_OMEGA = 14;
+const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
+const SMOOTH_HEIGHT_VEL_EPSILON = 4;
 const INK_ALPHA_MERGE_TOLERANCE = 0.03;
+
+/**
+ * Exact discrete critically-damped spring step for streaming container height.
+ * Turns discrete +21pt/+37pt line/block wraps into continuous ~2-4pt/frame
+ * upward motion on the existing 30fps wave clock with zero overshoot and zero extra timers.
+ */
+export function stepSmoothHeight(
+  currentHeight: number,
+  currentVelocity: number,
+  targetHeight: number,
+  dtMs: number,
+  omega = SMOOTH_HEIGHT_OMEGA,
+): SmoothHeightStep {
+  if (!Number.isFinite(targetHeight) || targetHeight <= 0) {
+    return { height: 0, velocity: 0, settled: true };
+  }
+  if (!Number.isFinite(currentHeight) || currentHeight <= 0 || currentHeight >= targetHeight) {
+    return { height: targetHeight, velocity: 0, settled: true };
+  }
+  if (!Number.isFinite(dtMs) || dtMs <= 0) {
+    return { height: currentHeight, velocity: Number.isFinite(currentVelocity) ? currentVelocity : 0, settled: false };
+  }
+
+  const dtSec = Math.min(dtMs, 80) / 1000;
+  const vel = Number.isFinite(currentVelocity) && currentVelocity > 0 ? currentVelocity : 0;
+  const x = currentHeight - targetHeight; // strictly negative while growing
+  const exp = Math.exp(-omega * dtSec);
+  const coeff = vel + omega * x;
+  const nextX = (x + coeff * dtSec) * exp;
+  const nextVel = (vel - omega * coeff * dtSec) * exp;
+  const nextHeight = Math.min(targetHeight, Math.max(currentHeight, targetHeight + nextX));
+
+  if (targetHeight - nextHeight <= SMOOTH_HEIGHT_EPSILON_PT && Math.abs(nextVel) <= SMOOTH_HEIGHT_VEL_EPSILON) {
+    return { height: targetHeight, velocity: 0, settled: true };
+  }
+  return { height: nextHeight, velocity: Math.max(0, nextVel), settled: false };
+}
 
 /** Smoothstep opacity (`0 -> 1`) for code/blockquote/list chrome alongside first chars. */
 export function inkChromeAlpha(cursorUtf16: number, bodyStart: number, span = 12): number {

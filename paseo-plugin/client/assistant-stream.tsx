@@ -8,8 +8,8 @@
  */
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
-import { memo, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { Animated, Easing, Platform, Text, View, type TextStyle } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { Animated, Easing, Platform, Text, View, type LayoutChangeEvent, type TextStyle } from "react-native";
 import { useAppActive } from "./app-active";
 import { claimCascadeDelay } from "./row-cascade";
 import {
@@ -24,6 +24,7 @@ import {
   sanitizeStreamingMarkdownPrefix,
   selectVisibleWaveBlocks,
   stepRevealPacer,
+  stepSmoothHeight,
   updateStreamingMarkdownBlocks,
   type InkAlphaRun,
   type InkBlockKind,
@@ -378,6 +379,10 @@ export function StreamingAssistantMessage({
     loopActive: boolean;
     seenRich: Set<number>;
     fullBlocks: readonly StreamingMarkdownBlock[];
+    everStreamed: boolean;
+    measuredHeight: number;
+    displayHeight: number;
+    heightVel: number;
   } | null>(null);
 
   if (stateRef.current === null) {
@@ -403,10 +408,15 @@ export function StreamingAssistantMessage({
       loopActive: false,
       seenRich: new Set<number>(),
       fullBlocks: [],
+      everStreamed: !isComplete,
+      measuredHeight: 0,
+      displayHeight: 0,
+      heightVel: 0,
     };
   }
   const s = stateRef.current;
   s.isComplete = isComplete;
+  if (!isComplete) s.everStreamed = true;
 
   // Pause/growth protection (`inline-thinking.tsx`): never dim already-revealed text back down.
   if (targetLen !== s.prevTargetLen) {
@@ -426,10 +436,42 @@ export function StreamingAssistantMessage({
   }
 
   const [, setFrameTick] = useState<number>(0);
-  const needsLoop =
-    !reducedMotion && hasRaf && targetLen > 0 && s.cursorFloat < targetLen + INK_WAVE_WIDTH - 0.05;
+  const textNeedsLoop = targetLen > 0 && s.cursorFloat < targetLen + INK_WAVE_WIDTH - 0.05;
+  const heightNeedsLoop =
+    s.everStreamed && s.measuredHeight > 0 && s.displayHeight < s.measuredHeight - 0.5;
+  const needsLoop = !reducedMotion && hasRaf && (textNeedsLoop || heightNeedsLoop);
   const appActive = useAppActive(needsLoop);
   s.loopActive = needsLoop && appActive;
+
+  const handleInnerLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const nextH = event?.nativeEvent?.layout?.height;
+      if (!Number.isFinite(nextH) || nextH <= 0) return;
+      if (!s.everStreamed || reducedMotion || !hasRaf || s.measuredHeight === 0) {
+        s.measuredHeight = nextH;
+        s.displayHeight = nextH;
+        s.heightVel = 0;
+        return;
+      }
+      if (nextH <= s.measuredHeight) {
+        s.measuredHeight = nextH;
+        if (s.displayHeight > nextH) {
+          s.displayHeight = nextH;
+          s.heightVel = 0;
+          setFrameTick((v) => (v + 1) & 0x7fffffff);
+        }
+        return;
+      }
+      const wasIdle = s.rafId === null && s.delayTimer === null;
+      s.measuredHeight = nextH;
+      // Wake the 30fps loop if a trailing layout measurement arrived after the
+      // text cursor had already settled.
+      if (wasIdle && s.displayHeight < nextH - 0.5) {
+        setFrameTick((v) => (v + 1) & 0x7fffffff);
+      }
+    },
+    [hasRaf, reducedMotion, s],
+  );
 
   const cancelPending = () => {
     if (s.delayTimer !== null) {
@@ -448,11 +490,13 @@ export function StreamingAssistantMessage({
   useEffect(() => {
     if (!needsLoop || !appActive) {
       cancelPending();
-      if (!appActive && s.cursorFloat < s.targetLen + INK_WAVE_WIDTH) {
+      if (!appActive && (s.cursorFloat < s.targetLen + INK_WAVE_WIDTH || s.displayHeight < s.measuredHeight)) {
         s.delayPending = false;
         s.cursorFloat = s.targetLen + INK_WAVE_WIDTH;
         s.settledFloor = s.targetLen;
         s.rate = 0;
+        s.displayHeight = s.measuredHeight;
+        s.heightVel = 0;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
       }
       return;
@@ -501,11 +545,25 @@ export function StreamingAssistantMessage({
 
       s.cursorFloat = nextCursor;
       s.rate = step.rateCps;
-
-      if (s.cursorFloat >= s.targetLen + INK_WAVE_WIDTH - 0.05) {
+      const textDone = s.cursorFloat >= s.targetLen + INK_WAVE_WIDTH - 0.05;
+      if (textDone) {
         s.cursorFloat = s.targetLen + INK_WAVE_WIDTH;
         s.settledFloor = s.targetLen;
         s.rate = 0;
+      }
+
+      let heightDone = true;
+      if (s.everStreamed && s.measuredHeight > 0 && s.displayHeight < s.measuredHeight - 0.5) {
+        const hStep = stepSmoothHeight(s.displayHeight, s.heightVel, s.measuredHeight, dt);
+        s.displayHeight = hStep.height;
+        s.heightVel = hStep.velocity;
+        heightDone = hStep.settled;
+      } else {
+        s.displayHeight = s.measuredHeight;
+        s.heightVel = 0;
+      }
+
+      if (textDone && heightDone) {
         s.lastFrame = 0;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
@@ -528,8 +586,8 @@ export function StreamingAssistantMessage({
     }
   }, [needsLoop, appActive, targetLen]);
 
-  const effectiveCursor = reducedMotion || !hasRaf || !needsLoop ? Number.POSITIVE_INFINITY : s.cursorFloat;
-  const effectiveSettled = reducedMotion || !hasRaf || !needsLoop ? targetLen : s.settledFloor;
+  const effectiveCursor = reducedMotion || !hasRaf || !textNeedsLoop ? Number.POSITIVE_INFINITY : s.cursorFloat;
+  const effectiveSettled = reducedMotion || !hasRaf || !textNeedsLoop ? targetLen : s.settledFloor;
 
   // Incremental Markdown block parsing: reuses settled prefix block references
   // across 10Hz streaming deltas instead of re-splitting the entire message.
@@ -717,9 +775,32 @@ export function StreamingAssistantMessage({
     cache.prefixNodes = children.slice(0, contiguousSettled);
   }
 
+  // Keep the outer clip height pinned throughout active streaming once the
+  // first layout is measured so new wrapped lines or blocks never cause a
+  // 1-frame overshoot jump before `onLayout` reports the taller inner height.
+  // Release to natural unconstrained height once streaming and chase settle.
+  const keepHeightClip =
+    s.everStreamed &&
+    !reducedMotion &&
+    hasRaf &&
+    s.measuredHeight > 0 &&
+    (!isComplete || textNeedsLoop || heightNeedsLoop);
+  const clippedHeight = keepHeightClip
+    ? Math.ceil(Math.max(1, s.displayHeight) * 2) / 2
+    : undefined;
+
   return (
-    <View testID="assistant-message" style={{ paddingVertical: ASSISTANT_PADDING_VERTICAL }}>
-      {children}
+    <View
+      testID="assistant-message"
+      style={clippedHeight !== undefined ? { height: clippedHeight, overflow: "hidden" } : undefined}
+    >
+      <View
+        collapsable={false}
+        style={{ flexShrink: 0, paddingVertical: ASSISTANT_PADDING_VERTICAL }}
+        onLayout={handleInnerLayout}
+      >
+        {children}
+      </View>
     </View>
   );
 }
