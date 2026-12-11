@@ -131,6 +131,22 @@ function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STRO
     };
   }, [isWeb]);
 
+  // Cache native interpolation + transform in a ref so streaming parent
+  // re-renders reuse the same native AnimatedInterpolation node instead of
+  // recreating it (and stay compatible with minimal offline React stubs).
+  const rotateCacheRef = useRef<{
+    phase: typeof phase;
+    style: { transform: Array<{ rotate: ReturnType<Animated.Value["interpolate"]> }> } | null;
+  } | null>(null);
+  if (rotateCacheRef.current === null || rotateCacheRef.current.phase !== phase) {
+    const style =
+      canNative && phase !== null
+        ? { transform: [{ rotate: phase.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] }) }] }
+        : null;
+    rotateCacheRef.current = { phase, style };
+  }
+  const nativeRotateStyle = rotateCacheRef.current.style;
+
   if (isWeb) {
     return (
       <View
@@ -142,11 +158,10 @@ function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STRO
     );
   }
 
-  if (canNative && phase !== null) {
-    const rotate = phase.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
+  if (nativeRotateStyle !== null) {
     return (
       <Animated.View
-        style={[{ ...ARC_STYLE, width: ring, height: ring, borderRadius: ring / 2, borderWidth: stroke, borderTopColor: color }, { transform: [{ rotate }] }]}
+        style={[{ ...ARC_STYLE, width: ring, height: ring, borderRadius: ring / 2, borderWidth: stroke, borderTopColor: color }, nativeRotateStyle]}
       />
     );
   }

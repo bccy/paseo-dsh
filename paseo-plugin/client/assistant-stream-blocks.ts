@@ -85,15 +85,15 @@ const ORDERED_BODY_RE = /^ {0,3}(\d+[.)])\s+(.+)$/;
 const PENDING_SYNTAX_PREFIX_RE = /^ {0,3}(?:#+|[-*+]\s*$|\d+[.)]?\s*$|>\s*$)/;
 
 /**
- * Clean 30Hz horizontal ink cadence threshold (28ms gives ~5ms vsync jitter
- * headroom on 60/120Hz displays so it locks steadily onto 33.33ms = 30.0fps
- * without ever dropping to 50ms / 20fps).
+ * Exact 30.000Hz theoretical frame period (`1000 / 30` ms = 2 vsyncs at 60Hz,
+ * 4 vsyncs at 120Hz). Combined with `advanceFrameBudget`'s deadline tolerance,
+ * this locks cleanly onto 30.0fps with zero 3:2 pulldown alternation.
  */
-export const INK_FRAME_INTERVAL_MS = 28;
-/** High-motion 60Hz hard floor (1000/60 ms) engaged cleanly while vertical height is gliding. */
+export const INK_FRAME_INTERVAL_MS = 1000 / 30;
+/** Exact 60.000Hz theoretical frame period (`1000 / 60` ms) for smooth vertical height glides. */
 export const INK_FAST_FRAME_INTERVAL_MS = 1000 / 60;
-/** Calm slow-fade ceiling (~22fps) for very slow stationary horizontal fades. */
-export const INK_CALM_FRAME_INTERVAL_MS = 46;
+/** Exact 20.000Hz theoretical frame period (`1000 / 20` ms = 3 vsyncs at 60Hz, 6 at 120Hz) for calm slow fades. */
+export const INK_CALM_FRAME_INTERVAL_MS = 1000 / 20;
 /** Default/reference wave width (~3 CJK lines); live streaming scales smoothly across ~1.5..5.5 lines. */
 export const INK_WAVE_WIDTH = 72;
 /** Smooth asymptotic wave-width bounds (~1.2 lines calm, ~3.5-4.5 lines cruising, ~6 lines extreme bursts). */
@@ -120,8 +120,8 @@ export const INK_BLOOM_MIN_ALPHA = 0.005;
 export const SMOOTH_HEIGHT_OMEGA = 10.5;
 export const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
 export const SMOOTH_HEIGHT_VEL_EPSILON = 4;
-/** Keep gradient span count compact (~11-12 steps) so per-frame iOS CoreText shaping stays fast. */
-const INK_ALPHA_MERGE_TOLERANCE = 0.085;
+/** Keep gradient span count bounded (~21 steps) while preserving full silky ink-wave smoothness. */
+const INK_ALPHA_MERGE_TOLERANCE = 0.048;
 
 export interface BreathingFrameInput {
   readonly rateCps: number;
@@ -165,12 +165,13 @@ export function dynamicLookaheadForWave(waveWidth: number): number {
 }
 
 /**
- * Self-regulating cadence matched to LegendList's native `onLayout` round-trip:
- * - Active streaming / vertical height glide: steady 30Hz (`INK_FRAME_INTERVAL_MS = 28ms`
- *   -> rock-solid 33.3ms frames on 60/120Hz displays) so every JS height update
- *   finishes its LegendList `onLayout` -> `EndPinnedScrollView` round-trip cleanly
- *   within one frame budget with zero 60Hz collision stutter and half the CPU cost.
- * - Very slow stationary horizontal fades: breathes down to ~22fps (`46ms`).
+ * Self-regulating cadence using exact integer vsync divisors (60Hz / 30Hz / 20Hz)
+ * so 60Hz and 120Hz displays experience zero 3:2 pulldown alternation:
+ * - Active vertical height glide (`heightGap >= 0.8pt` or `heightVel >= 10pt/s`):
+ *   exact 60.000Hz (`1000 / 60` ms) for outer height smoothness while prose ink
+ *   rendering stays decoupled at exact 30.000Hz inside `StreamingAssistantMessage`.
+ * - Stationary horizontal ink fade: exact 30.000Hz (`1000 / 30` ms), breathing
+ *   down to exact 20.000Hz (`1000 / 20` ms) on very slow streams.
  */
 export function computeBreathingFrameIntervalMs(input: BreathingFrameInput): number {
   const rateCps = Number.isFinite(input.rateCps) && input.rateCps > 0 ? input.rateCps : 0;
@@ -184,7 +185,7 @@ export function computeBreathingFrameIntervalMs(input: BreathingFrameInput): num
     Number.isFinite(input.heightGapPt) && input.heightGapPt > 0 ? input.heightGapPt : 0;
 
   if (heightGap >= 0.8 || heightVel >= 10) {
-    return INK_FRAME_INTERVAL_MS;
+    return INK_FAST_FRAME_INTERVAL_MS;
   }
 
   const peakAlphaSlopePerSec = (1.5 * rateCps) / Math.max(1, waveWidth);
@@ -743,7 +744,7 @@ export function parseInkBlock(
 /** Withhold partial closing fences or bare trailing `#`/`~`/`` ` `` prefixes mid-stream. */
 export function sanitizeStreamingMarkdownPrefix(prefix: string): string {
   if (prefix.length === 0) return "";
-  const normalized = prefix.replace(/\r\n?/g, "\n");
+  const normalized = prefix.includes("\r") ? prefix.replace(/\r\n?/g, "\n") : prefix;
   const lines = normalized.split("\n");
 
   let openChar: "`" | "~" | null = null;
@@ -822,6 +823,7 @@ const LIVE_STREAM_PREFIX_LEN = 32;
 export function createLiveStreamTracker() {
   const liveIds = new Set<string>();
   const livePrefixes = new Set<string>();
+  const liveShortTexts = new Set<string>();
   const addBounded = (set: Set<string>, value: string) => {
     if (set.size >= LIVE_STREAM_TRACKER_MAX) {
       const oldest = set.values().next().value;
@@ -833,24 +835,35 @@ export function createLiveStreamTracker() {
   return {
     remember(messageId: string | undefined, text: string): void {
       if (typeof messageId === "string" && messageId.length > 0) addBounded(liveIds, messageId);
-      const prefix = text.trimStart().slice(0, LIVE_STREAM_PREFIX_LEN);
-      if (prefix.length >= 12) addBounded(livePrefixes, prefix);
+      const trimmed = text.trimStart();
+      if (trimmed.length >= 12) {
+        addBounded(livePrefixes, trimmed.slice(0, LIVE_STREAM_PREFIX_LEN));
+      } else if (trimmed.length > 0) {
+        addBounded(liveShortTexts, trimmed);
+      }
     },
     has(messageId: string | undefined, text: string): boolean {
       if (typeof messageId === "string" && messageId.length > 0 && liveIds.has(messageId)) {
         return true;
       }
       const trimmed = text.trimStart();
-      if (trimmed.length < 12) return false;
+      if (trimmed.length === 0) return false;
+      if (trimmed.length < 12) {
+        return liveShortTexts.has(trimmed);
+      }
       if (livePrefixes.has(trimmed.slice(0, LIVE_STREAM_PREFIX_LEN))) return true;
       for (const candidate of livePrefixes) {
         if (trimmed.startsWith(candidate)) return true;
+      }
+      for (const shortCandidate of liveShortTexts) {
+        if (trimmed.startsWith(shortCandidate)) return true;
       }
       return false;
     },
     clear(): void {
       liveIds.clear();
       livePrefixes.clear();
+      liveShortTexts.clear();
     },
   };
 }
@@ -1125,16 +1138,16 @@ export function updateStreamingMarkdownBlocks(
   return splitStreamingMarkdownBlocks(nextText, streaming);
 }
 
-/** O(log N) prefix selector returning all blocks reached by `cursorDisplay` with zero re-parsing. */
-export function selectVisibleWaveBlocks(
+/** O(log N) prefix block count reached by `cursorDisplay` with zero array allocation. */
+export function countVisibleWaveBlocks(
   fullBlocks: readonly StreamingMarkdownBlock[],
   cursorDisplay: number,
   targetDisplay: number,
-): readonly StreamingMarkdownBlock[] {
-  if (fullBlocks.length === 0 || targetDisplay <= 0) return [];
-  if (!Number.isFinite(cursorDisplay) || cursorDisplay >= targetDisplay) return fullBlocks;
+): number {
+  if (fullBlocks.length === 0 || targetDisplay <= 0) return 0;
+  if (!Number.isFinite(cursorDisplay) || cursorDisplay >= targetDisplay) return fullBlocks.length;
   const reached = Math.ceil(cursorDisplay);
-  if (reached <= 0) return [];
+  if (reached <= 0) return 0;
 
   let lo = 0;
   let hi = fullBlocks.length;
@@ -1144,5 +1157,16 @@ export function selectVisibleWaveBlocks(
     if (block.displayStart < reached) lo = mid + 1;
     else hi = mid;
   }
-  return lo >= fullBlocks.length ? fullBlocks : lo === 0 ? [] : fullBlocks.slice(0, lo);
+  return lo;
+}
+
+/** O(log N) prefix selector returning all blocks reached by `cursorDisplay` with zero re-parsing. */
+export function selectVisibleWaveBlocks(
+  fullBlocks: readonly StreamingMarkdownBlock[],
+  cursorDisplay: number,
+  targetDisplay: number,
+): readonly StreamingMarkdownBlock[] {
+  const count = countVisibleWaveBlocks(fullBlocks, cursorDisplay, targetDisplay);
+  if (count <= 0) return [];
+  return count >= fullBlocks.length ? fullBlocks : fullBlocks.slice(0, count);
 }

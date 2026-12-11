@@ -97,11 +97,12 @@ export function advanceFrameBudget(
     return { elapsedMs: Math.min(actualDelta, MAX_BUDGET_STALL_MS), frameAtMs: timestampMs, state };
   }
 
+  const toleranceMs = Math.min(2.0, intervalMs * 0.08);
   const sinceAnchor = timestampMs - previous.anchorMs;
-  if (sinceAnchor < intervalMs - 0.5) {
+  if (sinceAnchor < intervalMs - toleranceMs) {
     return null;
   }
-  const steps = Math.max(1, Math.floor((sinceAnchor + 0.5) / intervalMs));
+  const steps = Math.max(1, Math.floor((sinceAnchor + toleranceMs) / intervalMs));
   const nextAnchor = previous.anchorMs + steps * intervalMs;
   const state: FrameBudgetState = { anchorMs: nextAnchor, lastActualMs: timestampMs };
   return {
@@ -109,6 +110,25 @@ export function advanceFrameBudget(
     frameAtMs: nextAnchor,
     state,
   };
+}
+
+const CODE_POINTS_CACHE_MAX = 32;
+const CODE_POINTS_CACHE_MAX_LEN = 512;
+const codePointsCache = new Map<string, readonly string[]>();
+
+/** Cached Unicode code-point split for short row labels/summaries so 60Hz frames avoid repeated `Array.from`. */
+function toCodePoints(text: string): readonly string[] {
+  if (text.length === 0) return [];
+  if (text.length > CODE_POINTS_CACHE_MAX_LEN) return Array.from(text);
+  const cached = codePointsCache.get(text);
+  if (cached !== undefined) return cached;
+  const chars = Array.from(text);
+  if (codePointsCache.size >= CODE_POINTS_CACHE_MAX) {
+    const oldest = codePointsCache.keys().next().value;
+    if (oldest !== undefined) codePointsCache.delete(oldest);
+  }
+  codePointsCache.set(text, chars);
+  return chars;
 }
 
 export interface InkTrailSegment {
@@ -190,7 +210,7 @@ export function buildInkTrailSegments(
   if (!Number.isFinite(progressChars)) {
     return [{ text, opacity: 1, highlight: 0 }];
   }
-  const chars = Array.from(text);
+  const chars = toCodePoints(text);
   const len = chars.length;
   if (progressChars >= len + trailWidth) {
     return [{ text, opacity: 1, highlight: 0 }];
@@ -244,8 +264,8 @@ export function splitRowStreamProgress(
   maxSummaryChars = STREAM_MAX_VISIBLE_CHARS,
   trailWidth = STREAM_TRAIL_WIDTH,
 ): RowStreamProgress {
-  const labelLen = Array.from(label).length;
-  const rawSummaryLen = streamSummary ? Array.from(summary).length : 0;
+  const labelLen = toCodePoints(label).length;
+  const rawSummaryLen = streamSummary ? toCodePoints(summary).length : 0;
   const effectiveSummaryLen = Math.min(rawSummaryLen, maxSummaryChars);
   const totalChars = labelLen + effectiveSummaryLen;
 

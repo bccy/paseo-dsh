@@ -397,7 +397,10 @@ function useSmoothWebMarquee(
     Platform?.OS === "web" &&
     typeof globalThis.requestAnimationFrame === "function" &&
     typeof globalThis.cancelAnimationFrame === "function";
-  const normalized = isWeb && keepAlive ? normalizeLeftScrollStream(source) : "";
+  const normalized = useMemo(
+    () => (isWeb && keepAlive ? normalizeLeftScrollStream(source) : ""),
+    [isWeb, keepAlive, source],
+  );
   const text =
     normalized.length > WEB_MARQUEE_MAX_CHARS
       ? normalized.slice(normalized.length - WEB_MARQUEE_MAX_CHARS)
@@ -756,7 +759,10 @@ function useNativeSmoothMarquee(
     typeof Animated?.View !== "undefined" &&
     typeof Easing?.linear === "function";
 
-  const normalized = canUseNative && keepAlive ? normalizeLeftScrollStream(source) : "";
+  const normalized = useMemo(
+    () => (canUseNative && keepAlive ? normalizeLeftScrollStream(source) : ""),
+    [canUseNative, keepAlive, source],
+  );
   // Incremental O(delta) chunk cache so 15k-char DSH thinking streams never
   // re-split the entire string on every arriving token.
   const chunkCacheRef = useRef<{
@@ -1213,7 +1219,10 @@ function useLeftScrollText(
   const hasRaf =
     typeof globalThis.requestAnimationFrame === "function" &&
     typeof globalThis.cancelAnimationFrame === "function";
-  const normalized = keepAlive ? normalizeLeftScrollStream(source) : "";
+  const normalized = useMemo(
+    () => (keepAlive ? normalizeLeftScrollStream(source) : ""),
+    [keepAlive, source],
+  );
   const chars = useMemo(() => (normalized ? Array.from(normalized) : []), [normalized]);
   const targetLen = chars.length;
 

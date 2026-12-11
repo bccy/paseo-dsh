@@ -161,7 +161,7 @@ test("sanitizeStreamingMarkdownPrefix withholds partial closing fences and bare 
 });
 
 test("stepRevealPacer self-regulates speed from backlog without caps and is frame-rate invariant", () => {
-  assert.equal(INK_FRAME_INTERVAL_MS, 28);
+  assert.equal(INK_FRAME_INTERVAL_MS, 1000 / 30);
   // Calm opening chunk starts smoothly without jumping.
   const firstCalm = stepRevealPacer(0, 0, 20, 33, false, INK_WAVE_WIDTH);
   assert.ok(firstCalm.rateCps >= 40 && firstCalm.rateCps <= 70, `expected calm opening ramp, got ${firstCalm.rateCps}`);
@@ -418,14 +418,15 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
   });
   assert.equal(normalHorizontalMs, INK_FRAME_INTERVAL_MS);
 
-  // Active vertical height glide stays at steady 30Hz (matching LegendList onLayout round-trip with zero 60Hz collision).
+  // Active vertical height glide holds exact 60.000Hz (`1000/60`) for outer height
+  // while prose ink remains decoupled at exact 30.000Hz inside `StreamingAssistantMessage`.
   const wrapWakeMs = computeBreathingFrameIntervalMs({
     rateCps: 80,
     waveWidth: 50,
     heightVelPtPerSec: 0,
     heightGapPt: 21,
   });
-  assert.equal(wrapWakeMs, INK_FRAME_INTERVAL_MS);
+  assert.equal(wrapWakeMs, INK_FAST_FRAME_INTERVAL_MS);
 
   const tailGlideMs = computeBreathingFrameIntervalMs({
     rateCps: 80,
@@ -433,7 +434,50 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
     heightVelPtPerSec: 15,
     heightGapPt: 1.5,
   });
-  assert.equal(tailGlideMs, INK_FRAME_INTERVAL_MS);
+  assert.equal(tailGlideMs, INK_FAST_FRAME_INTERVAL_MS);
+
+  // Combined cadence + phase-anchor gate verification: zero 3:2 pulldown alternation
+  // on 60Hz (with ±0.8ms jitter) and 120Hz ProMotion displays across 60/30/20Hz tiers.
+  for (const [label, intervalMs, expectedSpacingMs] of [
+    ["60Hz height glide", INK_FAST_FRAME_INTERVAL_MS, 1000 / 60],
+    ["30Hz horizontal ink", INK_FRAME_INTERVAL_MS, 1000 / 30],
+    ["20Hz calm fade", INK_CALM_FRAME_INTERVAL_MS, 1000 / 20],
+  ]) {
+    for (const refreshHz of [60, 120]) {
+      let budget = null;
+      const emitTimes = [];
+      const vsyncMs = 1000 / refreshHz;
+      for (let k = 0; k < refreshHz * 2; k += 1) {
+        const jitter = k === 0 ? 0 : (k % 2 === 1 ? -0.6 : 0.6);
+        const ts = k * vsyncMs + jitter;
+        const step = advanceFrameBudget(budget, ts, intervalMs);
+        if (step) {
+          budget = step.state;
+          emitTimes.push(ts);
+        }
+      }
+      const dts = emitTimes.slice(1).map((t, idx) => t - emitTimes[idx]);
+      const pulldownSwitches = dts
+        .slice(1)
+        .filter((dt, idx) => Math.abs(dt - dts[idx]) >= 6).length;
+      assert.equal(
+        pulldownSwitches,
+        0,
+        `${label} on ${refreshHz}Hz must have zero >=6ms pulldown switches, got dts=${JSON.stringify(dts.slice(0, 12))}`,
+      );
+      const avgDt = dts.reduce((a, b) => a + b, 0) / dts.length;
+      assert.ok(
+        Math.abs(avgDt - expectedSpacingMs) < 1.0,
+        `${label} on ${refreshHz}Hz avg spacing expected ~${expectedSpacingMs.toFixed(2)}ms, got ${avgDt.toFixed(2)}ms`,
+      );
+    }
+  }
+
+  // Short live messages (<12 chars) stay tracked across streaming -> complete even if messageId arrives late.
+  const tracker = createLiveStreamTracker();
+  tracker.remember(undefined, "就绪");
+  assert.equal(tracker.has("late-short-id", "就绪"), true);
+  assert.equal(tracker.has("late-short-id", "其他"), false);
 
   // Lookahead scales cleanly within bounds.
   assert.ok(dynamicLookaheadForWave(slowW) < dynamicLookaheadForWave(fastW));
@@ -697,8 +741,9 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       refIdx = 0;
       memoIdx = 0;
       effectIdx = 0;
-      StreamingAssistantMessage(props);
+      const tree = StreamingAssistantMessage(props);
       flushEffects();
+      return tree;
     };
 
     const baseProps = {
@@ -708,37 +753,145 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       layout: { compact: false },
     };
 
-    // 1. Mount message A (length 6) -> starts rAF #1.
-    renderMsg({ ...baseProps, item: { data: { text: "Hello!", phase: "streaming", messageId: "msg-A" } } });
-    assert.equal(activeRafs.size, 1, "msg-A must schedule its rAF loop");
+    // 1. Mount message without messageId -> starts rAF #1, then acquires `msg-A` on same prefix (late arrival).
+    renderMsg({ ...baseProps, item: { data: { text: "Hello!", phase: "streaming" } } });
+    assert.equal(activeRafs.size, 1, "initial ID-less stream must schedule its rAF loop");
     const rafA = [...activeRafs.keys()][0];
+
+    renderMsg({ ...baseProps, item: { data: { text: "Hello! world", phase: "streaming", messageId: "msg-A" } } });
+    assert.equal(canceledRafs.length, 0, "acquiring late messageId on same raw prefix must adopt without snapping");
+    assert.ok(activeRafs.has(rafA), "existing rAF stays alive when late messageId arrives");
 
     // 2. Host merge updates timestamp on same messageId -> must NOT cancel or reset msg-A.
     renderMsg({
       ...baseProps,
       timestamp: new Date(1_700_000_005_000),
-      item: { data: { text: "Hello!", phase: "streaming", messageId: "msg-A" } },
+      item: { data: { text: "Hello! world", phase: "streaming", messageId: "msg-A" } },
     });
     assert.equal(canceledRafs.length, 0, "timestamp drift on same messageId must not cancel active loop");
     assert.ok(activeRafs.has(rafA), "msg-A rAF must remain active across timestamp update");
 
-    // 2b. Streaming without messageId -> complete acquires messageId on same text must NOT snap/cancel.
+    // 2b. Losing messageId on completion with same raw prefix must adopt without snapping.
     renderMsg({
       ...baseProps,
-      item: { data: { text: "Hello!", phase: "complete" } },
+      item: { data: { text: "Hello! world", phase: "complete" } },
     });
     assert.equal(canceledRafs.length, 0, "losing messageId on same stream prefix must adopt key without snapping");
     assert.ok(activeRafs.has(rafA), "existing rAF keeps gliding softly through completion");
 
-    // 3. In-place swap to different messageId with EXACT SAME display length (6) ->
-    //    must cancel msg-A's rAF AND immediately start a new rAF for msg-B!
+    // 2c. A DIFFERENT known messageId arriving after the ID-less intermediate state MUST NOT bridge msg-A -> msg-B,
+    //     even if it shares the same leading character ("H")!
     renderMsg({
       ...baseProps,
-      item: { data: { text: "World?", phase: "streaming", messageId: "msg-B" } },
+      item: { data: { text: "Hello! world", phase: "streaming", messageId: "msg-B" } },
     });
-    assert.ok(canceledRafs.includes(rafA), "swapping messageId must cancel previous message rAF");
-    assert.equal(activeRafs.size, 1, "new same-length msg-B must immediately schedule a fresh rAF");
-    assert.ok(!activeRafs.has(rafA), "active rAF must belong to msg-B, not msg-A");
+    assert.ok(canceledRafs.includes(rafA), "bridging known msg-A -> undefined -> msg-B must reset");
+    assert.equal(activeRafs.size, 1, "msg-B must start its own fresh rAF");
+    const rafB = [...activeRafs.keys()][0];
+    assert.notEqual(rafB, rafA);
+
+    // 2d. Different agent with identical text must NOT adopt previous agent's stream state.
+    renderMsg({
+      ...baseProps,
+      agentId: "ag-2",
+      item: { data: { text: "Hello! world", phase: "streaming" } },
+    });
+    assert.ok(canceledRafs.includes(rafB), "cross-agent switch must cancel previous agent rAF");
+    const rafAg2 = [...activeRafs.keys()][0];
+
+    // 2e. Same first char ("H") but different text when acquiring ID must NOT adopt.
+    renderMsg({
+      ...baseProps,
+      agentId: "ag-2",
+      item: { data: { text: "Hiya! other?", phase: "streaming", messageId: "msg-C" } },
+    });
+    assert.ok(canceledRafs.includes(rafAg2), "different text sharing only first char must not adopt old stream");
+    const rafC = [...activeRafs.keys()][0];
+
+    // 3. Plain paragraph flipping to RichMarkdown mid-stream via raw append (`[文档]` -> `[文档](https://a.b)`)
+    //    must keep the paragraph visible (`visibleCount >= 1`) instead of vanishing for 1 frame!
+    const plainTree = renderMsg({
+      ...baseProps,
+      agentId: "ag-3",
+      item: { data: { text: "请看 [文档]", phase: "streaming", messageId: "msg-rich" } },
+    });
+    assert.ok(canceledRafs.includes(rafC));
+    // Advance one rAF tick so cursor > 0 and paragraph is visible.
+    const [[richRafId, richRafCb]] = [...activeRafs.entries()];
+    activeRafs.delete(richRafId);
+    richRafCb(performance.now() + 34);
+    const richTree = renderMsg({
+      ...baseProps,
+      agentId: "ag-3",
+      item: { data: { text: "请看 [文档](https://a.b)", phase: "streaming", messageId: "msg-rich" } },
+    });
+    const proseProps = richTree?.props?.children?.props?.children?.props;
+    assert.ok(proseProps && proseProps.visibleCount >= 1, `ink->rich append must not hide visible block, got visibleCount=${proseProps?.visibleCount}`);
+    assert.equal(proseProps.fullBlocks[0].ink, null, "completed link block routes to host Markdown");
+    void plainTree;
+
+    // 3b. Decoupled 60Hz height / 30Hz prose: while inner height is growing, odd 16.67ms
+    //     height-glide frames advance outer clippedHeight smoothly while keeping prose
+    //     cursor/settled props referentially frozen until the next 33.33ms prose tick.
+    const prevPerfNow = performance.now;
+    let fakeNow = 5000;
+    performance.now = () => fakeNow;
+    try {
+      const decTree0 = renderMsg({
+        ...baseProps,
+        agentId: "ag-decoupled",
+        item: { data: { text: "第一段测试文字正在流式输出中，高度将从40增长到120", phase: "streaming", messageId: "msg-dec" } },
+      });
+      const innerOnLayout = decTree0?.props?.children?.props?.onLayout;
+      assert.equal(typeof innerOnLayout, "function");
+      innerOnLayout({ nativeEvent: { layout: { height: 40 } } });
+      innerOnLayout({ nativeEvent: { layout: { height: 120 } } });
+      // Frame 1 at t=5000: steps both prose and height.
+      let [[id1, cb1]] = [...activeRafs.entries()];
+      activeRafs.delete(id1);
+      cb1(fakeNow);
+      const t1 = renderMsg({
+        ...baseProps,
+        agentId: "ag-decoupled",
+        item: { data: { text: "第一段测试文字正在流式输出中，高度将从40增长到120", phase: "streaming", messageId: "msg-dec" } },
+      });
+      const h1 = t1?.props?.style?.height;
+      const c1 = t1?.props?.children?.props?.children?.props?.effectiveCursor;
+      assert.ok(h1 > 40 && h1 < 120, `expected smooth height chase on frame 1, got ${h1}`);
+      assert.ok(c1 > 0, `expected prose cursor > 0 on frame 1, got ${c1}`);
+
+      // Frame 2 at t=5016.67 (+16.67ms): height MUST advance, prose cursor MUST stay frozen!
+      fakeNow = 5000 + 1000 / 60;
+      let [[id2, cb2]] = [...activeRafs.entries()];
+      activeRafs.delete(id2);
+      cb2(fakeNow);
+      const t2 = renderMsg({
+        ...baseProps,
+        agentId: "ag-decoupled",
+        item: { data: { text: "第一段测试文字正在流式输出中，高度将从40增长到120", phase: "streaming", messageId: "msg-dec" } },
+      });
+      const h2 = t2?.props?.style?.height;
+      const c2 = t2?.props?.children?.props?.children?.props?.effectiveCursor;
+      assert.ok(h2 > h1, `expected height to advance at 60Hz (h1=${h1}, h2=${h2})`);
+      assert.equal(c2, c1, `expected prose cursor to stay frozen on odd 60Hz height-only tick (c1=${c1}, c2=${c2})`);
+
+      // Frame 3 at t=5033.33 (+33.33ms): BOTH height AND prose cursor advance!
+      fakeNow = 5000 + 1000 / 30;
+      let [[id3, cb3]] = [...activeRafs.entries()];
+      activeRafs.delete(id3);
+      cb3(fakeNow);
+      const t3 = renderMsg({
+        ...baseProps,
+        agentId: "ag-decoupled",
+        item: { data: { text: "第一段测试文字正在流式输出中，高度将从40增长到120", phase: "streaming", messageId: "msg-dec" } },
+      });
+      const h3 = t3?.props?.style?.height;
+      const c3 = t3?.props?.children?.props?.children?.props?.effectiveCursor;
+      assert.ok(h3 > h2, `expected height to keep advancing at frame 3 (h2=${h2}, h3=${h3})`);
+      assert.ok(c3 > c2, `expected prose cursor to advance at exact 30Hz (c2=${c2}, c3=${c3})`);
+    } finally {
+      performance.now = prevPerfNow;
+    }
 
     // 4. React StrictMode effect replay (cleanup -> re-run effects WITHOUT re-render):
     //    newly scheduled rAF must keep running (loopActive restored to true) instead of bailing on frame 1.
@@ -759,7 +912,7 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
     assert.equal(activeRafs.size, 1, "replayed rAF frame 1 must advance and schedule next frame (loopActive=true)");
 
     unmountEffects();
-    assert.equal(activeRafs.size, 0, "unmount must cancel msg-B rAF cleanly");
+    assert.equal(activeRafs.size, 0, "unmount must cancel active rAF cleanly");
   } finally {
     Module._load = originalLoad;
     delete require.cache[streamPath];

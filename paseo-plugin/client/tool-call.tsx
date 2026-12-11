@@ -1668,7 +1668,7 @@ export function InlineToolCall({
   const liveArrivalHint = isRunning || (agentId !== "" && hasRecentLiveActivity(agentId));
   const running = shouldPulse(data.status, useRowPulse(agentId, timestamp, rowKey, isRunning));
   const iconStatus = resolveRowIconStatus(data.status, running);
-  const stat = diffStat(data);
+  const stat = useMemo(() => diffStat(data), [data.diff, data.body, data.status]);
   const terminal = data.kind === "terminal";
   const errorBlock = data.error !== "" && !data.body.includes(data.error) ? data.error : "";
   const colors = theme.colors;

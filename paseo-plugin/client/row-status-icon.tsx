@@ -231,6 +231,34 @@ function RunningBase({
     justifyContent: "center" as const,
   };
 
+  // Cache native Animated.Interpolation nodes in a ref so parent re-renders
+  // during streaming never allocate & tear down native interpolation links
+  // (and stay compatible with minimal offline React stubs lacking `useMemo`).
+  const animCacheRef = useRef<{
+    phase: typeof phase;
+    spin: boolean;
+    style: Record<string, unknown> | null;
+  } | null>(null);
+  if (
+    animCacheRef.current === null ||
+    animCacheRef.current.phase !== phase ||
+    animCacheRef.current.spin !== spin
+  ) {
+    let style: Record<string, unknown> | null = null;
+    if (canNative && phase !== null) {
+      if (spin) {
+        const rotate = phase.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
+        style = { transform: [{ rotate }] };
+      } else {
+        const opacity = phase.interpolate({ inputRange: [0, 1], outputRange: [1, 0.68] });
+        const scale = phase.interpolate({ inputRange: [0, 1], outputRange: [1, 0.94] });
+        style = { opacity, transform: [{ scale }] };
+      }
+    }
+    animCacheRef.current = { phase, spin, style };
+  }
+  const animatedStyle = animCacheRef.current.style;
+
   if (web) {
     return (
       <View testID={spin ? ROW_ICON_SPIN_TEST_ID : ROW_ICON_PULSE_TEST_ID} style={baseStyle}>
@@ -239,17 +267,9 @@ function RunningBase({
     );
   }
 
-  if (canNative && phase !== null) {
+  if (animatedStyle !== null) {
     const AnimatedView = Animated.View;
-    if (spin) {
-      const rotate = phase.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
-      return <AnimatedView style={[baseStyle, { transform: [{ rotate }] }]}>{children}</AnimatedView>;
-    }
-    const opacity = phase.interpolate({ inputRange: [0, 1], outputRange: [1, 0.68] });
-    const scale = phase.interpolate({ inputRange: [0, 1], outputRange: [1, 0.94] });
-    return (
-      <AnimatedView style={[baseStyle, { opacity, transform: [{ scale }] }]}>{children}</AnimatedView>
-    );
+    return <AnimatedView style={[baseStyle, animatedStyle]}>{children}</AnimatedView>;
   }
 
   return <View style={baseStyle}>{children}</View>;
@@ -301,6 +321,22 @@ function PopBadge({
     justifyContent: "center" as const,
   };
 
+  const popProgress = canNative ? progressRef.current : null;
+  const popAnimCacheRef = useRef<{
+    progress: typeof popProgress;
+    style: Record<string, unknown> | null;
+  } | null>(null);
+  if (popAnimCacheRef.current === null || popAnimCacheRef.current.progress !== popProgress) {
+    let style: Record<string, unknown> | null = null;
+    if (popProgress !== null) {
+      const opacity = popProgress.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, 1, 1] });
+      const scale = popProgress.interpolate({ inputRange: [0, 1], outputRange: [0.45, 1] });
+      style = { opacity, transform: [{ scale }] };
+    }
+    popAnimCacheRef.current = { progress: popProgress, style };
+  }
+  const popAnimatedStyle = popAnimCacheRef.current.style;
+
   if (!pop) {
     return <View style={innerStyle}>{children}</View>;
   }
@@ -313,13 +349,10 @@ function PopBadge({
     );
   }
 
-  if (canNative && progressRef.current !== null) {
+  if (popAnimatedStyle !== null) {
     const AnimatedView = Animated.View;
-    const progress = progressRef.current;
-    const opacity = progress.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, 1, 1] });
-    const scale = progress.interpolate({ inputRange: [0, 1], outputRange: [0.45, 1] });
     return (
-      <AnimatedView style={[innerStyle, { opacity, transform: [{ scale }] }]}>{children}</AnimatedView>
+      <AnimatedView style={[innerStyle, popAnimatedStyle]}>{children}</AnimatedView>
     );
   }
 

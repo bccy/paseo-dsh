@@ -110,6 +110,38 @@ export function SweepNative({
   );
 
   const showOverlay = effectiveActive && box !== null && width > 0 && sweepX !== null;
+  // Cache all 24 conveyor slice style descriptors per `(width, height, peakOpacity, phase)`
+  // so parent re-renders never allocate fresh style/transform objects for the 6-layer sweep.
+  const styledLayers = useMemo(() => {
+    if (!showOverlay || sweepX === null || counterX === null) return null;
+    const sweepTransform = [{ translateX: sweepX }];
+    const counterTransform = [{ translateX: counterX }];
+    return conveyorLayers.map((layer) => {
+      const layerLeft = layer.leftFraction * width;
+      return {
+        key: layer.key,
+        outerStyle: {
+          position: "absolute" as const,
+          top: 0,
+          bottom: 0,
+          left: layerLeft,
+          width: layer.widthFraction * width,
+          overflow: "hidden" as const,
+          transform: sweepTransform,
+        },
+        innerStyle: {
+          position: "absolute" as const,
+          top: 0,
+          left: -layerLeft,
+          width,
+          height,
+          opacity: layer.alpha,
+          transform: counterTransform,
+        },
+      };
+    });
+  }, [showOverlay, conveyorLayers, width, height, sweepX, counterX]);
+  const highlightBoxStyle = useMemo(() => [contentStyle, { width, height }], [contentStyle, width, height]);
   // Build the highlight subtree once per render and share it across all 24
   // conveyor slices instead of invoking `children(highlightColor)` 24 times.
   const highlightContent = showOverlay ? children(highlightColor) : null;
@@ -129,42 +161,16 @@ export function SweepNative({
       <View style={[contentStyle, active ? { opacity: SWEEP_ACTIVE_BASE_OPACITY } : null]}>
         {children(null)}
       </View>
-      {showOverlay ? (
+      {styledLayers !== null ? (
         // `overflow: "hidden"` clips the entering beam in [-periodPx, 0] and exiting beam past width.
         <View style={[StyleSheet.absoluteFill, { overflow: "hidden" }]} pointerEvents="none" aria-hidden>
-          {conveyorLayers.map((layer) => {
-            const layerLeft = layer.leftFraction * width;
-            return (
-              <Animated.View
-                key={layer.key}
-                style={{
-                  position: "absolute",
-                  top: 0,
-                  bottom: 0,
-                  left: layerLeft,
-                  width: layer.widthFraction * width,
-                  overflow: "hidden",
-                  transform: [{ translateX: sweepX }],
-                }}
-              >
-                <Animated.View
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: -layerLeft,
-                    width,
-                    height,
-                    opacity: layer.alpha,
-                    transform: [{ translateX: counterX }],
-                  }}
-                >
-                  <View style={[contentStyle, { width, height }]}>
-                    {highlightContent}
-                  </View>
-                </Animated.View>
+          {styledLayers.map((layer) => (
+            <Animated.View key={layer.key} style={layer.outerStyle}>
+              <Animated.View style={layer.innerStyle}>
+                <View style={highlightBoxStyle}>{highlightContent}</View>
               </Animated.View>
-            );
-          })}
+            </Animated.View>
+          ))}
         </View>
       ) : null}
     </View>
