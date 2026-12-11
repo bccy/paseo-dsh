@@ -785,6 +785,26 @@ export class DshSession {
    * cross-turn updates ride `#subagentCardListeners` (`dsh.subagent.live`).
    */
   #subagentCallTurns = new Map<string, string>();
+  /**
+   * True between the first streamed `paseo/assistant-delta` (`reasoning` or
+   * `assistant_message`) of a step and that step's settlement
+   * (`assistant/message`, `step/end`, `turn/end`, or turn completion).
+   *
+   * Paseo's `timeline-projection.js` merges adjacent `reasoning` and
+   * `assistant_message` deltas ONLY when `previous.seqEnd + 1 === entry.seqStart`.
+   * Any asynchronous in-place update emitted mid-stream (child telemetry
+   * refreshing a historical `subagent` `tool_call`, or `refreshUsage()`
+   * refreshing `dsh-stream-stats`) consumes an intervening `seq` even though
+   * Paseo folds it back to an older row by identity, shattering the active
+   * reasoning/answer into dozens of fragmented rows. While this flag is true,
+   * those in-place refreshes are coalesced by id and flushed once the step
+   * settles.
+   */
+  #streamingAssistantStep = false;
+  /** Coalesced same-turn `subagent` / `subagent_fork` updates deferred during a stream step. */
+  #deferredSubagentUpdates = new Map<string, ProviderTimelineItem>();
+  /** Coalesced `dsh-stream-stats` refreshes deferred during a stream step. */
+  #deferredStatsUpdates = new Map<string, ProviderTimelineItem>();
   /** Whether Paseo negotiated `session.subsession`; gates every child emission. */
   readonly #subsession: boolean;
   /** Whether Paseo negotiated `session.metrics`; gates native turn/session metrics. */
@@ -1498,6 +1518,7 @@ export class DshSession {
     scope: "conversation" | "files" | "both",
   ): Promise<DshRevertResult | undefined> {
     const result = await this.#require().revert(this.#dshSessionId, token, scope);
+    this.#clearDeferredDuringStream();
     // A rewind removes the turn that asked the question, so any card still waiting
     // belongs to a conversation that no longer exists. Left pending, the daemon
     // keeps showing it and a later click answers a question nobody is waiting for
@@ -3267,6 +3288,7 @@ export class DshSession {
     // before the close, with the same `canceled` signal a real interrupt uses.
     this.#cancelTurnLocally();
     this.#closed = true;
+    this.#clearDeferredDuringStream();
     this.#subagentCallTurns.clear();
     this.#subagentCardListeners.clear();
     this.#childTelemetry.clear();
@@ -3364,6 +3386,7 @@ export class DshSession {
       // `toolCalls` accumulated both turns' tools, and a cancelled second turn
       // rewrote the first turn's already-shown stats row in place.
       if (!this.#turnStarted) {
+        this.#clearDeferredDuringStream();
         this.#toolStarts.clear();
         this.#subagentCallTurns.clear();
         this.#turnTool = { count: 0, ms: 0 };
@@ -3401,6 +3424,7 @@ export class DshSession {
    */
   #cancelTurnLocally(): boolean {
     if (this.#turnId === null) return false;
+    this.#clearDeferredDuringStream();
     const turnId = this.#turnId;
     this.#turnId = null;
     this.#turnEndState = null;
@@ -3426,6 +3450,10 @@ export class DshSession {
       return;
     }
     if (this.#turnId !== null) {
+      // Flush any in-place updates held while a step was streaming before the
+      // turn closes, so same-turn subagent cards settle under the right turnId
+      // and never leak into the next turn.
+      this.#flushDeferredDuringStream();
       const turnId = this.#turnId;
       const ended = this.#turnEndState;
       const state = ended?.state ?? "completed";
@@ -3911,17 +3939,28 @@ export class DshSession {
     // the timeline builder folds the same frame into the growing answer row, so
     // one arrival feeds both halves of the feature.
     if (event.type === ASSISTANT_DELTA_EVENT) this.#observeStreamSnapshot(isRecord(event.data) ? event.data : {});
-    for (const item of this.#timeline.consume(event)) {
+    const consumedItems = this.#timeline.consume(event);
+    if (
+      event.type === ASSISTANT_DELTA_EVENT &&
+      consumedItems.some((item) => item.type === "reasoning" || item.type === "assistant_message")
+    ) {
+      this.#streamingAssistantStep = true;
+    }
+    for (const item of consumedItems) {
       if (item.type === "tool_call" && isSubagentToolName(item.name)) {
         if (this.#turnStarted && this.#turnId !== null) {
           this.#subagentCallTurns.set(item.callId, this.#turnId);
         }
+        this.#deferredSubagentUpdates.delete(item.callId);
         const subagentMeta = subagentMetadataFromItemMetadata(item.metadata);
         if (subagentMeta !== null) {
           this.#publishSubagentCard(item.callId, subagentMeta);
         }
       }
       this.#emitItem(item);
+    }
+    if (event.type === "assistant/message" || event.type === "step/end" || event.type === "turn/end") {
+      this.#streamingAssistantStep = false;
     }
     if (event.type === "subagent/catalog") {
       const catalogUpdated = this.#timeline.observeSubagentCatalog(isRecord(event.data) ? event.data : {});
@@ -3973,6 +4012,9 @@ export class DshSession {
         ...(this.#turnTool.ms > 0 ? { toolMs: this.#turnTool.ms } : {}),
       };
       this.#emitStatsRow();
+    }
+    if (event.type === "assistant/message" || event.type === "step/end" || event.type === "turn/end") {
+      this.#flushDeferredDuringStream();
     }
   }
 
@@ -4157,14 +4199,20 @@ export class DshSession {
   #emitStatsRow(): void {
     const row = this.#lastStats;
     if (row === undefined) return;
-    this.#emitItem({
+    const item: ProviderTimelineItem = {
       type: "plugin",
       id: row.id,
       pluginId: this.#options.pluginId ?? "dsh-paseo",
       kind: "dsh-stream-stats",
       version: 1,
-      data: row.data as JsonValue,
-    });
+      data: { ...row.data } as JsonValue,
+    };
+    if (this.#streamingAssistantStep) {
+      this.#deferredStatsUpdates.set(row.id, item);
+      return;
+    }
+    this.#deferredStatsUpdates.delete(row.id);
+    this.#emitItem(item);
   }
 
   #trackToolEvent(event: { type: string; data?: unknown }): void {
@@ -4269,11 +4317,53 @@ export class DshSession {
    * root turn is still open: Paseo's `timeline-projection.js` rejects cross-turn
    * `tool_call` merges (`existing.turnId !== entry.turnId`) and appends a
    * duplicate row instead.
+   *
+   * While a root assistant step is actively streaming `reasoning` or
+   * `assistant_message` deltas, defer and coalesce the re-emit until the step
+   * settles so the in-place update does not consume an intervening Paseo `seq`
+   * and shatter the streaming row. Live cards still update immediately over
+   * `#publishSubagentCard` (`dsh.subagent.live`).
    */
   #emitSameTurnSubagentUpdate(callId: string, item: ProviderTimelineItem): void {
     if (!this.#turnStarted || this.#turnId === null) return;
     if (this.#subagentCallTurns.get(callId) !== this.#turnId) return;
+    if (this.#streamingAssistantStep) {
+      this.#deferredSubagentUpdates.set(callId, item);
+      return;
+    }
+    this.#deferredSubagentUpdates.delete(callId);
     this.#emitItem(item);
+  }
+
+  /**
+   * Release in-place timeline refreshes held while an assistant step was
+   * streaming, once that step settles (or before its turn closes).
+   */
+  #flushDeferredDuringStream(): void {
+    this.#streamingAssistantStep = false;
+    if (this.#deferredSubagentUpdates.size > 0) {
+      const pending = [...this.#deferredSubagentUpdates.entries()];
+      this.#deferredSubagentUpdates.clear();
+      for (const [callId, item] of pending) {
+        if (this.#turnStarted && this.#turnId !== null && this.#subagentCallTurns.get(callId) === this.#turnId) {
+          this.#emitItem(item);
+        }
+      }
+    }
+    if (this.#deferredStatsUpdates.size > 0) {
+      const pending = [...this.#deferredStatsUpdates.values()];
+      this.#deferredStatsUpdates.clear();
+      for (const item of pending) {
+        this.#emitItem(item);
+      }
+    }
+  }
+
+  /** Discard any deferred stream-window refreshes on turn reset, cancel, rewind, or close. */
+  #clearDeferredDuringStream(): void {
+    this.#streamingAssistantStep = false;
+    this.#deferredSubagentUpdates.clear();
+    this.#deferredStatsUpdates.clear();
   }
 
   /**

@@ -1641,3 +1641,502 @@ test("client/subagent-live shares one subscription per agent, merges settled upd
     delete require.cache[liveModPath];
   }
 });
+
+/**
+ * Minimal faithful mirror of Paseo host's `mapTimelineItem` (`plugin-provider.js`)
+ * + `TimelineProjection` (`timeline-projection.js`):
+ * - Slices cumulative `reasoning` / `assistant_message` snapshots into suffix deltas.
+ * - Assigns strictly monotonic `seq` to every emitted non-empty timeline row.
+ * - Folds `tool_call` (same turnId) and `plugin` rows by identity back onto their anchor row.
+ * - Merges adjacent `reasoning` and `assistant_message` rows ONLY when
+ *   `previous.seqEnd + 1 === entry.seqStart` and `previous.turnId === entry.turnId`.
+ */
+function projectWithPaseoSeqRules(events, rootSessionId) {
+  const snapshots = new Map();
+  const rows = [];
+  const byIdentity = new Map();
+  let seq = 0;
+  let currentTurnId;
+
+  for (const ev of events) {
+    if (ev.sessionId !== rootSessionId) continue;
+    if (ev.type === "session.turn") {
+      currentTurnId = ev.state === "started" ? ev.turnId : undefined;
+      continue;
+    }
+    if (ev.type !== "timeline.item") continue;
+    const raw = ev.item;
+    let mapped;
+    if (raw.type === "reasoning" || raw.type === "assistant_message") {
+      const prev = snapshots.get(raw.id);
+      snapshots.set(raw.id, { type: raw.type, text: raw.text });
+      const prevText = prev && prev.type === raw.type ? prev.text : "";
+      const suffix = raw.text.startsWith(prevText) ? raw.text.slice(prevText.length) : raw.text;
+      if (suffix.length === 0) continue;
+      mapped = raw.type === "assistant_message"
+        ? { type: "assistant_message", text: suffix, messageId: raw.messageId ?? raw.id }
+        : { type: "reasoning", text: suffix };
+    } else {
+      mapped = raw;
+    }
+
+    seq += 1;
+    const entry = {
+      item: mapped,
+      turnId: currentTurnId,
+      seqStart: seq,
+      seqEnd: seq,
+    };
+
+    const identity = mapped.type === "tool_call"
+      ? `tool:${mapped.callId}`
+      : mapped.type === "plugin"
+        ? `plugin:${mapped.id}`
+        : null;
+    if (identity !== null && byIdentity.has(identity)) {
+      const idx = byIdentity.get(identity);
+      const existing = rows[idx];
+      const canMerge =
+        (mapped.type === "tool_call" && existing.item.type === "tool_call" && existing.turnId === entry.turnId) ||
+        (mapped.type === "plugin" && existing.item.type === "plugin");
+      if (canMerge) {
+        rows[idx] = { ...existing, item: mapped, seqEnd: entry.seqEnd };
+        continue;
+      }
+    }
+
+    const prev = rows.at(-1);
+    if (
+      prev &&
+      prev.item.type === "reasoning" &&
+      mapped.type === "reasoning" &&
+      prev.seqEnd + 1 === entry.seqStart &&
+      prev.turnId === entry.turnId
+    ) {
+      rows[rows.length - 1] = {
+        ...prev,
+        item: { type: "reasoning", text: prev.item.text + mapped.text },
+        seqEnd: entry.seqEnd,
+      };
+      continue;
+    }
+    if (
+      prev &&
+      prev.item.type === "assistant_message" &&
+      mapped.type === "assistant_message" &&
+      prev.item.messageId === mapped.messageId &&
+      prev.seqEnd + 1 === entry.seqStart &&
+      prev.turnId === entry.turnId
+    ) {
+      rows[rows.length - 1] = {
+        ...prev,
+        item: { ...prev.item, text: prev.item.text + mapped.text },
+        seqEnd: entry.seqEnd,
+      };
+      continue;
+    }
+
+    if (identity !== null) byIdentity.set(identity, rows.length);
+    rows.push(entry);
+  }
+  return rows;
+}
+
+test("DshSession defers same-turn subagent timeline updates during streaming so Paseo merges reasoning and answer contiguously", async () => {
+  let handlers;
+  const fakeProcess = {
+    async start() {},
+    async shutdown() {},
+    async attachSession(_sid, h) { handlers = h; },
+    async closeSession() {},
+    async usage() { return { available: false }; },
+    async history() { return { available: true, events: [], inheritedEventCount: 0 }; },
+    async subagents() { return { available: true, subagents: [] }; },
+  };
+  const emitted = [];
+  const session = new DshSession({
+    sessionId: "root-stream",
+    cwd: "/work",
+    env: {},
+    route: { provider: "fixture", model: "alpha" },
+    mode: "build",
+    modes: [{ id: "build", label: "Build", description: "Build" }],
+    models: [{ id: "fixture/alpha", label: "Alpha", description: "fixture" }],
+    thinkingOptions: [],
+    subsession: true,
+    emit: (event) => emitted.push(event),
+    log() {},
+    acquireProcess: async () => ({ process: fakeProcess, reused: false }),
+    releaseProcess: () => {},
+  });
+
+  await session.open();
+  session.markRootReady();
+
+  const liveCardPushes = [];
+  const unsubCards = session.subscribeSubagentCards((cards) => liveCardPushes.push(cards));
+
+  // Start turn 1 and spawn two parallel subagents
+  handlers.onStatus("running", "root-stream");
+  for (const [idx, name, childId, callId] of [
+    [1, "scout-1", "child-1", "call-sub-1"],
+    [2, "scout-2", "child-2", "call-sub-2"],
+  ]) {
+    handlers.onEvent({
+      sessionId: "root-stream",
+      event: {
+        type: "tool/call",
+        seq: idx * 3 - 2,
+        time: 1000 + idx,
+        data: { callId, name: "subagent", arguments: { name, description: `Task ${idx}`, prompt: `Check ${idx}` } },
+      },
+    });
+    handlers.onEvent({
+      sessionId: "root-stream",
+      event: {
+        type: "subagent/catalog",
+        seq: idx * 3 - 1,
+        data: { version: 3, childId, mode: "continuable", label: `Task ${idx}`, name },
+      },
+    });
+    handlers.onEvent({
+      sessionId: "root-stream",
+      event: {
+        type: "tool/result",
+        seq: idx * 3,
+        time: 1050 + idx,
+        data: { toolCallId: callId, meta: { kind: "activation", name }, message: { content: [{ type: "text", text: `started subagent ${name}` }] } },
+      },
+    });
+    handlers.onChildOpened({ sessionId: childId, parentSessionId: "root-stream", mode: "continuable", label: `Task ${idx}` });
+  }
+
+  const beforeStreamSubCount = emitted.filter(
+    (e) => e.type === "timeline.item" && e.sessionId === "root-stream" && (e.item?.callId === "call-sub-1" || e.item?.callId === "call-sub-2"),
+  ).length;
+  liveCardPushes.length = 0;
+
+  // Parent begins streaming reasoning for step 2
+  handlers.onEvent({
+    sessionId: "root-stream",
+    event: { type: "paseo/assistant-delta", data: { turn: 1, step: 2, reasoning: "First thought" } },
+  });
+
+  // Child 1 emits multiple telemetry steps mid-stream
+  handlers.onEvent({ sessionId: "child-1", event: { type: "turn/start", seq: 1, time: 2000, data: { turn: 1 } } });
+  handlers.onEvent({
+    sessionId: "child-1",
+    event: {
+      type: "assistant/message",
+      seq: 2,
+      time: 2100,
+      data: { turn: 1, step: 1, usage: { outputTokens: 100 }, message: { content: [{ type: "text", text: "partial 1" }] } },
+    },
+  });
+
+  // Parent continues reasoning stream
+  handlers.onEvent({
+    sessionId: "root-stream",
+    event: { type: "paseo/assistant-delta", data: { turn: 1, step: 2, reasoning: "First thought, second thought" } },
+  });
+
+  // Child 2 also advances and Child 1 finishes mid-stream
+  handlers.onEvent({ sessionId: "child-2", event: { type: "turn/start", seq: 1, time: 2150, data: { turn: 1 } } });
+  handlers.onEvent({
+    sessionId: "child-2",
+    event: {
+      type: "assistant/message",
+      seq: 2,
+      time: 2250,
+      data: { turn: 1, step: 1, usage: { outputTokens: 80 }, message: { content: [{ type: "text", text: "c2 partial" }] } },
+    },
+  });
+  handlers.onEvent({
+    sessionId: "child-1",
+    event: {
+      type: "assistant/message",
+      seq: 3,
+      time: 2300,
+      data: { turn: 1, step: 2, usage: { outputTokens: 150 }, message: { content: [{ type: "text", text: "child 1 final" }] } },
+    },
+  });
+  handlers.onEvent({ sessionId: "child-1", event: { type: "turn/end", seq: 4, time: 2500, data: { turn: 1, reason: { kind: "completed" } } } });
+
+  // Live card subscribers MUST still receive child updates immediately during streaming
+  assert.ok(liveCardPushes.some((c) => c["call-sub-1"]?.status === "completed" && c["call-sub-1"]?.steps === 2));
+  assert.ok(liveCardPushes.some((c) => c["call-sub-2"]?.steps === 1));
+
+  // Parent continues reasoning, then streams assistant text
+  handlers.onEvent({
+    sessionId: "root-stream",
+    event: { type: "paseo/assistant-delta", data: { turn: 1, step: 2, reasoning: "First thought, second thought, third thought" } },
+  });
+  handlers.onEvent({
+    sessionId: "root-stream",
+    event: { type: "paseo/assistant-delta", data: { turn: 1, step: 2, text: "Hello " } },
+  });
+
+  // Child 2 finishes mid-answer stream
+  handlers.onEvent({ sessionId: "child-2", event: { type: "turn/end", seq: 3, time: 2600, data: { turn: 1, reason: { kind: "completed" } } } });
+
+  handlers.onEvent({
+    sessionId: "root-stream",
+    event: { type: "paseo/assistant-delta", data: { turn: 1, step: 2, text: "Hello world!" } },
+  });
+
+  // Zero subagent tool_call timeline items emitted while streaming was active
+  const midStreamSubCount = emitted.filter(
+    (e) => e.type === "timeline.item" && e.sessionId === "root-stream" && (e.item?.callId === "call-sub-1" || e.item?.callId === "call-sub-2"),
+  ).length;
+  assert.equal(midStreamSubCount, beforeStreamSubCount);
+
+  // Durable assistant/message settles step 2 -> deferred updates flush ONCE per callId
+  handlers.onEvent({
+    sessionId: "root-stream",
+    event: {
+      type: "assistant/message",
+      seq: 10,
+      time: 2700,
+      data: {
+        turn: 1,
+        step: 2,
+        message: {
+          content: [
+            { type: "reasoning", text: "First thought, second thought, third thought" },
+            { type: "text", text: "Hello world!" },
+          ],
+        },
+      },
+    },
+  });
+
+  const postSettleSubItems = emitted
+    .filter((e) => e.type === "timeline.item" && e.sessionId === "root-stream" && (e.item?.callId === "call-sub-1" || e.item?.callId === "call-sub-2"))
+    .slice(beforeStreamSubCount)
+    .map((e) => e.item);
+  assert.equal(postSettleSubItems.length, 2, "deferred updates should coalesce to 1 emit per callId");
+  const flushed1 = postSettleSubItems.find((i) => i.callId === "call-sub-1");
+  const flushed2 = postSettleSubItems.find((i) => i.callId === "call-sub-2");
+  assert.equal(flushed1.metadata[DSH_SUBAGENT_METADATA_KEY].status, "completed");
+  assert.equal(flushed1.metadata[DSH_SUBAGENT_METADATA_KEY].steps, 2);
+  assert.equal(flushed1.metadata[DSH_SUBAGENT_METADATA_KEY].outputTokens, 250);
+  assert.equal(flushed1.metadata[DSH_SUBAGENT_METADATA_KEY].report, "child 1 final");
+  assert.equal(flushed2.metadata[DSH_SUBAGENT_METADATA_KEY].status, "completed");
+  assert.equal(flushed2.metadata[DSH_SUBAGENT_METADATA_KEY].steps, 1);
+
+  // Verify Paseo's strict seqEnd + 1 === seqStart projection yields ONE reasoning row and ONE assistant row
+  const projected = projectWithPaseoSeqRules(emitted, "root-stream");
+  const reasoningRows = projected.filter((r) => r.item.type === "reasoning");
+  const assistantRows = projected.filter((r) => r.item.type === "assistant_message");
+  assert.equal(reasoningRows.length, 1, "reasoning must stay merged into a single row");
+  assert.equal(reasoningRows[0].item.text, "First thought, second thought, third thought");
+  assert.equal(assistantRows.length, 1, "assistant_message must stay merged into a single row");
+  assert.equal(assistantRows[0].item.text, "Hello world!");
+
+  unsubCards();
+  await session.close();
+});
+
+test("DshSession defers async refreshUsage dsh-stream-stats republish during streaming without breaking reasoning merge", async () => {
+  let handlers;
+  let resolveUsage;
+  let holdNextUsage = false;
+  const fakeProcess = {
+    async start() {},
+    async shutdown() {},
+    async attachSession(_sid, h) { handlers = h; },
+    async closeSession() {},
+    async usage() {
+      if (!holdNextUsage) return { available: false };
+      holdNextUsage = false;
+      return new Promise((resolve) => { resolveUsage = resolve; });
+    },
+    async history() { return { available: true, events: [], inheritedEventCount: 0 }; },
+    async subagents() { return { available: true, subagents: [] }; },
+  };
+  const emitted = [];
+  const session = new DshSession({
+    sessionId: "root-stats",
+    cwd: "/work",
+    env: {},
+    route: { provider: "fixture", model: "alpha" },
+    mode: "build",
+    modes: [{ id: "build", label: "Build", description: "Build" }],
+    models: [{ id: "fixture/alpha", label: "Alpha", description: "fixture" }],
+    thinkingOptions: [],
+    subsession: true,
+    emit: (event) => emitted.push(event),
+    log() {},
+    acquireProcess: async () => ({ process: fakeProcess, reused: false }),
+    releaseProcess: () => {},
+  });
+
+  await session.open();
+  session.markRootReady();
+  handlers.onStatus("running", "root-stats");
+
+  // Step 1 streams and settles so `#lastStats` is populated (`stream-stats:1:1`)
+  handlers.onEvent({
+    sessionId: "root-stats",
+    event: { type: "paseo/assistant-delta", data: { turn: 1, step: 1, startedAt: 1000, firstTextAt: 1050, text: "Step 1" } },
+  });
+  handlers.onEvent({
+    sessionId: "root-stats",
+    event: {
+      type: "assistant/message",
+      seq: 1,
+      time: 1200,
+      data: { turn: 1, step: 1, usage: { outputTokens: 20 }, message: { content: [{ type: "text", text: "Step 1" }] } },
+    },
+  });
+
+  // Trigger an async refreshUsage that stays in flight while step 2 streams
+  holdNextUsage = true;
+  const usagePromise = session.refreshUsage();
+  handlers.onEvent({
+    sessionId: "root-stats",
+    event: { type: "paseo/assistant-delta", data: { turn: 1, step: 2, startedAt: 2000, reasoning: "Thinking part 1" } },
+  });
+
+  const statsBeforeMidResolve = emitted.filter(
+    (e) => e.type === "timeline.item" && e.item?.kind === "dsh-stream-stats",
+  ).length;
+  resolveUsage({ available: true, contextWindow: 128000, usedTokens: 4096 });
+  await usagePromise;
+
+  // Usage readout emitted immediately, but stats row republish is deferred while streaming
+  assert.ok(emitted.some((e) => e.type === "session.usage" && e.usage?.contextWindowUsedTokens === 4096));
+  const statsDuringStream = emitted.filter(
+    (e) => e.type === "timeline.item" && e.item?.kind === "dsh-stream-stats",
+  ).length;
+  assert.equal(statsDuringStream, statsBeforeMidResolve);
+
+  handlers.onEvent({
+    sessionId: "root-stats",
+    event: { type: "paseo/assistant-delta", data: { turn: 1, step: 2, reasoning: "Thinking part 1 and part 2" } },
+  });
+  handlers.onEvent({
+    sessionId: "root-stats",
+    event: {
+      type: "assistant/message",
+      seq: 2,
+      time: 2300,
+      data: {
+        turn: 1,
+        step: 2,
+        usage: { outputTokens: 30 },
+        message: { content: [{ type: "reasoning", text: "Thinking part 1 and part 2" }] },
+      },
+    },
+  });
+
+  // Deferred `stream-stats:1:1` flushed after step 2 settled with updated context fields
+  const step1StatsEmits = emitted.filter(
+    (e) => e.type === "timeline.item" && e.item?.id === "stream-stats:1:1",
+  );
+  assert.equal(step1StatsEmits.at(-1)?.item?.data?.contextUsed, 4096);
+  assert.equal(step1StatsEmits.at(-1)?.item?.data?.contextMax, 128000);
+
+  // Step 2's reasoning stayed merged as ONE contiguous row under Paseo's seq rules
+  const projected = projectWithPaseoSeqRules(emitted, "root-stats");
+  const reasoningRows = projected.filter((r) => r.item.type === "reasoning");
+  assert.equal(reasoningRows.length, 1);
+  assert.equal(reasoningRows[0].item.text, "Thinking part 1 and part 2");
+
+  await session.close();
+});
+
+test("DshSession flushes deferred updates on mid-stream turn/end and discards them on revert or close", async () => {
+  async function createFixture() {
+    let handlers;
+    const fakeProcess = {
+      async start() {},
+      async shutdown() {},
+      async attachSession(_sid, h) { handlers = h; },
+      async closeSession() {},
+      async usage() { return { available: false }; },
+      async history() { return { available: true, events: [], inheritedEventCount: 0 }; },
+      async subagents() { return { available: true, subagents: [] }; },
+      async revert() { return { ok: true }; },
+    };
+    const emitted = [];
+    const session = new DshSession({
+      sessionId: "root-edge",
+      cwd: "/work",
+      env: {},
+      route: { provider: "fixture", model: "alpha" },
+      mode: "build",
+      modes: [{ id: "build", label: "Build", description: "Build" }],
+      models: [{ id: "fixture/alpha", label: "Alpha", description: "fixture" }],
+      thinkingOptions: [],
+      subsession: true,
+      emit: (event) => emitted.push(event),
+      log() {},
+      acquireProcess: async () => ({ process: fakeProcess, reused: false }),
+      releaseProcess: () => {},
+    });
+    await session.open();
+    session.markRootReady();
+    handlers.onStatus("running", "root-edge");
+    handlers.onEvent({
+      sessionId: "root-edge",
+      event: { type: "tool/call", seq: 1, time: 1000, data: { callId: "sub-edge", name: "subagent", arguments: { name: "worker-1", prompt: "go" } } },
+    });
+    handlers.onEvent({
+      sessionId: "root-edge",
+      event: { type: "subagent/catalog", seq: 2, data: { version: 3, childId: "child-edge", mode: "continuable", label: "Worker", name: "worker-1" } },
+    });
+    handlers.onEvent({
+      sessionId: "root-edge",
+      event: { type: "tool/result", seq: 3, time: 1050, data: { toolCallId: "sub-edge", meta: { kind: "activation", name: "worker-1" }, message: { content: [{ type: "text", text: "started subagent worker-1" }] } } },
+    });
+    handlers.onChildOpened({ sessionId: "child-edge", parentSessionId: "root-edge", mode: "continuable", label: "Worker" });
+    // Enter streaming state, then complete child mid-stream (deferred)
+    handlers.onEvent({
+      sessionId: "root-edge",
+      event: { type: "paseo/assistant-delta", data: { turn: 1, step: 2, reasoning: "Half thought" } },
+    });
+    handlers.onEvent({ sessionId: "child-edge", event: { type: "turn/start", seq: 1, time: 1100, data: { turn: 1 } } });
+    handlers.onEvent({ sessionId: "child-edge", event: { type: "turn/end", seq: 2, time: 1400, data: { turn: 1, reason: { kind: "completed" } } } });
+    return { session, handlers, emitted };
+  }
+
+  // Case A: aborted turn/end without assistant/message flushes before turn closes (same turnId, no cross-turn leak)
+  {
+    const { session, handlers, emitted } = await createFixture();
+    const beforeEnd = emitted.filter((e) => e.type === "timeline.item" && e.item?.callId === "sub-edge").length;
+    handlers.onEvent({ sessionId: "root-edge", event: { type: "turn/end", seq: 4, data: { turn: 1, reason: { kind: "aborted" } } } });
+    handlers.onStatus("idle", "root-edge");
+    const flushedIndex = emitted.findLastIndex((e) => e.type === "timeline.item" && e.item?.callId === "sub-edge");
+    const turnCloseIndex = emitted.findIndex((e) => e.type === "session.turn" && e.state === "canceled");
+    assert.equal(emitted.filter((e) => e.type === "timeline.item" && e.item?.callId === "sub-edge").length, beforeEnd + 1);
+    assert.ok(flushedIndex < turnCloseIndex, "deferred subagent update must flush before session.turn closes");
+    await session.close();
+  }
+
+  // Case B: revert discards deferred updates cleanly
+  {
+    const { session, handlers, emitted } = await createFixture();
+    const beforeRevert = emitted.filter((e) => e.type === "timeline.item" && e.item?.callId === "sub-edge").length;
+    await session.revert({ messageId: "m1" }, "conversation");
+    handlers.onEvent({ sessionId: "root-edge", event: { type: "turn/end", seq: 4, data: { turn: 1, reason: { kind: "completed" } } } });
+    assert.equal(
+      emitted.filter((e) => e.type === "timeline.item" && e.item?.callId === "sub-edge").length,
+      beforeRevert,
+      "revert must discard deferred updates instead of flushing stale rows",
+    );
+    await session.close();
+  }
+
+  // Case C: close discards deferred updates cleanly
+  {
+    const { session, emitted } = await createFixture();
+    const beforeClose = emitted.filter((e) => e.type === "timeline.item" && e.item?.callId === "sub-edge").length;
+    await session.close();
+    assert.equal(
+      emitted.filter((e) => e.type === "timeline.item" && e.item?.callId === "sub-edge").length,
+      beforeClose,
+      "close must discard deferred updates without emitting after local cancel",
+    );
+  }
+});
