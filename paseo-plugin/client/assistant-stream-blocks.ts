@@ -448,13 +448,22 @@ export function buildWaveInkRuns(
   }
 
   if (transparentStart < len && lookaheadChars > 0) {
-    let lookEnd = Math.min(len, Math.max(waveEnd, transparentStart) + lookaheadChars);
-    const maxSnap = Math.min(len, lookEnd + 6);
-    while (lookEnd < maxSnap && !/[\s\n.,!?;:，。！？；：]/.test(bodyText[lookEnd]!)) {
-      lookEnd += 1;
+    // When `localCursor < 0` (a pre-mounted lookahead-only next ink block), only
+    // spend the remaining lookahead budget crossing into this block so paragraph
+    // heights expand gradually ahead of the wave instead of jumping at block boundaries.
+    const budget =
+      localCursor < 0
+        ? Math.max(0, Math.ceil(localCursor + lookaheadChars))
+        : lookaheadChars;
+    if (budget > 0) {
+      let lookEnd = Math.min(len, Math.max(waveEnd, transparentStart) + budget);
+      const maxSnap = Math.min(len, lookEnd + 6);
+      while (lookEnd < maxSnap && !/[\s\n.,!?;:，。！？；：]/.test(bodyText[lookEnd]!)) {
+        lookEnd += 1;
+      }
+      lookEnd = snapUtf16GraphemeBoundary(bodyText, lookEnd);
+      if (lookEnd > transparentStart) pushSpan(transparentStart, lookEnd, 0);
     }
-    lookEnd = snapUtf16GraphemeBoundary(bodyText, lookEnd);
-    if (lookEnd > transparentStart) pushSpan(transparentStart, lookEnd, 0);
   }
   flushRun();
   return runs;
@@ -1148,16 +1157,23 @@ export function updateStreamingMarkdownBlocks(
   return splitStreamingMarkdownBlocks(nextText, streaming);
 }
 
-/** O(log N) prefix block count reached by `cursorDisplay` with zero array allocation. */
+/**
+ * O(log N) prefix block count reached by `cursorDisplay` with zero array allocation.
+ * When `lookaheadChars > 0`, also includes at most one immediately following `ink`
+ * block whose `displayStart` falls inside `cursorDisplay + lookaheadChars` so its
+ * transparent pre-layout lets the 60Hz height spring glide smoothly across paragraph
+ * boundaries (never pre-mounts `RichMarkdownBlock`s that play mount fade-ins).
+ */
 export function countVisibleWaveBlocks(
   fullBlocks: readonly StreamingMarkdownBlock[],
   cursorDisplay: number,
   targetDisplay: number,
+  lookaheadChars = 0,
 ): number {
   if (fullBlocks.length === 0 || targetDisplay <= 0) return 0;
   if (!Number.isFinite(cursorDisplay) || cursorDisplay >= targetDisplay) return fullBlocks.length;
   const reached = Math.ceil(cursorDisplay);
-  if (reached <= 0) return 0;
+  if (reached <= 0 && lookaheadChars <= 0) return 0;
 
   let lo = 0;
   let hi = fullBlocks.length;
@@ -1166,6 +1182,12 @@ export function countVisibleWaveBlocks(
     const block = fullBlocks[mid]!;
     if (block.displayStart < reached) lo = mid + 1;
     else hi = mid;
+  }
+  if (lookaheadChars > 0 && lo > 0 && lo < fullBlocks.length) {
+    const nextBlock = fullBlocks[lo]!;
+    if (nextBlock.ink !== null && nextBlock.displayStart < Math.ceil(cursorDisplay + lookaheadChars)) {
+      return lo + 1;
+    }
   }
   return lo;
 }

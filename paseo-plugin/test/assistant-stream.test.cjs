@@ -19,6 +19,7 @@ const {
   buildWaveInkRuns,
   commonDisplayPrefixLen,
   computeBreathingFrameIntervalMs,
+  countVisibleWaveBlocks,
   createLiveStreamTracker,
   dynamicLookaheadForWave,
   hasGenUiFence,
@@ -489,6 +490,26 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
   assert.ok(dynamicLookaheadForWave(slowW) < dynamicLookaheadForWave(fastW));
   assert.ok(dynamicLookaheadForWave(slowW) >= 24);
   assert.ok(dynamicLookaheadForWave(fastW) <= 58);
+
+  // Cross-block transparent lookahead: next ink paragraph pre-mounts invisibly (alpha=0)
+  // before cursor reaches it so 60Hz height glides smoothly across paragraph breaks, while
+  // RichMarkdownBlocks (links/tables) are NEVER pre-mounted ahead of cursor.
+  const twoParas = splitStreamingMarkdownBlocks("第一段文字内容。\n\n第二段预排版内容很长足够换行。", true);
+  assert.equal(twoParas.length, 2);
+  const p1End = twoParas[0].displayEnd;
+  assert.equal(countVisibleWaveBlocks(twoParas, p1End - 4, totalBlockDisplayLength(twoParas), 0), 1);
+  assert.equal(countVisibleWaveBlocks(twoParas, p1End - 4, totalBlockDisplayLength(twoParas), 24), 2);
+  const preRuns = buildWaveInkRuns(twoParas[1].ink.text, twoParas[1].displayStart, p1End - 4, 0, 72, 24);
+  assert.equal(preRuns.length, 1, "lookahead-only next block emits a single transparent run");
+  assert.equal(preRuns[0].alpha, 0, "lookahead-only next block stays 100% transparent before cursor arrives");
+
+  const paraThenRich = splitStreamingMarkdownBlocks("第一段文字。\n\n[链接](https://a.b)", true);
+  assert.equal(paraThenRich[1].ink, null);
+  assert.equal(
+    countVisibleWaveBlocks(paraThenRich, paraThenRich[0].displayEnd - 2, totalBlockDisplayLength(paraThenRich), 24),
+    1,
+    "RichMarkdownBlock must not pre-mount before cursor reaches it",
+  );
 
   // Adaptive smoothstep spring keeps fast 340px/s steady-state lag compact (< 32px)
   // while preserving gentle single-line wrap acceleration.

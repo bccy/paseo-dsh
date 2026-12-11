@@ -8,7 +8,7 @@
  */
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { Animated, Easing, PixelRatio, Platform, Text, View, type LayoutChangeEvent, type TextLayoutEventData, type TextStyle } from "react-native";
 import { useAppActive } from "./app-active";
 import { claimCascadeDelay } from "./row-cascade";
@@ -56,10 +56,10 @@ const CODE_FONT_SIZE = 12;
 const CODE_LINE_HEIGHT = 19;
 const ASSISTANT_CASCADE_MAX_DELAY_MS = 220;
 const VISIBLE_BOTTOM_SAFETY_PX = 4;
+const VISIBLE_FLOOR_ALPHA_MIN = 0.14;
 const BOLD_TEXT_STYLE: TextStyle = { fontWeight: "600" };
 const TRANSPARENT_TEXT_STYLE: TextStyle = { color: "transparent" };
 const FLEX_ONE_STYLE: TextStyle = { flex: 1 };
-const useCommitLayoutEffect = typeof useLayoutEffect === "function" ? useLayoutEffect : useEffect;
 const HEADING_SCALES: Record<1 | 2 | 3 | 4 | 5 | 6, number> = {
   1: 1.6,
   2: 1.4,
@@ -165,7 +165,7 @@ function measureWebVisibleBottom(
     if (!sp || (sp.children && (sp.children.length ?? 0) > 0)) continue;
     if (!sp.textContent || sp.textContent.length === 0) continue;
     const alpha = parseSpanAlpha(sp.style?.color ?? "", sp.style?.opacity ?? "");
-    if (alpha < 0.05) continue;
+    if (alpha < VISIBLE_FLOOR_ALPHA_MIN) continue;
     if (typeof sp.getBoundingClientRect !== "function") continue;
     const sr = sp.getBoundingClientRect();
     if (sr.height > 0 && Number.isFinite(sr.bottom)) {
@@ -306,7 +306,7 @@ const InkBlockView = memo(function InkBlockView({
   if (trackNativeVisible && runs !== null) {
     let count = 0;
     for (let i = 0; i < runs.length; i += 1) {
-      if (runs[i]!.alpha >= 0.05) count += runs[i]!.text.length;
+      if (runs[i]!.alpha >= VISIBLE_FLOOR_ALPHA_MIN) count += runs[i]!.text.length;
     }
     visibleCharsRef.current = count;
   }
@@ -633,6 +633,15 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
     cache.prefixCount > 0 ? cache.prefixNodes.slice(0, cache.prefixCount) : [];
   let contiguousSettled = cache.prefixCount;
 
+  let lastCursorBlockIdx = -1;
+  for (let i = visibleCount - 1; i >= cache.prefixCount; i -= 1) {
+    const b = fullBlocks[i]!;
+    if (b.ink !== null && (!Number.isFinite(effectiveCursor) || b.displayStart < effectiveCursor)) {
+      lastCursorBlockIdx = i;
+      break;
+    }
+  }
+
   for (let i = cache.prefixCount; i < visibleCount; i += 1) {
     const block = fullBlocks[i]!;
     const gapPx = block.gapBefore === "paragraph" ? paragraphGap : 0;
@@ -707,7 +716,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
           surface1Color={surface1Color}
           surface2Color={surface2Color}
           borderColor={borderColor}
-          onNativeVisibleBottom={i === visibleCount - 1 ? onNativeVisibleBottom : undefined}
+          onNativeVisibleBottom={i === lastCursorBlockIdx ? onNativeVisibleBottom : undefined}
         />,
       );
       continue;
@@ -836,7 +845,6 @@ export function StreamingAssistantMessage({
   };
 
   const stateRef = useRef<StreamLoopState | null>(null);
-  const outerDomRef = useRef<unknown>(null);
   const innerDomRef = useRef<unknown>(null);
 
   if (stateRef.current === null || stateRef.current.rowKey !== rowKey) {
@@ -1123,6 +1131,25 @@ export function StreamingAssistantMessage({
         return;
       }
 
+      // FastDOM Read-Before-Write on Web: sample clean previous-frame geometry at
+      // the top of rAF (ZERO forced synchronous reflow) on 30Hz prose ticks to keep
+      // `measuredHeight` & the emergency visible-bottom safety floor fresh.
+      if (
+        Platform?.OS === "web" &&
+        proseFrame !== null &&
+        s.everStreamed &&
+        !s.heightSettledAfterComplete &&
+        s.measuredHeight > 0
+      ) {
+        const measured = measureWebVisibleBottom(innerDomRef.current);
+        if (measured !== null) {
+          if (measured.innerHeight > s.measuredHeight) {
+            s.measuredHeight = measured.innerHeight;
+          }
+          s.visibleBottomHeight = measured.visibleBottom;
+        }
+      }
+
       let textDone = textAlreadyDone;
       const shouldStepProse = proseFrame !== null;
       if (proseFrame !== null) {
@@ -1242,7 +1269,7 @@ export function StreamingAssistantMessage({
   const effectiveSettled = reducedMotion || !hasRaf || !textNeedsLoop ? targetLen : s.settledFloor;
   const activeWaveWidth = s.waveWidth;
   const activeLookahead = dynamicLookaheadForWave(activeWaveWidth);
-  const visibleCount = countVisibleWaveBlocks(fullBlocks, effectiveCursor, targetLen);
+  const visibleCount = countVisibleWaveBlocks(fullBlocks, effectiveCursor, targetLen, activeLookahead);
 
   const colors = theme?.colors;
   const foregroundColor = colors?.foreground ?? "#e5e5e5";
@@ -1276,39 +1303,8 @@ export function StreamingAssistantMessage({
     s.lastRenderedHeight = clippedHeight;
   }
 
-  // Web pre-paint safety floor: runs ONLY on 30Hz prose commits (never on odd 60Hz
-  // height-only ticks) to measure exact visible glyph bottom before paint, preventing
-  // half-line slicing even when transparent lookahead runs out at paragraph ends.
-  useCommitLayoutEffect(() => {
-    if (!keepHeightClip || Platform?.OS !== "web") return;
-    const trailingBlock = visibleCount > 0 ? fullBlocks[visibleCount - 1] : undefined;
-    if (!trailingBlock || trailingBlock.ink === null) {
-      s.visibleBottomHeight = 0;
-      return;
-    }
-    const measured = measureWebVisibleBottom(innerDomRef.current);
-    if (!measured) return;
-    if (measured.innerHeight > s.measuredHeight) {
-      s.measuredHeight = measured.innerHeight;
-    }
-    s.visibleBottomHeight = measured.visibleBottom;
-    const floor = Math.min(s.measuredHeight, measured.visibleBottom);
-    if (floor > s.displayHeight) {
-      s.displayHeight = floor;
-      const snapped = roundToPhysicalPixel(floor);
-      s.lastRenderedHeight = snapped;
-      const outerEl = outerDomRef.current as { style?: { height?: string } } | null;
-      if (outerEl && outerEl.style) {
-        outerEl.style.height = `${snapped}px`;
-      }
-    }
-  }, [keepHeightClip, visibleCount, effectiveCursor, effectiveSettled, fullBlocks, isComplete, s]);
-
   return (
     <View
-      ref={(node: unknown) => {
-        outerDomRef.current = node;
-      }}
       testID="assistant-message"
       style={
         clippedHeight !== undefined

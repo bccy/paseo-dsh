@@ -590,27 +590,46 @@ export function diffTotals(body: string): DiffTotals {
   // `@@ -a,b +c,d @@` has been consumed, and the file-header state resumes.
   let oldLeft = 0;
   let newLeft = 0;
-  for (const line of body.split("\n")) {
+  const len = body.length;
+  for (let pos = 0; pos <= len; ) {
+    const nl = body.indexOf("\n", pos);
+    const end = nl === -1 ? len : nl;
+    const first = pos < end ? body.charCodeAt(pos) : -1;
     if (oldLeft <= 0 && newLeft <= 0) {
-      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
-      if (hunk !== null) {
-        // A missing count means one line, per the unified-diff grammar.
-        oldLeft = hunk[2] === undefined ? 1 : Number(hunk[2]);
-        newLeft = hunk[4] === undefined ? 1 : Number(hunk[4]);
+      if (first === 64 /* '@' */) {
+        const line = body.slice(pos, end);
+        const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+        if (hunk !== null) {
+          // A missing count means one line, per the unified-diff grammar.
+          oldLeft = hunk[2] === undefined ? 1 : Number(hunk[2]);
+          newLeft = hunk[4] === undefined ? 1 : Number(hunk[4]);
+          if (nl === -1) break;
+          pos = nl + 1;
+          continue;
+        }
+      }
+      if (
+        end - pos >= 3 &&
+        ((first === 45 /* '-' */ && body.charCodeAt(pos + 1) === 45 && body.charCodeAt(pos + 2) === 45) ||
+          (first === 43 /* '+' */ && body.charCodeAt(pos + 1) === 43 && body.charCodeAt(pos + 2) === 43))
+      ) {
+        if (nl === -1) break;
+        pos = nl + 1;
         continue;
       }
-      if (line.startsWith("---") || line.startsWith("+++")) continue;
     }
-    if (line.startsWith("+")) {
+    if (first === 43 /* '+' */) {
       added += 1;
       newLeft -= 1;
-    } else if (line.startsWith("-")) {
+    } else if (first === 45 /* '-' */) {
       removed += 1;
       oldLeft -= 1;
     } else {
       oldLeft -= 1;
       newLeft -= 1;
     }
+    if (nl === -1) break;
+    pos = nl + 1;
   }
   return { added, removed };
 }
@@ -625,9 +644,23 @@ export function diffTotals(body: string): DiffTotals {
  * `+ new` synthesized by the data layer).
  */
 export function diffShaped(body: string): boolean {
-  const lines = body.split("\n").filter((line) => line !== "");
-  if (lines.length === 0) return false;
-  return lines.every((line) => /^[+\- @\\]/.test(line));
+  const len = body.length;
+  let hasNonEmpty = false;
+  for (let pos = 0; pos <= len; ) {
+    const nl = body.indexOf("\n", pos);
+    const end = nl === -1 ? len : nl;
+    if (end > pos) {
+      hasNonEmpty = true;
+      const ch = body.charCodeAt(pos);
+      // Must start with '+', '-', ' ', '@', or '\\'.
+      if (ch !== 43 && ch !== 45 && ch !== 32 && ch !== 64 && ch !== 92) {
+        return false;
+      }
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return hasNonEmpty;
 }
 
 /**
