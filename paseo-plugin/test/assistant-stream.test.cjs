@@ -378,7 +378,7 @@ test("stepSmoothHeight chases line/block growth monotonically without overshoot 
   }
   assert.equal(h, target);
   assert.equal(v, 0);
-  assert.ok(frames >= 5 && frames <= 20, `expected smooth ~0.2-0.6s settle, got ${frames} frames`);
+  assert.ok(frames >= 5 && frames <= 28, `expected smooth ~0.2-0.9s settle, got ${frames} frames`);
 
   // Shrink or zero-delta snaps immediately without lingering.
   const shrunk = stepSmoothHeight(120, 40, 80, 33);
@@ -418,14 +418,14 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
   });
   assert.equal(normalHorizontalMs, INK_FRAME_INTERVAL_MS);
 
-  // Active vertical height glide holds clean 60Hz all the way through settle (no 20-27ms stutter).
+  // Active vertical height glide stays at steady 30Hz (matching LegendList onLayout round-trip with zero 60Hz collision).
   const wrapWakeMs = computeBreathingFrameIntervalMs({
     rateCps: 80,
     waveWidth: 50,
     heightVelPtPerSec: 0,
     heightGapPt: 21,
   });
-  assert.equal(wrapWakeMs, INK_FAST_FRAME_INTERVAL_MS);
+  assert.equal(wrapWakeMs, INK_FRAME_INTERVAL_MS);
 
   const tailGlideMs = computeBreathingFrameIntervalMs({
     rateCps: 80,
@@ -433,7 +433,7 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
     heightVelPtPerSec: 15,
     heightGapPt: 1.5,
   });
-  assert.equal(tailGlideMs, INK_FAST_FRAME_INTERVAL_MS);
+  assert.equal(tailGlideMs, INK_FRAME_INTERVAL_MS);
 
   // Lookahead scales cleanly within bounds.
   assert.ok(dynamicLookaheadForWave(slowW) < dynamicLookaheadForWave(fastW));

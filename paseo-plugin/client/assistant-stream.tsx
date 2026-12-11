@@ -927,8 +927,9 @@ export function StreamingAssistantMessage({
     hasRaf &&
     s.measuredHeight > 0 &&
     (!isComplete || textNeedsLoop || heightNeedsLoop);
+  // Align to @3x Retina physical pixels (1/3 pt) instead of coarse 0.5pt ceil steps.
   const clippedHeight = keepHeightClip
-    ? Math.ceil(Math.max(1, s.displayHeight) * 2) / 2
+    ? Math.round(Math.max(1, s.displayHeight) * 3) / 3
     : undefined;
 
   return (

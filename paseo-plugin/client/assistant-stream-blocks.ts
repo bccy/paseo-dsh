@@ -112,12 +112,16 @@ export const PACER_OPENING_RATE_CPS = 42;
 export const INK_TAIL_SETTLE_MS = INK_GLYPH_FADE_MS;
 export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
-/** Critically-damped natural angular frequency (rad/s) for normal line-wrap glides (~0.30s settle, zero overshoot). */
-export const SMOOTH_HEIGHT_OMEGA = 15;
+/**
+ * Critically-damped natural angular frequency (rad/s) for streaming height chase
+ * (~0.42s settle, zero overshoot) — matches consecutive line-wrap cadence so
+ * upward motion flows continuously across wraps instead of starting and stopping.
+ */
+export const SMOOTH_HEIGHT_OMEGA = 10.5;
 export const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
 export const SMOOTH_HEIGHT_VEL_EPSILON = 4;
-/** Keep gradient span count bounded (~21 steps) even on wide burst waves so CoreText cost stays flat. */
-const INK_ALPHA_MERGE_TOLERANCE = 0.048;
+/** Keep gradient span count compact (~11-12 steps) so per-frame iOS CoreText shaping stays fast. */
+const INK_ALPHA_MERGE_TOLERANCE = 0.085;
 
 export interface BreathingFrameInput {
   readonly rateCps: number;
@@ -161,14 +165,12 @@ export function dynamicLookaheadForWave(waveWidth: number): number {
 }
 
 /**
- * Self-regulating "breathing" frame interval snapped strictly to clean 60Hz/120Hz
- * divisors to eliminate 3:2 pulldown judder (`16.7ms / 33.3ms` alternation):
- * - Whenever vertical container height is actively gliding (`heightGap >= 0.8pt`
- *   or `heightVel >= 10pt/s`), hold steady 60Hz (`INK_FAST_FRAME_INTERVAL_MS`)
- *   so upward motion is completely uniform from start to finish.
- * - Once height is stationary (horizontal ink bloom / tail settle), drop cleanly
- *   to steady 30Hz (`INK_FRAME_INTERVAL_MS = 28ms`, zero 50ms jitter drops) or
- *   calm ~22fps (`INK_CALM_FRAME_INTERVAL_MS`) on very slow streams.
+ * Self-regulating cadence matched to LegendList's native `onLayout` round-trip:
+ * - Active streaming / vertical height glide: steady 30Hz (`INK_FRAME_INTERVAL_MS = 28ms`
+ *   -> rock-solid 33.3ms frames on 60/120Hz displays) so every JS height update
+ *   finishes its LegendList `onLayout` -> `EndPinnedScrollView` round-trip cleanly
+ *   within one frame budget with zero 60Hz collision stutter and half the CPU cost.
+ * - Very slow stationary horizontal fades: breathes down to ~22fps (`46ms`).
  */
 export function computeBreathingFrameIntervalMs(input: BreathingFrameInput): number {
   const rateCps = Number.isFinite(input.rateCps) && input.rateCps > 0 ? input.rateCps : 0;
@@ -181,14 +183,10 @@ export function computeBreathingFrameIntervalMs(input: BreathingFrameInput): num
   const heightGap =
     Number.isFinite(input.heightGapPt) && input.heightGapPt > 0 ? input.heightGapPt : 0;
 
-  // Clean 60Hz throughout the entire vertical height glide (no intermediate
-  // 20-27ms non-divisor intervals that cause 3:2 pulldown stutter).
   if (heightGap >= 0.8 || heightVel >= 10) {
-    return INK_FAST_FRAME_INTERVAL_MS;
+    return INK_FRAME_INTERVAL_MS;
   }
 
-  // Stationary horizontal ink: steady 30Hz normally, breathing down to ~22fps
-  // only when opacity changes slowly enough to be indistinguishable.
   const peakAlphaSlopePerSec = (1.5 * rateCps) / Math.max(1, waveWidth);
   if (peakAlphaSlopePerSec <= 1.45) {
     return INK_CALM_FRAME_INTERVAL_MS;
