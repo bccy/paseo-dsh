@@ -461,42 +461,56 @@ export function StreamingAssistantMessage({
   const stateRef = useRef<StreamLoopState | null>(null);
 
   if (stateRef.current === null || stateRef.current.rowKey !== rowKey) {
-    if (stateRef.current !== null) {
-      stopStreamState(stateRef.current);
+    // If a live message arrives without `messageId` while streaming and receives
+    // its `messageId` on completion (or vice versa) with the same prefix text,
+    // adopt the updated `rowKey` in-place instead of resetting & snapping straight
+    // to the bottom.
+    const prevState = stateRef.current;
+    const isSameStreamAcquiringId =
+      prevState !== null &&
+      prevState.everStreamed &&
+      prevState.rowKey.includes(":id:") !== rowKey.includes(":id:") &&
+      commonDisplayPrefixLen(prevState.prevBlocks, fullBlocks) > 0;
+    if (isSameStreamAcquiringId) {
+      prevState.rowKey = rowKey;
+    } else {
+      if (prevState !== null) {
+        stopStreamState(prevState);
+      }
+      const isFresh = !isComplete && !reducedMotion && hasRaf && fullText.length <= 120;
+      const initialRawLen = isFresh ? 0 : fullText.length;
+      const initialDisplayLen = isFresh ? 0 : targetLen;
+      const leadDelayMs = isFresh
+        ? Math.min(ASSISTANT_CASCADE_MAX_DELAY_MS, claimCascadeDelay(agentId, cascadeKey))
+        : 0;
+      stateRef.current = {
+        rowKey,
+        initialRawLen,
+        leadDelayMs,
+        delayPending: leadDelayMs > 0,
+        targetLen,
+        prevTargetLen: targetLen,
+        prevBlocks: fullBlocks,
+        isComplete,
+        cursorFloat: isFresh ? 0 : targetLen + INK_WAVE_WIDTH,
+        settledFloor: initialDisplayLen,
+        rate: 0,
+        waveWidth: isFresh ? INK_WAVE_MIN_WIDTH : INK_WAVE_WIDTH,
+        rafId: null,
+        delayTimer: null,
+        lastFrame: 0,
+        loopActive: false,
+        seenRich: new Set<number>(),
+        fullBlocks,
+        everStreamed: !isComplete,
+        heightSettledAfterComplete: isComplete,
+        measuredHeight: 0,
+        displayHeight: 0,
+        heightVel: 0,
+      };
     }
-    const isFresh = !isComplete && !reducedMotion && hasRaf && fullText.length <= 120;
-    const initialRawLen = isFresh ? 0 : fullText.length;
-    const initialDisplayLen = isFresh ? 0 : targetLen;
-    const leadDelayMs = isFresh
-      ? Math.min(ASSISTANT_CASCADE_MAX_DELAY_MS, claimCascadeDelay(agentId, cascadeKey))
-      : 0;
-    stateRef.current = {
-      rowKey,
-      initialRawLen,
-      leadDelayMs,
-      delayPending: leadDelayMs > 0,
-      targetLen,
-      prevTargetLen: targetLen,
-      prevBlocks: fullBlocks,
-      isComplete,
-      cursorFloat: isFresh ? 0 : targetLen + INK_WAVE_WIDTH,
-      settledFloor: initialDisplayLen,
-      rate: 0,
-      waveWidth: isFresh ? INK_WAVE_MIN_WIDTH : INK_WAVE_WIDTH,
-      rafId: null,
-      delayTimer: null,
-      lastFrame: 0,
-      loopActive: false,
-      seenRich: new Set<number>(),
-      fullBlocks,
-      everStreamed: !isComplete,
-      heightSettledAfterComplete: isComplete,
-      measuredHeight: 0,
-      displayHeight: 0,
-      heightVel: 0,
-    };
   }
-  const s = stateRef.current;
+  const s = stateRef.current!;
   s.isComplete = isComplete;
   s.fullBlocks = fullBlocks;
   if (!isComplete) {

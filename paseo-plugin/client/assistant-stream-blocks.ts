@@ -101,9 +101,9 @@ export const INK_GLYPH_FADE_MS = 360;
 export const INK_LOOKAHEAD_CHARS = 24;
 export const INK_LOOKAHEAD_MIN_CHARS = 16;
 export const INK_LOOKAHEAD_MAX_CHARS = 44;
-/** Proportional backlog-drain horizons (ms): smooths 100ms bridge packets without lagging fast models. */
+/** Proportional backlog-drain horizons (ms): smooths 100ms bridge packets and glides gently to a finish. */
 export const PACER_DEJITTER_HORIZON_MS = 220;
-export const PACER_COMPLETE_HORIZON_MS = 240;
+export const PACER_COMPLETE_HORIZON_MS = 460;
 export const PACER_OPENING_RATE_CPS = 42;
 export const INK_TAIL_SETTLE_MS = INK_GLYPH_FADE_MS;
 export const INK_BLOOM_DURATION_MS = 540;
@@ -356,7 +356,9 @@ export function stepRevealPacer(
       ? currentRateCps
       : Math.min(desiredRate, Math.max(PACER_OPENING_RATE_CPS, desiredRate * 0.35));
   // Frame-rate invariant continuous-time EMA so physics stay identical across 22..60fps.
-  const tauMs = isComplete ? 70 : desiredRate > safeRate ? 95 : 160;
+  // Keep completion acceleration gentle (tau=130ms) so finishing a turn carries
+  // cruising momentum smoothly to the bottom instead of slamming into a sudden sprint.
+  const tauMs = isComplete ? 130 : desiredRate > safeRate ? 95 : 160;
   const blend = 1 - Math.exp(-clampedDt / tauMs);
   const nextRate = Number((safeRate + (desiredRate - safeRate) * blend).toFixed(2));
   const nextCursor = Math.min(settledTarget, safeCursor + (nextRate * clampedDt) / 1000);

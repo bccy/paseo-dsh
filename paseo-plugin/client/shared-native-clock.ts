@@ -34,7 +34,6 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { Animated, Easing } from "react-native";
-import { getIndicatorSteps } from "./stream-reveal";
 
 export interface NativeClockProfile {
   /** Full cycle duration in milliseconds. */
@@ -84,33 +83,15 @@ function canAnimate(): boolean {
   );
 }
 
-/**
- * Quantize an easing curve onto Paseo's official 30Hz indicator step grid
- * (`INDICATOR_STEP_MS = 1000 / 30`). This aligns indicator phase positions with
- * the host's 30Hz step grid and preserves exact endpoints (`0` and `1`) for
- * seamless loops (note: React Native's frame driver still samples the table at
- * its native tick cadence, so actual power savings should be measured on device).
- */
-export function quantizeIndicatorEasing(
-  baseEasing: ((progress: number) => number) | undefined,
-  durationMs: number,
-): (progress: number) => number {
-  const steps = getIndicatorSteps(durationMs);
-  const base =
-    baseEasing ??
-    (typeof Easing?.linear === "function" ? Easing.linear : (progress: number) => progress);
-  return (progress: number) => {
-    if (progress <= 0) return base(0);
-    if (progress >= 1) return base(1);
-    return base(Math.floor(progress * steps) / steps);
-  };
+function linearEasing(): { easing?: (progress: number) => number } {
+  return typeof Easing?.linear === "function" ? { easing: Easing.linear } : {};
 }
 
 function makeLoop(channel: ChannelState): { start(): void; stop(): void } {
   const timing = Animated.timing(channel.value, {
     toValue: 1,
     duration: channel.periodMs,
-    easing: quantizeIndicatorEasing(channel.easing, channel.periodMs),
+    ...(channel.easing === undefined ? linearEasing() : { easing: channel.easing }),
     useNativeDriver: true,
   });
   return Animated.loop(timing);
@@ -145,7 +126,7 @@ function beginChannel(channel: ChannelState): void {
   const timing = Animated.timing(channel.value, {
     toValue: 1,
     duration: remainingMs,
-    easing: quantizeIndicatorEasing(undefined, remainingMs),
+    ...linearEasing(),
     useNativeDriver: true,
   });
   const partial = timing as unknown as ChannelState["partial"];

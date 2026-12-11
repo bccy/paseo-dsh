@@ -182,11 +182,12 @@ test("stepRevealPacer self-regulates speed from backlog without caps and is fram
     `expected frame-rate invariant rate (${oneStep.rateCps} vs ${half2.rateCps})`,
   );
 
-  // A 300-char remaining tail after `isComplete` finishes in <= 0.6s (<= 18 frames at 33ms).
+  // A 300-char remaining tail after `isComplete` glides smoothly to finish in <= 1.2s (<= 36 frames at 33ms)
+  // without slamming straight to the bottom in 0.2s.
   let tailCursor = 900;
   let tailRate = 300;
   let tailFrames = 0;
-  for (let i = 0; i < 40; i += 1) {
+  for (let i = 0; i < 45; i += 1) {
     const next = stepRevealPacer(tailCursor, tailRate, 1200, 33, true, INK_WAVE_WIDTH);
     tailCursor = next.cursorUtf16;
     tailRate = next.rateCps;
@@ -194,7 +195,7 @@ test("stepRevealPacer self-regulates speed from backlog without caps and is fram
     if (tailCursor >= 1200 + INK_WAVE_WIDTH) break;
   }
   assert.equal(tailCursor, 1200 + INK_WAVE_WIDTH);
-  assert.ok(tailFrames <= 21, `expected prompt <=0.7s post-complete settle, got ${tailFrames} frames`);
+  assert.ok(tailFrames >= 12 && tailFrames <= 36, `expected smooth ~0.4-1.2s post-complete glide, got ${tailFrames} frames`);
 
   assert.equal(inkChromeAlpha(10, 10), 0);
   assert.equal(inkChromeAlpha(22, 10, 12), 1);
@@ -723,6 +724,14 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
     });
     assert.equal(canceledRafs.length, 0, "timestamp drift on same messageId must not cancel active loop");
     assert.ok(activeRafs.has(rafA), "msg-A rAF must remain active across timestamp update");
+
+    // 2b. Streaming without messageId -> complete acquires messageId on same text must NOT snap/cancel.
+    renderMsg({
+      ...baseProps,
+      item: { data: { text: "Hello!", phase: "complete" } },
+    });
+    assert.equal(canceledRafs.length, 0, "losing messageId on same stream prefix must adopt key without snapping");
+    assert.ok(activeRafs.has(rafA), "existing rAF keeps gliding softly through completion");
 
     // 3. In-place swap to different messageId with EXACT SAME display length (6) ->
     //    must cancel msg-A's rAF AND immediately start a new rAF for msg-B!

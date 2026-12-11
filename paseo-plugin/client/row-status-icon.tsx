@@ -28,7 +28,6 @@ import { Animated, Easing, Image, Platform, View } from "react-native";
 import { useAppActive } from "./app-active";
 import { ringColorFor } from "./jobs-popover-layout";
 import { useNativeClock } from "./shared-native-clock";
-import { getIndicatorSteps } from "./stream-reveal";
 import {
   CHECK_BADGE_ICON,
   ERROR_BADGE_ICON,
@@ -74,11 +73,9 @@ interface WebDocument {
   head: { appendChild(node: WebStyleElement): void } | null;
 }
 
-const ROW_ICON_SPIN_STEPS = getIndicatorSteps(ROW_ICON_SPIN_MS);
-
 const ROW_STATUS_ICON_CSS = `
 [data-testid="${ROW_ICON_SPIN_TEST_ID}"] {
-  animation: dsh-row-icon-spin ${ROW_ICON_SPIN_MS}ms steps(${ROW_ICON_SPIN_STEPS}, end) infinite;
+  animation: dsh-row-icon-spin ${ROW_ICON_SPIN_MS}ms linear infinite;
   will-change: transform;
 }
 

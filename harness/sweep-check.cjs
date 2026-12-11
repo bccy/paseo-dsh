@@ -119,7 +119,7 @@ console.log("the seamless 4.5s conveyor clock");
 console.log("concentric nested beam layers (zero adjacent seams)");
 {
   const layers = concentricBeamLayers(SWEEP_PEAK_OPACITY_DARK);
-  check("builds SWEEP_CONCENTRIC_LAYERS nested rings", layers.length === SWEEP_CONCENTRIC_LAYERS && layers.length >= 4);
+  check("builds SWEEP_CONCENTRIC_LAYERS nested rings", layers.length === SWEEP_CONCENTRIC_LAYERS && layers.length >= 6);
   check("outermost ring keeps full soft shoulder width (>= 0.85)", layers[0] !== undefined && layers[0].widthInPeriod >= 0.85);
   let nested = true;
   let maxStep = 0;

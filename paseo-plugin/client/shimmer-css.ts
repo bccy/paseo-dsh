@@ -124,8 +124,7 @@ ${r(SHIMMER_SWEEP)},
 ${r(SHIMMER_HIGHLIGHT)} {
   animation-duration: 1.5s;
   animation-delay: 0.12s;
-  /* Official Paseo 30Hz indicator step grid (1.5s * 30 = 45 steps). */
-  animation-timing-function: steps(45, end);
+  animation-timing-function: linear;
   animation-iteration-count: infinite;
 }
 
