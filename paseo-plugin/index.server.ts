@@ -11,7 +11,7 @@ import { isTerminalTeamErrorCode, teamSnapshot, type TeamAnswer } from "./shared
 import { subagentLiveSnapshot } from "./shared/subagent-live";
 import { rewindNoticeArm } from "./shared/rewind-notice";
 import { languageSettings, timelineStyleSettings } from "./shared/settings";
-import { translateThinkingRpc } from "./shared/translate";
+import { translateThinkingRpc, translateToolLabelRpc } from "./shared/translate";
 import { registerAntigravityServer } from "./server/antigravity";
 import { dshHome, ensurePaseoProfile } from "./server/bootstrap";
 import { DiagnosticsService, registerDiagnosticsRpc } from "./server/diagnostics";
@@ -396,6 +396,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(translateThinkingRpc, async ({ text, target }, context) => {
     capture(context);
     return thinkingTranslator.translate(text, target);
+  });
+  server.handle(translateToolLabelRpc, async ({ cacheKey, server: mcpServer, tool, target }, context) => {
+    capture(context);
+    return thinkingTranslator.translateToolLabel(cacheKey, mcpServer, tool, target);
   });
 
   const MAX_IMAGE_BYTES = 12 * 1024 * 1024;

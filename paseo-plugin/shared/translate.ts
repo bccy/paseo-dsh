@@ -29,3 +29,20 @@ export const translateThinkingRpc = defineRpc({
     provider: z.string(),
   }),
 });
+
+export const translateToolLabelRpc = defineRpc({
+  name: "tool-label.translate",
+  input: z
+    .object({
+      cacheKey: z.string().min(1).max(200),
+      server: z.string().max(100).default(""),
+      tool: z.string().min(1).max(160),
+      target: z.enum(["zh-CN"]).default("zh-CN"),
+    })
+    .strict(),
+  output: z.object({
+    translated: z.string(),
+    cached: z.boolean(),
+    provider: z.string(),
+  }),
+});

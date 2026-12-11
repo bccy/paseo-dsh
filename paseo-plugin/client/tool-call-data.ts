@@ -17,6 +17,12 @@
 import type { AgentMessage } from "./agent-message";
 import { agentMessageLabel, currentLocale, localeText, teamToolErrorDisplay, type ToolCardsText } from "./locale";
 import {
+  extractGenericMcpToolFromRow,
+  inferMcpToolIcon,
+  inferMcpToolLabel,
+  type GenericMcpToolTarget,
+} from "./mcp-auto-label";
+import {
   parseSubagentStatusChips,
   resolveSubagentCardMetadata,
   type ArchiveSubagentsSummary,
@@ -3431,17 +3437,28 @@ export function resolveRowDisplayLabel(
   data: Pick<ToolCallData, "name" | "label" | "headline" | "summary">,
 ): string {
   const text = localeText();
+  const locale = currentLocale();
   const normalizedName = data.name.trim().toLowerCase();
   if (normalizedName === "agent_message") return data.label;
   if (normalizedName === "mcp_call_tool" || normalizedName === "call_mcp_tool") {
     const target = parseQualifiedMcpTarget(data.headline || data.summary);
     if (target !== undefined) {
-      if (target.server === "" || target.server === "paseo" || target.server.startsWith("paseo_")) {
+      if (
+        target.server === "" ||
+        target.server === "paseo" ||
+        target.server.startsWith("paseo_") ||
+        target.server === "server_browser"
+      ) {
         const paseo = paseoMcpLabel(`mcp__paseo__${target.tool}`);
         if (paseo !== undefined) return paseo;
       }
       const fast = agyFastToolLabel(target.tool);
       if (fast !== undefined) return fast;
+    }
+    const generic = extractGenericMcpToolFromRow(data);
+    if (generic !== undefined) {
+      const autoLabel = inferMcpToolLabel(generic.bareTool, locale);
+      if (autoLabel !== undefined) return autoLabel;
     }
     return text.toolLabels[normalizedName] ?? data.label;
   }
@@ -3451,7 +3468,79 @@ export function resolveRowDisplayLabel(
   if (Object.prototype.hasOwnProperty.call(text.toolLabels, normalizedName)) {
     return text.toolLabels[normalizedName];
   }
-  return paseoMcpLabel(data.name) ?? agyFastToolLabel(data.name) ?? data.label;
+  const builtIn = paseoMcpLabel(data.name) ?? agyFastToolLabel(data.name);
+  if (builtIn !== undefined) return builtIn;
+  const generic = extractGenericMcpToolFromRow(data);
+  if (generic !== undefined) {
+    const autoLabel = inferMcpToolLabel(generic.bareTool, locale);
+    if (autoLabel !== undefined) return autoLabel;
+  }
+  return data.label;
+}
+
+/**
+ * Return the third-party MCP target that still needs Layer 2 remote Chinese
+ * translation (when built-in tables and Layer 1's local lexicon did not match).
+ */
+export function resolveMcpTranslationTarget(
+  data: Pick<ToolCallData, "name" | "label" | "headline" | "summary">,
+): GenericMcpToolTarget | undefined {
+  if (currentLocale() !== "zh-CN") return undefined;
+  const text = localeText();
+  const normalizedName = data.name.trim().toLowerCase();
+  if (normalizedName === "agent_message") return undefined;
+  if (normalizedName === "mcp_call_tool" || normalizedName === "call_mcp_tool") {
+    const target = parseQualifiedMcpTarget(data.headline || data.summary);
+    if (target !== undefined) {
+      if (
+        target.server === "" ||
+        target.server === "paseo" ||
+        target.server.startsWith("paseo_") ||
+        target.server === "server_browser"
+      ) {
+        if (paseoMcpLabel(`mcp__paseo__${target.tool}`) !== undefined) return undefined;
+      }
+      if (agyFastToolLabel(target.tool) !== undefined) return undefined;
+    }
+  } else {
+    if (
+      Object.prototype.hasOwnProperty.call(text.toolLabels, data.name) ||
+      Object.prototype.hasOwnProperty.call(text.toolLabels, normalizedName) ||
+      paseoMcpLabel(data.name) !== undefined ||
+      agyFastToolLabel(data.name) !== undefined
+    ) {
+      return undefined;
+    }
+  }
+  const generic = extractGenericMcpToolFromRow(data);
+  if (generic === undefined) return undefined;
+  if (inferMcpToolLabel(generic.bareTool, "zh-CN") !== undefined) return undefined;
+  return generic;
+}
+
+/**
+ * Resolve the Lucide icon name rendered by `InlineToolCall`, automatically
+ * adapting generic `"Wrench"` / meta `"Play"` glyphs on third-party MCP rows
+ * to a contextual verified Lucide icon while leaving built-in icons untouched.
+ */
+export function resolveRowDisplayIcon(
+  data: Pick<ToolCallData, "name" | "label" | "headline" | "summary" | "icon" | "paseoMark">,
+): string {
+  if (data.paseoMark) return data.icon;
+  const normalizedName = data.name.trim().toLowerCase();
+  const isMetaProxy = normalizedName === "mcp_call_tool" || normalizedName === "call_mcp_tool";
+  const isFallbackGlyph = data.icon === "Wrench" || (isMetaProxy && data.icon === "Play");
+  if (!isFallbackGlyph) return data.icon;
+  if (isMetaProxy) {
+    const target = parseQualifiedMcpTarget(data.headline || data.summary);
+    if (target !== undefined && target.server === "server_browser") {
+      const paseoIcon = paseoMcpIcon(`mcp__paseo__${target.tool}`);
+      if (paseoIcon !== undefined) return paseoIcon;
+    }
+  }
+  const generic = extractGenericMcpToolFromRow(data);
+  if (generic === undefined) return data.icon;
+  return inferMcpToolIcon(generic.bareTool, generic.namespace || generic.server);
 }
 
 /**

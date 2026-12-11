@@ -43,11 +43,37 @@ const MYMEMORY_WARNING_RE = /MYMEMORY WARNING/i;
 const FAST_MODEL_RE = /(?:flash|mini|lite|haiku|small|fast)/i;
 
 const SYSTEM_PROMPT = "英译简中，保留分段、代码、路径和标识符，只输出译文。";
+const TOOL_LABEL_SYSTEM_PROMPT =
+  "将英文 MCP 工具名翻译为 2 到 6 个字的简体中文动作短语（如「查询文档」「生成图片」「写入记忆」「检查权限」），不要解释、不要标点、不要带服务器前缀，只输出中文短语。";
+const TOOL_LABEL_CACHE_VERSION = "v1";
+const MAX_TOOL_LABEL_CACHE_ENTRIES = 1_000;
+const MAX_TOOL_LABEL_CONCURRENT = 2;
+const MAX_TOOL_LABEL_QUEUE = 64;
+const TOOL_LABEL_TIMEOUT_MS = 5_000;
+const CJK_RE = /[\u3400-\u9fff]/u;
 export const TRANSLATION_AGENT_ID = "dsh-paseo-translate";
 const TRANSLATION_USER_AGENT = `${TRANSLATION_AGENT_ID}/1.0`;
 
 function defaultCacheFile(): string {
   return path.join(paseoHome(), "plugin-data", "dsh-paseo", "thinking-translations.json");
+}
+
+function defaultToolLabelCacheFile(): string {
+  return path.join(paseoHome(), "plugin-data", "dsh-paseo", "mcp-tool-labels.json");
+}
+
+/** Validate and normalize a short Chinese tool-label translation from the model. */
+export function sanitizeTranslatedToolLabel(raw: string): string | null {
+  const firstLine = raw
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .find((line) => line !== "");
+  if (!firstLine) return null;
+  const cleaned = firstLine
+    .replace(/^[「『"“'【\[\(（\s]+|[」』"”'】\]\)）。，、；：:;,.!！?？\s]+$/gu, "")
+    .trim();
+  if (cleaned === "" || cleaned.length > 16 || !CJK_RE.test(cleaned)) return null;
+  return cleaned;
 }
 
 export interface TranslateResult {
@@ -64,6 +90,7 @@ export interface DshEndpoint {
 
 export interface ThinkingTranslatorOptions {
   cacheFile?: string;
+  toolLabelCacheFile?: string;
   fetchImpl?: typeof fetch;
   /** Override `$DSH_HOME` (mainly for offline tests). Pass `null` to disable DSH discovery. */
   dshHomeDir?: string | null;
@@ -279,23 +306,32 @@ interface QueuedTranslationWaiter {
 
 export class ThinkingTranslator {
   private readonly cacheFile: string;
+  private readonly toolLabelCacheFile: string;
   private readonly fetchImpl: typeof fetch;
   private readonly dshHomeDir: string | null;
   private readonly profile: string;
   private readonly allowPublicFallback: boolean;
   private readonly cache = new Map<string, string>();
+  private readonly toolLabelCache = new Map<string, string>();
   private readonly inflight = new Map<string, Promise<TranslateResult>>();
   private readonly queue: QueuedTranslationWaiter[] = [];
   private activeRequests = 0;
+  private readonly toolLabelQueue: QueuedTranslationWaiter[] = [];
+  private activeToolLabelRequests = 0;
+  private toolLabelFlushChain: Promise<void> = Promise.resolve();
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
+  private toolLabelLoaded = false;
+  private toolLabelLoadPromise: Promise<void> | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private toolLabelSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private flushSeq = 0;
   private endpointCache: { at: number; value: DshEndpoint | null } | null = null;
   private disposed = false;
 
   constructor(options: ThinkingTranslatorOptions = {}) {
     this.cacheFile = options.cacheFile ?? defaultCacheFile();
+    this.toolLabelCacheFile = options.toolLabelCacheFile ?? defaultToolLabelCacheFile();
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.dshHomeDir = options.dshHomeDir === undefined ? dshHome() : options.dshHomeDir;
     this.profile = options.profile ?? (process.env.DSH_PROFILE?.trim() || "paseo");
@@ -673,6 +709,196 @@ export class ThinkingTranslator {
     return promise;
   }
 
+  private async ensureToolLabelsLoaded(): Promise<void> {
+    if (this.toolLabelLoaded) return;
+    if (!this.toolLabelLoadPromise) {
+      this.toolLabelLoadPromise = fs
+        .readFile(this.toolLabelCacheFile, "utf8")
+        .then((raw) => {
+          const parsed = JSON.parse(raw) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+              if (typeof value === "string") {
+                const clean = sanitizeTranslatedToolLabel(value);
+                if (clean !== null) this.toolLabelCache.set(key, clean);
+              }
+            }
+            while (this.toolLabelCache.size > MAX_TOOL_LABEL_CACHE_ENTRIES) {
+              const oldest = this.toolLabelCache.keys().next().value;
+              if (oldest === undefined) break;
+              this.toolLabelCache.delete(oldest);
+            }
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.toolLabelLoaded = true;
+          this.toolLabelLoadPromise = null;
+        });
+    }
+    await this.toolLabelLoadPromise;
+  }
+
+  private rememberToolLabel(cacheKey: string, translated: string): void {
+    this.toolLabelCache.delete(cacheKey);
+    this.toolLabelCache.set(cacheKey, translated);
+    while (this.toolLabelCache.size > MAX_TOOL_LABEL_CACHE_ENTRIES) {
+      const oldest = this.toolLabelCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.toolLabelCache.delete(oldest);
+    }
+    if (this.disposed || this.toolLabelSaveTimer !== null) return;
+    this.toolLabelSaveTimer = setTimeout(() => {
+      this.toolLabelSaveTimer = null;
+      void this.flushToolLabelCache().catch(() => undefined);
+    }, SAVE_DEBOUNCE_MS);
+    this.toolLabelSaveTimer.unref?.();
+  }
+
+  async flushToolLabelCache(): Promise<void> {
+    const run = async (): Promise<void> => {
+      const dir = path.dirname(this.toolLabelCacheFile);
+      await fs.mkdir(dir, { recursive: true });
+      const payload = JSON.stringify(Object.fromEntries(this.toolLabelCache.entries()));
+      this.flushSeq += 1;
+      const tmp = `${this.toolLabelCacheFile}.${process.pid}.${Date.now()}.${this.flushSeq}.tmp`;
+      await fs.writeFile(tmp, payload, "utf8");
+      await fs.rename(tmp, this.toolLabelCacheFile);
+    };
+    const next = this.toolLabelFlushChain.then(run, run);
+    this.toolLabelFlushChain = next.catch(() => undefined);
+    await next;
+  }
+
+  private async runWithToolLabelSlot<T>(task: () => Promise<T>): Promise<T> {
+    if (this.disposed) {
+      throw new Error("ThinkingTranslator disposed");
+    }
+    if (this.activeToolLabelRequests >= MAX_TOOL_LABEL_CONCURRENT) {
+      if (this.toolLabelQueue.length >= MAX_TOOL_LABEL_QUEUE) {
+        throw new Error("Tool label translation queue full");
+      }
+      await new Promise<void>((resolve, reject) => {
+        const waiter: QueuedTranslationWaiter = {
+          resolve,
+          reject,
+          priority: false,
+          timer: setTimeout(() => {
+            const idx = this.toolLabelQueue.indexOf(waiter);
+            if (idx >= 0) this.toolLabelQueue.splice(idx, 1);
+            reject(new Error("Tool label translation queue wait timed out"));
+          }, QUEUE_WAIT_TIMEOUT_MS),
+        };
+        waiter.timer.unref?.();
+        this.toolLabelQueue.push(waiter);
+      });
+    }
+    this.activeToolLabelRequests += 1;
+    try {
+      return await task();
+    } finally {
+      this.activeToolLabelRequests -= 1;
+      const next = this.toolLabelQueue.shift();
+      if (next) {
+        clearTimeout(next.timer);
+        next.resolve();
+      }
+    }
+  }
+
+  private async translateToolLabelWithDsh(
+    endpoint: DshEndpoint,
+    server: string,
+    tool: string,
+  ): Promise<string> {
+    const promptInput = server !== "" ? `server: ${server}\ntool: ${tool}` : `tool: ${tool}`;
+    const requestBody = JSON.stringify({
+      model: endpoint.model,
+      temperature: 0,
+      max_tokens: 32,
+      messages: [
+        { role: "system", content: TOOL_LABEL_SYSTEM_PROMPT },
+        { role: "user", content: promptInput },
+      ],
+    });
+    let response: Response | null = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      response = await this.fetchWithTimeout(
+        `${endpoint.baseURL}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${endpoint.apiKey}`,
+            "User-Agent": TRANSLATION_USER_AGENT,
+            "X-Session-Id": TRANSLATION_AGENT_ID,
+            "X-Magpie-Session": TRANSLATION_AGENT_ID,
+          },
+          body: requestBody,
+        },
+        TOOL_LABEL_TIMEOUT_MS,
+      );
+      if (response.ok || attempt === 1 || !DSH_TRANSIENT_STATUSES.has(response.status)) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, DSH_TRANSIENT_RETRY_DELAY_MS));
+    }
+    if (!response || !response.ok) {
+      throw new Error(`DSH tool-label translation HTTP ${response?.status ?? "unknown"}`);
+    }
+    const payload = (await response.json()) as {
+      choices?: Array<{ finish_reason?: unknown; message?: { content?: unknown } }>;
+    };
+    const choice = payload?.choices?.[0];
+    if (choice?.finish_reason === "length") {
+      throw new Error("DSH tool-label translation truncated by max_tokens");
+    }
+    const content = choice?.message?.content;
+    if (typeof content !== "string") {
+      throw new Error("DSH tool-label translation returned empty content");
+    }
+    const clean = sanitizeTranslatedToolLabel(content);
+    if (clean === null) {
+      throw new Error(`Invalid translated tool label: ${content.slice(0, 40)}`);
+    }
+    return clean;
+  }
+
+  async translateToolLabel(
+    cacheKey: string,
+    server: string,
+    tool: string,
+    target: "zh-CN" = "zh-CN",
+  ): Promise<TranslateResult> {
+    await this.ensureToolLabelsLoaded();
+    const scopedKey = `${TOOL_LABEL_CACHE_VERSION}:${target}:${cacheKey.trim().toLowerCase()}`;
+    const hit = this.toolLabelCache.get(scopedKey);
+    if (hit !== undefined) {
+      this.toolLabelCache.delete(scopedKey);
+      this.toolLabelCache.set(scopedKey, hit);
+      return { translated: hit, cached: true, provider: "cache" };
+    }
+
+    const inflightKey = `toolLabel:${scopedKey}`;
+    const pending = this.inflight.get(inflightKey);
+    if (pending) return pending;
+
+    const promise = this.runWithToolLabelSlot(async () => {
+      const endpoint = await this.getDshEndpoint();
+      if (endpoint === null) {
+        throw new Error("No DSH translation endpoint configured");
+      }
+      const translated = await this.translateToolLabelWithDsh(endpoint, server.trim(), tool.trim());
+      this.rememberToolLabel(scopedKey, translated);
+      return { translated, cached: false, provider: "dsh" };
+    }).finally(() => {
+      this.inflight.delete(inflightKey);
+    });
+
+    this.inflight.set(inflightKey, promise);
+    return promise;
+  }
+
   dispose(): void {
     this.disposed = true;
     while (this.queue.length > 0) {
@@ -682,10 +908,22 @@ export class ThinkingTranslator {
         waiter.reject(new Error("ThinkingTranslator disposed"));
       }
     }
+    while (this.toolLabelQueue.length > 0) {
+      const waiter = this.toolLabelQueue.shift();
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error("ThinkingTranslator disposed"));
+      }
+    }
     if (this.saveTimer !== null) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
       void this.flushCache().catch(() => undefined);
+    }
+    if (this.toolLabelSaveTimer !== null) {
+      clearTimeout(this.toolLabelSaveTimer);
+      this.toolLabelSaveTimer = null;
+      void this.flushToolLabelCache().catch(() => undefined);
     }
   }
 }

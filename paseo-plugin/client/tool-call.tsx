@@ -64,8 +64,12 @@ import { RowStatusIcon, resolveRowIconStatus } from "./row-status-icon";
 import { SubagentCard, SubagentStatusChips } from "./subagent-card";
 import { TeamBlockView } from "./team-card";
 import { TextShimmer } from "./text-shimmer";
+import { useAppActive } from "./app-active";
+import { getCachedMcpToolLabel, useMcpToolLabelTranslation } from "./mcp-label-translate";
 import {
   blockCopy,
+  resolveMcpTranslationTarget,
+  resolveRowDisplayIcon,
   resolveRowDisplayLabel,
   type GoalBlockData,
   type ReadBlockData,
@@ -1664,6 +1668,16 @@ export function InlineToolCall({
   // this row (including tool labels and all nested block views reading `blockCopy()`).
   const text = useLocaleText();
   const displayLabel = resolveRowDisplayLabel(data);
+  const mcpTranslationTarget = resolveMcpTranslationTarget(data);
+  // Only subscribe to AppState/visibility changes while this row actually needs
+  // an uncached Layer 2 translation RPC (zero subscription overhead for settled
+  // or Layer-1/cached rows).
+  const needsMcpAppActive =
+    mcpTranslationTarget !== undefined && getCachedMcpToolLabel(mcpTranslationTarget.cacheKey) === undefined;
+  const appActive = useAppActive(needsMcpAppActive);
+  const translatedMcpLabel = useMcpToolLabelTranslation(mcpTranslationTarget, appActive);
+  const effectiveLabel = translatedMcpLabel ?? displayLabel;
+  const displayIcon = resolveRowDisplayIcon(data);
 
   const TOOL_BLOOM_TRAIL_WIDTH = 9;
   const stream = useInkStreamReveal({
@@ -1671,7 +1685,7 @@ export function InlineToolCall({
     timestamp,
     rowKey,
     liveHint: liveArrivalHint,
-    label: displayLabel,
+    label: effectiveLabel,
     summary: showSummary ? headSummary : "",
     // Let fast completed tools finish their gentle rgba bloom instead of
     // teleporting to 100% after 10ms; only snap immediately on failure/cancel.
@@ -1714,7 +1728,7 @@ export function InlineToolCall({
       : undefined;
 
   const statusLabel = iconStatus === "idle" ? "" : text.rowStatus[iconStatus];
-  const headAccessibilityLabel = [displayLabel, headSummary, statusLabel].filter(Boolean).join(" ");
+  const headAccessibilityLabel = [effectiveLabel, headSummary, statusLabel].filter(Boolean).join(" ");
 
   return (
     <RowEntrance
@@ -1770,7 +1784,7 @@ export function InlineToolCall({
                   tintColor={iconColor}
                 />
               ) : (
-                <Icon name={data.icon} size={iconSize} color={iconColor} />
+                <Icon name={displayIcon} size={iconSize} color={iconColor} />
               )}
             </RowStatusIcon>
             <TextShimmer
@@ -1783,7 +1797,7 @@ export function InlineToolCall({
                 <>
                   <Text style={[styles.label, color === null ? null : { color }]}>
                     {renderInkTrailText(
-                      displayLabel,
+                      effectiveLabel,
                       stream.labelProgress,
                       colors.foreground,
                       color,

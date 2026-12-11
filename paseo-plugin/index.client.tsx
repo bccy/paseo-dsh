@@ -48,9 +48,10 @@ import { InlineThinking } from "./client/inline-thinking";
 import { yieldRowPulse } from "./client/newest";
 import { markAgentLiveActivity } from "./client/row-cascade";
 import { registerAntigravityToolSummariesReader } from "./client/antigravity/tool-summaries";
+import { registerMcpLabelTranslator } from "./client/mcp-label-translate";
 import { registerThinkingTranslator } from "./client/thinking-translate";
 import { toolSummariesRpc } from "./shared/antigravity/contracts";
-import { translateThinkingRpc } from "./shared/translate";
+import { translateThinkingRpc, translateToolLabelRpc } from "./shared/translate";
 import { contributeJobsPill } from "./client/jobs-pill";
 import {
   DISPLAY_SETTINGS_ID,
@@ -717,6 +718,10 @@ function buildContributions(client: PluginClientContext): () => void {
     const res = await client.rpc(translateThinkingRpc, { text, target });
     return res.translated;
   });
+  const unregisterMcpLabelTranslator = registerMcpLabelTranslator(async (request) => {
+    const res = await client.rpc(translateToolLabelRpc, request);
+    return res.translated;
+  });
 
   const cleanups = [
     unregisterReplyActivity,
@@ -724,6 +729,7 @@ function buildContributions(client: PluginClientContext): () => void {
     unregisterAssistantStreamRenderer,
     () => liveAssistantStreams.clear(),
     unregisterThinkingTranslator,
+    unregisterMcpLabelTranslator,
     () => {
       disposed = true;
       clearCapabilitiesRetryTimer();
