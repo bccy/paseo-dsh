@@ -9,8 +9,12 @@ const {
   INK_WAVE_WIDTH,
   PACER_COMPLETE_MAX_CPS,
   PACER_CRUISE_MAX_CPS,
+  VEIL_MAX_HEIGHT,
+  VEIL_MIN_HEIGHT,
+  VEIL_SLICE_COUNT,
   adaptiveFrameIntervalMs,
   applyInlineStylesToRuns,
+  buildVeilSliceAlphas,
   buildWaveInkRuns,
   createLiveStreamTracker,
   dynamicLookaheadForWave,
@@ -24,6 +28,7 @@ const {
   shouldStreamAssistantMessage,
   snapUtf16GraphemeBoundary,
   splitStreamingMarkdownBlocks,
+  stepDynamicVeilHeight,
   stepDynamicWaveWidth,
   stepRevealPacer,
   stepSmoothHeight,
@@ -393,4 +398,27 @@ test("stepDynamicWaveWidth and adaptiveFrameIntervalMs scale wave lines and fram
   // Lookahead scales cleanly within bounds.
   assert.ok(dynamicLookaheadForWave(slowW) < dynamicLookaheadForWave(fastW));
   assert.ok(dynamicLookaheadForWave(fastW) <= 40);
+});
+
+test("buildVeilSliceAlphas and stepDynamicVeilHeight produce monotonic smooth veil scaling", () => {
+  const alphas = buildVeilSliceAlphas(VEIL_SLICE_COUNT);
+  assert.equal(alphas.length, VEIL_SLICE_COUNT);
+  assert.ok(alphas[0] > 0 && alphas[0] < 0.02, `expected whisper-light top slice, got ${alphas[0]}`);
+  assert.ok(alphas[alphas.length - 1] >= 0.95, `expected solid bottom edge, got ${alphas[alphas.length - 1]}`);
+  for (let i = 1; i < alphas.length; i += 1) {
+    assert.ok(alphas[i] > alphas[i - 1], `expected strictly increasing veil opacity at ${i}`);
+  }
+
+  // Slow glide keeps veil compact (~2 lines); fast glide expands smoothly up to VEIL_MAX_HEIGHT.
+  let slowH = VEIL_MIN_HEIGHT;
+  for (let i = 0; i < 30; i += 1) slowH = stepDynamicVeilHeight(slowH, 15, 400, 33);
+  assert.ok(slowH >= VEIL_MIN_HEIGHT && slowH <= 58, `expected compact slow veil, got ${slowH}`);
+
+  let fastH = slowH;
+  for (let i = 0; i < 40; i += 1) fastH = stepDynamicVeilHeight(fastH, 240, 800, 16);
+  assert.ok(fastH >= 115 && fastH <= VEIL_MAX_HEIGHT, `expected deep burst veil, got ${fastH}`);
+
+  // Short 1-line replies cap veil height proportionally so they are never hidden completely.
+  const tinyH = stepDynamicVeilHeight(VEIL_MAX_HEIGHT, 200, 40, 16);
+  assert.ok(tinyH <= 40 * 0.62 + 0.01, `expected capped veil on tiny reply, got ${tinyH}`);
 });

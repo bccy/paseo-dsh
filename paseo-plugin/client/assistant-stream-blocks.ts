@@ -100,12 +100,60 @@ export const PACER_COMPLETE_MAX_CPS = 1200;
 export const INK_TAIL_SETTLE_MS = 360;
 export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
-/** Critically-damped natural angular frequency (rad/s) for streaming height chase (~0.30s settle, zero overshoot). */
-export const SMOOTH_HEIGHT_OMEGA = 15;
+/** Critically-damped natural angular frequency (rad/s) for streaming height chase (~0.36s settle, zero overshoot). */
+export const SMOOTH_HEIGHT_OMEGA = 12.5;
 const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
 const SMOOTH_HEIGHT_VEL_EPSILON = 4;
+/** Dynamic bottom soft-veil bounds (~2 lines at slow pace up to ~5.5 lines at burst speed). */
+export const VEIL_MIN_HEIGHT = 44;
+export const VEIL_MAX_HEIGHT = 128;
+export const VEIL_SLICE_COUNT = 18;
+export const VEIL_IDLE_FADE_DELAY_MS = 380;
+export const VEIL_FADE_IN_MS = 140;
+export const VEIL_FADE_OUT_MS = 280;
 /** Keep gradient span count bounded (~21 steps) even at 144-char burst waves so CoreText cost stays flat. */
 const INK_ALPHA_MERGE_TOLERANCE = 0.048;
+
+/** Pre-compute smooth power-curve slice opacities (0 -> 0.98) for the native bottom veil. */
+export function buildVeilSliceAlphas(sliceCount = VEIL_SLICE_COUNT): readonly number[] {
+  const count = Math.max(2, Math.floor(sliceCount));
+  const alphas: number[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const t = (i + 1) / count;
+    // Steep ease-in curve: virtually invisible near the top, seamlessly solid at the clip edge.
+    const alpha = Math.pow(t, 2.2) * 0.98;
+    alphas.push(Number(alpha.toFixed(3)));
+  }
+  return alphas;
+}
+
+/**
+ * Dynamically scale bottom veil height (~2 to ~5.5 lines) with live height glide
+ * velocity so slow output reveals crisply while fast bursts glide out of a deep,
+ * velvety fade without ever obscuring tiny 1-line replies.
+ */
+export function stepDynamicVeilHeight(
+  currentVeilHeight: number,
+  heightVelocityPtPerSec: number,
+  displayHeight: number,
+  dtMs: number,
+): number {
+  const maxAllowed =
+    Number.isFinite(displayHeight) && displayHeight > 0
+      ? Math.max(16, Math.min(VEIL_MAX_HEIGHT, displayHeight * 0.62))
+      : VEIL_MAX_HEIGHT;
+  const minAllowed = Math.min(VEIL_MIN_HEIGHT, maxAllowed);
+  const vel = Number.isFinite(heightVelocityPtPerSec) && heightVelocityPtPerSec > 0 ? heightVelocityPtPerSec : 0;
+  const target = Math.max(minAllowed, Math.min(maxAllowed, VEIL_MIN_HEIGHT + vel * 0.45));
+  const safeCurrent = Number.isFinite(currentVeilHeight) && currentVeilHeight > 0 ? currentVeilHeight : target;
+  if (!Number.isFinite(dtMs) || dtMs <= 0) {
+    return Number(Math.max(minAllowed, Math.min(maxAllowed, safeCurrent)).toFixed(2));
+  }
+  const clampedDt = Math.min(dtMs, 80);
+  const blend = 1 - Math.exp(-clampedDt / 160);
+  const next = safeCurrent + (target - safeCurrent) * blend;
+  return Number(Math.max(minAllowed, Math.min(maxAllowed, next)).toFixed(2));
+}
 
 /**
  * Smoothly adapt the ink-wave width (~1.2 to ~5.5 lines) to current reveal speed

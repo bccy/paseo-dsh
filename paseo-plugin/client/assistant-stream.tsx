@@ -1,37 +1,42 @@
 /**
- * Battery-friendly 30fps `0 -> 1` continuous ink-bloom renderer for live
- * streaming assistant replies (`dsh-assistant-stream`), matching
- * `inline-thinking.tsx`'s calm wave feel with compact 1-line transparent
- * lookahead, zero movement flicker, and zero completion screen flash.
+ * Unified, battery-friendly streaming renderer (`dsh-assistant-stream`):
+ *
+ * - Renders every block with Paseo's native `<Markdown>` component using
+ *   incremental block splitting (`updateStreamingMarkdownBlocks`) and
+ *   per-block memoization so settled prefix blocks incur zero re-renders and
+ *   streaming -> complete has zero visual swap or flash.
+ * - Glides container height upward via an exact critically-damped spring
+ *   (`stepSmoothHeight`) so wrapped lines, new paragraphs, code blocks, and
+ *   tables push the end-pinned timeline smoothly instead of stepping abruptly.
+ * - Overlays a bottom-anchored dynamic soft gradient veil (~2 to ~5.5 lines,
+ *   scaling with glide velocity) so EVERY block type (prose, bold, code,
+ *   links, math, tables) emerges smoothly out of mist with zero pop-ins and
+ *   zero per-frame CoreText span rebuilding.
  *
  * @module dsh-paseo/client/assistant-stream
  */
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { Animated, Easing, Platform, Text, View, type LayoutChangeEvent, type TextStyle } from "react-native";
+import { Platform, Text, View, type LayoutChangeEvent } from "react-native";
 import { useAppActive } from "./app-active";
 import { claimCascadeDelay } from "./row-cascade";
 import {
-  INK_BLOOM_DURATION_MS,
-  INK_BLOOM_MIN_ALPHA,
-  INK_WAVE_MIN_WIDTH,
-  INK_WAVE_WIDTH,
-  adaptiveFrameIntervalMs,
-  applyInlineStylesToRuns,
-  buildWaveInkRuns,
-  dynamicLookaheadForWave,
-  inkChromeAlpha,
+  INK_FAST_FRAME_INTERVAL_MS,
+  INK_FRAME_INTERVAL_MS,
+  SMOOTH_HEIGHT_OMEGA,
+  VEIL_FADE_IN_MS,
+  VEIL_FADE_OUT_MS,
+  VEIL_IDLE_FADE_DELAY_MS,
+  VEIL_MAX_HEIGHT,
+  VEIL_MIN_HEIGHT,
+  VEIL_SLICE_COUNT,
+  buildVeilSliceAlphas,
   sanitizeStreamingMarkdownPrefix,
-  selectVisibleWaveBlocks,
-  stepDynamicWaveWidth,
-  stepRevealPacer,
+  stepDynamicVeilHeight,
   stepSmoothHeight,
   updateStreamingMarkdownBlocks,
-  type InkAlphaRun,
-  type InkBlockKind,
   type StreamingMarkdownBlock,
-  type StyledInlineSpan,
 } from "./assistant-stream-blocks";
 import { withAlpha } from "./tokens";
 
@@ -43,23 +48,8 @@ export interface AssistantStreamData {
 const ASSISTANT_PADDING_VERTICAL = 12;
 const CONTENT_FONT_SIZE = 15;
 const CONTENT_LINE_HEIGHT = Math.round(CONTENT_FONT_SIZE * 1.4);
-const CODE_FONT_SIZE = 12;
-const CODE_LINE_HEIGHT = 19;
-const ASSISTANT_CASCADE_MAX_DELAY_MS = 220;
-const HEADING_SCALES: Record<1 | 2 | 3 | 4 | 5 | 6, number> = {
-  1: 1.6,
-  2: 1.4,
-  3: 1.2,
-  4: 1.1,
-  5: 1,
-  6: 1,
-};
-const MONO_FONT_FAMILY =
-  Platform?.OS === "ios"
-    ? "Menlo"
-    : Platform?.OS === "web"
-      ? "ui-monospace, SFMono-Regular, Menlo, monospace"
-      : "monospace";
+const ASSISTANT_CASCADE_MAX_DELAY_MS = 180;
+const VEIL_SLICE_ALPHAS = buildVeilSliceAlphas(VEIL_SLICE_COUNT);
 
 const MarkdownComponent = (
   PluginUi as { Markdown?: React.ComponentType<{ children: string }> }
@@ -79,257 +69,17 @@ function nowMs(): number {
   return typeof perf?.now === "function" ? perf.now() : Date.now();
 }
 
-function renderAlphaRuns(
-  runs: readonly InkAlphaRun[],
-  baseColor: string,
-  inlineCodeBg: string,
-) {
-  if (runs.length === 0) return "";
-  if (runs.length === 1 && runs[0]!.alpha >= 0.995 && (!runs[0]!.style || runs[0]!.style === "plain")) {
-    return runs[0]!.text;
-  }
-  return runs.map((run, idx) => {
-    const styleKind = run.style ?? "plain";
-    const isTransparent = run.alpha <= INK_BLOOM_MIN_ALPHA;
-    const isFull = run.alpha >= 0.995;
-    if (isFull && styleKind === "plain") return run.text;
-
-    const styleObj: TextStyle = {};
-    if (isTransparent) {
-      styleObj.color = "transparent";
-    } else if (!isFull) {
-      const tinted = withAlpha(baseColor, run.alpha);
-      if (tinted !== "transparent") styleObj.color = tinted;
-      else styleObj.opacity = run.alpha;
-    }
-    if (styleKind === "bold") {
-      styleObj.fontWeight = "600";
-    } else if (styleKind === "code") {
-      styleObj.fontFamily = MONO_FONT_FAMILY;
-      styleObj.fontSize = Math.max(12, CONTENT_FONT_SIZE - 2);
-      if (!isTransparent) {
-        const bg = isFull ? inlineCodeBg : withAlpha(inlineCodeBg, run.alpha);
-        if (bg !== "transparent") styleObj.backgroundColor = bg;
-      }
-    }
-    return (
-      <Text key={idx} style={styleObj}>
-        {run.text}
-      </Text>
-    );
-  });
-}
-
-function renderSettledInlineSpans(
-  text: string,
-  spans: readonly StyledInlineSpan[] | undefined,
-  inlineCodeBg: string,
-) {
-  if (!spans || spans.length === 0) return text;
-  return spans.map((span, idx) => {
-    if (span.style === "plain") return span.text;
-    if (span.style === "bold") {
-      return (
-        <Text key={idx} style={{ fontWeight: "600" }}>
-          {span.text}
-        </Text>
-      );
-    }
-    return (
-      <Text
-        key={idx}
-        style={{
-          fontFamily: MONO_FONT_FAMILY,
-          fontSize: Math.max(12, CONTENT_FONT_SIZE - 2),
-          backgroundColor: inlineCodeBg,
-        }}
-      >
-        {span.text}
-      </Text>
-    );
-  });
-}
-
-interface InkBlockViewProps {
-  kind: InkBlockKind;
-  text: string;
-  spans?: readonly StyledInlineSpan[];
-  runs: readonly InkAlphaRun[] | null;
-  selectable: boolean;
-  marker: string;
-  chromeAlpha: number;
-  level: 1 | 2 | 3 | 4 | 5 | 6;
-  gapPx: number;
-  foregroundColor: string;
-  mutedColor: string;
-  surface1Color: string;
-  surface2Color: string;
-  borderColor: string;
-}
-
-const InkBlockView = memo(function InkBlockView({
-  kind,
-  text,
-  spans,
-  runs,
-  selectable,
-  marker,
-  chromeAlpha,
-  level,
-  gapPx,
-  foregroundColor,
-  mutedColor,
-  surface1Color,
-  surface2Color,
-  borderColor,
-}: InkBlockViewProps): ReactElement {
-  const baseColor =
-    kind === "heading" && level === 6
-      ? mutedColor
-      : kind === "blockquote"
-        ? (withAlpha(foregroundColor, 0.8) !== "transparent"
-            ? withAlpha(foregroundColor, 0.8)
-            : foregroundColor)
-        : foregroundColor;
-  const gapStyle = gapPx > 0 ? { marginTop: gapPx } : null;
-  const fadeStyle = chromeAlpha < 0.995 ? { opacity: chromeAlpha } : null;
-
-  if (kind === "code") {
-    return (
-      <View
-        style={{
-          ...gapStyle,
-          ...fadeStyle,
-          backgroundColor: surface2Color,
-          borderColor,
-          borderWidth: 1,
-          borderRadius: 8,
-          padding: 12,
-        }}
-      >
-        <Text
-          selectable={selectable}
-          style={{
-            color: foregroundColor,
-            fontFamily: MONO_FONT_FAMILY,
-            fontSize: CODE_FONT_SIZE,
-            lineHeight: CODE_LINE_HEIGHT,
-          }}
-        >
-          {runs === null ? text : renderAlphaRuns(runs, baseColor, surface2Color)}
-        </Text>
-      </View>
-    );
-  }
-
-  const content =
-    runs === null
-      ? renderSettledInlineSpans(text, spans, surface2Color)
-      : renderAlphaRuns(runs, baseColor, surface2Color);
-
-  if (kind === "blockquote") {
-    return (
-      <View
-        style={{
-          ...gapStyle,
-          ...fadeStyle,
-          backgroundColor: surface1Color,
-          borderLeftColor: surface2Color,
-          borderLeftWidth: 3,
-          padding: 12,
-        }}
-      >
-        <Text
-          selectable={selectable}
-          style={{ color: baseColor, fontSize: CONTENT_FONT_SIZE, lineHeight: CONTENT_LINE_HEIGHT }}
-        >
-          {content}
-        </Text>
-      </View>
-    );
-  }
-
-  const textStyle: TextStyle =
-    kind === "heading"
-      ? {
-          color: baseColor,
-          fontSize: Math.round(CONTENT_FONT_SIZE * HEADING_SCALES[level]),
-          lineHeight: Math.round(CONTENT_FONT_SIZE * HEADING_SCALES[level] * 1.3),
-          fontWeight: "bold",
-        }
-      : { color: baseColor, fontSize: CONTENT_FONT_SIZE, lineHeight: CONTENT_LINE_HEIGHT };
-
-  if (kind === "bullet" || kind === "ordered") {
-    const markerColor =
-      chromeAlpha >= 0.995
-        ? mutedColor
-        : chromeAlpha <= INK_BLOOM_MIN_ALPHA
-          ? "transparent"
-          : withAlpha(mutedColor, chromeAlpha);
-    return (
-      <View style={{ ...gapStyle, flexDirection: "row", alignItems: "flex-start", paddingLeft: 6 }}>
-        <Text
-          style={{
-            color: markerColor,
-            fontSize: CONTENT_FONT_SIZE,
-            lineHeight: CONTENT_LINE_HEIGHT,
-            marginRight: 7,
-            minWidth: kind === "bullet" ? 10 : 18,
-          }}
-        >
-          {marker}
-        </Text>
-        <Text selectable={selectable} style={[textStyle, { flex: 1 }]}>
-          {content}
-        </Text>
-      </View>
-    );
-  }
-
-  return (
-    <View style={gapStyle ?? undefined}>
-      <Text selectable={selectable} style={textStyle}>
-        {content}
-      </Text>
-    </View>
-  );
-});
-
-const RichMarkdownBlock = memo(function RichMarkdownBlock({
-  text,
-  gapPx,
-  animate,
-  fallbackColor,
-}: {
+interface MarkdownBlockItemProps {
   text: string;
   gapPx: number;
-  animate: boolean;
   fallbackColor: string;
-}): ReactElement {
-  const mountAnimateRef = useRef<boolean>(animate);
-  const runNative =
-    mountAnimateRef.current &&
-    typeof Animated?.View !== "undefined" &&
-    typeof Animated?.Value === "function" &&
-    typeof Animated?.timing === "function";
-  const opacityRef = useRef<InstanceType<typeof Animated.Value> | null>(
-    runNative ? new Animated.Value(INK_BLOOM_MIN_ALPHA) : null,
-  );
+}
 
-  useEffect(() => {
-    if (!runNative || opacityRef.current === null) return;
-    const easing =
-      typeof Easing?.out === "function" && Easing?.cubic ? Easing.out(Easing.cubic) : undefined;
-    const anim = Animated.timing(opacityRef.current, {
-      toValue: 1,
-      duration: INK_BLOOM_DURATION_MS,
-      useNativeDriver: true,
-      ...(easing !== undefined ? { easing } : {}),
-    });
-    anim.start();
-    return () => anim.stop();
-  }, [runNative]);
-
+const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
+  text,
+  gapPx,
+  fallbackColor,
+}: MarkdownBlockItemProps): ReactElement {
   const body =
     typeof MarkdownComponent === "function" ? (
       <MarkdownComponent>{text}</MarkdownComponent>
@@ -339,14 +89,117 @@ const RichMarkdownBlock = memo(function RichMarkdownBlock({
       </Text>
     );
 
-  if (runNative && opacityRef.current !== null) {
+  return <View style={gapPx > 0 ? { marginTop: gapPx } : undefined}>{body}</View>;
+});
+
+interface MarkdownBlockListProps {
+  blocks: readonly StreamingMarkdownBlock[];
+  paragraphGap: number;
+  fallbackColor: string;
+}
+
+/**
+ * Isolated from the 30/60fps height/veil loop via `React.memo`: frame ticks
+ * that only animate outer height and veil transform never re-render any
+ * Markdown block or trigger CoreText layout on unchanged text.
+ */
+const MemoizedMarkdownBlocks = memo(function MemoizedMarkdownBlocks({
+  blocks,
+  paragraphGap,
+  fallbackColor,
+}: MarkdownBlockListProps): ReactElement {
+  return (
+    <>
+      {blocks.map((block) => (
+        <MemoMarkdownBlock
+          key={block.startOffset}
+          text={block.text}
+          gapPx={block.gapBefore === "paragraph" ? paragraphGap : 0}
+          fallbackColor={fallbackColor}
+        />
+      ))}
+    </>
+  );
+});
+
+interface BottomSoftVeilProps {
+  surfaceColor: string;
+  veilHeight: number;
+  opacity: number;
+}
+
+/**
+ * Bottom-anchored dynamic soft gradient veil:
+ * - Web uses a single CSS `linear-gradient`.
+ * - Native uses 18 precomputed power-curve horizontal slices inside a fixed
+ *   `VEIL_MAX_HEIGHT` layer scaled via GPU `translateY + scaleY` anchored to
+ *   `bottom: 0`, so changing veil height (~2 to ~5.5 lines) allocates zero
+ *   new styles or slice nodes.
+ */
+const BottomSoftVeil = memo(function BottomSoftVeil({
+  surfaceColor,
+  veilHeight,
+  opacity,
+}: BottomSoftVeilProps): ReactElement | null {
+  const sliceColors = useMemo(
+    () => VEIL_SLICE_ALPHAS.map((alpha) => withAlpha(surfaceColor, alpha)),
+    [surfaceColor],
+  );
+  const webGradient = useMemo(() => {
+    if (Platform?.OS !== "web") return undefined;
+    const c0 = withAlpha(surfaceColor, 0);
+    const c1 = withAlpha(surfaceColor, 0.22);
+    const c2 = withAlpha(surfaceColor, 0.62);
+    const c3 = withAlpha(surfaceColor, 0.96);
+    return `linear-gradient(to bottom, ${c0} 0%, ${c1} 38%, ${c2} 72%, ${c3} 100%)`;
+  }, [surfaceColor]);
+
+  if (opacity <= 0.005 || veilHeight <= 1) return null;
+
+  const clampedH = Math.max(8, Math.min(VEIL_MAX_HEIGHT, veilHeight));
+  const scaleY = clampedH / VEIL_MAX_HEIGHT;
+  // RN scales around the view center; shift down by half the shrink amount so
+  // the veil's bottom edge stays flush with `bottom: 0` (zero hairline gap).
+  const anchorTranslateY = (VEIL_MAX_HEIGHT * (1 - scaleY)) / 2;
+
+  if (Platform?.OS === "web" && webGradient !== undefined) {
     return (
-      <Animated.View style={[gapPx > 0 ? { marginTop: gapPx } : null, { opacity: opacityRef.current }]}>
-        {body}
-      </Animated.View>
+      <View
+        pointerEvents="none"
+        style={
+          {
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: clampedH,
+            opacity,
+            backgroundImage: webGradient,
+          } as unknown as Record<string, unknown>
+        }
+      />
     );
   }
-  return <View style={gapPx > 0 ? { marginTop: gapPx } : undefined}>{body}</View>;
+
+  return (
+    <View
+      pointerEvents="none"
+      style={{
+        position: "absolute",
+        left: 0,
+        right: 0,
+        bottom: 0,
+        height: VEIL_MAX_HEIGHT,
+        opacity,
+        flexDirection: "column",
+        transform: [{ translateY: anchorTranslateY }, { scaleY }],
+      }}
+    >
+      {sliceColors.map((bg, idx) => (
+        <View key={idx} style={{ flex: 1, backgroundColor: bg }} />
+      ))}
+    </View>
+  );
 });
 
 export function StreamingAssistantMessage({
@@ -361,93 +214,77 @@ export function StreamingAssistantMessage({
     const norm = item.data.text.replace(/\r\n?/g, "\n");
     return isComplete ? norm : sanitizeStreamingMarkdownPrefix(norm);
   }, [item.data.text, isComplete]);
-  const targetLen = fullText.length;
+
   const reducedMotion = prefersReducedMotion();
   const hasRaf = typeof globalThis.requestAnimationFrame === "function";
 
   const stateRef = useRef<{
-    initialLen: number;
+    everStreamed: boolean;
     leadDelayMs: number;
     delayPending: boolean;
-    targetLen: number;
-    prevTargetLen: number;
     isComplete: boolean;
-    cursorFloat: number;
-    settledFloor: number;
-    rate: number;
-    waveWidth: number;
+    measuredHeight: number;
+    displayHeight: number;
+    heightVel: number;
+    veilHeight: number;
+    veilOpacity: number;
+    lastGrowthAt: number;
     rafId: number | null;
     delayTimer: ReturnType<typeof setTimeout> | null;
     lastFrame: number;
     loopActive: boolean;
-    seenRich: Set<number>;
-    fullBlocks: readonly StreamingMarkdownBlock[];
-    everStreamed: boolean;
-    measuredHeight: number;
-    displayHeight: number;
-    heightVel: number;
   } | null>(null);
 
   if (stateRef.current === null) {
-    const isFresh = !isComplete && !reducedMotion && hasRaf && targetLen <= 120;
-    const initialLen = isFresh ? 0 : targetLen;
+    const isFresh = !isComplete && !reducedMotion && hasRaf;
     const rowKey = `assistant:${timestamp instanceof Date ? timestamp.getTime() : String(timestamp)}`;
     const leadDelayMs = isFresh
       ? Math.min(ASSISTANT_CASCADE_MAX_DELAY_MS, claimCascadeDelay(agentId, rowKey))
       : 0;
     stateRef.current = {
-      initialLen,
+      everStreamed: !isComplete,
       leadDelayMs,
       delayPending: leadDelayMs > 0,
-      targetLen,
-      prevTargetLen: targetLen,
       isComplete,
-      cursorFloat: isFresh ? 0 : targetLen + INK_WAVE_WIDTH,
-      settledFloor: initialLen,
-      rate: 0,
-      waveWidth: isFresh ? INK_WAVE_MIN_WIDTH : INK_WAVE_WIDTH,
+      measuredHeight: 0,
+      displayHeight: 0,
+      heightVel: 0,
+      veilHeight: VEIL_MIN_HEIGHT,
+      veilOpacity: isFresh ? 1 : 0,
+      lastGrowthAt: isFresh ? nowMs() : 0,
       rafId: null,
       delayTimer: null,
       lastFrame: 0,
       loopActive: false,
-      seenRich: new Set<number>(),
-      fullBlocks: [],
-      everStreamed: !isComplete,
-      measuredHeight: 0,
-      displayHeight: 0,
-      heightVel: 0,
     };
   }
   const s = stateRef.current;
   s.isComplete = isComplete;
   if (!isComplete) s.everStreamed = true;
 
-  // Pause/growth protection (`inline-thinking.tsx`): never dim already-revealed text back down.
-  if (targetLen !== s.prevTargetLen) {
-    const prev = s.prevTargetLen;
-    s.prevTargetLen = targetLen;
-    s.targetLen = targetLen;
-    if (targetLen < prev) {
-      s.cursorFloat = Math.min(s.cursorFloat, targetLen + s.waveWidth);
-      s.settledFloor = Math.min(s.settledFloor, targetLen);
-      s.rate = 0;
-    } else if (s.cursorFloat > prev) {
-      s.settledFloor = Math.max(s.settledFloor, prev);
-      s.cursorFloat = prev;
-    }
-  } else {
-    s.targetLen = targetLen;
-  }
+  // Incremental Markdown block parsing: reuses settled prefix block references
+  // across 10Hz streaming deltas instead of re-splitting the entire message.
+  const blocksCacheRef = useRef<{
+    text: string;
+    blocks: readonly StreamingMarkdownBlock[];
+  }>({ text: "", blocks: [] });
+  const fullBlocks = useMemo(() => {
+    const prev = blocksCacheRef.current;
+    const next = updateStreamingMarkdownBlocks(prev.text, prev.blocks, fullText);
+    blocksCacheRef.current = { text: fullText, blocks: next };
+    return next;
+  }, [fullText]);
 
   const [, setFrameTick] = useState<number>(0);
-  // Bumped whenever inner `onLayout` reports a taller height so the loop effect
-  // ALWAYS re-checks and restarts even if `onLayout` batches with the frame that
-  // just stopped the rAF (preventing a stuck clipped height after text completes).
-  const [layoutWake, setLayoutWake] = useState<number>(0);
-  const textNeedsLoop = targetLen > 0 && s.cursorFloat < targetLen + s.waveWidth - 0.05;
-  const heightNeedsLoop =
+  // Bumped whenever inner `onLayout` reports a new height or `isComplete` flips
+  // so the loop effect is guaranteed to restart even if `onLayout` batches with
+  // the frame that stopped the rAF.
+  const [loopWake, setLoopWake] = useState<number>(0);
+
+  const heightNeedsChase =
     s.everStreamed && s.measuredHeight > 0 && s.displayHeight < s.measuredHeight - 0.5;
-  const needsLoop = !reducedMotion && hasRaf && (textNeedsLoop || heightNeedsLoop);
+  const veilNeedsFade = s.everStreamed && s.measuredHeight > 0 && s.veilOpacity > 0.005;
+  const needsLoop = !reducedMotion && hasRaf && (heightNeedsChase || veilNeedsFade);
   const appActive = useAppActive(needsLoop);
   s.loopActive = needsLoop && appActive;
 
@@ -455,26 +292,49 @@ export function StreamingAssistantMessage({
     (event: LayoutChangeEvent) => {
       const nextH = event?.nativeEvent?.layout?.height;
       if (!Number.isFinite(nextH) || nextH <= 0) return;
-      if (!s.everStreamed || reducedMotion || !hasRaf || s.measuredHeight === 0) {
+
+      if (!s.everStreamed || reducedMotion || !hasRaf) {
         s.measuredHeight = nextH;
         s.displayHeight = nextH;
         s.heightVel = 0;
+        s.veilOpacity = 0;
         return;
       }
+
+      const now = nowMs();
+      if (s.measuredHeight === 0) {
+        s.measuredHeight = nextH;
+        // Fresh short first chunk eases open from a gentle partial height;
+        // reopening mid-stream (already tall) snaps to current height without replay.
+        if (!s.isComplete && nextH <= 96) {
+          s.displayHeight = Math.max(12, nextH * 0.35);
+          s.heightVel = 0;
+          s.veilHeight = Math.min(VEIL_MIN_HEIGHT, nextH * 0.6);
+          s.veilOpacity = 1;
+          s.lastGrowthAt = now;
+          setLoopWake((v) => (v + 1) & 0x7fffffff);
+        } else {
+          s.displayHeight = nextH;
+          s.heightVel = 0;
+          s.veilOpacity = 0;
+        }
+        return;
+      }
+
       if (nextH <= s.measuredHeight) {
         s.measuredHeight = nextH;
         if (s.displayHeight > nextH) {
           s.displayHeight = nextH;
           s.heightVel = 0;
-          setLayoutWake((v) => (v + 1) & 0x7fffffff);
+          setLoopWake((v) => (v + 1) & 0x7fffffff);
         }
         return;
       }
+
       s.measuredHeight = nextH;
-      // Always bump `layoutWake` when the loop is idle (or could be settling)
-      // so the effect is guaranteed to restart and chase all the way to the bottom.
-      if (s.rafId === null && s.delayTimer === null && s.displayHeight < nextH - 0.5) {
-        setLayoutWake((v) => (v + 1) & 0x7fffffff);
+      s.lastGrowthAt = now;
+      if (s.rafId === null && s.delayTimer === null) {
+        setLoopWake((v) => (v + 1) & 0x7fffffff);
       }
     },
     [hasRaf, reducedMotion, s],
@@ -497,13 +357,11 @@ export function StreamingAssistantMessage({
   useEffect(() => {
     if (!needsLoop || !appActive) {
       cancelPending();
-      if (!appActive && (s.cursorFloat < s.targetLen + s.waveWidth || s.displayHeight < s.measuredHeight)) {
+      if (!appActive && (s.displayHeight < s.measuredHeight || s.veilOpacity > 0)) {
         s.delayPending = false;
-        s.cursorFloat = s.targetLen + s.waveWidth;
-        s.settledFloor = s.targetLen;
-        s.rate = 0;
         s.displayHeight = s.measuredHeight;
         s.heightVel = 0;
+        s.veilOpacity = 0;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
       }
       return;
@@ -518,7 +376,11 @@ export function StreamingAssistantMessage({
         return;
       }
       const now = nowMs();
-      const frameIntervalMs = adaptiveFrameIntervalMs(s.rate, s.heightVel);
+      const gap = Math.max(0, s.measuredHeight - s.displayHeight);
+      // Use 60fps during active glide (zero Markdown re-render cost per frame),
+      // drop to battery-friendly 30fps while calmly fading out the veil.
+      const frameIntervalMs =
+        s.heightVel >= 24 || gap > 16 ? INK_FAST_FRAME_INTERVAL_MS : INK_FRAME_INTERVAL_MS;
       if (lastEmitAt !== 0 && now - lastEmitAt < frameIntervalMs) {
         s.rafId = globalThis.requestAnimationFrame(tick);
         return;
@@ -526,52 +388,15 @@ export function StreamingAssistantMessage({
       const dt = s.lastFrame === 0 ? 16 : Math.max(1, now - s.lastFrame);
       s.lastFrame = now;
 
-      const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, dt, s.isComplete, s.waveWidth);
-      let nextCursor = step.cursorUtf16;
-      // Dynamically expand/contract the ink wave (~1.2 to ~5.5 lines) with live
-      // reveal rate while keeping `settledFloor` strictly monotonic so already-solid
-      // glyphs never dim back down when the wave widens.
-      const nextWaveWidth =
-        nextCursor < s.targetLen
-          ? stepDynamicWaveWidth(s.waveWidth, step.rateCps, dt)
-          : s.waveWidth;
-      s.waveWidth = nextWaveWidth;
-
-      // Avoid stalling on already-mounted whole-block `<RichMarkdownBlock>`s
-      // (tables, math, links) or stripped inline syntax markers (`**`/`` ` ``):
-      // glide across rich blocks in ~320ms and skip invisible marker slack.
-      const blocksNow = s.fullBlocks;
-      if (blocksNow.length > 0 && nextCursor < s.targetLen) {
-        for (let bi = 0; bi < blocksNow.length; bi += 1) {
-          const b = blocksNow[bi]!;
-          if (b.endOffset <= s.cursorFloat) continue;
-          if (b.startOffset >= s.cursorFloat) break;
-          if (b.ink === null) {
-            const spanLen = Math.max(1, b.endOffset - b.startOffset);
-            const richStep = (spanLen * Math.min(dt, 80)) / 320;
-            nextCursor = Math.min(b.endOffset + 1, Math.max(nextCursor, s.cursorFloat + richStep));
-          } else if (b.ink.bodyEnd < b.endOffset && nextCursor >= b.ink.bodyEnd) {
-            // All visible characters in this styled ink block are revealed;
-            // skip the stripped syntax-marker length so the next block starts immediately.
-            nextCursor = Math.max(nextCursor, b.endOffset);
-          }
-          break;
-        }
-      }
-
-      s.cursorFloat = nextCursor;
-      s.rate = step.rateCps;
-      s.settledFloor = Math.max(s.settledFloor, Math.min(s.targetLen, Math.floor(s.cursorFloat - s.waveWidth)));
-      const textDone = s.cursorFloat >= s.targetLen + s.waveWidth - 0.05;
-      if (textDone) {
-        s.cursorFloat = s.targetLen + s.waveWidth;
-        s.settledFloor = s.targetLen;
-        s.rate = 0;
-      }
-
       let heightDone = true;
-      if (s.everStreamed && s.measuredHeight > 0 && s.displayHeight < s.measuredHeight - 0.5) {
-        const hStep = stepSmoothHeight(s.displayHeight, s.heightVel, s.measuredHeight, dt);
+      if (s.measuredHeight > 0 && s.displayHeight < s.measuredHeight - 0.5) {
+        const hStep = stepSmoothHeight(
+          s.displayHeight,
+          s.heightVel,
+          s.measuredHeight,
+          dt,
+          SMOOTH_HEIGHT_OMEGA,
+        );
         s.displayHeight = hStep.height;
         s.heightVel = hStep.velocity;
         heightDone = hStep.settled;
@@ -580,11 +405,24 @@ export function StreamingAssistantMessage({
         s.heightVel = 0;
       }
 
-      if (textDone && heightDone) {
+      s.veilHeight = stepDynamicVeilHeight(s.veilHeight, s.heightVel, s.displayHeight, dt);
+
+      const keepVeilVisible =
+        !heightDone || (!s.isComplete && now - s.lastGrowthAt < VEIL_IDLE_FADE_DELAY_MS);
+      if (keepVeilVisible) {
+        s.veilOpacity = Math.min(1, s.veilOpacity + dt / VEIL_FADE_IN_MS);
+      } else {
+        s.veilOpacity = Math.max(0, s.veilOpacity - dt / VEIL_FADE_OUT_MS);
+      }
+
+      const veilDone = s.veilOpacity <= 0.005;
+      if (heightDone && veilDone) {
+        s.veilOpacity = 0;
         s.lastFrame = 0;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
+
       lastEmitAt = now;
       setFrameTick((v) => (v + 1) & 0x7fffffff);
       s.rafId = globalThis.requestAnimationFrame(tick);
@@ -601,211 +439,22 @@ export function StreamingAssistantMessage({
     } else {
       s.rafId = globalThis.requestAnimationFrame(tick);
     }
-  }, [needsLoop, appActive, targetLen, layoutWake]);
-
-  const effectiveCursor = reducedMotion || !hasRaf || !textNeedsLoop ? Number.POSITIVE_INFINITY : s.cursorFloat;
-  const effectiveSettled = reducedMotion || !hasRaf || !textNeedsLoop ? targetLen : s.settledFloor;
-  const activeWaveWidth = s.waveWidth;
-  const activeLookahead = dynamicLookaheadForWave(activeWaveWidth);
-
-  // Incremental Markdown block parsing: reuses settled prefix block references
-  // across 10Hz streaming deltas instead of re-splitting the entire message.
-  const blocksCacheRef = useRef<{
-    text: string;
-    blocks: readonly StreamingMarkdownBlock[];
-  }>({ text: "", blocks: [] });
-  const fullBlocks = useMemo(() => {
-    const prev = blocksCacheRef.current;
-    const next = updateStreamingMarkdownBlocks(prev.text, prev.blocks, fullText);
-    blocksCacheRef.current = { text: fullText, blocks: next };
-    return next;
-  }, [fullText]);
-  s.fullBlocks = fullBlocks;
-  const blocks = useMemo(
-    () => selectVisibleWaveBlocks(fullBlocks, effectiveCursor, targetLen),
-    [fullBlocks, effectiveCursor, targetLen],
-  );
+  }, [needsLoop, appActive, isComplete, loopWake]);
 
   const colors = theme?.colors;
   const foregroundColor = colors?.foreground ?? "#e5e5e5";
-  const mutedColor = colors?.foregroundMuted ?? foregroundColor;
-  const surface1Color = colors?.surface1 ?? "rgba(128,128,128,0.10)";
-  const surface2Color = colors?.surface2 ?? "rgba(128,128,128,0.16)";
-  const borderColor = colors?.border ?? "rgba(128,128,128,0.25)";
+  const surface0Color = colors?.surface0 ?? "#0d0d0d";
   const paragraphGap = layout?.compact ? 12 : 16;
 
-  // Cache rendered React elements for settled blocks keyed by block identity so
-  // 30fps wave frames only build elements for the 1-2 active wave-front blocks
-  // while keeping every child under the same parent View (zero remount/flash).
-  const styleSig = `${foregroundColor}|${mutedColor}|${surface1Color}|${surface2Color}|${borderColor}|${paragraphGap}|${isComplete ? 1 : 0}`;
-  const settledCacheRef = useRef<{
-    styleSig: string;
-    elements: WeakMap<StreamingMarkdownBlock, ReactElement | null>;
-    prefixCount: number;
-    prefixBlocks: readonly StreamingMarkdownBlock[];
-    prefixNodes: Array<ReactElement | null>;
-  }>({
-    styleSig: "",
-    elements: new WeakMap(),
-    prefixCount: 0,
-    prefixBlocks: [],
-    prefixNodes: [],
-  });
-  const cache = settledCacheRef.current;
-  if (cache.styleSig !== styleSig) {
-    cache.styleSig = styleSig;
-    cache.elements = new WeakMap();
-    cache.prefixCount = 0;
-    cache.prefixBlocks = [];
-    cache.prefixNodes = [];
-  } else if (cache.prefixCount > 0) {
-    // Keep every leading cached block whose reference still matches AND stays settled.
-    // Checking per-block settled status avoids wiping the whole prefix when
-    // pause/growth protection pulls `cursorFloat` back to `prev` while raising `settledFloor`.
-    let valid = Math.min(cache.prefixCount, blocks.length);
-    for (let i = 0; i < valid; i += 1) {
-      const b = blocks[i]!;
-      if (cache.prefixBlocks[i] !== b) {
-        valid = i;
-        break;
-      }
-      if (
-        b.ink !== null &&
-        !(b.ink.kind === "code" && b.ink.text.length === 0) &&
-        Number.isFinite(effectiveCursor) &&
-        b.ink.bodyEnd > effectiveSettled &&
-        effectiveCursor < b.ink.bodyEnd + activeWaveWidth
-      ) {
-        valid = i;
-        break;
-      }
-    }
-    if (valid !== cache.prefixCount) {
-      cache.prefixCount = valid;
-      cache.prefixNodes = cache.prefixNodes.slice(0, valid);
-    }
-  }
-
-  const children: Array<ReactElement | null> =
-    cache.prefixCount > 0 ? cache.prefixNodes.slice(0, cache.prefixCount) : [];
-  let contiguousSettled = cache.prefixCount;
-
-  for (let i = cache.prefixCount; i < blocks.length; i += 1) {
-    const block = blocks[i]!;
-    const gapPx = block.gapBefore === "paragraph" ? paragraphGap : 0;
-    const ink = block.ink;
-
-    if (ink !== null) {
-      if (ink.kind === "code" && ink.text.length === 0) {
-        children.push(null);
-        if (i === contiguousSettled) contiguousSettled += 1;
-        continue;
-      }
-      s.seenRich.add(block.startOffset);
-      const isSettled =
-        !Number.isFinite(effectiveCursor) ||
-        ink.bodyEnd <= effectiveSettled ||
-        effectiveCursor >= ink.bodyEnd + activeWaveWidth;
-
-      if (isSettled) {
-        let el = cache.elements.get(block);
-        if (el === undefined) {
-          el = (
-            <InkBlockView
-              key={block.startOffset}
-              kind={ink.kind}
-              text={ink.text}
-              spans={ink.spans}
-              runs={null}
-              selectable={isComplete}
-              marker={ink.marker ?? ""}
-              chromeAlpha={1}
-              level={ink.level ?? 1}
-              gapPx={gapPx}
-              foregroundColor={foregroundColor}
-              mutedColor={mutedColor}
-              surface1Color={surface1Color}
-              surface2Color={surface2Color}
-              borderColor={borderColor}
-            />
-          );
-          cache.elements.set(block, el);
-        }
-        children.push(el);
-        if (i === contiguousSettled) contiguousSettled += 1;
-        continue;
-      }
-
-      const rawRuns = buildWaveInkRuns(
-        ink.text,
-        ink.bodyStart,
-        effectiveCursor,
-        effectiveSettled,
-        activeWaveWidth,
-        activeLookahead,
-      );
-      const runs = applyInlineStylesToRuns(rawRuns, ink.spans);
-      const chromeAlpha = inkChromeAlpha(effectiveCursor, ink.bodyStart, ink.kind === "code" ? 10 : 14);
-
-      children.push(
-        <InkBlockView
-          key={block.startOffset}
-          kind={ink.kind}
-          text={ink.text}
-          spans={ink.spans}
-          runs={runs}
-          selectable={false}
-          marker={ink.marker ?? ""}
-          chromeAlpha={chromeAlpha}
-          level={ink.level ?? 1}
-          gapPx={gapPx}
-          foregroundColor={foregroundColor}
-          mutedColor={mutedColor}
-          surface1Color={surface1Color}
-          surface2Color={surface2Color}
-          borderColor={borderColor}
-        />,
-      );
-      continue;
-    }
-
-    let el = cache.elements.get(block);
-    if (el === undefined) {
-      const seen = s.seenRich.has(block.startOffset);
-      if (!seen) s.seenRich.add(block.startOffset);
-      el = (
-        <RichMarkdownBlock
-          key={block.startOffset}
-          text={block.text}
-          gapPx={gapPx}
-          animate={!reducedMotion && !seen && block.startOffset >= s.initialLen}
-          fallbackColor={foregroundColor}
-        />
-      );
-      cache.elements.set(block, el);
-    }
-    children.push(el);
-    if (i === contiguousSettled) contiguousSettled += 1;
-  }
-
-  if (contiguousSettled > cache.prefixCount) {
-    cache.prefixCount = contiguousSettled;
-    cache.prefixBlocks = blocks;
-    cache.prefixNodes = children.slice(0, contiguousSettled);
-  }
-
-  // Keep the outer clip height pinned throughout active streaming once the
-  // first layout is measured so new wrapped lines or blocks never cause a
-  // 1-frame overshoot jump before `onLayout` reports the taller inner height.
-  // Release to natural unconstrained height once streaming and chase settle.
-  // Inner view uses `position: "absolute"` while clipped so Yoga measures its
-  // true unconstrained height without ever clamping against the outer height.
+  // Keep outer clip height pinned during active streaming/gliding so new lines,
+  // code blocks, and tables never cause a 1-frame overshoot before `onLayout`.
+  // Release to natural unconstrained flow once complete, chased, and veil faded.
   const keepHeightClip =
     s.everStreamed &&
     !reducedMotion &&
     hasRaf &&
     s.measuredHeight > 0 &&
-    (!isComplete || textNeedsLoop || heightNeedsLoop);
+    (!isComplete || heightNeedsChase || veilNeedsFade);
   const clippedHeight = keepHeightClip
     ? Math.ceil(Math.max(1, s.displayHeight) * 2) / 2
     : undefined;
@@ -828,8 +477,19 @@ export function StreamingAssistantMessage({
         }
         onLayout={handleInnerLayout}
       >
-        {children}
+        <MemoizedMarkdownBlocks
+          blocks={fullBlocks}
+          paragraphGap={paragraphGap}
+          fallbackColor={foregroundColor}
+        />
       </View>
+      {clippedHeight !== undefined ? (
+        <BottomSoftVeil
+          surfaceColor={surface0Color}
+          veilHeight={s.veilHeight}
+          opacity={s.veilOpacity}
+        />
+      ) : null}
     </View>
   );
 }
