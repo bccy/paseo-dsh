@@ -38,6 +38,11 @@ import {
 import { DEEPSEEK_MARK_SVG } from "./client/deepseek-mark-svg";
 import { guardCleanup, installFatalGuard, report } from "./client/dsh-plugins-guard";
 import { startAgentActivityMonitor } from "./client/agent-activity-monitor";
+import { StreamingAssistantMessage } from "./client/assistant-stream";
+import {
+  createLiveStreamTracker,
+  shouldStreamAssistantMessage,
+} from "./client/assistant-stream-blocks";
 import { contributeGoalPill } from "./client/goal-pill";
 import { InlineThinking } from "./client/inline-thinking";
 import { yieldRowPulse } from "./client/newest";
@@ -278,9 +283,8 @@ function buildContributions(client: PluginClientContext): () => void {
     Component: InlineThinking,
   });
 
-  // Observe streaming assistant replies without altering rendering so Paseo's
-  // native `<AssistantMessage>` owns Markdown/tables/links while any pulsing
-  // thinking/tool row above yields immediately and live activity stays warm.
+  // Observe streaming assistant replies so pulsing thinking/tool rows above
+  // yield immediately and live activity stays warm (always returns `undefined`).
   const unregisterReplyActivity = client.addTimelineTransformer({
     id: "dsh-assistant-activity",
     query: { itemType: "assistant_message" },
@@ -299,6 +303,47 @@ function buildContributions(client: PluginClientContext): () => void {
       }
       return undefined;
     },
+  });
+
+  // Live-streamed assistant ink bloom:
+  // - Passes GenUI (`ui` / `app` fences) through untouched to `paseo-plugin-genui`.
+  // - Keeps messages observed during `phase === "streaming"` mounted across the
+  //   transition to `phase === "complete"` so the final tail bloom finishes
+  //   gracefully with zero full-screen unmount/remount flash.
+  // - Passes historical/replayed messages and standalone images straight through
+  //   to Paseo's native `<AssistantMessage>`.
+  const liveAssistantStreams = createLiveStreamTracker();
+  const unregisterAssistantStreamTransformer = client.addTimelineTransformer({
+    id: "dsh-assistant-stream",
+    query: { itemType: "assistant_message" },
+    transform: ({ item, phase }) => {
+      const messageId =
+        typeof (item as { messageId?: unknown }).messageId === "string"
+          ? (item as { messageId: string }).messageId
+          : undefined;
+      if (phase === "streaming" && shouldStreamAssistantMessage(item.text, "streaming")) {
+        liveAssistantStreams.remember(messageId, item.text);
+      }
+      const wasLive = phase === "complete" && liveAssistantStreams.has(messageId, item.text);
+      if (!shouldStreamAssistantMessage(item.text, phase, wasLive)) return undefined;
+      return {
+        items: [
+          {
+            type: "plugin",
+            kind: "dsh-assistant-stream",
+            version: 1,
+            data: { text: item.text, phase },
+          },
+        ],
+      };
+    },
+  });
+
+  const unregisterAssistantStreamRenderer = client.addTimelineRenderer({
+    kind: "dsh-assistant-stream",
+    version: 1,
+    schema: z.object({ text: z.string(), phase: z.enum(["streaming", "complete"]) }),
+    Component: StreamingAssistantMessage,
   });
 
   client.addTimelineTransformer({
@@ -675,6 +720,9 @@ function buildContributions(client: PluginClientContext): () => void {
 
   const cleanups = [
     unregisterReplyActivity,
+    unregisterAssistantStreamTransformer,
+    unregisterAssistantStreamRenderer,
+    () => liveAssistantStreams.clear(),
     unregisterThinkingTranslator,
     () => {
       disposed = true;

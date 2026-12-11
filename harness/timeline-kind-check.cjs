@@ -127,7 +127,7 @@ function readKinds(source) {
     }
     if (id === './client/newest') return { yieldRowPulse: noop };
     if (id === './client/row-entrance') return { retainRowEntranceObservers: () => noop, disposeRowEntranceObservers: noop };
-    if (/^\.\/client\/(inline-thinking|rewind-notice|tool-call)$/.test(id)) return {};
+    if (/^\.\/client\/(assistant-stream|inline-thinking|rewind-notice|tool-call)$/.test(id)) return {};
     return fromBuild(id);
   };
   const cleanup = evaluate(source, path.join(build, 'index.client.js'), requireClient).default(client);
@@ -138,6 +138,7 @@ assert.deepEqual(
   readKinds(entrySource).sort(),
   [
     'dsh-thinking',
+    'dsh-assistant-stream',
     'dsh-tool',
     'dsh-rewind-notice',
     'dsh-stream-stats',

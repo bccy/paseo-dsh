@@ -2816,7 +2816,6 @@ export function InlineThinking({
             testID={SCROLL_BOX_TEST_ID}
           >
             <Pressable
-              accessibilityRole="button"
               accessibilityLabel={copy.collapseThinking}
               onPress={collapseBody}
             >

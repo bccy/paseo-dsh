@@ -1,0 +1,192 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const {
+  INK_FRAME_INTERVAL_MS,
+  INK_LOOKAHEAD_CHARS,
+  INK_WAVE_WIDTH,
+  PACER_COMPLETE_MAX_CPS,
+  PACER_CRUISE_MAX_CPS,
+  buildWaveInkRuns,
+  createLiveStreamTracker,
+  hasGenUiFence,
+  inkChromeAlpha,
+  isStandaloneMarkdownImage,
+  parseInkBlock,
+  sanitizeStreamingMarkdownPrefix,
+  selectVisibleWaveBlocks,
+  shouldStreamAssistantMessage,
+  snapUtf16GraphemeBoundary,
+  splitStreamingMarkdownBlocks,
+  stepRevealPacer,
+} = require("../client/assistant-stream-blocks.ts");
+
+test("hasGenUiFence detects ui/app fences (closed or streaming) and ignores normal code fences", () => {
+  assert.equal(hasGenUiFence("Plain prose response"), false);
+  assert.equal(hasGenUiFence("```ts\nconst x = 1;\n```"), false);
+  assert.equal(hasGenUiFence("```ui\nCard(\"Hi\", [])\n```"), true);
+  assert.equal(hasGenUiFence("Opening sentence\n\n```app\n<html>"), true);
+  assert.equal(hasGenUiFence("~~~UI\nCard(\"Hi\", [])"), true);
+  assert.equal(hasGenUiFence("````md\n```ui\nCard(\"demo\", [])\n```\n````"), false);
+});
+
+test("isStandaloneMarkdownImage matches only standalone markdown images", () => {
+  assert.equal(isStandaloneMarkdownImage("![alt](https://example.com/a.png)"), true);
+  assert.equal(isStandaloneMarkdownImage("  ![chart](/tmp/a.png \"title\")  "), true);
+  assert.equal(isStandaloneMarkdownImage("See ![alt](https://example.com/a.png)"), false);
+});
+
+test("shouldStreamAssistantMessage gates live and settled-from-live replies while leaving history native", () => {
+  assert.equal(shouldStreamAssistantMessage("Hello world", "streaming"), true);
+  assert.equal(shouldStreamAssistantMessage("Hello world", "complete"), false);
+  assert.equal(shouldStreamAssistantMessage("Hello world", "complete", true), true);
+  assert.equal(shouldStreamAssistantMessage("   \n  ", "streaming"), false);
+  assert.equal(shouldStreamAssistantMessage("```ui\nCard(\"x\", [])", "streaming"), false);
+  assert.equal(shouldStreamAssistantMessage("```ui\nCard(\"x\", [])", "complete", true), false);
+  assert.equal(shouldStreamAssistantMessage("![img](/tmp/a.png)", "streaming"), false);
+
+  const tracker = createLiveStreamTracker();
+  tracker.remember("msg-1", "这是一段正在实时流式输出的中文回复内容。");
+  assert.equal(tracker.has("msg-1", "这是一段正在实时流式输出的中文回复内容。完整版"), true);
+  assert.equal(tracker.has(undefined, "这是一段正在实时流式输出的中文回复内容。完整版"), true);
+  assert.equal(tracker.has("msg-old", "历史消息从未流式出现过的内容"), false);
+  tracker.clear();
+  assert.equal(tracker.has("msg-1", "这是一段正在实时流式输出的中文回复内容。"), false);
+});
+
+test("parseInkBlock tracks exact bodyStart/bodyEnd for headings, lists, blockquotes, and code fences", () => {
+  const h = parseInkBlock("### 标题文字", 10);
+  assert.deepEqual(h, {
+    kind: "heading",
+    level: 3,
+    text: "标题文字",
+    bodyStart: 14,
+    bodyEnd: 18,
+  });
+
+  const b = parseInkBlock("- 列表内容", 20);
+  assert.deepEqual(b, {
+    kind: "bullet",
+    marker: "•",
+    text: "列表内容",
+    bodyStart: 22,
+    bodyEnd: 26,
+  });
+
+  const c = parseInkBlock("```ts\nconst x = 1;\n```", 30);
+  assert.deepEqual(c, {
+    kind: "code",
+    text: "const x = 1;",
+    bodyStart: 36,
+    bodyEnd: 48,
+  });
+
+  assert.equal(parseInkBlock("包含 **加粗** 的行", 0), null);
+  assert.equal(parseInkBlock("| a | b |", 0), null);
+});
+
+test("buildWaveInkRuns produces 0->1 smoothstep gradient plus bounded ~1-line transparent lookahead", () => {
+  const line = "这是一段用来测试单行透明预排版占位和连续零到一墨水晕染效果的中文段落，行高步进柔和。";
+  const runs = buildWaveInkRuns(line, 0, 12, 0, 16, INK_LOOKAHEAD_CHARS);
+  assert.ok(runs.length >= 3, `expected gradient + transparent lookahead, got ${runs.length}`);
+  // Bounded ~1-line lookahead stays well shorter than full multi-line paragraph so new blocks never jump +79pt.
+  const reconstructed = runs.map((r) => r.text).join("");
+  assert.ok(
+    reconstructed.length > 12 && reconstructed.length <= 12 + INK_LOOKAHEAD_CHARS + 6,
+    `expected bounded ~1-line lookahead, got len=${reconstructed.length}`,
+  );
+  assert.equal(line.startsWith(reconstructed), true);
+  // Last run must be pure transparent pre-layout lookahead (`alpha === 0`).
+  assert.equal(runs[runs.length - 1].alpha, 0);
+  // Opacities strictly decrease across the wave front into transparent lookahead.
+  for (let i = 1; i < runs.length; i += 1) {
+    assert.ok(runs[i].alpha < runs[i - 1].alpha, `expected monotonic alpha drop at ${i}`);
+  }
+  // Once settled past wave width, collapses into a single plain string (`alpha === 1`).
+  const settled = buildWaveInkRuns(line, 0, line.length + 16, 0, 16, INK_LOOKAHEAD_CHARS);
+  assert.deepEqual(settled, [{ text: line, alpha: 1 }]);
+  // `settledFloor` protects already-revealed prefix from dimming back after a pause.
+  const protectedRuns = buildWaveInkRuns(line, 0, 10, 10, 16, INK_LOOKAHEAD_CHARS);
+  assert.equal(protectedRuns[0].alpha, 1);
+  assert.equal(protectedRuns[0].text, line.slice(0, 10));
+});
+
+test("snapUtf16GraphemeBoundary never splits surrogate pairs, ZWJ emoji sequences, or flag pairs", () => {
+  assert.equal("A🚀B".slice(0, snapUtf16GraphemeBoundary("A🚀B", 2)), "A🚀");
+  const family = "Hi 👨‍👩‍👧!";
+  assert.equal(family.slice(0, snapUtf16GraphemeBoundary(family, 4)), "Hi 👨‍👩‍👧");
+  const flag = "Go 🇨🇳 now";
+  assert.equal(snapUtf16GraphemeBoundary(flag, 5), 7);
+  assert.equal(flag.slice(0, snapUtf16GraphemeBoundary(flag, 5)), "Go 🇨🇳");
+});
+
+test("sanitizeStreamingMarkdownPrefix withholds partial closing fences and bare heading hashes", () => {
+  assert.equal(
+    sanitizeStreamingMarkdownPrefix("```ts\nconst x = 1;\n``"),
+    "```ts\nconst x = 1;",
+  );
+  assert.equal(sanitizeStreamingMarkdownPrefix("Intro\n\n###"), "Intro\n");
+  assert.equal(sanitizeStreamingMarkdownPrefix("Intro\n\n### 标题"), "Intro\n\n### 标题");
+});
+
+test("stepRevealPacer runs calm 30fps wave cadence and smoothly settles across final waveWidth", () => {
+  assert.equal(INK_FRAME_INTERVAL_MS, 28);
+  const first = stepRevealPacer(0, 0, 800, 33, false, INK_WAVE_WIDTH);
+  assert.ok(first.rateCps > 25 && first.rateCps < 55, `expected calm opening ramp, got ${first.rateCps}`);
+  let rampRate = first.rateCps;
+  for (let i = 0; i < 40; i += 1) {
+    rampRate = stepRevealPacer(0, rampRate, 800, 33, false, INK_WAVE_WIDTH).rateCps;
+  }
+  assert.ok(
+    rampRate > 70 && rampRate <= PACER_CRUISE_MAX_CPS,
+    `expected unhurried streaming cruise <= ${PACER_CRUISE_MAX_CPS}, got ${rampRate}`,
+  );
+
+  // Post-complete with large unread buffer eases gently above streaming cruise up to complete cap.
+  let completeRate = rampRate;
+  for (let i = 0; i < 40; i += 1) {
+    completeRate = stepRevealPacer(0, completeRate, 800, 33, true, INK_WAVE_WIDTH).rateCps;
+  }
+  assert.ok(
+    completeRate > PACER_CRUISE_MAX_CPS && completeRate <= PACER_COMPLETE_MAX_CPS,
+    `expected post-complete glide in (${PACER_CRUISE_MAX_CPS}, ${PACER_COMPLETE_MAX_CPS}], got ${completeRate}`,
+  );
+
+  assert.equal(inkChromeAlpha(10, 10), 0);
+  assert.equal(inkChromeAlpha(22, 10, 12), 1);
+
+  let cursor = 0;
+  let rate = 0;
+  const target = 200;
+  for (let i = 0; i < 200; i += 1) {
+    const next = stepRevealPacer(cursor, rate, target, 33, false, INK_WAVE_WIDTH);
+    assert.ok(next.cursorUtf16 >= cursor, "cursor must be monotonic");
+    cursor = next.cursorUtf16;
+    rate = next.rateCps;
+    if (cursor >= target + INK_WAVE_WIDTH) break;
+  }
+  assert.equal(cursor, target + INK_WAVE_WIDTH);
+  assert.equal(rate, 0);
+});
+
+test("splitStreamingMarkdownBlocks and selectVisibleWaveBlocks reuse prefix references O(log N)", () => {
+  const md = "# Title\n\nPlain line\n\n```ts\nconst a = 1;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+  const blocks = splitStreamingMarkdownBlocks(md);
+  assert.equal(blocks.length, 4);
+  assert.equal(blocks[0].ink?.kind, "heading");
+  assert.equal(blocks[1].ink?.kind, "paragraph");
+  assert.equal(blocks[2].ink?.kind, "code");
+  assert.equal(blocks[3].ink, null);
+
+  assert.equal(selectVisibleWaveBlocks(blocks, 0, md.length).length, 0);
+  const firstOnly = selectVisibleWaveBlocks(blocks, blocks[0].ink.bodyStart + 1, md.length);
+  assert.equal(firstOnly.length, 1);
+  assert.equal(firstOnly[0], blocks[0]);
+
+  const upToCode = selectVisibleWaveBlocks(blocks, blocks[2].ink.bodyStart + 1, md.length);
+  assert.equal(upToCode.length, 3);
+  assert.equal(upToCode[0], blocks[0]);
+  assert.equal(upToCode[1], blocks[1]);
+  assert.equal(upToCode[2], blocks[2]);
+
+  assert.equal(selectVisibleWaveBlocks(blocks, md.length, md.length), blocks);
+});

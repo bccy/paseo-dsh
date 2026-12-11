@@ -80,10 +80,13 @@ export function shouldCollapseOnBodyPress(event?: unknown): boolean {
     const selected = win.getSelection()?.toString() ?? "";
     if (selected.length > 0) return false;
   }
-  const target = (event as {
+  const evt = event as {
     target?: { closest?: (selector: string) => unknown };
-  } | null | undefined)?.target;
-  if (typeof target?.closest === "function" && target.closest("a, button") !== null) {
+    currentTarget?: unknown;
+  } | null | undefined;
+  const interactive =
+    typeof evt?.target?.closest === "function" ? evt.target.closest("a, button") : null;
+  if (interactive !== null && interactive !== evt?.currentTarget) {
     return false;
   }
   return true;

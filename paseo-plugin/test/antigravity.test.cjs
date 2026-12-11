@@ -812,8 +812,7 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
     assert.equal(dshResult.items[0].kind, "dsh-tool");
     assert.equal(dshResult.items[0].data.name, "bash");
 
-    // Assistant replies always pass through untouched so Paseo's native `<AssistantMessage>`
-    // renders streaming tables/Markdown/links/footer directly without a custom replacement.
+    // `dsh-assistant-activity` remains a pure side-effect observer returning `undefined`.
     assert.equal(transformers.has("dsh-assistant-bloom"), false, "dsh-assistant-bloom removed");
     const activityTx = transformers.get("dsh-assistant-activity");
     assert.ok(activityTx, "dsh-assistant-activity observer registered");
@@ -828,6 +827,32 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
       activityTx.transform({
         phase: "complete",
         item: { type: "assistant_message", text: "Hello completed" },
+      }),
+      undefined,
+    );
+
+    // `dsh-assistant-stream` handles live streaming prose while passing complete
+    // replies and GenUI fences straight through to native / genui renderers.
+    const streamTx = transformers.get("dsh-assistant-stream");
+    assert.ok(streamTx, "dsh-assistant-stream transformer registered");
+    assert.ok(renderers.has("dsh-assistant-stream"), "dsh-assistant-stream renderer registered");
+    const streamingOut = streamTx.transform({
+      phase: "streaming",
+      item: { type: "assistant_message", text: "Hello streaming" },
+    });
+    assert.equal(streamingOut.items[0].kind, "dsh-assistant-stream");
+    assert.equal(streamingOut.items[0].data.text, "Hello streaming");
+    assert.equal(
+      streamTx.transform({
+        phase: "complete",
+        item: { type: "assistant_message", text: "Hello completed" },
+      }),
+      undefined,
+    );
+    assert.equal(
+      streamTx.transform({
+        phase: "streaming",
+        item: { type: "assistant_message", text: "Summary\n\n```ui\nCard(\"Hi\", [])\n```" },
       }),
       undefined,
     );
