@@ -23,7 +23,7 @@ import {
   type RoutingDecision,
   type RoutingExclusionReason,
 } from "../../shared/antigravity/contracts";
-import type { AccountService } from "./accounts";
+import { normalizeAccountEmail, type AccountService } from "./accounts";
 import type { PluginNotificationsDispatcher } from "../notifications";
 import { switchAgentAccount, type PendingSwitches } from "./hooks";
 import { orderedAccountIds } from "./store";
@@ -382,8 +382,6 @@ export class FallbackController {
   private readonly turnGen = new Map<string, number>();
   /** Serialized background failure-processing queues per agent so turn.after returns immediately. */
   private readonly backgroundWork = new Map<string, Promise<void>>();
-  /** Last resolved Orchestrator roles per account so sync routing matches async health gating. */
-  private readonly resolvedOrchestratorRoles = new Map<string, { planner: string | null; executor: string | null }>();
   /** Deferred timeline records for opens redirected by the preemptive low-quota switch. */
   private readonly redirectTimers = new Map<string, NodeJS.Timeout>();
   private readonly redirectInflight = new Set<string>();
@@ -912,10 +910,12 @@ export class FallbackController {
     };
   }
 
-  private buildPoolSpec(
-    model: string | null | undefined,
-    resolved: { planner: string | null; executor: string | null } | null | undefined,
-  ): ResolvedPoolSpec {
+  /**
+   * Resolves the quota pools drawn by `model`. `agy acp` ignores settings.json orchestrator roles
+   * and always uses the Orchestrator model's built-in roles, so Orchestrator models always use the
+   * built-in unknown-roles pool specification.
+   */
+  private poolSpec(model: string | null | undefined): ResolvedPoolSpec {
     if (!model?.trim()) {
       return { pools: [], explicitPools: [], isOrchestrator: false, unknownOrchestratorRole: false };
     }
@@ -923,50 +923,50 @@ export class FallbackController {
       const pool = quotaPoolForModel(model);
       return { pools: [pool], explicitPools: [pool], isOrchestrator: false, unknownOrchestratorRole: false };
     }
-    const explicitSet = new Set<ModelQuotaPool>();
-    let unknownOrchestratorRole = !resolved;
-    if (resolved) {
-      if (resolved.planner) explicitSet.add(quotaPoolForModel(resolved.planner));
-      else unknownOrchestratorRole = true;
-      if (resolved.executor) explicitSet.add(quotaPoolForModel(resolved.executor));
-      else unknownOrchestratorRole = true;
-    }
-    const poolSet = new Set<ModelQuotaPool>(explicitSet);
-    if (unknownOrchestratorRole) {
-      // agy's default Orchestrator roles may draw from either Gemini or third-party (Claude) pools.
-      poolSet.add("gemini");
-      poolSet.add("third-party");
-    }
     return {
-      pools: [...poolSet],
-      explicitPools: [...explicitSet],
+      pools: ["gemini", "third-party"],
+      explicitPools: [],
       isOrchestrator: true,
-      unknownOrchestratorRole,
+      unknownOrchestratorRole: true,
     };
   }
 
-  private resolvePoolsSync(accountId: string, model: string | null | undefined): ResolvedPoolSpec {
-    if (!model?.trim() || !isOrchestratorModel(model)) return this.buildPoolSpec(model, null);
-    const resolved =
-      this.models?.cachedEffectiveModelsForAccount?.(accountId) ??
-      this.resolvedOrchestratorRoles.get(accountId) ??
-      null;
-    return this.buildPoolSpec(model, resolved);
+  private emailOfAccount(
+    id: string,
+    snapshotById?: ReadonlyMap<string, AccountSummary>,
+    options?: { includeSignedOut?: boolean },
+  ): string | null {
+    const summary = snapshotById?.get(id);
+    if (summary && (options?.includeSignedOut || summary.status !== "signed-out")) {
+      const fromSummary = normalizeAccountEmail(summary.email);
+      if (fromSummary) return fromSummary;
+    }
+    return this.service.normalizedEmailOf?.(id, options) ?? null;
   }
 
-  /** Resolves all quota pools drawn by `model` (expanding Orchestrator planner + executor roles). */
-  private async poolsForModel(
-    accountId: string,
-    model: string | null | undefined,
-  ): Promise<ResolvedPoolSpec> {
-    if (!model?.trim() || !isOrchestratorModel(model)) return this.buildPoolSpec(model, null);
-    const resolved =
-      (await this.models?.effectiveModelsForAccount?.(accountId).catch(() => null)) ??
-      this.models?.cachedEffectiveModelsForAccount?.(accountId) ??
-      this.resolvedOrchestratorRoles.get(accountId) ??
-      null;
-    if (resolved) this.resolvedOrchestratorRoles.set(accountId, resolved);
-    return this.buildPoolSpec(model, resolved);
+  /**
+   * Collects last-known normalized emails for the failing/current/already-tried side of fallback
+   * routing (ignoring signed-out status so an auth-failed account still excludes duplicate slots).
+   */
+  private collectExcludedEmails(
+    currentId: string | undefined,
+    tried: ReadonlySet<string>,
+    snapshotById?: ReadonlyMap<string, AccountSummary>,
+  ): Set<string> {
+    const excluded = new Set<string>();
+    const add = (id: string) => {
+      const email = this.emailOfAccount(id, snapshotById, { includeSignedOut: true });
+      if (email) excluded.add(email);
+    };
+    if (currentId) add(currentId);
+    for (const id of tried) add(id);
+    return excluded;
+  }
+
+  private matchesExcludedEmail(account: AccountSummary, excludedEmails: ReadonlySet<string>): boolean {
+    if (excludedEmails.size === 0 || account.status === "signed-out") return false;
+    const email = normalizeAccountEmail(account.email) ?? this.service.normalizedEmailOf?.(account.id) ?? null;
+    return email !== null && excludedEmails.has(email);
   }
 
   /**
@@ -1068,7 +1068,7 @@ export class FallbackController {
   ): Promise<{ reason: FailureKind; exhaustedPools: ModelQuotaPool[]; isOrchestrator: boolean }> {
     const status = this.knownStatusOf(accountId);
     const quota = this.service.knownQuota(accountId);
-    const { pools, explicitPools, isOrchestrator, unknownOrchestratorRole } = await this.poolsForModel(accountId, model);
+    const { pools, explicitPools, isOrchestrator, unknownOrchestratorRole } = this.poolSpec(model);
 
     const checkQuota =
       initial === "quota" || (initial === "transient" && (QUOTA.test(errorText) || CAPACITY.test(errorText)));
@@ -1160,9 +1160,6 @@ export class FallbackController {
   /** Chooses a higher-quota account while creating or opening a session. */
   async lowQuotaTarget(accountId: string, model?: string | null, excluded: ReadonlySet<string> = new Set()): Promise<string | null> {
     if (!model?.trim()) return null;
-    if (isOrchestratorModel(model)) {
-      await this.poolsForModel(accountId, model).catch(() => undefined);
-    }
     const deadline = Date.now() + 1500;
     const order = () => {
       try {
@@ -1192,7 +1189,7 @@ export class FallbackController {
   }
 
   remainingQuota(accountId: string, model?: string | null) {
-    const spec = this.resolvePoolsSync(accountId, model);
+    const spec = this.poolSpec(model);
     return this.scoreForSpec(accountId, this.service.knownQuota(accountId), spec);
   }
 
@@ -1203,7 +1200,7 @@ export class FallbackController {
   isEligible(accountId: string, model?: string | null): boolean {
     if (this.isRemovingAccount(accountId) || this.service.lastProbeTimedOut?.(accountId)) return false;
     const hasModel = Boolean(model && model.trim());
-    const spec = this.resolvePoolsSync(accountId, model);
+    const spec = this.poolSpec(model);
     const quota = this.service.knownQuota(accountId);
     const store = this.service.store as unknown as
       | {
@@ -1480,7 +1477,7 @@ export class FallbackController {
       ) {
         continue;
       }
-      const spec = this.resolvePoolsSync(account.id, model);
+      const spec = this.poolSpec(model);
       if (this.gatingProblem(account.id, hasModel ? account.quota : null, spec) !== null) continue;
       if (hasModel && this.models?.supportsModel(account.id, model) === false) continue;
       candidates.push({
@@ -1522,16 +1519,13 @@ export class FallbackController {
     const wsDefault = this.workspaceDefaultFor(workspaceId);
     const effectiveDefault = wsDefault ?? state.defaultAccountId;
     const ordered = state.accounts;
-    const specsByAccount = new Map<string, ResolvedPoolSpec>();
-    for (const account of ordered) {
-      specsByAccount.set(account.id, await this.poolsForModel(account.id, model));
-    }
+    const orderedById = new Map(ordered.map((account) => [account.id, account]));
+    const spec = this.poolSpec(model);
     const candidates: RoutingCandidate[] = [];
     const eligible: Array<{ id: string; orderIndex: number; score: number; soonestReset: number }> = [];
 
     for (let index = 0; index < ordered.length; index += 1) {
       const account = ordered[index]!;
-      const spec = specsByAccount.get(account.id) ?? this.resolvePoolsSync(account.id, model);
       const known = this.service.knownQuota(account.id);
       const rawScore = this.scoreForSpec(account.id, known, spec);
       const score = rawScore >= 0 ? rawScore : null;
@@ -1564,8 +1558,29 @@ export class FallbackController {
 
     let chosenId: string | null = null;
     if (effectiveDefault !== "auto") {
-      const direct = candidates.find((c) => c.accountId === effectiveDefault && c.reason === "eligible");
-      if (direct) chosenId = direct.accountId;
+      const direct = candidates.find((c) => c.accountId === effectiveDefault);
+      if (direct?.reason === "eligible") {
+        chosenId = direct.accountId;
+      } else {
+        // Designated default is unavailable: reuse the same-email exclusion rule used by fallback routing.
+        const excludedEmails = this.collectExcludedEmails(effectiveDefault, new Set(), orderedById);
+        if (excludedEmails.size > 0) {
+          const sameEmailIds = new Set<string>();
+          for (const candidate of candidates) {
+            if (candidate.accountId === effectiveDefault || candidate.reason !== "eligible") continue;
+            const acc = orderedById.get(candidate.accountId);
+            if (acc && this.matchesExcludedEmail(acc, excludedEmails)) {
+              candidate.reason = "same-email";
+              sameEmailIds.add(candidate.accountId);
+            }
+          }
+          if (sameEmailIds.size > 0) {
+            for (let i = eligible.length - 1; i >= 0; i -= 1) {
+              if (sameEmailIds.has(eligible[i]!.id)) eligible.splice(i, 1);
+            }
+          }
+        }
+      }
     }
     if (!chosenId && eligible.length > 0) {
       if (strategy === "quota") {
@@ -1576,13 +1591,9 @@ export class FallbackController {
       chosenId = eligible[0]!.id;
     }
     const chosenLabel = chosenId ? this.labelOf(chosenId) : null;
-    const displaySpec =
-      (chosenId ? specsByAccount.get(chosenId) : undefined) ??
-      (ordered[0] ? specsByAccount.get(ordered[0].id) : undefined) ??
-      this.resolvePoolsSync(SYSTEM_ACCOUNT_ID, model);
     return {
       model: hasModel ? model!.trim() : null,
-      pool: hasModel ? this.displayPoolForSpec(displaySpec) : "gemini",
+      pool: hasModel ? this.displayPoolForSpec(spec) : "gemini",
       strategy,
       chosenId,
       chosenLabel,
@@ -1607,6 +1618,7 @@ export class FallbackController {
       requireKnownQuota?: boolean;
       budgetMs?: number;
       currentId?: string;
+      allAccounts?: readonly AccountSummary[];
       preferSignedIn?: boolean;
       /** Synchronous callers (local hooks inline path) must not launch CLI probes. */
       skipProbe?: boolean;
@@ -1624,24 +1636,10 @@ export class FallbackController {
     let lastAccounts = ordered;
     let lastRevision = initialRevision;
     const reasons = new Map<string, RoutingExclusionReason>();
-    // Resolve per-account Orchestrator role pools up front (within budget) so pre-filtering, scoring,
-    // and healthOf evaluate the exact same quota pools for every candidate.
-    const specsByAccount = new Map<string, ResolvedPoolSpec>();
-    if (hasModel && isOrchestratorModel(model)) {
-      const rem = Math.max(0, deadline - Date.now());
-      if (rem > 20) {
-        await awaitWithin(
-          Promise.all(
-            ordered.map(async (account) => {
-              specsByAccount.set(account.id, await this.poolsForModel(account.id, model));
-            }),
-          ),
-          Math.min(500, rem),
-        );
-      }
-    }
-    const specOf = (accountId: string): ResolvedPoolSpec =>
-      specsByAccount.get(accountId) ?? this.resolvePoolsSync(accountId, model);
+    const spec = this.poolSpec(model);
+    const initialById = new Map((options?.allAccounts ?? ordered).map((account) => [account.id, account]));
+    const excludedEmails = this.collectExcludedEmails(options?.currentId, tried, initialById);
+    const hasExcludedEmail = (account: AccountSummary): boolean => this.matchesExcludedEmail(account, excludedEmails);
 
     const freshAccounts = async (): Promise<readonly AccountSummary[]> => {
       const remaining = deadline - Date.now();
@@ -1704,13 +1702,16 @@ export class FallbackController {
         reasons.set(account.id, "fallback-disabled");
         continue;
       }
-      const spec = specOf(account.id);
       if (this.gatingProblem(account.id, null, spec)?.kind === "cooldown") {
         reasons.set(account.id, "cooldown");
         continue;
       }
       if (isFreshUnsupported(account.id)) {
         reasons.set(account.id, "unsupported-model");
+        continue;
+      }
+      if (hasExcludedEmail(account)) {
+        reasons.set(account.id, "same-email");
         continue;
       }
       eligibleBeforeProbe.push(account);
@@ -1720,7 +1721,6 @@ export class FallbackController {
       const byId = new Map(snapshotAccounts.map((a) => [a.id, a]));
       const candidates: RoutingCandidate[] = ordered.map((orig) => {
         const fresh = byId.get(orig.id) ?? orig;
-        const spec = specOf(fresh.id);
         const known = this.service.knownQuota(fresh.id);
         const rawScore = this.scoreForSpec(fresh.id, known, spec);
         return {
@@ -1731,13 +1731,9 @@ export class FallbackController {
           reason: reasons.get(fresh.id) ?? "eligible",
         };
       });
-      const displaySpec =
-        (chosenId ? specOf(chosenId) : undefined) ??
-        (ordered[0] ? specOf(ordered[0].id) : undefined) ??
-        this.resolvePoolsSync(SYSTEM_ACCOUNT_ID, model);
       return {
         model: hasModel ? model!.trim() : null,
-        pool: hasModel ? this.displayPoolForSpec(displaySpec) : "gemini",
+        pool: hasModel ? this.displayPoolForSpec(spec) : "gemini",
         strategy,
         chosenId,
         chosenLabel: chosenId ? this.labelOf(chosenId) : null,
@@ -1763,7 +1759,6 @@ export class FallbackController {
         reasons.set(account.id, "fallback-disabled");
         return null;
       }
-      const spec = specOf(account.id);
       const known = this.service.knownQuota(account.id);
       const gate = this.gatingProblem(account.id, hasModel ? known : null, spec);
       if (gate?.kind === "cooldown") {
@@ -1772,6 +1767,10 @@ export class FallbackController {
       }
       if (isFreshUnsupported(account.id)) {
         reasons.set(account.id, "unsupported-model");
+        return null;
+      }
+      if (hasExcludedEmail(account)) {
+        reasons.set(account.id, "same-email");
         return null;
       }
       if (gate?.kind === "exhausted") {
@@ -2006,7 +2005,7 @@ export class FallbackController {
       tried,
       model,
       strategy,
-      { ...options, currentId: current, budgetMs: Math.max(0, deadline - Date.now()) },
+      { ...options, currentId: current, allAccounts: accounts, budgetMs: Math.max(0, deadline - Date.now()) },
       state?.revision ?? this.currentRevisionValue(),
     );
   }
@@ -2134,7 +2133,7 @@ export class FallbackController {
    */
   async healthOf(accountId: string, model?: string | null): Promise<FailureKind | null> {
     if (this.isRemovingAccount(accountId)) return "auth";
-    const spec = await this.poolsForModel(accountId, model);
+    const spec = this.poolSpec(model);
     const hasModel = Boolean(model && model.trim());
     const state = await this.service.state();
     const account = state.accounts.find((entry) => entry.id === accountId);

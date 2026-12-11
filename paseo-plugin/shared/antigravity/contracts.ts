@@ -996,6 +996,7 @@ export const routingExclusionReasonSchema = z.enum([
   "signed-out",
   "cooldown",
   "unsupported-model",
+  "same-email",
   "exhausted",
   "unknown-quota",
   "low-score",

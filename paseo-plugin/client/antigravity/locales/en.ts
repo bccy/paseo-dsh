@@ -233,6 +233,7 @@ const en = {
       "signed-out": "Not signed in",
       cooldown: "Cooling down",
       "unsupported-model": "Model unsupported",
+      "same-email": "Same email",
       exhausted: "Quota exhausted",
       "unknown-quota": "Quota unknown",
       "low-score": "Lower priority",

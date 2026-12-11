@@ -35,6 +35,7 @@ import {
 } from "./agy";
 import { AccountHistory } from "./accountHistory";
 import { ActiveEmailReader, normalizeEmail } from "./activeEmail";
+export { normalizeEmail as normalizeAccountEmail };
 import { dataDir, displayPath, migrateLegacyDataDir, resolveAgy } from "./paths";
 import {
   deleteSignIn,
@@ -743,6 +744,16 @@ export class AccountService {
   labelOf(accountId: string): string {
     if (accountId === SYSTEM_ACCOUNT_ID) return this.store.snapshot().systemLabel;
     return this.store.get(accountId)?.label ?? accountId;
+  }
+
+  /** Normalized Google email for `accountId`, or null when unknown (or signed-out unless included). */
+  normalizedEmailOf(accountId: string, options?: { includeSignedOut?: boolean }): string | null {
+    const runtime = this.runtime.get(accountId);
+    if (!options?.includeSignedOut && runtime?.status === "signed-out") return null;
+    if (accountId === SYSTEM_ACCOUNT_ID) {
+      return normalizeEmail(runtime?.quotaEmail ?? this.store.readonlyData().systemEmail);
+    }
+    return normalizeEmail(runtime?.quotaEmail ?? this.store.get(accountId)?.email);
   }
 
   /** Snapshot map of account id -> display label (including the system sign-in). */

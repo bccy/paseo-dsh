@@ -243,23 +243,8 @@ const SUBAGENT_REPLAY_READY_BUDGET_MS = 4_000;
 /** The plugin ID this provider ships under by default. */
 const DEFAULT_PLUGIN_ID = "dsh-paseo";
 
-/** A catalog read whose inputs changed while it ran; the same read can be retried. */
-class CatalogInputsChangedError extends Error {
-  readonly code = "catalog_inputs_changed";
-
-  constructor() {
-    super("DSH configuration changed while the model list was read; try again / 读取模型列表时 DSH 配置发生了变化，请重试");
-  }
-}
-
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function providerError(error: unknown): { message: string; code?: string } {
-  return error instanceof CatalogInputsChangedError
-    ? { message: error.message, code: error.code }
-    : { message: messageOf(error) };
 }
 
 /** Default error message when a connection's `close()` aborts an in-flight probe. */
@@ -784,74 +769,78 @@ function isUsableDisplayCatalog(value: unknown): value is DisplayCatalog {
  * Read the runtime catalog: from memory or disk only while the full input
  * fingerprint matches, otherwise through the profile probe path.
  *
- * If the inputs change while the probe runs, the result is discarded (cached
- * neither in memory nor on disk) and {@link CatalogInputsChangedError} is thrown
- * so the caller can retry safely.
+ * The probe is not the only writer of the profile: a running DSH session or an
+ * external route keeper (e.g. `magpie`) may rewrite `cordis.patch.yml` on a
+ * timer while DSH reads it. Treating that as a failed read surfaced permanent
+ * failures on every refresh. Reread once from the new state instead, and if the
+ * inputs are still moving, answer with what DSH composed without caching it so
+ * the next read revalidates by fingerprint.
  */
 async function loadCatalog(
   cwd: string,
   access: ProfileProbeAccess = {},
 ): Promise<DisplayCatalog> {
-  throwIfAborted(access.signal);
-  let diskPath: string | undefined;
-  let beforeFingerprint: string | undefined;
-  try {
-    const info = currentCatalogFingerprint();
-    beforeFingerprint = info.fingerprint;
-    diskPath = catalogCachePath({ home: info.home, profile: info.profile, cwd });
-    const inMemory = cachedCatalog(cwd, beforeFingerprint);
-    if (inMemory !== undefined) return inMemory;
-    const persisted = readCatalogCache<DisplayCatalog>({ path: diskPath, fingerprint: beforeFingerprint });
-    if (persisted !== undefined) {
-      if (isUsableDisplayCatalog(persisted)) {
-        cacheCatalog(cwd, beforeFingerprint, persisted);
-        return persisted;
+  for (let attempt = 0; ; attempt += 1) {
+    throwIfAborted(access.signal);
+    let diskPath: string | undefined;
+    let beforeFingerprint: string | undefined;
+    try {
+      const info = currentCatalogFingerprint();
+      beforeFingerprint = info.fingerprint;
+      diskPath = catalogCachePath({ home: info.home, profile: info.profile, cwd });
+      const inMemory = cachedCatalog(cwd, beforeFingerprint);
+      if (inMemory !== undefined) return inMemory;
+      const persisted = readCatalogCache<DisplayCatalog>({ path: diskPath, fingerprint: beforeFingerprint });
+      if (persisted !== undefined) {
+        if (isUsableDisplayCatalog(persisted)) {
+          cacheCatalog(cwd, beforeFingerprint, persisted);
+          return persisted;
+        }
+        process.stderr.write(
+          `[${PROVIDER_ID}] the catalog cache entry at ${diskPath} is not a usable catalog `
+            + "(truncated or written by another version); ignoring it and reading the runtime\n",
+        );
       }
-      process.stderr.write(
-        `[${PROVIDER_ID}] the catalog cache entry at ${diskPath} is not a usable catalog `
-          + "(truncated or written by another version); ignoring it and reading the runtime\n",
-      );
+    } catch (error) {
+      // An unreachable cache is not a failed open: report it and probe.
+      diskPath = undefined;
+      beforeFingerprint = undefined;
+      process.stderr.write(`[${PROVIDER_ID}] catalog cache unavailable (${messageOf(error)}); reading the runtime\n`);
     }
-  } catch (error) {
-    // An unreachable cache is not a failed open: report it and probe.
-    diskPath = undefined;
-    beforeFingerprint = undefined;
-    process.stderr.write(`[${PROVIDER_ID}] catalog cache unavailable (${messageOf(error)}); reading the runtime\n`);
-  }
 
-  throwIfAborted(access.signal);
-  let usedStaleResident = false;
-  const raw = await withProfileProbe({
-    cwd,
-    sessionId: "catalog-probe",
-    ...access,
-    ...(beforeFingerprint === undefined ? {} : { expectedFingerprint: beforeFingerprint }),
-    onStaleResident: () => {
-      usedStaleResident = true;
-    },
-    use: (child) => child.catalog(),
-  });
-  throwIfAborted(access.signal);
-  const value = toDisplayCatalog(raw);
+    throwIfAborted(access.signal);
+    let usedStaleResident = false;
+    const raw = await withProfileProbe({
+      cwd,
+      sessionId: "catalog-probe",
+      ...access,
+      ...(beforeFingerprint === undefined ? {} : { expectedFingerprint: beforeFingerprint }),
+      onStaleResident: () => {
+        usedStaleResident = true;
+      },
+      use: (child) => child.catalog(),
+    });
+    throwIfAborted(access.signal);
+    const value = toDisplayCatalog(raw);
 
-  if (beforeFingerprint !== undefined) {
+    if (beforeFingerprint === undefined) return value;
     // A file or env change saved while DSH was reading may or may not be in
-    // this answer, so cache it under neither fingerprint and ask the caller to
-    // retry.
+    // this answer, so cache it under neither fingerprint; reread once from
+    // whichever version is on disk now, and if inputs still churn, return uncached.
     const afterFingerprint = currentCatalogFingerprint().fingerprint;
-    if (afterFingerprint !== beforeFingerprint) {
-      throw new CatalogInputsChangedError();
-    }
-    if (!usedStaleResident) {
-      cacheCatalog(cwd, beforeFingerprint, value);
-      if (diskPath !== undefined) {
-        // `writeCatalogCache` refuses an empty model list itself: that answer is the
-        // asynchronous-materialization race, not a fact about the profile.
-        writeCatalogCache({ path: diskPath, fingerprint: beforeFingerprint, catalog: value });
+    if (afterFingerprint === beforeFingerprint) {
+      if (!usedStaleResident) {
+        cacheCatalog(cwd, beforeFingerprint, value);
+        if (diskPath !== undefined) {
+          // `writeCatalogCache` refuses an empty model list itself: that answer is the
+          // asynchronous-materialization race, not a fact about the profile.
+          writeCatalogCache({ path: diskPath, fingerprint: beforeFingerprint, catalog: value });
+        }
       }
+      return value;
     }
+    if (attempt === 1) return value;
   }
-  return value;
 }
 
 /**
@@ -1217,7 +1206,7 @@ class DshConnection implements ProviderConnection {
       await this.#dispatch(input);
     } catch (error) {
       if ("requestId" in input && typeof input.requestId === "string") {
-        this.#emit({ type: "request.failed", requestId: input.requestId, error: providerError(error) });
+        this.#emit({ type: "request.failed", requestId: input.requestId, error: { message: messageOf(error) } });
       } else if ("sessionId" in input && typeof input.sessionId === "string") {
         this.#emit({ type: "session.runtime_failed", sessionId: input.sessionId, error: { message: messageOf(error) } });
       }
@@ -2534,7 +2523,7 @@ class DshConnection implements ProviderConnection {
       this.#emit({
         type: "request.failed",
         requestId,
-        error: providerError(error),
+        error: { message: messageOf(error) },
       });
     } finally {
       if (this.#requestControllers.get(requestId) === controller) {

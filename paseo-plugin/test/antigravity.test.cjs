@@ -7910,3 +7910,111 @@ test("[v0.4.2] stats: beforeRead syncs identity before reads, runs once per read
     legacy.dispose();
   }
 });
+
+test("v0.6.2 upstream fixes: gemini-4-neon executor, same-email exclusion, and ACP built-in orchestrator pools", async () => {
+  const { EXECUTOR_FAMILIES } = require("../server/antigravity/orchestrator.ts");
+  const { FallbackController } = require("../server/antigravity/fallback.ts");
+  const { PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const en = require("../client/antigravity/locales/en.ts");
+  const zh = require("../client/antigravity/locales/zh-CN.ts");
+
+  assert.equal(EXECUTOR_FAMILIES.includes("gemini-4-neon"), true, "EXECUTOR_FAMILIES must include gemini-4-neon");
+  assert.equal(en.default.routing.reason["same-email"], "Same email");
+  assert.equal(zh.default.routing.reason["same-email"], "相同邮箱");
+
+  const iso = new Date().toISOString();
+  const accounts = [
+    accountV040({
+      id: "default",
+      label: "System",
+      kind: "system",
+      email: "Shared.User@Example.COM",
+      createdAt: null,
+      quota: quotaV040({ gemini: 0.0, thirdParty: 0.0 }),
+    }),
+    accountV040({
+      id: "a10000010",
+      label: "DuplicateSlot",
+      kind: "profile",
+      email: "shared.user@example.com",
+      createdAt: iso,
+      quota: quotaV040({ gemini: 0.95, thirdParty: 0.95 }),
+    }),
+    accountV040({
+      id: "a10000011",
+      label: "DistinctUser",
+      kind: "profile",
+      email: "other@example.com",
+      createdAt: iso,
+      quota: quotaV040({ gemini: 0.6, thirdParty: 0.0 }),
+    }),
+  ];
+  const mockService = {
+    init: async () => undefined,
+    store: {
+      readonlyData: () => ({
+        systemFallbackEnabled: true,
+        accounts: accounts.filter((a) => a.id !== "default").map((a) => ({ id: a.id, unsafeDetail: null, fallbackEnabled: true })),
+        order: accounts.map((a) => a.id),
+      }),
+      get: (id) => (id === "default" ? undefined : accounts.find((a) => a.id === id) ?? null),
+    },
+    setCooldownProvider() {},
+    setDefaultResolver() {},
+    notifyChange() {},
+    currentRevision: () => 1,
+    state: async () => ({
+      accounts,
+      defaultAccountId: "default",
+      fallback: { enabled: true, retries: 1, strategy: "quota", preemptiveThreshold: 0 },
+      revision: 1,
+    }),
+    workspaceDefaultFor: () => null,
+    knownStatus: () => "signed-in",
+    knownQuota: (id) => accounts.find((a) => a.id === id)?.quota ?? null,
+    labelOf: (id) => accounts.find((a) => a.id === id)?.label ?? id,
+    normalizedEmailOf: (id) => accounts.find((a) => a.id === id)?.email?.trim().toLowerCase() ?? null,
+    cachedAccountsSnapshot: () => accounts,
+    assertAccountOpenable() {},
+    isRemoving: () => false,
+    isUnsafe: () => false,
+    lastProbeTimedOut: () => false,
+    hasSignInFile: async () => true,
+    refreshOne: async () => undefined,
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "quota", preemptiveThreshold: 0 }),
+  };
+
+  let roleProbes = 0;
+  const controller = new FallbackController(mockService, new PendingSwitches(), {
+    supportsModel: () => true,
+    effectiveModelsForAccount: async () => {
+      roleProbes += 1;
+      return { planner: "Claude Opus 5.5", executor: "Claude Sonnet 5.5" };
+    },
+    cachedEffectiveModelsForAccount: () => {
+      roleProbes += 1;
+      return { planner: "Claude Opus 5.5", executor: "Claude Sonnet 5.5" };
+    },
+  });
+
+  try {
+    // 1) Designated default is exhausted: previewRouting excludes same-email duplicate slot and picks DistinctUser.
+    const preview = await controller.previewRouting("gemini-4-neon-high");
+    const reasonMap = Object.fromEntries(preview.candidates.map((c) => [c.accountId, c.reason]));
+    assert.equal(reasonMap.default, "exhausted");
+    assert.equal(reasonMap.a10000010, "same-email");
+    assert.equal(reasonMap.a10000011, "eligible");
+    assert.equal(preview.chosenId, "a10000011");
+
+    // 2) pickNext from default skips DuplicateSlot (same-email) and selects DistinctUser.
+    const next = await controller.pickNext("default", new Set(["default"]), "gemini-4-neon-high", "quota", { skipProbe: true });
+    assert.equal(next, "a10000011");
+
+    // 3) Orchestrator routing ignores settings.json Claude roles: DistinctUser (Gemini 60%, Claude 0%) stays eligible.
+    assert.equal(controller.isEligible("a10000011", "gemini-pro-orchestrator-neon"), true);
+    assert.equal(controller.remainingQuota("a10000011", "gemini-pro-orchestrator-neon"), 0.6);
+    assert.equal(roleProbes, 0, "Orchestrator quota pools must not read settings.json roles");
+  } finally {
+    controller.dispose();
+  }
+});

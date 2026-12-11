@@ -223,6 +223,7 @@ const zhCN = {
       "signed-out": "未登录",
       cooldown: "冷却中",
       "unsupported-model": "不支持该模型",
+      "same-email": "相同邮箱",
       exhausted: "额度耗尽",
       "unknown-quota": "额度未知",
       "low-score": "优先级较低",

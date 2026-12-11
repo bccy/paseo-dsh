@@ -74,6 +74,9 @@ export class Command {
 const chain = { default() { return chain; } };
 export default { object() { return chain; }, string() { return chain; }, dict() { return chain; } };
 `),
+  cordis: dataUrl(`
+export const Context = {};
+`),
   cmdline: dataUrl(`
 export function exitOnStdinEnd() {}
 export function parseCmdline(ctx, program) { program._action(); }
@@ -124,8 +127,16 @@ const resolveHook = `
 import { pathToFileURL } from 'node:url';
 const stubs = ${JSON.stringify(stubs)};
 export async function resolve(specifier, context, next) {
-  if (specifier === 'commander' || specifier === '@deepseek-ai/schemastery' || specifier === '@deepseek-ai/dsh-cmdline') {
-    return { url: stubs[specifier === 'commander' ? 'commander' : specifier === '@deepseek-ai/schemastery' ? 'schemastery' : 'cmdline'], shortCircuit: true };
+  if (specifier === 'commander' || specifier === '@deepseek-ai/cordis' || specifier === '@deepseek-ai/schemastery' || specifier === '@deepseek-ai/dsh-cmdline') {
+    return {
+      url: stubs[
+        specifier === 'commander' ? 'commander'
+          : specifier === '@deepseek-ai/cordis' ? 'cordis'
+            : specifier === '@deepseek-ai/schemastery' ? 'schemastery'
+              : 'cmdline'
+      ],
+      shortCircuit: true,
+    };
   }
   const parent = context.parentURL ?? '';
   if (parent.endsWith('/dsh-bridge/lib/index.js')) {

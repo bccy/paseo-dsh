@@ -23,8 +23,8 @@ import type { PaseoApi } from "./types";
 const SETTINGS_FILE = REAL_SETTINGS_FILE;
 
 /** Model families agy accepts in each role (agy's built-in `orchestrator-model-roles`). */
-const PLANNER_FAMILIES = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5"];
-const EXECUTOR_FAMILIES = ["gemini-4-hydrogen", "claude-sonnet-5-5"];
+export const PLANNER_FAMILIES = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5"];
+export const EXECUTOR_FAMILIES = ["gemini-4-hydrogen", "gemini-4-neon", "claude-sonnet-5-5"];
 
 const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/;
 const MODEL_EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/;

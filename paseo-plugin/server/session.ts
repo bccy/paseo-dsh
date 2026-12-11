@@ -343,6 +343,8 @@ export function modes(): ProviderMode[] {
     id: mode.id,
     label: mode.label,
     description: mode.description,
+    icon: mode.id === "plan" ? "ShieldEllipsis" : "Shield",
+    colorTier: mode.id === "plan" ? "planning" : "moderate",
     // Paseo 0.20+ MCP mode-ceiling checks read `permissionTier` directly instead of guessing from display color.
     permissionTier: mode.id === "plan" ? "planning" : "moderate",
   }));

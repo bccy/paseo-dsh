@@ -3092,6 +3092,7 @@ const PASEO_MCP_ICONS: Record<string, string> = {
   create_workspace: "FolderInput",
   list_hosts: "Server",
   list_workspaces: "FolderOpen",
+  inspect_workspace: "FolderOpen",
   archive_workspace: "FolderOpen",
   rename_workspace: "FolderOpen",
   update_workspace: "FolderOpen",

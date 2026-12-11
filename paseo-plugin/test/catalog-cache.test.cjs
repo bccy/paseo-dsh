@@ -5,7 +5,8 @@
 // - idle shared child is safely retired when inputs change, while a shared
 //   child serving active sessions is never killed and never poisons the new
 //   fingerprint's cache;
-// - mid-probe edits fail as retryable (`catalog_inputs_changed`) and cache nothing;
+// - mid-probe edits re-probe once from the new state and return uncached if
+//   inputs keep moving instead of failing the read;
 // - close() aborts in-flight probes without publishing a catalog or leaking ports.
 require("./register-typescript.cjs");
 const assert = require("node:assert/strict");
@@ -400,7 +401,39 @@ test("profile edit retires idle shared child, reaches next catalog and session o
   );
 });
 
-test("mid-probe configuration change fails as retryable and caches nothing", async (t) => {
+test("catalog and session config publish explicit permission tiers, color tiers, and icons for Build and Plan", async (t) => {
+  const f = fixture(t);
+  const cwd = f.workspace("ws");
+  const c = await f.connect();
+  const catalog = await readCatalog(c, "catalog-modes", cwd);
+  await c.connection.send({
+    type: "session.open",
+    requestId: "open-modes",
+    sessionId: "root-modes",
+    history: "skip",
+    config: { cwd, env: {}, persist: true, settings: {} },
+  });
+  const sessionConfig = c.events.find((e) => e.type === "session.config" && e.sessionId === "root-modes");
+  assert(sessionConfig, "expected session.config event");
+
+  for (const modes of [catalog.modes, sessionConfig.config.modes]) {
+    assert.deepEqual(
+      modes.map(({ id, permissionTier, colorTier, icon, isUnattended }) => [
+        id,
+        permissionTier,
+        colorTier,
+        icon,
+        isUnattended === true,
+      ]),
+      [
+        ["build", "moderate", "moderate", "Shield", false],
+        ["plan", "planning", "planning", "ShieldEllipsis", false],
+      ],
+    );
+  }
+});
+
+test("mid-probe configuration change re-probes once and caches the settled answer", async (t) => {
   const f = fixture(t);
   const cwd = f.workspace("ws");
   const c = await f.connect();
@@ -409,19 +442,46 @@ test("mid-probe configuration change fails as retryable and caches nothing", asy
   fs.writeFileSync(path.join(f.home, "delay"), "300");
   fs.writeFileSync(f.patch, "Delta|low");
   const beforeCalls = f.catalogCalls().length;
-  const racing = c.connection.send({ type: "catalog", requestId: "c2", cwd });
+  const racing = readCatalog(c, "c2", cwd);
   await waitFor(() => f.catalogCalls().length > beforeCalls, 5000, "the probe to receive paseo/catalog");
   fs.writeFileSync(f.patch, "Epsilon|low");
-  await racing;
 
-  const failed = c.events.find((e) => e.requestId === "c2");
-  assert(failed, "racing request should emit a response");
-  assert.equal(failed.type, "request.failed");
-  assert.equal(failed.error.code, "catalog_inputs_changed");
+  const settled = await racing;
+  assert.equal(settled.models[0].label, "Epsilon");
+  assert.equal(f.catalogCalls().length, beforeCalls + 2);
 
+  // The retry cached its answer, so a subsequent read sends no new probe.
   fs.rmSync(path.join(f.home, "delay"));
-  const retried = await readCatalog(c, "c3", cwd);
-  assert.equal(retried.models[0].label, "Epsilon");
+  const cached = await readCatalog(c, "c3", cwd);
+  assert.equal(cached.models[0].label, "Epsilon");
+  assert.equal(f.catalogCalls().length, beforeCalls + 2);
+});
+
+test("a configuration rewritten during every read still answers, uncached", async (t) => {
+  const f = fixture(t);
+  const cwd = f.workspace("ws");
+  fs.writeFileSync(path.join(f.home, "delay"), "250");
+  const c = await f.connect();
+  let tick = 0;
+  const churn = setInterval(() => fs.writeFileSync(f.patch, `Churn${++tick}|low`), 60);
+  let catalog;
+  try {
+    catalog = await readCatalog(c, "c1", cwd);
+  } finally {
+    clearInterval(churn);
+  }
+  assert.match(catalog.models[0].label, /^(Alpha|Churn\d+)$/);
+  // Initial probe plus exactly one retry.
+  assert.equal(f.catalogCalls().length, 2);
+
+  // Nothing was cached under a moving target: the next read probes again...
+  fs.rmSync(path.join(f.home, "delay"));
+  const settled = await readCatalog(c, "c2", cwd);
+  assert.equal(settled.models[0].label, `Churn${tick}`);
+  assert.equal(f.catalogCalls().length, 3);
+  // ...and having seen stable inputs, that answer is cached.
+  await readCatalog(c, "c3", cwd);
+  assert.equal(f.catalogCalls().length, 3);
 });
 
 test("close() stops an in-flight resident catalog read without publishing a catalog", async (t) => {
