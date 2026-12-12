@@ -192,7 +192,9 @@ function createNativeThinkingHarness(translation) {
   globalThis.cancelAnimationFrame = undefined;
 
   const timingLog = [];
-  let nextSeq = 1;
+  const framesPath = require.resolve("../client/native-frames.ts");
+  delete require.cache[framesPath];
+  const frames = require(framesPath);
 
   class FakeInterpolation {
     constructor(source, config) {
@@ -211,36 +213,17 @@ function createNativeThinkingHarness(translation) {
   }
 
   class FakeAnimatedValue {
-    constructor(initial) {
+    constructor(initial, config) {
+      this.native = config?.useNativeDriver;
       this._value = initial;
-      this._activeRun = null;
-      this.stopCalls = 0;
+      this.writes = [];
     }
     getNativeValue() {
-      const run = this._activeRun;
-      if (!run) return this._value;
-      const effStart = run.startedAt + 16;
-      if (nowMs <= effStart) return run.from;
-      const frac = run.duration <= 0 ? 1 : Math.min(1, (nowMs - effStart) / run.duration);
-      return run.from + (run.to - run.from) * frac;
+      return this._value;
     }
     setValue(v) {
       this._value = v;
-    }
-    stopAnimation(cb) {
-      this.stopCalls += 1;
-      const cur = this.getNativeValue();
-      this._value = cur;
-      const prev = this._activeRun;
-      this._activeRun = null;
-      if (prev) {
-        if (prev.timerId !== null) timers.delete(prev.timerId);
-        if (!prev.settled) {
-          prev.settled = true;
-          prev.onDone?.({ finished: false });
-        }
-      }
-      cb?.(cur);
+      this.writes.push({ at: nowMs, value: v });
     }
     interpolate(config) {
       return new FakeInterpolation(this, config);
@@ -250,51 +233,6 @@ function createNativeThinkingHarness(translation) {
   const Animated = {
     View: "Animated.View",
     Value: FakeAnimatedValue,
-    timing(value, config) {
-      return {
-        start(onDone) {
-          const from = value.getNativeValue();
-          if (value._activeRun) {
-            const old = value._activeRun;
-            value._activeRun = null;
-            if (old.timerId !== null) timers.delete(old.timerId);
-            if (!old.settled) {
-              old.settled = true;
-              old.onDone?.({ finished: false });
-            }
-          }
-          value._value = from;
-          const run = {
-            seq: nextSeq++,
-            from,
-            to: config.toValue,
-            duration: config.duration,
-            startedAt: nowMs,
-            onDone,
-            settled: false,
-            timerId: null,
-          };
-          timingLog.push(run);
-          value._activeRun = run;
-          const id = nextTimerId++;
-          run.timerId = id;
-          timers.set(id, {
-            id,
-            at: nowMs + 16 + Math.max(0, config.duration),
-            fn: () => {
-              if (value._activeRun !== run || run.settled) return;
-              value._value = run.to;
-              value._activeRun = null;
-              run.settled = true;
-              onDone?.({ finished: true });
-            },
-          });
-        },
-        stop() {
-          value.stopAnimation();
-        },
-      };
-    },
   };
 
   let activeFiber = null;
@@ -464,6 +402,20 @@ function createNativeThinkingHarness(translation) {
     delete require.cache[p];
   }
   Module._load = function load(req, parent, isMain) {
+    if (req === "./native-frames") {
+      return {
+        ...frames,
+        animateNativeValue(value, from, to, duration, easing, finish) {
+          assert.equal(value.native, true);
+          const run = { from, to, duration, startedAt: nowMs, settled: false };
+          timingLog.push(run);
+          return frames.animateNativeValue(value, from, to, duration, easing, () => {
+            run.settled = true;
+            finish?.();
+          });
+        },
+      };
+    }
     if (req === "./thinking-translate" && translation) {
       return { ...originalLoad.call(this, req, parent, isMain), useStreamingTranslatedThinking: translation };
     }
@@ -884,11 +836,12 @@ test("lifecycle safety: StrictMode replay, background/foreground, expand/collaps
     assert.ok(h.timingLog.length >= 1);
 
     const revealed = h.getRevealed();
-    const stopsBeforeBg = revealed.stopCalls;
+    const writesBeforeBg = revealed.writes.length;
     h.setAppActive(false);
     h.render(makeProps({ text }));
     await h.flushMicrotasks();
-    assert.ok(revealed.stopCalls > stopsBeforeBg);
+    await h.advanceTime(600);
+    assert.equal(revealed.writes.length, writesBeforeBg);
 
     h.setAppActive(true);
     h.render(makeProps({ text }));

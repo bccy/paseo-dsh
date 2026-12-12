@@ -1,48 +1,10 @@
-/**
- * One native-driver phase clock per animation profile, shared by every mounted
- * consumer of that profile.
- *
- * The plugin used to start one `Animated.loop` per animated mark (sweep, ring,
- * spin, pulse). With several rows running at once that is one native animation
- * loop per row per profile — N loops, N timers on the UI thread, N phases. This
- * module keeps a single `Animated.Value` in `[0, 1)` per profile instead: the
- * first consumer starts it, the last one stops it, and every consumer
- * interpolates the shared phase, so marks stay in phase with each other and the
- * loop count is bounded by the number of profiles (four) instead of rows.
- *
- * Pausing is the consumers' decision: each one calls `useNativeClock` with an
- * `enabled` flag that already folds in its own activity and `app-active`, so the
- * clock stops when the app is backgrounded, when the last row leaves the screen,
- * and while a row is still measuring. A single `Animated.timing` in a native
- * loop runs entirely on the native side (`Animated.loop` hands `iterations: -1`
- * to the native animation), so there is no JavaScript wake-up per cycle.
- * `Animated.sequence` is deliberately not used: a sequence cannot be hoisted to
- * the native loop and re-arms from JS every segment.
- *
- * Pausing keeps the phase in a wall-clock anchor, so a linear profile resumes
- * where it stopped instead of jumping to 0°. A profile with a custom easing
- * curve restarts at 0 after a pause: the curve is not monotonic, so only the
- * backgrounded moments are affected and no one can see the restart. A profile
- * may also carry a start delay (the sweep's original 120ms) so the first
- * consumer raises the animation on the same beat the old per-row loop did.
- *
- * Everything degrades to `null` when the host does not expose `Animated`
- * (offline Node harnesses, minimal stubs). Consumers already render a static
- * mark in that case.
- *
- * @module dsh-paseo/client/shared-native-clock
- */
 import { useEffect, useRef, useState } from "react";
-import { Animated, Easing } from "react-native";
+import { Animated } from "react-native";
+import { nativeFrameTime, subscribeNativeFrames } from "./native-frames";
 
 export interface NativeClockProfile {
   /** Full cycle duration in milliseconds. */
   readonly periodMs: number;
-  /**
-   * Native easing curve. Omitted for the linear phase profiles (ring, spin,
-   * sweep): those can resume mid-cycle. A custom curve (pulse) restarts at 0
-   * after a pause because its phase cannot be inverted while it runs.
-   */
   readonly easing?: (progress: number) => number;
   /**
    * Delay before a *fresh* cycle starts (the sweep's 120ms lead-in). Resuming
@@ -61,15 +23,10 @@ interface ChannelState {
   readonly periodMs: number;
   readonly easing: ((progress: number) => number) | undefined;
   readonly startDelayMs: number;
-  loop: { start(): void; stop(): void } | null;
-  partial: { start(callback?: (result?: { finished?: boolean }) => void): void; stop(): void } | null;
+  unsubscribe: (() => void) | null;
   startTimer: ReturnType<typeof setTimeout> | null;
   refs: number;
-  running: boolean;
-  /** Phase the next start resumes from (linear profiles only). */
   frozenPhase: number;
-  /** Wall-clock instant that corresponds to phase 0 of the current run. */
-  anchorMs: number;
 }
 
 const channels = new Map<string, ChannelState>();
@@ -78,113 +35,39 @@ function canAnimate(): boolean {
   return (
     typeof Animated?.Value === "function" &&
     typeof Animated?.View !== "undefined" &&
-    typeof Animated?.timing === "function" &&
-    typeof Animated?.loop === "function"
+    typeof Animated.Value.prototype?.setValue === "function"
   );
 }
 
-function linearEasing(): { easing?: (progress: number) => number } {
-  return typeof Easing?.linear === "function" ? { easing: Easing.linear } : {};
-}
-
-function makeLoop(channel: ChannelState): { start(): void; stop(): void } {
-  const timing = Animated.timing(channel.value, {
-    toValue: 1,
-    duration: channel.periodMs,
-    ...(channel.easing === undefined ? linearEasing() : { easing: channel.easing }),
-    useNativeDriver: true,
-  });
-  return Animated.loop(timing);
-}
-
-/** Current phase of a running linear channel, in `[0, 1)`. */
-function phaseAt(channel: ChannelState, nowMs: number): number {
-  const elapsed = Math.max(0, nowMs - channel.anchorMs);
-  return (elapsed / channel.periodMs) % 1;
-}
-
-/** Run one cycle from 0 on the native loop, re-anchored at the handover instant. */
-function startLoopFromZero(channel: ChannelState): void {
-  channel.anchorMs = Date.now();
-  channel.value.setValue(0);
-  channel.loop = makeLoop(channel);
-  channel.loop.start();
-}
-
 function beginChannel(channel: ChannelState): void {
-  const phase = channel.easing === undefined ? channel.frozenPhase : 0;
-  channel.frozenPhase = 0;
-  if (phase <= 0.0001) {
-    startLoopFromZero(channel);
-    return;
-  }
-  // Resume mid-cycle without a speed jump: finish the remainder of this cycle
-  // from the frozen phase, then hand over to the native loop from 0.
-  channel.anchorMs = Date.now() - phase * channel.periodMs;
-  channel.value.setValue(phase);
-  const remainingMs = Math.max(1, Math.round((1 - phase) * channel.periodMs));
-  const timing = Animated.timing(channel.value, {
-    toValue: 1,
-    duration: remainingMs,
-    ...linearEasing(),
-    useNativeDriver: true,
-  });
-  const partial = timing as unknown as ChannelState["partial"];
-  if (partial === null || typeof partial !== "object" || typeof partial.start !== "function") {
-    // Minimal `Animated` stub (offline harnesses): restart the cycle instead.
-    startLoopFromZero(channel);
-    return;
-  }
-  channel.partial = partial;
-  partial.start((result) => {
-    // Ignore stale callbacks from an already-replaced or stopped partial run.
-    if (channel.partial !== partial) return;
-    channel.partial = null;
-    if (!channel.running || result?.finished === false) return;
-    startLoopFromZero(channel);
+  const anchor = nativeFrameTime() - channel.frozenPhase * channel.periodMs;
+  channel.unsubscribe = subscribeNativeFrames((now) => {
+    const phase = (Math.max(0, now - anchor) % channel.periodMs) / channel.periodMs;
+    channel.frozenPhase = phase;
+    channel.value.setValue(channel.easing ? channel.easing(phase) : phase);
   });
 }
 
 function startChannel(channel: ChannelState): void {
-  if (channel.running) return;
-  channel.running = true;
-  // A fresh cycle keeps the profile's lead-in (sweep); a resumed one restarts
-  // immediately, as the old per-row loop did once its 120ms lead-in had passed.
   if (channel.startDelayMs > 0 && channel.frozenPhase <= 0.0001) {
-    channel.startTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (channel.startTimer !== timer) return;
       channel.startTimer = null;
-      if (!channel.running) return;
       beginChannel(channel);
     }, channel.startDelayMs);
+    channel.startTimer = timer;
     return;
   }
   beginChannel(channel);
 }
 
 function stopChannel(channel: ChannelState): void {
-  if (!channel.running) return;
-  channel.running = false;
-  const wasPendingLeadIn = channel.startTimer !== null;
   if (channel.startTimer !== null) {
     clearTimeout(channel.startTimer);
     channel.startTimer = null;
   }
-  if (wasPendingLeadIn) {
-    // Stopped before the lead-in delay fired: nothing has moved yet, so freeze at 0.
-    channel.frozenPhase = 0;
-  } else if (channel.easing === undefined) {
-    channel.frozenPhase = phaseAt(channel, Date.now());
-  } else {
-    channel.frozenPhase = 0;
-  }
-  if (channel.partial !== null) {
-    channel.partial.stop();
-    channel.partial = null;
-  }
-  if (channel.loop !== null) {
-    channel.loop.stop();
-    channel.loop = null;
-  }
+  channel.unsubscribe?.();
+  channel.unsubscribe = null;
 }
 
 /**
@@ -207,22 +90,19 @@ export function acquireNativeClock(key: string, profile: NativeClockProfile): Na
   let channel = channels.get(key);
   if (channel === undefined) {
     channel = {
-      value: new Animated.Value(0),
+      value: new Animated.Value(0, { useNativeDriver: true }),
       periodMs: Math.max(1, profile.periodMs),
       easing: profile.easing,
       startDelayMs: Math.max(0, profile.startDelayMs ?? 0),
-      loop: null,
-      partial: null,
+      unsubscribe: null,
       startTimer: null,
       refs: 0,
-      running: false,
       frozenPhase: 0,
-      anchorMs: Date.now(),
     };
     channels.set(key, channel);
   }
   channel.refs += 1;
-  if (!channel.running) startChannel(channel);
+  if (channel.refs === 1) startChannel(channel);
   let released = false;
   return {
     value: channel.value,

@@ -337,6 +337,13 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   已发出的请求仍可写入缓存。长摘要的渐显只扫描可见前缀，最终显示交回完整原文。
   原生回复只复用完全透明且已完整预排版的段落，光标进入、尾波续写、主题或测量条件改变时重新绘制。
   验证动画截图时需统一输入、布局回调和帧时间；计时器注册次数与真机唤醒次数应分开报告。
+- 手机端折叠思考行限帧用 `node --test paseo-plugin/test/{shared-native-clock,app-active,thinking-marquee,row-entrance-expand}.test.cjs`
+  验证。`client/native-frames.ts` 复用 `advanceFrameBudget`，再按滚动一秒最多 60 次限制动画更新。
+  跑马灯、扫光、状态图标、入场和行头墨迹共用一个帧请求，低刷新率按实际经过时间推进，卡顿后不补帧。
+  计时从 JS 驱动，原生 `Animated.Value` 构造时启用 `useNativeDriver`，复用原生插值和变换节点。
+  原生 `Animated.timing` 没有单独的最高帧率参数，iOS 还能对预计算的 60 Hz 采样插值。
+  这里限制插件动画写入，不控制宿主显示链路或系统刷新率。高刷屏仍可发出更多帧回调，实际电耗需在真机测量。
+  回归覆盖 24 至 240 Hz、刷新率切换、暂停续播、延迟起步和最后一个消费者离开时的清理。
 - `harness/thinking-check.cjs` — 思考行折叠预览、右侧思考时长与计时生命周期：结束后取**第一行**、
   运行中取最后一个首行已终结的段落（都是 DSH 的行为，逐字移植在 `client/thinking-text.ts`），
   折叠行在流式中的宽度接线（行测自己的宽度、标签与右侧时长盒各自测宽、行宽由行宽扣减图标/标签/时长

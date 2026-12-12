@@ -10,8 +10,6 @@
  * - **Web**: injects one `<style id="dsh-paseo-row-entrance">` sheet using
  *   `[data-testid]` selectors (matching `./shimmer-css`), honoring
  *   `prefers-reduced-motion: reduce`.
- * - **Native**: runs a single `Animated.parallel` timing on the native driver
- *   and stops it on unmount.
  * - **Offline harnesses**: safely guards `Platform` / `Animated` / `Easing`
  *   with optional chaining so minimal `react-native` stubs never throw.
  *
@@ -28,6 +26,7 @@ import {
 } from "react";
 import { Animated, Easing, Platform, Text, View } from "react-native";
 import { useAppActive } from "./app-active";
+import { animateNativeValue, subscribeNativeFrames } from "./native-frames";
 import {
   commitMountEntrance,
   markRowAnimated,
@@ -665,12 +664,12 @@ export function RowEntrance({
     animate &&
     typeof Animated?.View !== "undefined" &&
     typeof Animated?.Value === "function" &&
-    typeof Animated?.timing === "function";
+    typeof Animated.Value.prototype?.setValue === "function";
 
   const opacityRef = useRef<InstanceType<typeof Animated.Value> | null>(null);
 
   if (canNativeAnimate && opacityRef.current === null) {
-    opacityRef.current = new Animated.Value(0);
+    opacityRef.current = new Animated.Value(0, { useNativeDriver: true });
   }
 
   useEffect(() => {
@@ -682,22 +681,7 @@ export function RowEntrance({
     const opacity = opacityRef.current;
     const easing =
       typeof Easing?.out === "function" && Easing?.cubic ? Easing.out(Easing.cubic) : undefined;
-    const fade = Animated.timing(opacity, {
-      toValue: 1,
-      duration: durationMs,
-      useNativeDriver: true,
-      ...(easing !== undefined ? { easing } : {}),
-    });
-    const anim =
-      delayMs > 0 &&
-      typeof Animated.sequence === "function" &&
-      typeof Animated.delay === "function"
-        ? Animated.sequence([Animated.delay(delayMs), fade])
-        : fade;
-    anim.start();
-    return () => {
-      anim.stop();
-    };
+    return animateNativeValue(opacity, 0, 1, durationMs, easing, undefined, delayMs);
   }, [canNativeAnimate, delayMs, durationMs]);
 
   if (web) {
@@ -943,6 +927,7 @@ export function useInkStreamReveal({
     }
     let cancelled = false;
     let rafId: number | null = null;
+    let unsubscribeFrame: (() => void) | null = null;
     let timerId: ReturnType<typeof setTimeout> | null = null;
     let startAt = nowMs() + delayMs + targetRef.current.leadDelayMs;
     let rafDomainAligned = false;
@@ -962,6 +947,8 @@ export function useInkStreamReveal({
 
     const cancelScheduled = (): void => {
       cancelled = true;
+      unsubscribeFrame?.();
+      unsubscribeFrame = null;
       if (rafId !== null && typeof cancelRaf === "function") cancelRaf(rafId);
       rafId = null;
       if (timerId !== null) clearTimeout(timerId);
@@ -971,7 +958,9 @@ export function useInkStreamReveal({
 
     const scheduleNext = (fn: (ts?: number) => void): void => {
       if (cancelled) return;
-      if (typeof raf === "function") {
+      if (!isWebPlatform()) {
+        unsubscribeFrame ??= subscribeNativeFrames(fn);
+      } else if (typeof raf === "function") {
         rafId = raf(fn);
       } else {
         timerId = setTimeout(() => fn(), STREAM_FRAME_INTERVAL_MS);
@@ -1001,6 +990,8 @@ export function useInkStreamReveal({
         // multi-row cascade delay windows (`delayMs > 0`).
         const waitMs = -elapsed;
         if (delayMs > 0 && waitMs > 16) {
+          unsubscribeFrame?.();
+          unsubscribeFrame = null;
           timerId = setTimeout(() => {
             timerId = null;
             scheduleNext(tick);
@@ -1011,10 +1002,13 @@ export function useInkStreamReveal({
         return;
       }
 
-      const frame = advanceFrameBudget(budgetState, now, MAX_60HZ_FRAME_INTERVAL_MS);
-      if (!frame) {
-        scheduleNext(tick);
-        return;
+      if (unsubscribeFrame === null) {
+        const frame = advanceFrameBudget(budgetState, now, MAX_60HZ_FRAME_INTERVAL_MS);
+        if (!frame) {
+          scheduleNext(tick);
+          return;
+        }
+        budgetState = frame.state;
       }
 
       const current = targetRef.current;
@@ -1037,6 +1031,7 @@ export function useInkStreamReveal({
       }
 
       if (cachedTotalChars === 0) {
+        cancelScheduled();
         settledRef.current = true;
         setAnimate(false);
         setCursor(Number.POSITIVE_INFINITY);
@@ -1044,13 +1039,13 @@ export function useInkStreamReveal({
       }
 
       if (elapsed >= cachedStreamMs + STREAM_TAIL_SETTLE_MS) {
+        cancelScheduled();
         settledRef.current = true;
         setAnimate(false);
         setCursor(Number.POSITIVE_INFINITY);
         return;
       }
 
-      budgetState = frame.state;
       setCursor(
         streamCursorAt(
           elapsed,

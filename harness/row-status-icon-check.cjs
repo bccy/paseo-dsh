@@ -601,17 +601,21 @@ console.log("component execution — Web platform");
 
 console.log("component execution — Native Animated lifecycle & minimal stub safety");
 {
-  let starts = 0;
-  let stops = 0;
+  const pending = new Map();
+  const writes = new Set();
+  let serial = 0;
+  const previousRaf = global.requestAnimationFrame;
+  const previousCancel = global.cancelAnimationFrame;
+  global.requestAnimationFrame = (callback) => {
+    pending.set(++serial, callback);
+    return serial;
+  };
+  global.cancelAnimationFrame = (id) => pending.delete(id);
   class FakeAnimatedValue {
     constructor(v) { this.value = v; }
-    setValue(v) { this.value = v; }
+    setValue(v) { this.value = v; writes.add(this); }
     interpolate(cfg) { return { interpolated: cfg }; }
   }
-  const makeAnim = () => ({
-    start: () => { starts += 1; },
-    stop: () => { stops += 1; },
-  });
   const nativeStub = {
     Platform: { OS: "ios" },
     View: "View",
@@ -627,9 +631,6 @@ console.log("component execution — Native Animated lifecycle & minimal stub sa
     Animated: {
       View: "Animated.View",
       Value: FakeAnimatedValue,
-      timing: () => makeAnim(),
-      sequence: () => makeAnim(),
-      loop: () => makeAnim(),
     },
   };
   const harness = createHooksHarness();
@@ -641,10 +642,14 @@ console.log("component execution — Native Animated lifecycle & minimal stub sa
     spinBase: true,
     children: { type: "BaseGlyph", props: {} },
   });
+  for (const [id, callback] of [...pending]) {
+    pending.delete(id);
+    callback();
+  }
   check(
-    "Native running mounts Animated.View and starts loops (base + StatusRingMark)",
-    findAll(runningTree, (n) => n.type === "Animated.View").length >= 2 && starts >= 2,
-    `starts=${starts}`,
+    "Native running base and StatusRingMark update on a single frame",
+    findAll(runningTree, (n) => n.type === "Animated.View").length >= 2 && writes.size === 2 && pending.size === 1,
+    `writes=${writes.size}, scheduled=${pending.size}`,
   );
   harness.render(RowStatusIcon, {
     status: "completed",
@@ -653,12 +658,14 @@ console.log("component execution — Native Animated lifecycle & minimal stub sa
     spinBase: true,
     children: { type: "BaseGlyph", props: {} },
   });
-  const startsAfterPop = starts;
+  const pendingPop = pending.size;
   harness.unmountAll();
+  global.requestAnimationFrame = previousRaf;
+  global.cancelAnimationFrame = previousCancel;
   check(
     "Native running -> completed starts pop animation and stops all animations cleanly on unmount",
-    startsAfterPop >= 3 && stops === starts,
-    `starts=${starts}, stops=${stops}`,
+    pendingPop === 1 && pending.size === 0,
+    `pendingPop=${pendingPop}, afterUnmount=${pending.size}`,
   );
 
   // Minimal stub (no Platform, Animated, Easing, statusSuccess, statusDanger) must never throw.

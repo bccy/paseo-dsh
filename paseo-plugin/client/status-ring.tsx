@@ -5,10 +5,7 @@
  * the goal pill and the goal panel draw the same ring instead of a second one:
  * every geometry and animation number is the host's
  * (`components/status-ring/frame.tsx`: 12px outer diameter, 1.5 stroke, 6px
- * centre dot, 0.3 track opacity, 0.9 head opacity, 900 ms linear period), and
- * the animation split is the jobs one — Web Animations API with
- * `startTime = 0` on web (every ring shares one timeline), `Animated.loop` on
- * the native driver otherwise. The extraction changes no number and no branch.
+ * centre dot, 0.3 track opacity, 0.9 head opacity, 900 ms linear period).
  *
  * The ring is a fixed 12px mark: `size` decides the box around it, never the
  * ring's own size. That is the host's frame — a 14px box around a 12px ring —
@@ -97,7 +94,6 @@ const ARC_STYLE = {
  * timeline and one mounted mid-turn is already in phase. `useLayoutEffect` because
  * the ref must be animated before paint, or the arc shows at 0° for a frame.
  *
- * Native: `Animated.loop` on the native driver, so the rotation never re-renders.
  * Both paths stop on unmount.
  */
 function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STROKE }: { color: string; ring?: number; stroke?: number }) {
@@ -107,8 +103,7 @@ function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STRO
     !isWeb &&
     typeof Animated?.View !== "undefined" &&
     typeof Animated?.Value === "function" &&
-    typeof Animated?.loop === "function" &&
-    typeof Animated?.timing === "function";
+    typeof Animated.Value.prototype?.setValue === "function";
   const appActive = useAppActive(canNative);
   // Every visible ring turns on one shared native phase, so a whole list of
   // running marks runs one native loop instead of one per ring.

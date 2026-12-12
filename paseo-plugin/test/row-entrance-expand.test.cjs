@@ -133,9 +133,11 @@ function loadHarness({ platformOS = "ios", reducedMotion = false } = {}) {
   const timingCalls = [];
 
   class MockAnimatedValue {
-    constructor(v) {
+    constructor(v, options) {
+      this.options = options;
       this._value = v;
     }
+    setValue(value) { this._value = value; }
   }
 
   const rnStub = {
@@ -183,6 +185,12 @@ function loadHarness({ platformOS = "ios", reducedMotion = false } = {}) {
       if (req === "react/jsx-runtime") return jsxRuntime;
       if (req === "react-native") return rnStub;
       if (req === "./app-active") return { useAppActive: () => true };
+      if (req === "./native-frames") return {
+        animateNativeValue(val, from, to, duration) {
+          timingCalls.push({ val, cfg: { ...val.options, from, toValue: to, duration } });
+          return () => {};
+        },
+      };
       if (req === "./newest") return evalTs(newestPath);
       if (req === "./row-cascade") return evalTs(cascadePath);
       if (req === "./stream-reveal") return evalTs(streamRevealPath);

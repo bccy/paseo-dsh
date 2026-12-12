@@ -28,6 +28,7 @@ import { Animated, Easing, Image, Platform, View } from "react-native";
 import { useAppActive } from "./app-active";
 import { ringColorFor } from "./jobs-popover-layout";
 import { useNativeClock } from "./shared-native-clock";
+import { animateNativeValue } from "./native-frames";
 import {
   CHECK_BADGE_ICON,
   ERROR_BADGE_ICON,
@@ -152,38 +153,19 @@ export interface RowStatusIconProps {
   children: ReactNode;
 }
 
-function hasNativeAnimatedLoop(): boolean {
+function hasNativeAnimation(): boolean {
   return (
     !isWebPlatform() &&
     typeof Animated?.View !== "undefined" &&
     typeof Animated?.Value === "function" &&
-    typeof Animated?.timing === "function" &&
-    typeof Animated?.loop === "function"
-  );
-}
-
-function hasNativeAnimatedTiming(): boolean {
-  return (
-    !isWebPlatform() &&
-    typeof Animated?.View !== "undefined" &&
-    typeof Animated?.Value === "function" &&
-    typeof Animated?.timing === "function"
+    typeof Animated.Value.prototype?.setValue === "function"
   );
 }
 
 /**
  * The running base glyph's pulse curve, as one seamless native timeline:
  * `0 -> 1` with the host's in-out ease over the first half, back to `0` with
- * the same ease over the second half. Composing the two halves into a single
- * easing curve (instead of `Animated.sequence`) lets the shared native clock
- * loop without re-arming from JS every half period; the curve is exactly the
- * old two-timing shape because `inOut` is symmetric.
- *
- * The curve ends at 0 while `toValue` is 1, so the native frames driver must
- * treat the last sampled frame as the loop handover (RN >= 0.81 / current
- * Fabric hosts). This repo's mobile host is RN 0.86, where the last frame is
- * `easing(1) = 0`; the old Android driver that looped with `toValue` would flash
- * the glyph for one frame per cycle and is not a supported host.
+ * the same ease over the second half.
  */
 const PULSE_EASING = (() => {
   const easing = Easing as unknown as { ease?: unknown; inOut?: (curve: unknown) => unknown } | undefined;
@@ -208,7 +190,7 @@ function RunningBase({
   children: ReactNode;
 }): ReactElement {
   const web = isWebPlatform();
-  const canNative = hasNativeAnimatedLoop();
+  const canNative = hasNativeAnimation();
   const appActive = useAppActive(!web && canNative);
   // One shared native loop per profile: N running rows (or N corner rings)
   // share a single phase instead of re-arming N loops every period.
@@ -284,10 +266,10 @@ function PopBadge({
   children: ReactNode;
 }): ReactElement {
   const web = isWebPlatform();
-  const canNative = pop && hasNativeAnimatedTiming();
+  const canNative = pop && hasNativeAnimation();
   const progressRef = useRef<InstanceType<typeof Animated.Value> | null>(null);
   if (canNative && progressRef.current === null) {
-    progressRef.current = new Animated.Value(0);
+    progressRef.current = new Animated.Value(0, { useNativeDriver: true });
   }
 
   useEffect(() => {
@@ -297,23 +279,13 @@ function PopBadge({
     }
     if (!canNative || progressRef.current === null) return;
     const progress = progressRef.current;
-    progress.setValue(0);
     const ease =
       typeof Easing?.out === "function" && Easing?.back !== undefined
         ? Easing.out(Easing.back(1.6))
         : typeof Easing?.out === "function" && Easing?.cubic !== undefined
           ? Easing.out(Easing.cubic)
           : undefined;
-    const anim = Animated.timing(progress, {
-      toValue: 1,
-      duration: ROW_BADGE_POP_MS,
-      ...(ease !== undefined ? { easing: ease } : {}),
-      useNativeDriver: true,
-    });
-    anim.start();
-    return () => {
-      anim.stop();
-    };
+    return animateNativeValue(progress, 0, 1, ROW_BADGE_POP_MS, ease);
   }, [web, pop, canNative]);
 
   const innerStyle = {

@@ -25,7 +25,6 @@ import { useSettings, type PluginTimelineItemProps } from "@getpaseo/plugin/clie
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import {
   Animated,
-  Easing,
   Image,
   Platform,
   Pressable,
@@ -42,6 +41,7 @@ import {
   timelineStyleSettings,
 } from "../shared/settings";
 import { isAppActiveNow, useAppActive } from "./app-active";
+import { animateNativeValue, nativeFrameTime as nowMonotonicMs } from "./native-frames";
 import { subscribeDurationTick } from "./shared-duration-ticker";
 import { normalizeRowTimestamp, noteRender, useIsPulseOwner } from "./newest";
 import {
@@ -748,12 +748,6 @@ const NATIVE_MARQUEE_RETIRE_MARGIN_PX = 48;
 const NATIVE_MARQUEE_HANDOFF_LEAD_MS = 140;
 const NATIVE_MARQUEE_KEEP_RUNNING_MIN_MS = 160;
 
-function nowMonotonicMs(): number {
-  return typeof globalThis.performance?.now === "function"
-    ? globalThis.performance.now()
-    : Date.now();
-}
-
 interface NativeMarqueeController {
   readonly active: boolean;
   readonly resetKey: string | number;
@@ -772,9 +766,6 @@ interface NativeMarqueeController {
 }
 
 /**
- * Drives 60/120fps native-driver leftward marquee scrolling on iOS/Android via
- * a single shared `Animated.Value` with `useNativeDriver: true`.
- *
  * Uses dynamic backlog catch-up (including estimated off-window queued chunks)
  * so fast reasoning stays near the live tail, drains remaining tail smoothly on
  * settle before switching to static preview, freezes mounted-window/chunk
@@ -795,9 +786,8 @@ function useNativeSmoothMarquee(
     typeof Platform?.OS === "string" &&
     Platform.OS !== "web" &&
     typeof Animated?.Value === "function" &&
-    typeof Animated?.timing === "function" &&
-    typeof Animated?.View !== "undefined" &&
-    typeof Easing?.linear === "function";
+    typeof Animated.Value.prototype?.setValue === "function" &&
+    typeof Animated?.View !== "undefined";
 
   const chunkCacheRef = useRef<{ source: string; chunks: { text: string; end: number }[] }>({
     source: "",
@@ -819,8 +809,9 @@ function useNativeSmoothMarquee(
   const appActive = useAppActive(effectiveActive);
 
   const revealedRef = useRef<Animated.Value | null>(null);
+  const cancelMotion = useRef<(() => void) | null>(null);
   if (effectiveActive && revealedRef.current === null) {
-    revealedRef.current = new Animated.Value(0);
+    revealedRef.current = new Animated.Value(0, { useNativeDriver: true });
   }
 
   const chunkWidthsRef = useRef<number[]>([]);
@@ -1219,8 +1210,8 @@ function useNativeSmoothMarquee(
         lastVelocityAt: now,
         running: false,
       };
-      revealed.stopAnimation();
-      revealed.setValue(targetW);
+      cancelMotion.current?.();
+      cancelMotion.current = animateNativeValue(revealed, currentPx, targetW, 0);
       scheduleRetireRef.current();
       if (drainingRef.current && !hasQueuedTail) onDrainCompleteRef.current?.();
       return;
@@ -1241,8 +1232,8 @@ function useNativeSmoothMarquee(
           lastVelocityAt: now,
           running: false,
         };
-        revealed.stopAnimation();
-        revealed.setValue(targetW);
+        cancelMotion.current?.();
+        cancelMotion.current = animateNativeValue(revealed, currentPx, targetW, 0);
       }
       scheduleRetireRef.current();
       if (drainingRef.current && !hasQueuedTail) onDrainCompleteRef.current?.();
@@ -1305,12 +1296,8 @@ function useNativeSmoothMarquee(
       lastVelocityAt: now,
       running: true,
     };
-    Animated.timing(revealed, {
-      toValue: targetW,
-      duration: durationMs,
-      easing: Easing.linear,
-      useNativeDriver: true,
-    }).start(({ finished }) => {
+    cancelMotion.current?.();
+    cancelMotion.current = animateNativeValue(revealed, currentPx, targetW, durationMs, undefined, () => {
       if (
         runIdRef.current !== nextRunId ||
         animStateRef.current.runId !== nextRunId ||
@@ -1318,26 +1305,7 @@ function useNativeSmoothMarquee(
       ) {
         return;
       }
-      if (!finished) {
-        const cancelledPx = estimateRevealedPx();
-        const cancelledAt = nowMonotonicMs();
-        clearHandoffTimer();
-        clearRetireTimer();
-        animStateRef.current = {
-          runId: nextRunId,
-          fromPx: cancelledPx,
-          toPx: cancelledPx,
-          startedAt: cancelledAt,
-          durationMs: 0,
-          velocityPxPerSec: 0,
-          lastVelocityAt: cancelledAt,
-          running: false,
-        };
-        if (effectiveActiveRef.current) {
-          scheduleCoalescedKickRef.current();
-        }
-        return;
-      }
+      cancelMotion.current = null;
       const doneAt = nowMonotonicMs();
       const carryVelocity = animStateRef.current.velocityPxPerSec;
       animStateRef.current = {
@@ -1380,7 +1348,8 @@ function useNativeSmoothMarquee(
         lastVelocityAt: 0,
         running: false,
       };
-      revealedRef.current?.stopAnimation();
+      cancelMotion.current?.();
+      cancelMotion.current = null;
       revealedRef.current?.setValue(0);
     };
   }, [resetKey]);
@@ -1404,7 +1373,8 @@ function useNativeSmoothMarquee(
         lastVelocityAt: 0,
         running: false,
       };
-      revealed?.stopAnimation();
+      cancelMotion.current?.();
+      cancelMotion.current = null;
       revealed?.setValue(0);
       setRetireState((prev) =>
         prev.epoch === resetKey &&
@@ -1423,6 +1393,8 @@ function useNativeSmoothMarquee(
     }
     if (!effectiveActive || !appActive) {
       clearAllTimers();
+      cancelMotion.current?.();
+      cancelMotion.current = null;
       if (animStateRef.current.running) {
         const pausedPx = estimateRevealedPx();
         const pausedAt = nowMonotonicMs();
@@ -1437,7 +1409,6 @@ function useNativeSmoothMarquee(
           lastVelocityAt: pausedAt,
           running: false,
         };
-        revealed?.stopAnimation();
       }
       return;
     }
@@ -2951,9 +2922,8 @@ export function InlineThinking({
     typeof Platform?.OS === "string" &&
     Platform.OS !== "web" &&
     typeof Animated?.Value === "function" &&
-    typeof Animated?.timing === "function" &&
-    typeof Animated?.View !== "undefined" &&
-    typeof Easing?.linear === "function";
+    typeof Animated.Value.prototype?.setValue === "function" &&
+    typeof Animated?.View !== "undefined";
   const hasLiveMarquee = hasRaf || isNativeSmoothMarquee;
   // Ownership flips to `false` immediately when a newer tool row, thinking row,
   // or assistant reply mounts below this row (or when the agent turns idle).

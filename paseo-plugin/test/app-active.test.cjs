@@ -186,12 +186,24 @@ test("enabling a previously idle hook in the background never exposes one active
   mini.unmount();
 });
 
-test("SweepNative pauses loop in background and builds highlight subtree once per render (not 24x)", async () => {
+test("SweepNative pauses loop in background and builds highlight subtree once per render (not 24x)", async (context) => {
   const mini = createMiniReact();
   let appStateValue = "active";
   let changeHandler = null;
-  let loopStarts = 0;
-  let loopStops = 0;
+  const pending = new Map();
+  let frameId = 0;
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalCancel = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => {
+    pending.set(++frameId, fn);
+    return frameId;
+  };
+  globalThis.cancelAnimationFrame = (id) => pending.delete(id);
+  context.after(() => {
+    mini.unmount();
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.cancelAnimationFrame = originalCancel;
+  });
 
   class FakeAnimatedValue {
     constructor(v) {
@@ -226,17 +238,6 @@ test("SweepNative pauses loop in background and builds highlight subtree once pe
     Animated: {
       View: "AnimatedView",
       Value: FakeAnimatedValue,
-      // The shared clock probes `partial.start` and falls back to a fresh loop
-      // when the stub cannot resume mid-cycle; both paths are exercised below.
-      timing: () => ({}),
-      loop: () => ({
-        start() {
-          loopStarts += 1;
-        },
-        stop() {
-          loopStops += 1;
-        },
-      }),
     },
   };
 
@@ -267,9 +268,12 @@ test("SweepNative pauses loop in background and builds highlight subtree once pe
   const measuredTree = renderSweep();
   assert.equal(highlightBuilds, 1, "children(highlightColor) called once, not 24 times");
   assert.ok(measuredTree.props.children[1], "overlay mounted while foreground active");
-  assert.equal(loopStarts, 0, "sweep waits for its 120ms lead-in before animating");
+  assert.equal(pending.size, 0, "sweep waits for its 120ms lead-in before animating");
   await new Promise((resolve) => setTimeout(resolve, 180));
-  assert.equal(loopStarts, 1, "sweep loop runs after the lead-in");
+  assert.equal(pending.size, 1, "sweep loop runs after the lead-in");
+  const [id, callback] = pending.entries().next().value;
+  pending.delete(id);
+  callback();
 
   // Transition to background -> unmounts overlay, stops the shared clock.
   highlightBuilds = 0;
@@ -278,19 +282,17 @@ test("SweepNative pauses loop in background and builds highlight subtree once pe
   const bgTree = renderSweep();
   assert.equal(highlightBuilds, 0);
   assert.equal(bgTree.props.children[1], null, "overlay unmounted while backgrounded");
-  assert.equal(loopStops, 1, "shared loop stopped while backgrounded");
+  assert.equal(pending.size, 0, "shared loop stopped while backgrounded");
 
-  // Return to foreground -> overlay restored; a frozen phase resumes without
-  // the lead-in (the stub cannot resume mid-cycle, so it restarts the loop).
   appStateValue = "active";
   changeHandler("active");
   const fgTree = renderSweep();
   assert.equal(highlightBuilds, 1);
   assert.ok(fgTree.props.children[1], "overlay restored when foreground resumes");
-  assert.equal(loopStarts, 2, "foreground resume restarts the shared loop");
+  assert.equal(pending.size, 1, "foreground resume restarts the shared loop");
 
   mini.unmount();
-  assert.equal(loopStops, loopStarts, "no leaked native animation loops");
+  assert.equal(pending.size, 0, "no leaked native animation loops");
   resetAppActiveForTests();
 });
 
