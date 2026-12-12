@@ -124,10 +124,17 @@ export const INK_WAVE_MIN_WIDTH = 24;
 export const INK_WAVE_MAX_WIDTH = 160;
 /** Target per-glyph ink-bloom fade duration (ms) used to derive wave width and tail settle speed. */
 export const INK_GLYPH_FADE_MS = 360;
-/** Default transparent pre-layout lookahead; scales proportionally (~1.2 to ~2.2 lines) to cushion smooth height chase. */
+/** Default transparent pre-layout lookahead for non-paragraph blocks (~1.2 to ~2.2 lines). */
 export const INK_LOOKAHEAD_CHARS = 36;
 export const INK_LOOKAHEAD_MIN_CHARS = 24;
 export const INK_LOOKAHEAD_MAX_CHARS = 58;
+/** Wider intra-paragraph transparent lookahead (~2.8 to ~4.8 lines) used ONLY inside active plain paragraphs. */
+export const PARAGRAPH_LOOKAHEAD_MIN_CHARS = 56;
+export const PARAGRAPH_LOOKAHEAD_MAX_CHARS = 96;
+/** Cap cross-block transparent lookahead to <= 44 chars (~2 lines) for both mount timing AND pre-layout run budget. */
+export const CROSS_BLOCK_LOOKAHEAD_MAX_CHARS = 44;
+/** Extra leading headroom (in physical line heights) kept ahead of active line bottom so spring lag never touches the 16pt floor cushion. */
+export const SUBLINE_LEAD_LINES = 1.5;
 /** Proportional backlog-drain horizons (ms): smooths 100ms bridge packets and glides gently to a finish. */
 export const PACER_DEJITTER_HORIZON_MS = 260;
 export const PACER_COMPLETE_HORIZON_MS = 460;
@@ -201,12 +208,45 @@ export function stepDynamicWaveWidth(
   return Number(Math.max(INK_WAVE_MIN_WIDTH, Math.min(INK_WAVE_MAX_WIDTH, next)).toFixed(2));
 }
 
-/** Scale transparent lookahead proportionally to dynamic wave width (~1.2 to ~2.2 lines). */
+/** Scale compact transparent lookahead proportionally to dynamic wave width (~1.2 to ~2.2 lines). */
 export function dynamicLookaheadForWave(waveWidth: number): number {
   const safeWave = Number.isFinite(waveWidth) ? waveWidth : INK_WAVE_WIDTH;
   return Math.round(
     Math.max(INK_LOOKAHEAD_MIN_CHARS, Math.min(INK_LOOKAHEAD_MAX_CHARS, safeWave * 0.5)),
   );
+}
+
+/** Wider intra-paragraph transparent lookahead (~2.8 to ~4.8 lines) to cushion 1.5..2.5-line sub-line advance. */
+export function dynamicParagraphLookaheadForWave(waveWidth: number): number {
+  const safeWave = Number.isFinite(waveWidth) ? waveWidth : INK_WAVE_WIDTH;
+  return Math.round(
+    Math.max(PARAGRAPH_LOOKAHEAD_MIN_CHARS, Math.min(PARAGRAPH_LOOKAHEAD_MAX_CHARS, safeWave * 0.85)),
+  );
+}
+
+/**
+ * Scope-isolated lookahead budget for `buildWaveInkRuns`:
+ * - Unentered cross-block lookahead (`blockDisplayStart >= cursorDisplay`): capped at
+ *   `min(baseLookahead, CROSS_BLOCK_LOOKAHEAD_MAX_CHARS)` (<= 44 chars) so mounting a
+ *   dense short-line code block at distance 43 pre-lays out only ~1 char instead of dozens of lines.
+ * - Active plain `paragraph`: uses `dynamicParagraphLookaheadForWave` (56..96 chars).
+ * - Active non-paragraph blocks (`code`, `blockquote`, `bullet`, `ordered`, `heading`):
+ *   keeps the compact `dynamicLookaheadForWave` (24..58 chars) budget.
+ */
+export function resolveBlockLookaheadChars(
+  kind: InkBlockKind,
+  blockDisplayStart: number,
+  cursorDisplay: number,
+  waveWidth: number,
+): number {
+  const baseLookahead = dynamicLookaheadForWave(waveWidth);
+  if (Number.isFinite(cursorDisplay) && blockDisplayStart >= cursorDisplay) {
+    return Math.min(baseLookahead, CROSS_BLOCK_LOOKAHEAD_MAX_CHARS);
+  }
+  if (kind === "paragraph") {
+    return dynamicParagraphLookaheadForWave(waveWidth);
+  }
+  return baseLookahead;
 }
 
 /**
@@ -492,7 +532,10 @@ export function computeNativeLineFloorTargets(input: {
       const charRatio = clamp01((clampedCursorChars - cursorLineStart) / lineSpan);
       const f = clamp01(widthRatio * charRatio);
       const lineBottomY = blockTopPt + curLine.y + curLine.height;
-      sublineTargetPt = Math.max(visibleBottomPt, Number((lineBottomY + safetyPx + f * curLine.height).toFixed(2)));
+      sublineTargetPt = Math.max(
+        visibleBottomPt,
+        Number((lineBottomY + safetyPx + (SUBLINE_LEAD_LINES + f) * curLine.height).toFixed(2)),
+      );
     }
   }
 
@@ -1847,9 +1890,10 @@ export function countVisibleWaveBlocks(
     if (block.displayStart < reached) lo = mid + 1;
     else hi = mid;
   }
-  if (lookaheadChars > 0 && lo > 0 && lo < fullBlocks.length) {
+  const crossBlockLookahead = Math.min(lookaheadChars, CROSS_BLOCK_LOOKAHEAD_MAX_CHARS);
+  if (crossBlockLookahead > 0 && lo > 0 && lo < fullBlocks.length) {
     const nextBlock = fullBlocks[lo]!;
-    if (nextBlock.ink !== null && nextBlock.displayStart < Math.ceil(cursorDisplay + lookaheadChars)) {
+    if (nextBlock.ink !== null && nextBlock.displayStart < Math.ceil(cursorDisplay + crossBlockLookahead)) {
       return lo + 1;
     }
   }

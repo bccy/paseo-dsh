@@ -12,10 +12,15 @@ const {
   INK_FAST_FRAME_INTERVAL_MS,
   INK_FRAME_INTERVAL_MS,
   INK_LOOKAHEAD_CHARS,
+  INK_LOOKAHEAD_MAX_CHARS,
+  INK_LOOKAHEAD_MIN_CHARS,
   INK_WAVE_MAX_WIDTH,
   INK_WAVE_MIN_WIDTH,
   INK_WAVE_WIDTH,
   NATIVE_SCROLL_MIN_STEP_PT,
+  PARAGRAPH_LOOKAHEAD_MAX_CHARS,
+  PARAGRAPH_LOOKAHEAD_MIN_CHARS,
+  SUBLINE_LEAD_LINES,
   applyInlineStylesToRuns,
   buildWaveInkRuns,
   commonDisplayPrefixLen,
@@ -24,6 +29,7 @@ const {
   countVisibleWaveBlocks,
   createLiveStreamTracker,
   dynamicLookaheadForWave,
+  dynamicParagraphLookaheadForWave,
   hasGenUiFence,
   inkChromeAlpha,
   isStandaloneMarkdownImage,
@@ -31,6 +37,7 @@ const {
   parseSimpleInlineSpans,
   quantizeNativeScrollHeight,
   recordPauseTailWave,
+  resolveBlockLookaheadChars,
   retainedDisplayPrefixAfterMarkupStrip,
   sanitizeStreamingMarkdownPrefix,
   selectVisibleWaveBlocks,
@@ -546,10 +553,13 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
     "short live text must never prefix-match long historical messages",
   );
 
-  // Lookahead scales cleanly within ~1.2..2.2 lines (`[24, 58]`).
+  // Compact lookahead stays within ~1.2..2.2 lines (`[24, 58]`), while active plain paragraphs
+  // get the wider `[56, 96]` budget to cushion 1.5..2.5-line sub-line advance.
   assert.ok(dynamicLookaheadForWave(slowW) < dynamicLookaheadForWave(fastW));
-  assert.ok(dynamicLookaheadForWave(slowW) >= 24);
-  assert.ok(dynamicLookaheadForWave(fastW) <= 58);
+  assert.ok(dynamicLookaheadForWave(slowW) >= INK_LOOKAHEAD_MIN_CHARS);
+  assert.ok(dynamicLookaheadForWave(fastW) <= INK_LOOKAHEAD_MAX_CHARS);
+  assert.ok(dynamicParagraphLookaheadForWave(slowW) >= PARAGRAPH_LOOKAHEAD_MIN_CHARS);
+  assert.ok(dynamicParagraphLookaheadForWave(fastW) <= PARAGRAPH_LOOKAHEAD_MAX_CHARS);
 
   // Cross-block transparent lookahead: next ink paragraph pre-mounts invisibly (alpha=0)
   // before cursor reaches it so 60Hz height glides smoothly across paragraph breaks, while
@@ -2431,7 +2441,11 @@ test("computeNativeLineFloorTargets: continuous sub-line target across wraps, sh
   assert.ok(line0Start && line0Half && line0End && line1Start);
   assert.ok(line0Start.sublineTargetPt < line0Half.sublineTargetPt);
   assert.ok(line0Half.sublineTargetPt < line0End.sublineTargetPt);
-  assert.equal(line0End.sublineTargetPt, 12 + 21 + 4 + 21, "end of full line 0 reaches exact next-line baseline 58pt");
+  assert.equal(
+    line0End.sublineTargetPt,
+    12 + 21 + 4 + (SUBLINE_LEAD_LINES + 1) * 21,
+    "end of full line 0 reaches exact next-line leading baseline (Y + 4 + (1.5+1)*L)",
+  );
   assert.ok(
     Math.abs(line1Start.sublineTargetPt - line0End.sublineTargetPt) < 0.5,
     `wrap boundary must be continuous (line0End=${line0End.sublineTargetPt}, line1Start=${line1Start.sublineTargetPt})`,
@@ -2462,7 +2476,11 @@ test("computeNativeLineFloorTargets: continuous sub-line target across wraps, sh
     safetyPx: safety,
   });
   assert.ok(pausedAtEnd && pausedOvershoot);
-  assert.equal(pausedAtEnd.sublineTargetPt, 12 + 21 + 4 + 0.4 * 21, "40% half-line uses widthRatio=0.4 (45.4pt, not 58pt)");
+  assert.equal(
+    pausedAtEnd.sublineTargetPt,
+    12 + 21 + 4 + (SUBLINE_LEAD_LINES + 0.4) * 21,
+    "40% half-line uses widthRatio=0.4 plus leading headroom (clamped by measuredHeight in live render)",
+  );
   assert.equal(pausedOvershoot.sublineTargetPt, pausedAtEnd.sublineTargetPt, "tail wave cannot fabricate extra progress past laid-out width");
 
   // 3. Early explicit newline followed by line 2: stays monotonic with no overshoot.
@@ -2521,4 +2539,115 @@ test("computeNativeLineFloorTargets: continuous sub-line target across wraps, sh
     safetyPx: safety,
   });
   assert.equal(disabledWidth?.sublineTargetPt, undefined, "availableWidthPt=0 disables sub-line target");
+
+  // 6. 10-line high-throughput continuous paragraph simulation (60 cps & 120 cps):
+  //    With 1.5-line leading headroom + active-paragraph 56..96-char lookahead, the 60Hz spring
+  //    has ZERO hard-floor snaps from frame 0 and ZERO cushion-band interventions while cruising.
+  for (const speedCps of [60, 120]) {
+    const lineChars = 20;
+    const totalLines = 10;
+    const totalChars = lineChars * totalLines;
+    const simLines = Array.from({ length: totalLines }, (_, idx) => ({
+      text: "测".repeat(lineChars),
+      y: idx * 21,
+      width: availableWidth,
+      height: 21,
+    }));
+    let cursor = 1;
+    let h = 12 + 21 + 12; // initial 1-line natural height = 45pt
+    let v = 0;
+    let hardFloorHits = 0;
+    let cruiseFloorInterventions = 0;
+    const dt60 = 1000 / 60;
+    for (let f = 0; f < 240 && cursor < totalChars - lineChars; f += 1) {
+      cursor = Math.min(totalChars, cursor + (speedCps * dt60) / 1000);
+      const wave = speedCps >= 100 ? 72 : 46;
+      const lookahead = resolveBlockLookaheadChars("paragraph", 0, cursor, wave);
+      const laidOutLines = Math.min(totalLines, Math.ceil((cursor + lookahead) / lineChars));
+      const measuredH = 12 + laidOutLines * 21 + 12;
+      const visChars = Math.max(1, Math.floor(cursor - wave * 0.13));
+      const geom = computeNativeLineFloorTargets({
+        kind: "paragraph",
+        blockTopPt: 12,
+        availableWidthPt: availableWidth,
+        lines: simLines.slice(0, laidOutLines),
+        visibleChars: visChars,
+        predictedChars: visChars,
+        cursorCharsInBlock: cursor,
+        safetyPx: 4,
+      });
+      const targetH = Math.min(measuredH, Math.max(h, geom.sublineTargetPt, geom.visibleBottomPt));
+      const pureSpring = stepSmoothHeight(h, v, targetH, dt60);
+      const withFloor = stepHeightWithFloor(h, v, targetH, geom.visibleBottomPt, dt60, 0);
+      const safeFloor = Math.min(targetH, geom.visibleBottomPt);
+      if (pureSpring.height < safeFloor) {
+        hardFloorHits += 1;
+      }
+      if (f >= 6 && Math.abs(withFloor.height - pureSpring.height) > 0.01) {
+        cruiseFloorInterventions += 1;
+      }
+      h = withFloor.height;
+      v = withFloor.velocity;
+    }
+    assert.equal(hardFloorHits, 0, `${speedCps} cps 10-line wrap must have ZERO hard-floor snaps from frame 0`);
+    assert.equal(
+      cruiseFloorInterventions,
+      0,
+      `${speedCps} cps 10-line wrap must have ZERO cushion interventions once cruising, got ${cruiseFloorInterventions}`,
+    );
+  }
+
+  // 7. Cross-block lookahead isolation (P1 regression):
+  //    Long paragraph followed by a dense 20-line short code block (`a()\nb()\n...`).
+  //    Even at high waveWidth=120 (where active paragraph gets 96 chars), the moment the
+  //    code block mounts in cross-block lookahead at distance 43 chars ahead of cursor,
+  //    its actual `buildWaveInkRuns` budget MUST stay capped at 44 chars -> only 1 char
+  //    pre-laid out (1 line), NEVER 53 chars (~15 lines / +285pt height spike)!
+  const longPara = "这是一个较长的普通段落用来验证跨块预算严格隔离不会撑爆下方短行代码块。".repeat(4);
+  const denseShortCode = Array.from({ length: 20 }, (_, i) => `f${i}()`).join("\n");
+  const paraPlusCode = `${longPara}\n\n\`\`\`js\n${denseShortCode}\n\`\`\``;
+  const pcBlocks = splitStreamingMarkdownBlocks(paraPlusCode, true);
+  assert.equal(pcBlocks.length, 2);
+  assert.equal(pcBlocks[0].ink?.kind, "paragraph");
+  assert.equal(pcBlocks[1].ink?.kind, "code");
+  const codeBlock = pcBlocks[1];
+  const highWave = 120;
+  const cursorBeforeCode = codeBlock.displayStart - 43;
+  // Mount timing uses compact/44-char cross-block budget -> block 1 just becomes visible at distance 43.
+  const visCountAt43 = countVisibleWaveBlocks(
+    pcBlocks,
+    cursorBeforeCode,
+    totalBlockDisplayLength(pcBlocks),
+    dynamicLookaheadForWave(highWave),
+  );
+  assert.equal(visCountAt43, 2, "code block enters lookahead at distance 43 (< 44 cap)");
+  // Active paragraph gets wide 96-char budget, whereas pre-mounted code block gets <= 44 chars!
+  const activeParaBudget = resolveBlockLookaheadChars("paragraph", pcBlocks[0].displayStart, cursorBeforeCode, highWave);
+  const preMountedCodeBudget = resolveBlockLookaheadChars("code", codeBlock.displayStart, cursorBeforeCode, highWave);
+  const activeCodeBudget = resolveBlockLookaheadChars("code", codeBlock.displayStart, codeBlock.displayStart + 2, highWave);
+  assert.equal(activeParaBudget, 96, "active paragraph keeps wide 96-char intra-paragraph budget");
+  assert.equal(preMountedCodeBudget, 44, "pre-mounted cross-block code block is strictly capped at 44 chars");
+  assert.equal(activeCodeBudget, 58, "entered code block keeps original compact 58-char max budget");
+  const codeRunsAtMount = buildWaveInkRuns(
+    codeBlock.ink.text,
+    codeBlock.displayStart,
+    cursorBeforeCode,
+    0,
+    highWave,
+    preMountedCodeBudget,
+  );
+  const preLaidOutCodeText = codeRunsAtMount.map((r) => r.text).join("");
+  const preLaidOutCodeLines = preLaidOutCodeText.length > 0 ? preLaidOutCodeText.split("\n").length : 0;
+  assert.ok(
+    preLaidOutCodeText.length <= 6 && preLaidOutCodeLines <= 1,
+    `newly mounted short-line code block at dist=43 must pre-lay out <= 6 chars (word-snapped) / 1 line (not 53 chars / 10+ lines), got ${preLaidOutCodeText.length} chars / ${preLaidOutCodeLines} lines`,
+  );
+  // Verify the resulting 60Hz height step across that first-mount boundary stays gentle (no sudden multi-line lurch).
+  const beforeMountH = 180;
+  const afterMountMeasuredH = beforeMountH + 16 + 24 + preLaidOutCodeLines * 19; // gap + code padding + 1 line
+  const firstMountStep = stepSmoothHeight(beforeMountH, 50, afterMountMeasuredH, 1000 / 60);
+  assert.ok(
+    firstMountStep.height - beforeMountH <= 10,
+    `first-mount height step into short-line code block must stay gentle (<= 10pt), got +${(firstMountStep.height - beforeMountH).toFixed(2)}pt`,
+  );
 });

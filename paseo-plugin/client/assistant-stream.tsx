@@ -32,6 +32,7 @@ import {
   inkChromeAlpha,
   quantizeNativeScrollHeight,
   recordPauseTailWave,
+  resolveBlockLookaheadChars,
   retainedDisplayPrefixAfterMarkupStrip,
   sanitizeStreamingMarkdownPrefix,
   stepDynamicWaveWidth,
@@ -826,13 +827,19 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
         continue;
       }
 
+      const blockLookahead = resolveBlockLookaheadChars(
+        ink.kind,
+        block.displayStart,
+        effectiveCursor,
+        activeWaveWidth,
+      );
       const rawRuns = buildWaveInkRuns(
         ink.text,
         block.displayStart,
         effectiveCursor,
         effectiveSettled,
         activeWaveWidth,
-        activeLookahead,
+        blockLookahead,
         activeTailWaves,
       );
       const runs = applyInlineStylesToRuns(rawRuns, ink.spans);
