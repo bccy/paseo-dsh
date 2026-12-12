@@ -128,13 +128,13 @@ export const INK_GLYPH_FADE_MS = 360;
 export const INK_LOOKAHEAD_CHARS = 36;
 export const INK_LOOKAHEAD_MIN_CHARS = 24;
 export const INK_LOOKAHEAD_MAX_CHARS = 58;
-/** Wider intra-paragraph transparent lookahead (~2.8 to ~4.8 lines) used ONLY inside active plain paragraphs. */
-export const PARAGRAPH_LOOKAHEAD_MIN_CHARS = 56;
-export const PARAGRAPH_LOOKAHEAD_MAX_CHARS = 96;
+/** Wider intra-paragraph transparent lookahead (~3.3 to ~5.4 lines) used ONLY inside active plain paragraphs. */
+export const PARAGRAPH_LOOKAHEAD_MIN_CHARS = 66;
+export const PARAGRAPH_LOOKAHEAD_MAX_CHARS = 108;
 /** Cap cross-block transparent lookahead to <= 44 chars (~2 lines) for both mount timing AND pre-layout run budget. */
 export const CROSS_BLOCK_LOOKAHEAD_MAX_CHARS = 44;
-/** Extra leading headroom (in physical line heights) kept ahead of active line bottom so spring lag never touches the 16pt floor cushion. */
-export const SUBLINE_LEAD_LINES = 1.5;
+/** Extra leading headroom (in physical line heights) kept ahead of active line bottom so spring lag never touches the 16pt floor cushion even across paragraph breaks at 120cps. */
+export const SUBLINE_LEAD_LINES = 2.0;
 /** Proportional backlog-drain horizons (ms): smooths 100ms bridge packets and glides gently to a finish. */
 export const PACER_DEJITTER_HORIZON_MS = 260;
 export const PACER_COMPLETE_HORIZON_MS = 460;
@@ -216,11 +216,11 @@ export function dynamicLookaheadForWave(waveWidth: number): number {
   );
 }
 
-/** Wider intra-paragraph transparent lookahead (~2.8 to ~4.8 lines) to cushion 1.5..2.5-line sub-line advance. */
+/** Wider intra-paragraph transparent lookahead (~3.3 to ~5.4 lines) to cushion 2.0..3.0-line sub-line advance. */
 export function dynamicParagraphLookaheadForWave(waveWidth: number): number {
   const safeWave = Number.isFinite(waveWidth) ? waveWidth : INK_WAVE_WIDTH;
   return Math.round(
-    Math.max(PARAGRAPH_LOOKAHEAD_MIN_CHARS, Math.min(PARAGRAPH_LOOKAHEAD_MAX_CHARS, safeWave * 0.85)),
+    Math.max(PARAGRAPH_LOOKAHEAD_MIN_CHARS, Math.min(PARAGRAPH_LOOKAHEAD_MAX_CHARS, safeWave * 0.9)),
   );
 }
 
@@ -460,7 +460,13 @@ export function computeNativeLineFloorTargets(input: {
     cursorCharsInBlock,
     safetyPx,
   } = input;
-  if (!Number.isFinite(blockTopPt) || lines.length === 0 || visibleChars <= 0) return null;
+  if (
+    !Number.isFinite(blockTopPt) ||
+    lines.length === 0 ||
+    (visibleChars <= 0 && cursorCharsInBlock <= 0)
+  ) {
+    return null;
+  }
 
   let acc = 0;
   let targetLineIdx = lines.length - 1;
@@ -468,8 +474,8 @@ export function computeNativeLineFloorTargets(input: {
   let cursorLineIdx = lines.length - 1;
   let cursorLineStart = 0;
   let cursorLineEnd = 0;
-  let foundVis = false;
-  let foundPred = false;
+  let foundVis = visibleChars <= 0;
+  let foundPred = visibleChars <= 0;
   let foundCur = false;
   const clampedCursorChars = Math.max(0, cursorCharsInBlock);
 
@@ -496,25 +502,29 @@ export function computeNativeLineFloorTargets(input: {
     if (foundVis && foundPred && foundCur) break;
   }
 
-  const clampedPredictedIdx = Math.min(
-    lines.length - 1,
-    targetLineIdx + 1,
-    Math.max(targetLineIdx, predictedLineIdx),
-  );
-  const targetLine = lines[targetLineIdx]!;
-  const predictedLine = lines[clampedPredictedIdx]!;
-  if (!Number.isFinite(targetLine.y) || !Number.isFinite(targetLine.height)) return null;
-
   const padExtra = kind === "code" || kind === "blockquote" ? 12 : 0;
-  const visibleBottomPt =
-    Math.ceil(blockTopPt + padExtra + targetLine.y + targetLine.height) + safetyPx;
-  const predictedBottomPt =
-    Number.isFinite(predictedLine.y) && Number.isFinite(predictedLine.height)
-      ? Math.max(
-          visibleBottomPt,
-          Math.ceil(blockTopPt + padExtra + predictedLine.y + predictedLine.height) + safetyPx,
-        )
-      : visibleBottomPt;
+  let visibleBottomPt = 0;
+  let predictedBottomPt = 0;
+  if (visibleChars > 0) {
+    const clampedPredictedIdx = Math.min(
+      lines.length - 1,
+      targetLineIdx + 1,
+      Math.max(targetLineIdx, predictedLineIdx),
+    );
+    const targetLine = lines[targetLineIdx]!;
+    const predictedLine = lines[clampedPredictedIdx]!;
+    if (!Number.isFinite(targetLine.y) || !Number.isFinite(targetLine.height)) return null;
+
+    visibleBottomPt =
+      Math.ceil(blockTopPt + padExtra + targetLine.y + targetLine.height) + safetyPx;
+    predictedBottomPt =
+      Number.isFinite(predictedLine.y) && Number.isFinite(predictedLine.height)
+        ? Math.max(
+            visibleBottomPt,
+            Math.ceil(blockTopPt + padExtra + predictedLine.y + predictedLine.height) + safetyPx,
+          )
+        : visibleBottomPt;
+  }
 
   let sublineTargetPt: number | undefined;
   if (kind === "paragraph" && Number.isFinite(availableWidthPt) && availableWidthPt > 0) {
@@ -539,10 +549,89 @@ export function computeNativeLineFloorTargets(input: {
     }
   }
 
+  if (visibleBottomPt <= 0 && sublineTargetPt === undefined) return null;
+
   return {
     visibleBottomPt,
     predictedBottomPt,
     ...(sublineTargetPt !== undefined ? { sublineTargetPt } : {}),
+  };
+}
+
+export interface PacedSublineTargetState {
+  readonly pacedTarget: number;
+  readonly lastRawTarget: number;
+  readonly lastRawChangeMs: number;
+  readonly slopeEmaPtPerSec: number;
+}
+
+/**
+ * Zero-steady-lag slew limiter for continuous sub-line targets:
+ * - On steady intra-paragraph ramps (`delta <= 8pt`), learns the true real-time
+ *   pt/s slope via time-invariant EMA and tracks `rawTarget` with 0pt lag.
+ * - On abrupt step jumps (e.g. a +16pt paragraph gap or short-line wrap), spreads
+ *   the jump smoothly at `<= 1.22x` cruising slope (without feeding back spring
+ *   velocity) so scroll speed never surges to 2x across paragraph breaks.
+ */
+export function stepPacedSublineTarget(
+  prev: PacedSublineTargetState | null,
+  rawTarget: number,
+  currentHeight: number,
+  rateCps: number,
+  nowMs: number,
+  dtMs: number,
+  visibleFloorHeight = 0,
+): PacedSublineTargetState {
+  const safeRaw = Number.isFinite(rawTarget) && rawTarget > 0 ? rawTarget : 0;
+  const safeH = Number.isFinite(currentHeight) && currentHeight > 0 ? currentHeight : 0;
+  const safeFloor =
+    Number.isFinite(visibleFloorHeight) && visibleFloorHeight > 0
+      ? Math.min(safeRaw, visibleFloorHeight)
+      : 0;
+  const safeRate = Number.isFinite(rateCps) && rateCps > 0 ? rateCps : 0;
+  const clampedDt = Number.isFinite(dtMs) && dtMs > 0 ? Math.min(dtMs, 80) : 0;
+  const textEstPtPerSec = (safeRate * SMOOTH_HEIGHT_LINE_PX) / 20;
+
+  if (prev === null || prev.pacedTarget <= 0 || safeRaw < prev.pacedTarget - 1) {
+    return {
+      pacedTarget: Math.max(safeFloor, safeRaw),
+      lastRawTarget: safeRaw,
+      lastRawChangeMs: nowMs,
+      slopeEmaPtPerSec: textEstPtPerSec,
+    };
+  }
+
+  let slopeEma = prev.slopeEmaPtPerSec;
+  let lastRawTarget = prev.lastRawTarget;
+  let lastRawChangeMs = prev.lastRawChangeMs;
+  if (safeRaw > lastRawTarget + 0.05) {
+    const rawDelta = safeRaw - lastRawTarget;
+    const elapsedMs = Math.max(16, nowMs - lastRawChangeMs);
+    // Sampling-interval-aware continuity threshold: rejects discrete +16pt paragraph
+    // gaps at normal speeds while still learning genuine 300..450 cps bursts at 30Hz.
+    const expectedWindowDelta = (textEstPtPerSec * Math.min(elapsedMs, 100)) / 1000;
+    const maxContinuousDelta = Math.max(8, expectedWindowDelta * 1.45 + 3);
+    if (rawDelta <= maxContinuousDelta) {
+      const instRate = (rawDelta * 1000) / elapsedMs;
+      const blend = 1 - Math.exp(-Math.min(elapsedMs, 120) / 220);
+      slopeEma = slopeEma > 0 ? slopeEma + (instRate - slopeEma) * blend : instRate;
+    }
+    lastRawTarget = safeRaw;
+    lastRawChangeMs = nowMs;
+  }
+
+  const baseSlope =
+    slopeEma > 0 ? Math.max(slopeEma, textEstPtPerSec * 0.55) : textEstPtPerSec;
+  const capRatePtPerSec = baseSlope > 0 ? baseSlope * 1.22 + 8 : 75;
+  const maxStep = (capRatePtPerSec * clampedDt) / 1000;
+  // Never let the slew limiter hold `pacedTarget` below the real visible floor.
+  const pacedTarget = Math.min(safeRaw, Math.max(safeH, safeFloor, prev.pacedTarget + maxStep));
+
+  return {
+    pacedTarget,
+    lastRawTarget,
+    lastRawChangeMs,
+    slopeEmaPtPerSec: slopeEma,
   };
 }
 

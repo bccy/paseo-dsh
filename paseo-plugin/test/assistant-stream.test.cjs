@@ -46,6 +46,7 @@ const {
   splitStreamingMarkdownBlocks,
   stepDynamicWaveWidth,
   stepHeightWithFloor,
+  stepPacedSublineTarget,
   stepRevealPacer,
   stepSmoothHeight,
   stepTailWaves,
@@ -1884,6 +1885,9 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
 
       // Now append `\n\n` + paragraph 1: block 1 pre-mounts in transparent lookahead (`visibleCount === 2`).
       // Inner layout grows to 103pt (45 + 16 gap + 42 two lines).
+      // Because paragraph 0 already completed its text, the cursor enters paragraph 1 on frame 1 and
+      // paragraph 1 reports its sub-line target (`cursorCharsInBlock > 0`, even while `visibleChars === 0`)
+      // so height glides smoothly across the gap without surging to full lookahead or snapping +28.6pt.
       const adjTree1 = renderMsg({
         ...baseProps,
         agentId: "ag-subline-adj-para",
@@ -1893,19 +1897,20 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       assert.equal(adjProse1.visibleCount, 2, "3h: paragraph 1 pre-mounts in lookahead immediately");
       assert.equal(
         adjProse1.allowSublineTarget,
-        false,
-        "3h: trailing lookahead paragraph immediately releases paragraph 0's sub-line cap",
+        true,
+        "3h: adjacent plain paragraphs keep continuous sub-line handoff active (no premature surge to full lookahead)",
       );
       adjTree1.props.children.props.onLayout({ nativeEvent: { layout: { height: 103, width: 340 } } });
-      // Stale late callback from paragraph 0 (blockOffset=0) must NOT re-lock height at 45.4pt.
-      adjProse1.onNativeVisibleBottom(0, 37, 37, 45.4);
 
-      // Step 6 frames (100ms) while paragraph 1 starts fading in (before paragraph 1 reports floor 74pt):
-      // verify height is ALREADY gliding smoothly upward past 45.4pt during the transparent/early window!
+      // Step frames: on step 0 cursor enters paragraph 1 (`visibleChars === 0`, `cursorCharsInBlock > 0`)
+      // and paragraph 1 immediately reports its sublineTargetPt (`bottomPt = 0, subline = 86`) from cached geometry!
+      // Verify height ALREADY glides smoothly upward during the transparent window, stale blockOffset=0 callbacks
+      // are rejected, and there is ZERO single-frame ~28.6pt jump when paragraph 1 becomes visible.
       let adjPrevH = 45;
       let adjMaxStep = 0;
       let adjMaxBounce = 0;
       let preVisibleH = 45;
+      let reportedPara1Subline = false;
       let reportedPara1Floor = false;
       const para1Offset = adjProse1.fullBlocks[1].startOffset;
       for (let step = 0; step < 90 && activeRafs.size > 0; step += 1) {
@@ -1924,16 +1929,21 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
           if (curH < adjPrevH) adjMaxBounce = Math.max(adjMaxBounce, adjPrevH - curH);
           adjPrevH = curH;
         }
+        const curProse = curTree?.props?.children?.props?.children?.props;
+        // Frame 1 into paragraph 1 (still `visibleChars === 0`): report sublineTargetPt with `bottomPt = 0`.
+        if (!reportedPara1Subline && step === 0 && curProse?.onNativeVisibleBottom) {
+          reportedPara1Subline = true;
+          curProse.onNativeVisibleBottom(para1Offset, 0, 0, 86);
+        }
         if (step === 4) {
           preVisibleH = adjPrevH;
         }
-        const curProse = curTree?.props?.children?.props?.children?.props;
-        // Once cursor enters paragraph 1 (~step 5), report paragraph 1's first visible line (74pt)
-        // and verify that stale blockOffset=0 callbacks are rejected.
+        // Once paragraph 1's first glyph crosses alpha >= 0.05 (~step 5), report visible bottom (74pt)
+        // and verify stale blockOffset=0 callbacks are rejected.
         if (!reportedPara1Floor && step === 5 && curProse?.onNativeVisibleBottom) {
           reportedPara1Floor = true;
           curProse.onNativeVisibleBottom(0, 37, 37, 45.4); // stale block 0
-          curProse.onNativeVisibleBottom(para1Offset, 74, 95, 86); // live block 1
+          curProse.onNativeVisibleBottom(para1Offset, 74, 95, 92); // live block 1
         }
       }
       assert.ok(
@@ -1975,6 +1985,45 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       assert.equal(adjCompleteBounce, 0, "3h: complete after cross-paragraph handoff has 0pt downward rebound");
       assert.equal(activeRafs.size, 0, "3h: complete leaves 0 active rAFs");
       assert.equal(adjFinalTree?.props?.style, undefined, "3h: complete releases height clip cleanly");
+
+      // 3i. Trailing non-paragraph Ink block (dense code block) releases sublineTarget EARLY
+      //     during transparent lookahead (whereas empty code block does not prematurely release).
+      const paraCodePrefix = "短段落准备进入代码块。";
+      const paraWithEmptyCode = `${paraCodePrefix}\n\n\`\`\`js\n`;
+      const paraWithDenseCode = `${paraCodePrefix}\n\n\`\`\`js\n${Array.from({ length: 12 }, (_, i) => `f${i}()`).join("\n")}\n\`\`\``;
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-code-early",
+        item: { data: { text: paraWithEmptyCode, phase: "streaming", messageId: "msg-sc" } },
+      });
+      fakeNow += 1000 / 30;
+      {
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+      }
+      const scEmptyTree = renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-code-early",
+        item: { data: { text: paraWithEmptyCode, phase: "streaming", messageId: "msg-sc" } },
+      });
+      assert.equal(
+        scEmptyTree?.props?.children?.props?.children?.props?.allowSublineTarget,
+        true,
+        "3i: empty trailing code fence does NOT prematurely disable paragraph sub-line target",
+      );
+      const scDenseTree = renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-code-early",
+        item: { data: { text: paraWithDenseCode, phase: "streaming", messageId: "msg-sc" } },
+      });
+      const scDenseProse = scDenseTree?.props?.children?.props?.children?.props;
+      assert.equal(scDenseProse.visibleCount, 2, "3i: dense code block pre-mounts in lookahead");
+      assert.equal(
+        scDenseProse.allowSublineTarget,
+        false,
+        "3i: non-empty trailing code block releases paragraph sub-line cap EARLY before cursor crosses in",
+      );
 
       // 3f. Mid-stream huge reconnect (>600 chars) skips replaying old text, while a
       //     fresh first streaming packet up to 600 chars starts ink reveal at cursor 0
@@ -2625,7 +2674,7 @@ test("computeNativeLineFloorTargets: continuous sub-line target across wraps, sh
   const activeParaBudget = resolveBlockLookaheadChars("paragraph", pcBlocks[0].displayStart, cursorBeforeCode, highWave);
   const preMountedCodeBudget = resolveBlockLookaheadChars("code", codeBlock.displayStart, cursorBeforeCode, highWave);
   const activeCodeBudget = resolveBlockLookaheadChars("code", codeBlock.displayStart, codeBlock.displayStart + 2, highWave);
-  assert.equal(activeParaBudget, 96, "active paragraph keeps wide 96-char intra-paragraph budget");
+  assert.equal(activeParaBudget, 108, "active paragraph keeps wide 108-char intra-paragraph budget");
   assert.equal(preMountedCodeBudget, 44, "pre-mounted cross-block code block is strictly capped at 44 chars");
   assert.equal(activeCodeBudget, 58, "entered code block keeps original compact 58-char max budget");
   const codeRunsAtMount = buildWaveInkRuns(
@@ -2649,5 +2698,241 @@ test("computeNativeLineFloorTargets: continuous sub-line target across wraps, sh
   assert.ok(
     firstMountStep.height - beforeMountH <= 10,
     `first-mount height step into short-line code block must stay gentle (<= 10pt), got +${(firstMountStep.height - beforeMountH).toFixed(2)}pt`,
+  );
+
+  // 8. Early cursor-entry sub-line target (`visibleChars === 0, cursorCharsInBlock > 0`) +
+  //    continuous two-paragraph velocity gate (eliminates sudden upward surge across paragraph breaks):
+  //    The moment cursor crosses from paragraph 0 into paragraph 1 (even before any char in
+  //    paragraph 1 reaches alpha >= 0.05), `computeNativeLineFloorTargets` immediately returns
+  //    paragraph 1's sub-line target (`visibleBottomPt === 0`) so the spring glides smoothly
+  //    across the 16pt paragraph gap with ZERO sudden speed spike (peak <= 1.35x cruising speed).
+  const para2EarlyEntry = computeNativeLineFloorTargets({
+    kind: "paragraph",
+    blockTopPt: 12 + 5 * 21 + 16, // after a 5-line paragraph + 16pt gap = 133pt
+    availableWidthPt: availableWidth,
+    lines: twoFullLines,
+    visibleChars: 0,
+    predictedChars: 0,
+    cursorCharsInBlock: 1,
+    safetyPx: safety,
+  });
+  assert.ok(para2EarlyEntry, "cursorCharsInBlock > 0 must immediately produce sub-line target even when visibleChars === 0");
+  assert.equal(para2EarlyEntry.visibleBottomPt, 0, "visibleBottomPt stays 0 before any glyph hits alpha >= 0.05");
+  assert.equal(
+    para2EarlyEntry.sublineTargetPt,
+    Number((133 + 21 + 4 + (SUBLINE_LEAD_LINES + 1 / 20) * 21).toFixed(2)),
+    "early paragraph-2 entry produces exact continuous sub-line target from cached geometry",
+  );
+
+  // Simulate realistic 30Hz prose updates + 60Hz height steps across a 5-line paragraph 0 ->
+  // 16pt gap -> 5-line paragraph 1 at 40 / 60 / 120 cps using production `stepPacedSublineTarget` +
+  // `stepHeightWithFloor`: verify peak 60Hz velocity stays <= 1.30x cruise AND 0 floor interventions!
+  const lineChars = 20;
+  const p0Lines = Array.from({ length: 5 }, (_, i) => ({ text: "甲".repeat(lineChars), y: i * 21, width: availableWidth, height: 21 }));
+  const p1Lines = Array.from({ length: 5 }, (_, i) => ({ text: "乙".repeat(lineChars), y: i * 21, width: availableWidth, height: 21 }));
+  const p0Top = 12;
+  const p1Top = 12 + 5 * 21 + 16; // 133pt
+  const p0Len = 5 * lineChars; // 100
+  const totalTwoParaChars = p0Len * 2;
+  const dt60 = 1000 / 60;
+  const dt30 = 1000 / 30;
+  for (const speedCps of [40, 60, 120]) {
+    let simCursor = 1;
+    let simH = 12 + 21 + 12;
+    let simV = 0;
+    let simSubFloor = 0;
+    let simVisBottom = 0;
+    let measuredH = 12 + 4 * 21 + 12;
+    let pacedState = null;
+    let simNow = 1000;
+    let cruiseMaxVel = 0;
+    let crossGapMaxVel = 0;
+    let floorInterventions = 0;
+    const wave = speedCps >= 100 ? 72 : 46;
+    const paraLookahead = resolveBlockLookaheadChars("paragraph", 0, 1, wave);
+    for (let f = 0; f < 220 && simCursor < totalTwoParaChars - lineChars; f += 1) {
+      simNow += dt60;
+      if (f % 2 === 0) {
+        // Real production cadence: prose + geometry update at 30Hz while height steps at 60Hz.
+        simCursor = Math.min(totalTwoParaChars, simCursor + (speedCps * dt30) / 1000);
+        const inPara1 = simCursor >= p0Len;
+        const blockCursor = inPara1 ? simCursor - p0Len : simCursor;
+        const blockVis = Math.max(0, Math.floor(blockCursor - wave * 0.13));
+        const geom = computeNativeLineFloorTargets({
+          kind: "paragraph",
+          blockTopPt: inPara1 ? p1Top : p0Top,
+          availableWidthPt: availableWidth,
+          lines: inPara1 ? p1Lines : p0Lines,
+          visibleChars: blockVis,
+          predictedChars: blockVis,
+          cursorCharsInBlock: Math.max(0.25, blockCursor),
+          safetyPx: 4,
+        });
+        simSubFloor = Math.max(simSubFloor, simH, geom.sublineTargetPt);
+        if (geom.visibleBottomPt > 0) simVisBottom = Math.max(simVisBottom, geom.visibleBottomPt);
+        measuredH = inPara1
+          ? p1Top + Math.min(5, Math.ceil((blockCursor + paraLookahead) / lineChars)) * 21 + 12
+          : simCursor + 44 > p0Len
+            ? p1Top + Math.min(5, Math.ceil((simCursor + 44 - p0Len) / lineChars)) * 21 + 12
+            : p0Top + Math.min(5, Math.ceil((simCursor + paraLookahead) / lineChars)) * 21 + 12;
+      }
+      const rawTarget = Math.min(measuredH, simSubFloor);
+      pacedState = stepPacedSublineTarget(pacedState, rawTarget, simH, speedCps, simNow, dt60, simVisBottom);
+      const pureSpring = stepSmoothHeight(simH, simV, pacedState.pacedTarget, dt60);
+      const hs = stepHeightWithFloor(simH, simV, pacedState.pacedTarget, simVisBottom, dt60, 0);
+      if (f >= 6 && Math.abs(hs.height - pureSpring.height) > 0.01) {
+        floorInterventions += 1;
+      }
+      simH = hs.height;
+      simV = hs.velocity;
+      if (simCursor >= 35 && simCursor <= 80) {
+        cruiseMaxVel = Math.max(cruiseMaxVel, simV);
+      } else if (simCursor > 80 && simCursor <= 155) {
+        crossGapMaxVel = Math.max(crossGapMaxVel, simV);
+      }
+    }
+    assert.equal(
+      floorInterventions,
+      0,
+      `${speedCps} cps (30Hz prose / 60Hz height) two-paragraph handoff must have ZERO floor interventions, got ${floorInterventions}`,
+    );
+    assert.ok(
+      crossGapMaxVel <= cruiseMaxVel * 1.3,
+      `${speedCps} cps (30Hz prose / 60Hz height) cross-paragraph velocity must NOT surge (cruiseMax=${cruiseMaxVel.toFixed(1)}pt/s, crossGapMax=${crossGapMaxVel.toFixed(1)}pt/s)`,
+    );
+  }
+
+  // 9. P1-01 high-speed burst gate (30Hz prose / 60Hz height at 300 & 450 cps):
+  //    Verify sampling-interval-aware EMA learns high burst slopes (never blocked by the old 8pt cap),
+  //    `pacedTarget` NEVER undercuts real `visibleBottomPt`, and real visible clipping is strictly 0pt!
+  for (const burstCps of [300, 450]) {
+    const burstLines = Array.from({ length: 30 }, (_, i) => ({
+      text: "快".repeat(lineChars),
+      y: i * 21,
+      width: availableWidth,
+      height: 21,
+    }));
+    const totalBurstChars = burstLines.length * lineChars;
+    let bCursor = 1;
+    let bH = 45;
+    let bV = 0;
+    let bSubFloor = 0;
+    let bVisFloor = 37;
+    let bMeasuredH = 12 + 5 * 21 + 12;
+    let bPaced = null;
+    let bNow = 2000;
+    let maxClip = 0;
+    const bWave = 140;
+    const bLookahead = resolveBlockLookaheadChars("paragraph", 0, 1, bWave);
+    for (let f = 0; f < 140 && bCursor < totalBurstChars - lineChars; f += 1) {
+      bNow += dt60;
+      if (f % 2 === 0) {
+        bCursor = Math.min(totalBurstChars, bCursor + (burstCps * dt30) / 1000);
+        const visChars = Math.max(1, Math.floor(bCursor - bWave * 0.13));
+        const geom = computeNativeLineFloorTargets({
+          kind: "paragraph",
+          blockTopPt: 12,
+          availableWidthPt: availableWidth,
+          lines: burstLines,
+          visibleChars: visChars,
+          predictedChars: visChars,
+          cursorCharsInBlock: bCursor,
+          safetyPx: 4,
+        });
+        bSubFloor = Math.max(bSubFloor, bH, geom.sublineTargetPt);
+        bVisFloor = Math.max(bVisFloor, geom.visibleBottomPt);
+        bMeasuredH = 12 + Math.min(burstLines.length, Math.ceil((bCursor + bLookahead) / lineChars)) * 21 + 12;
+      }
+      const rawTarget = Math.min(bMeasuredH, bSubFloor);
+      const trueSafeFloor = Math.min(bMeasuredH, bVisFloor);
+      bPaced = stepPacedSublineTarget(bPaced, rawTarget, bH, burstCps, bNow, dt60, bVisFloor);
+      assert.ok(
+        bPaced.pacedTarget >= trueSafeFloor - 0.01,
+        `${burstCps} cps frame ${f}: pacedTarget (${bPaced.pacedTarget.toFixed(1)}) must NEVER undercut real visible floor (${trueSafeFloor.toFixed(1)})`,
+      );
+      const hs = stepHeightWithFloor(bH, bV, bPaced.pacedTarget, bVisFloor, dt60, 0);
+      bH = hs.height;
+      bV = hs.velocity;
+      maxClip = Math.max(maxClip, Math.max(0, trueSafeFloor - bH));
+    }
+    assert.equal(maxClip, 0, `${burstCps} cps sustained 30Hz/60Hz burst must keep real visible clipping strictly 0pt`);
+    assert.ok(
+      bPaced.slopeEmaPtPerSec >= (burstCps * 21) / 20 * 0.7,
+      `${burstCps} cps EMA must learn high burst slope instead of stalling at old 8pt cap (got ${bPaced.slopeEmaPtPerSec.toFixed(1)}pt/s)`,
+    );
+  }
+
+  // 10. P1-02 paragraph -> dense short-line code block crossing gate (30Hz prose / 60Hz height):
+  //     Releasing sub-line cap early when the code block enters <=44-char lookahead lets the
+  //     spring absorb upcoming code lines incrementally with bounded per-frame step (<= 10pt)
+  //     instead of snapping across 9 accumulated code lines on the boundary frame!
+  let pcCursor = 1;
+  let pcH = 45;
+  let pcV = 0;
+  let pcSubFloor = 0;
+  let pcVisFloor = 37;
+  let pcPaced = null;
+  let pcNow = 3000;
+  let maxCrossCodeStep = 0;
+  const codeStart = p0Len; // 100
+  const codeTop = p1Top; // 133
+  const denseLinesCount = 15;
+  const charsPerShortCodeLine = 5; // "f0()\n"
+  let pcMeasuredH = 12 + 4 * 21 + 12;
+  let pcSubActive = true;
+  for (let f = 0; f < 160 && pcCursor < codeStart + 40; f += 1) {
+    pcNow += dt60;
+    if (f % 2 === 0) {
+      pcCursor += (60 * dt30) / 1000;
+      const inCode = pcCursor >= codeStart;
+      const codePreMounted = pcCursor + 44 > codeStart;
+      pcSubActive = !inCode && !codePreMounted;
+      if (!inCode) {
+        const visChars = Math.max(1, Math.floor(pcCursor - 46 * 0.13));
+        const geom = computeNativeLineFloorTargets({
+          kind: "paragraph",
+          blockTopPt: p0Top,
+          availableWidthPt: availableWidth,
+          lines: p0Lines,
+          visibleChars: visChars,
+          predictedChars: visChars,
+          cursorCharsInBlock: pcCursor,
+          safetyPx: 4,
+        });
+        pcSubFloor = Math.max(pcSubFloor, pcH, geom.sublineTargetPt);
+        pcVisFloor = Math.max(pcVisFloor, geom.visibleBottomPt);
+      } else {
+        const codeVisChars = Math.max(1, Math.floor(pcCursor - codeStart - 46 * 0.13));
+        const codeVisLines = Math.min(denseLinesCount, Math.ceil(codeVisChars / charsPerShortCodeLine));
+        pcVisFloor = Math.max(pcVisFloor, codeTop + 12 + codeVisLines * 19 + 4);
+      }
+      if (codePreMounted) {
+        const codeBudgetChars = inCode
+          ? Math.max(1, pcCursor - codeStart + resolveBlockLookaheadChars("code", codeStart, pcCursor, 46))
+          : Math.max(1, pcCursor + 44 - codeStart);
+        const laidOutCodeLines = Math.min(denseLinesCount, Math.ceil(codeBudgetChars / charsPerShortCodeLine));
+        pcMeasuredH = codeTop + 24 + laidOutCodeLines * 19 + 12;
+      } else {
+        pcMeasuredH = p0Top + Math.min(5, Math.ceil((pcCursor + 66) / lineChars)) * 21 + 12;
+      }
+    }
+    let stepTarget = pcMeasuredH;
+    if (pcSubActive) {
+      const rawT = Math.min(pcMeasuredH, pcSubFloor);
+      pcPaced = stepPacedSublineTarget(pcPaced, rawT, pcH, 60, pcNow, dt60, pcVisFloor);
+      stepTarget = pcPaced.pacedTarget;
+    } else {
+      pcPaced = null;
+    }
+    const hs = stepHeightWithFloor(pcH, pcV, stepTarget, pcVisFloor, dt60, 0);
+    if (pcCursor >= codeStart - 50 && pcCursor <= codeStart + 15) {
+      maxCrossCodeStep = Math.max(maxCrossCodeStep, hs.height - pcH);
+    }
+    pcH = hs.height;
+    pcV = hs.velocity;
+  }
+  assert.ok(
+    maxCrossCodeStep <= 10,
+    `paragraph -> dense short-line code block crossing must stay smooth (<= 10pt/60Hz frame), got +${maxCrossCodeStep.toFixed(2)}pt`,
   );
 });

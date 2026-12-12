@@ -37,12 +37,14 @@ import {
   sanitizeStreamingMarkdownPrefix,
   stepDynamicWaveWidth,
   stepHeightWithFloor,
+  stepPacedSublineTarget,
   stepRevealPacer,
   stepTailWaves,
   totalBlockDisplayLength,
   updateStreamingMarkdownBlocks,
   type InkAlphaRun,
   type InkBlockKind,
+  type PacedSublineTargetState,
   type StreamingMarkdownBlock,
   type StyledInlineSpan,
   type TailWave,
@@ -382,7 +384,7 @@ const InkBlockView = memo(function InkBlockView({
   const predictedChars =
     visibleChars > 0 ? Math.min(laidOutChars, visibleChars + Math.max(0, predictedAdvanceChars)) : 0;
   const clampedCursorChars =
-    visibleChars > 0 ? Math.max(visibleChars, Math.min(laidOutChars, cursorCharsInBlock)) : 0;
+    laidOutChars > 0 ? Math.max(visibleChars, Math.min(laidOutChars, cursorCharsInBlock)) : 0;
   const visibleCharsRef = useRef<number>(visibleChars);
   visibleCharsRef.current = visibleChars;
   const predictedCharsRef = useRef<number>(predictedChars);
@@ -427,9 +429,15 @@ const InkBlockView = memo(function InkBlockView({
 
   // RN 0.86 ParagraphEventEmitter skips emitting `onTextLayout` when line metrics
   // are unchanged (e.g. alpha advancing over already pre-laid-out transparent text).
-  // Recompute visible, +1-line predicted, and sub-line targets from cached geometry.
+  // Recompute visible, +1-line predicted, and sub-line targets from cached geometry
+  // as soon as the cursor enters the block (even while leading chars are still <0.05 alpha)
+  // so paragraph transitions never expose unconsumed lookahead height to the spring.
   useEffect(() => {
-    if (shouldMeasureNative && onNativeVisibleBottom !== undefined && visibleChars > 0) {
+    if (
+      shouldMeasureNative &&
+      onNativeVisibleBottom !== undefined &&
+      (visibleChars > 0 || (allowSublineTarget && clampedCursorChars > 0))
+    ) {
       emitNativeVisibleBottom();
     }
   }, [shouldMeasureNative, onNativeVisibleBottom, visibleChars, predictedChars, clampedCursorChars, allowSublineTarget]);
@@ -978,6 +986,7 @@ export function StreamingAssistantMessage({
     sublineTargetFloor: number;
     sublineTargetActive: boolean;
     sublineTargetBlockOffset: number;
+    pacedSublineState: PacedSublineTargetState | null;
     allowSublineTarget: boolean;
     activeSublineBlockOffset: number;
     visibleBottomBlockOffset: number;
@@ -1135,6 +1144,7 @@ export function StreamingAssistantMessage({
         sublineTargetFloor: 0,
         sublineTargetActive: false,
         sublineTargetBlockOffset: -1,
+        pacedSublineState: null,
         allowSublineTarget: false,
         activeSublineBlockOffset: -1,
         visibleBottomBlockOffset: -1,
@@ -1312,6 +1322,7 @@ export function StreamingAssistantMessage({
       s.sublineTargetFloor = 0;
       s.sublineTargetActive = false;
       s.sublineTargetBlockOffset = -1;
+      s.pacedSublineState = null;
       s.visibleBottomBlockOffset = -1;
     } else if (targetLen > prev && s.cursorFloat > prev) {
       const paused = recordPauseTailWave(s.tailWaves, s.settledFloor, prev, s.cursorFloat, s.waveWidth);
@@ -1356,17 +1367,19 @@ export function StreamingAssistantMessage({
   const activeLookahead = dynamicLookaheadForWave(activeWaveWidth);
   const visibleCount = countVisibleWaveBlocks(fullBlocks, effectiveCursor, targetLen, activeLookahead);
 
-  // Sub-line target applies ONLY while streaming AND the trailing visible block
-  // reached by the cursor is a plain `paragraph` with NO subsequent non-empty
-  // block (neither RichMarkdownBlock nor transparent lookahead Ink block) mounted
-  // after it. The moment a next paragraph/block pre-mounts in transparent lookahead,
-  // release the previous paragraph's cap immediately so the 60Hz spring smoothly
-  // absorbs the paragraph gap and next first line ahead of visibility.
+  // Sub-line target applies while streaming whenever the cursor's active trailing
+  // block is a plain `paragraph` AND any trailing mounted block after it is also a
+  // plain `paragraph` (or an empty code block). Adjacent plain paragraphs hand off
+  // seamlessly across paragraph gaps via `stepPacedSublineTarget`, whereas a trailing
+  // `RichMarkdownBlock` or non-empty non-paragraph Ink block (`code`, `blockquote`,
+  // `bullet`, `ordered`, `heading`) releases the paragraph cap early while it is still
+  // pre-mounting in <=44-char lookahead so the spring absorbs its upcoming height
+  // smoothly instead of surging the instant the cursor crosses into it.
   let trailingAllowsSubline = false;
   let activeSublineBlockOffset = -1;
   if (!isComplete && visibleCount > 0) {
     let trailingActiveIdx = -1;
-    let hasTrailingBlock = false;
+    let hasTrailingNonParagraph = false;
     for (let i = visibleCount - 1; i >= 0; i -= 1) {
       const b = fullBlocks[i]!;
       const isEmptyCode = b.ink !== null && b.ink.kind === "code" && b.ink.text.length === 0;
@@ -1375,11 +1388,11 @@ export function StreamingAssistantMessage({
         trailingActiveIdx = i;
         break;
       }
-      if (!isEmptyCode) {
-        hasTrailingBlock = true;
+      if (!isEmptyCode && (b.ink === null || b.ink.kind !== "paragraph")) {
+        hasTrailingNonParagraph = true;
       }
     }
-    if (trailingActiveIdx >= 0 && !hasTrailingBlock) {
+    if (trailingActiveIdx >= 0 && !hasTrailingNonParagraph) {
       const tb = fullBlocks[trailingActiveIdx]!;
       if (tb.ink !== null && tb.ink.kind === "paragraph") {
         trailingAllowsSubline = true;
@@ -1389,8 +1402,10 @@ export function StreamingAssistantMessage({
   }
   s.allowSublineTarget = trailingAllowsSubline;
   s.activeSublineBlockOffset = activeSublineBlockOffset;
-  if (!trailingAllowsSubline || s.sublineTargetBlockOffset !== activeSublineBlockOffset) {
+  if (!trailingAllowsSubline) {
     s.sublineTargetActive = false;
+    s.sublineTargetBlockOffset = -1;
+    s.pacedSublineState = null;
   }
 
   const currentTargetHeight = resolveTargetHeight(s);
@@ -1421,6 +1436,7 @@ export function StreamingAssistantMessage({
           s.sublineTargetFloor = 0;
           s.sublineTargetActive = false;
           s.sublineTargetBlockOffset = -1;
+          s.pacedSublineState = null;
         }
         s.measuredWidth = nextW;
       }
@@ -1461,31 +1477,43 @@ export function StreamingAssistantMessage({
 
   const handleNativeVisibleBottom = useCallback(
     (blockOffset: number, bottomPt: number, predictedBottomPt?: number, sublineTargetPt?: number) => {
-      if (!Number.isFinite(bottomPt) || bottomPt <= 0) return;
+      const hasBottom = Number.isFinite(bottomPt) && bottomPt > 0;
+      const hasSubline = typeof sublineTargetPt === "number" && Number.isFinite(sublineTargetPt) && sublineTargetPt > 0;
+      if (!hasBottom && !hasSubline) return;
       // Ignore stale late layout callbacks from an earlier block once a newer block is active.
       if (blockOffset < s.visibleBottomBlockOffset) return;
-      s.visibleBottomBlockOffset = blockOffset;
-      s.visibleBottomHeight = bottomPt;
-      const hasSubline = typeof sublineTargetPt === "number" && Number.isFinite(sublineTargetPt) && sublineTargetPt > 0;
+      if (hasBottom) {
+        s.visibleBottomBlockOffset = blockOffset;
+        s.visibleBottomHeight = bottomPt;
+      }
       if (
         hasSubline &&
         !s.isComplete &&
         s.allowSublineTarget &&
         blockOffset === s.activeSublineBlockOffset
       ) {
+        s.visibleBottomBlockOffset = Math.max(s.visibleBottomBlockOffset, blockOffset);
         s.sublineTargetBlockOffset = blockOffset;
         s.sublineTargetActive = true;
-        s.sublineTargetFloor = Math.max(s.sublineTargetFloor, s.displayHeight, sublineTargetPt, bottomPt);
+        s.sublineTargetFloor = Math.max(
+          s.sublineTargetFloor,
+          s.displayHeight,
+          sublineTargetPt,
+          hasBottom ? bottomPt : 0,
+        );
         // Plain paragraphs using continuous sub-line target skip redundant +1-line omega boost.
         s.predictedBottomHeight = 0;
-      } else {
+      } else if (!s.allowSublineTarget || s.isComplete) {
         s.sublineTargetActive = false;
         s.sublineTargetBlockOffset = -1;
-        const safePredicted =
-          typeof predictedBottomPt === "number" && Number.isFinite(predictedBottomPt) && predictedBottomPt > bottomPt
-            ? predictedBottomPt
-            : bottomPt;
-        s.predictedBottomHeight = safePredicted;
+        s.pacedSublineState = null;
+        if (hasBottom) {
+          const safePredicted =
+            typeof predictedBottomPt === "number" && Number.isFinite(predictedBottomPt) && predictedBottomPt > bottomPt
+              ? predictedBottomPt
+              : bottomPt;
+          s.predictedBottomHeight = safePredicted;
+        }
       }
       const nextTarget = resolveTargetHeight(s);
       if (
@@ -1533,6 +1561,7 @@ export function StreamingAssistantMessage({
         s.sublineTargetFloor = 0;
         s.sublineTargetActive = false;
         s.sublineTargetBlockOffset = -1;
+        s.pacedSublineState = null;
         s.heightVel = 0;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
       } else if (isComplete && !textNeedsLoop && parseStreaming) {
@@ -1620,6 +1649,7 @@ export function StreamingAssistantMessage({
           s.sublineTargetFloor = 0;
           s.sublineTargetActive = false;
           s.sublineTargetBlockOffset = -1;
+          s.pacedSublineState = null;
         }
         s.displayHeight = settleHeight;
         s.lastRenderedHeight = settleHeight > 0 ? roundToPhysicalPixel(settleHeight) : 0;
@@ -1730,22 +1760,39 @@ export function StreamingAssistantMessage({
         const hDt =
           s.lastFrame === null ? Math.min(34, INK_FAST_FRAME_INTERVAL_MS) : Math.max(1, now - s.lastFrame);
         s.lastFrame = now;
-        const stepTargetHeight = resolveTargetHeight(s);
+        const rawStepTarget = resolveTargetHeight(s);
+        let effectiveStepTarget = rawStepTarget;
+        if (s.sublineTargetActive && !s.isComplete && rawStepTarget > 0) {
+          const nextPaced = stepPacedSublineTarget(
+            s.pacedSublineState,
+            rawStepTarget,
+            s.displayHeight,
+            s.rate,
+            now,
+            hDt,
+            s.visibleBottomHeight,
+          );
+          s.pacedSublineState = nextPaced;
+          effectiveStepTarget = nextPaced.pacedTarget;
+        } else {
+          s.pacedSublineState = null;
+        }
         const hStep = stepHeightWithFloor(
           s.displayHeight,
           s.heightVel,
-          stepTargetHeight,
+          effectiveStepTarget,
           s.visibleBottomHeight,
           hDt,
           s.sublineTargetActive ? 0 : s.predictedBottomHeight,
         );
         s.displayHeight = hStep.height;
         s.heightVel = hStep.velocity;
-        heightDone = hStep.settled;
+        heightDone =
+          hStep.settled && rawStepTarget - effectiveStepTarget <= SMOOTH_HEIGHT_EPSILON_PT;
         const nextRenderedHeight = quantizeNativeScrollHeight(
           s.displayHeight,
           s.lastRenderedHeight,
-          stepTargetHeight,
+          effectiveStepTarget,
           heightDone,
           Platform?.OS !== "web",
           roundToPhysicalPixel,
@@ -1768,6 +1815,7 @@ export function StreamingAssistantMessage({
           s.sublineTargetFloor = 0;
           s.sublineTargetActive = false;
           s.sublineTargetBlockOffset = -1;
+          s.pacedSublineState = null;
           s.visibleBottomHeight = 0;
           s.predictedBottomHeight = 0;
           s.visibleBottomBlockOffset = -1;
