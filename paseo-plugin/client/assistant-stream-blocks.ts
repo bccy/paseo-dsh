@@ -11,7 +11,21 @@
 
 export type InkBlockKind = "paragraph" | "heading" | "bullet" | "ordered" | "blockquote" | "code";
 
-export type InlineSpanStyle = "plain" | "bold" | "code";
+export type InlineSpanStyle = "plain" | "bold" | "italic" | "code" | "bold-code" | "link";
+
+/**
+ * Independent tail-fade cursor guarding characters before a pause boundary `end`
+ * with the exact `waveWidth` frozen at pause time, so resuming with a huge burst
+ * (which dynamically widens the main wave) never dims earlier glyphs back down
+ * and never snaps partially faded lines to `alpha = 1`.
+ */
+export interface TailWave {
+  /** Optional lower bound (default `0`); set to `block.displayStart` for block-scoped guards. */
+  readonly start?: number;
+  readonly end: number;
+  readonly cursor: number;
+  readonly waveWidth: number;
+}
 
 export interface StyledInlineSpan {
   readonly text: string;
@@ -78,7 +92,16 @@ const MATH_FENCE_RE = /^ {0,3}\$\$\s*$/;
  */
 const PLAIN_COMPLEX_MD_RE =
   /!\[|\[[^\]]*\]\(|\[[^\]]+\]\[|~~|\$|\\|<(?:https?:\/\/|[A-Za-z/])|(?:^|[\s(\[（【])(?:__[^\s_]|_[^_\s])/;
+/**
+ * Streaming-only complex Markdown gate: identical to `PLAIN_COMPLEX_MD_RE`
+ * except plain `[label](url)` links are parsed into `"link"` ink spans while
+ * streaming (then handed cleanly to host `<Markdown>` once ink settles so
+ * links keep native tap/menu behavior without popping mid-stream).
+ */
+const STREAMING_COMPLEX_MD_RE =
+  /!\[|\[[^\]]+\]\[|~~|\$|\\|<(?:https?:\/\/|[A-Za-z/])|(?:^|[\s(\[（【])(?:__[^\s_]|_[^_\s])/;
 const SIMPLE_INLINE_MD_RE = /[`*]/;
+const STREAMING_INLINE_MD_RE = /[`*[]/;
 const ATX_HEADING_BODY_RE = /^ {0,3}(#{1,6})\s+(.+)$/;
 const BULLET_BODY_RE = /^ {0,3}[-*+]\s+(.+)$/;
 const ORDERED_BODY_RE = /^ {0,3}(\d+[.)])\s+(.+)$/;
@@ -369,6 +392,170 @@ export function stepRevealPacer(
   return { cursorUtf16: nextCursor, rateCps: nextCursor >= settledTarget ? 0 : nextRate };
 }
 
+const EMPTY_TAIL_WAVES: readonly TailWave[] = [];
+
+function clamp01(v: number): number {
+  return v <= 0 ? 0 : v >= 1 ? 1 : v;
+}
+
+/**
+ * True iff `(otherCursor, otherWaveWidth)` produces clamped normalized fade
+ * progress `>= tw`'s progress at EVERY point `x in [settledFloor, tw.end]`.
+ * Because each curve is piecewise linear with breakpoints at `c - w` (1.0)
+ * and `c` (0.0), checking `[lo, hi]` plus every breakpoint clamped into
+ * `[lo, hi]` is mathematically necessary and sufficient — preventing premature
+ * eviction when `tw` has already saturated to `1.0` inside the interval while
+ * a wider main wave is still `< 1.0`.
+ */
+function isTailWaveOvertaken(
+  tw: TailWave,
+  settledFloor: number,
+  otherCursor: number,
+  otherWaveWidth: number,
+): boolean {
+  const safeOtherW = Math.max(1, otherWaveWidth);
+  const safeTwW = Math.max(1, tw.waveWidth);
+  const lo = Math.min(tw.end, Math.max(tw.start ?? 0, settledFloor));
+  const hi = tw.end;
+  const clampX = (x: number) => (x < lo ? lo : x > hi ? hi : x);
+  const points = [
+    lo,
+    hi,
+    clampX(tw.cursor - safeTwW),
+    clampX(otherCursor - safeOtherW),
+    clampX(tw.cursor),
+    clampX(otherCursor),
+  ];
+  for (let i = 0; i < points.length; i += 1) {
+    const x = points[i]!;
+    const otherT = clamp01((otherCursor - x) / safeOtherW);
+    const twT = clamp01((tw.cursor - x) / safeTwW);
+    if (otherT < twT - 1e-6) return false;
+  }
+  return true;
+}
+
+/**
+ * Record an active pause boundary when new text arrives while the cursor has
+ * already drifted past `prevEnd` into the tail-fade zone. Preserves the exact
+ * `waveWidth` active at pause time so subsequent dynamic widening never dims
+ * earlier glyphs backwards, while new text starts cleanly at `alpha = 0`.
+ */
+export function recordPauseTailWave(
+  tailWaves: readonly TailWave[],
+  settledFloor: number,
+  prevEnd: number,
+  prevCursor: number,
+  waveWidth = INK_WAVE_WIDTH,
+): { readonly tailWaves: readonly TailWave[]; readonly settledFloor: number } {
+  const safeWave = Math.max(1, waveWidth);
+  const alreadySolid = Math.floor(prevCursor - safeWave);
+  const nextSettled = Math.max(settledFloor, Math.min(prevEnd, alreadySolid));
+  const kept: TailWave[] = [];
+  for (let i = 0; i < tailWaves.length; i += 1) {
+    const tw = tailWaves[i]!;
+    if (tw.end <= nextSettled) continue;
+    if (tw.end > prevEnd) continue;
+    if (isTailWaveOvertaken(tw, nextSettled, prevCursor, safeWave)) continue;
+    kept.push(tw);
+  }
+  if (prevEnd > nextSettled && prevCursor > prevEnd) {
+    kept.push({ end: prevEnd, cursor: prevCursor, waveWidth: safeWave });
+  }
+  return { tailWaves: kept.length === 0 ? EMPTY_TAIL_WAVES : kept, settledFloor: nextSettled };
+}
+
+/**
+ * Advance all active pause `TailWave`s using each wave's own frozen `waveWidth`,
+ * promoting completed waves into `settledFloor` and pruning waves only when
+ * `(mainCursor, mainWaveWidth)` has overtaken them across their entire span.
+ */
+export function stepTailWaves(
+  tailWaves: readonly TailWave[],
+  settledFloor: number,
+  mainCursor: number,
+  dtMs: number,
+  mainWaveWidth = INK_WAVE_WIDTH,
+): { readonly tailWaves: readonly TailWave[]; readonly settledFloor: number } {
+  if (tailWaves.length === 0) return { tailWaves, settledFloor };
+  const safeMainWave = Math.max(1, mainWaveWidth);
+  const clampedDt = Number.isFinite(dtMs) && dtMs > 0 ? Math.min(dtMs, 80) : 0;
+
+  let nextSettled = settledFloor;
+  const nextWaves: TailWave[] = [];
+  for (let i = 0; i < tailWaves.length; i += 1) {
+    const tw = tailWaves[i]!;
+    if (tw.end <= nextSettled) continue;
+    const safeTwWave = Math.max(1, tw.waveWidth);
+    const tailRate = Math.max(24, (safeTwWave * 1000) / INK_GLYPH_FADE_MS);
+    const nextCursor = Math.min(tw.end + safeTwWave, tw.cursor + (tailRate * clampedDt) / 1000);
+    const twStart = tw.start ?? 0;
+    if (nextCursor >= tw.end + safeTwWave - 0.05 && twStart <= nextSettled) {
+      nextSettled = Math.max(nextSettled, tw.end);
+      continue;
+    }
+    const updated: TailWave =
+      twStart > 0
+        ? { start: twStart, end: tw.end, cursor: nextCursor, waveWidth: safeTwWave }
+        : { end: tw.end, cursor: nextCursor, waveWidth: safeTwWave };
+    if (isTailWaveOvertaken(updated, nextSettled, mainCursor, safeMainWave)) {
+      continue;
+    }
+    nextWaves.push(updated);
+  }
+  return { tailWaves: nextWaves.length === 0 ? EMPTY_TAIL_WAVES : nextWaves, settledFloor: nextSettled };
+}
+
+/**
+ * Compute how many leading display characters in `nextText` correspond to
+ * already-present text from `prevText` when a raw append causes inline markup
+ * delimiters (`[`, `]`, `](url)`, `*`, `` ` ``) in `prevText` to collapse (e.g.
+ * `A[文档]` + `(url)后续` -> display `A文档后续` retains 3 chars `A文档`, or
+ * `[文档](url) 正文 Markdown*斜体` + `*后续` retains the full shown prefix while
+ * only `后续` starts fresh at `alpha = 0`).
+ */
+export function retainedDisplayPrefixAfterMarkupStrip(prevText: string, nextText: string): number {
+  let i = 0;
+  let j = 0;
+  const nPrev = prevText.length;
+  const nNext = nextText.length;
+  while (i < nPrev && j < nNext) {
+    if (prevText.charCodeAt(i) === nextText.charCodeAt(j)) {
+      i += 1;
+      j += 1;
+      continue;
+    }
+    const ch = prevText[i]!;
+    if (ch === "[" || ch === "*" || ch === "`") {
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      i += 1;
+      if (i < nPrev && prevText[i] === "(") {
+        let p = i + 1;
+        let closed = false;
+        while (p < nPrev) {
+          const c = prevText[p]!;
+          if (c === "\n" || c === "(" || /\s/.test(c)) break;
+          if (c === ")") {
+            p += 1;
+            closed = true;
+            break;
+          }
+          p += 1;
+        }
+        if (closed || p === nPrev) {
+          i = p;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return j;
+}
+
 /** Build `0 -> 1` smoothstep ink runs plus a bounded transparent lookahead tail for one block. */
 export function buildWaveInkRuns(
   bodyText: string,
@@ -377,6 +564,7 @@ export function buildWaveInkRuns(
   settledFloorUtf16 = 0,
   waveWidth = INK_WAVE_WIDTH,
   lookaheadChars = INK_LOOKAHEAD_CHARS,
+  tailWaves?: readonly TailWave[],
 ): InkAlphaRun[] {
   const len = bodyText.length;
   if (len === 0) return [];
@@ -387,9 +575,25 @@ export function buildWaveInkRuns(
 
   const localCursor = cursorUtf16 - bodyStart;
   const localFloor = Math.max(0, Math.min(len, Math.floor(settledFloorUtf16 - bodyStart)));
+  let activeTailEnd = 0;
+  let hasRelevantTail = false;
+  if (tailWaves && tailWaves.length > 0) {
+    for (let i = 0; i < tailWaves.length; i += 1) {
+      const tw = tailWaves[i]!;
+      const twStart = tw.start ?? 0;
+      if (tw.end > bodyStart && twStart < bodyEnd) {
+        hasRelevantTail = true;
+        activeTailEnd = Math.max(activeTailEnd, Math.min(len, tw.end - bodyStart));
+      }
+    }
+  }
   const waveEnd = Math.min(
     len,
-    Math.max(localFloor, snapUtf16GraphemeBoundary(bodyText, Math.ceil(localCursor))),
+    Math.max(
+      localFloor,
+      activeTailEnd > 0 ? snapUtf16GraphemeBoundary(bodyText, activeTailEnd) : 0,
+      snapUtf16GraphemeBoundary(bodyText, Math.ceil(localCursor)),
+    ),
   );
   const settledEnd = Math.min(
     waveEnd,
@@ -437,13 +641,27 @@ export function buildWaveInkRuns(
   let transparentStart = waveEnd;
   for (let pos = settledEnd; pos < waveEnd; ) {
     const nextPos = snapUtf16GraphemeBoundary(bodyText, pos + 1);
-    const t = Math.max(0, Math.min(1, (localCursor - pos) / waveWidth));
+    let t = clamp01((localCursor - pos) / waveWidth);
+    if (hasRelevantTail && tailWaves && pos < activeTailEnd) {
+      const globalPos = bodyStart + pos;
+      for (let ti = 0; ti < tailWaves.length; ti += 1) {
+        const tw = tailWaves[ti]!;
+        if (globalPos >= (tw.start ?? 0) && globalPos < tw.end) {
+          const tTail = clamp01((tw.cursor - globalPos) / Math.max(1, tw.waveWidth));
+          if (tTail > t) t = tTail;
+        }
+      }
+    }
     const alpha = Number((t * t * (3 - 2 * t)).toFixed(3));
-    if (alpha <= INK_BLOOM_MIN_ALPHA) {
+    if (alpha <= INK_BLOOM_MIN_ALPHA && pos >= activeTailEnd) {
       transparentStart = pos;
       break;
     }
-    pushSpan(pos, nextPos, alpha);
+    if (alpha <= INK_BLOOM_MIN_ALPHA) {
+      pushSpan(pos, nextPos, 0);
+    } else {
+      pushSpan(pos, nextPos, alpha);
+    }
     pos = nextPos;
   }
 
@@ -505,16 +723,76 @@ function hasComplexMarkdownOutsideCode(rawBody: string, streaming: boolean): boo
     outside += rawBody.slice(i, nextTick);
     i = nextTick;
   }
-  return PLAIN_COMPLEX_MD_RE.test(outside);
+  return (streaming ? STREAMING_COMPLEX_MD_RE : PLAIN_COMPLEX_MD_RE).test(outside);
+}
+
+const UNICODE_PUNCT_OR_SYMBOL_RE = /[\p{P}\p{S}]/u;
+
+function isFlankingPunct(ch: string | undefined): boolean {
+  return ch !== undefined && UNICODE_PUNCT_OR_SYMBOL_RE.test(ch);
+}
+
+/** CommonMark 6.2 left-flanking check for single `*` (rejects `a*(b+c)*d`, `x*(-1)*y`, `a * b`). */
+function isLeftFlankingSingleStar(raw: string, idx: number): boolean {
+  const after = raw[idx + 1];
+  if (after === undefined || /\s/.test(after)) return false;
+  if (!isFlankingPunct(after)) return true;
+  if (idx === 0) return true;
+  const before = raw[idx - 1]!;
+  return /\s/.test(before) || isFlankingPunct(before);
+}
+
+/** CommonMark 6.2 right-flanking check for single `*`. */
+function isRightFlankingSingleStar(raw: string, idx: number): boolean {
+  const before = raw[idx - 1];
+  if (before === undefined || /\s/.test(before)) return false;
+  if (!isFlankingPunct(before)) return true;
+  if (idx === raw.length - 1) return true;
+  const after = raw[idx + 1]!;
+  return /\s/.test(after) || isFlankingPunct(after);
+}
+
+type BoldScanResult =
+  | { readonly kind: "closed"; readonly close: number }
+  | { readonly kind: "unclosed"; readonly end: number }
+  | { readonly kind: "complex" };
+
+/** Scan from after `**` to its matching `**`, skipping valid inline `` `code` `` spans inside bold. */
+function scanBoldClose(rawBody: string, start: number): BoldScanResult {
+  const len = rawBody.length;
+  let p = start;
+  while (p < len) {
+    const ch = rawBody[p]!;
+    if (ch === "`") {
+      if (rawBody[p + 1] === "`") return { kind: "complex" };
+      const closeTick = rawBody.indexOf("`", p + 1);
+      if (closeTick === -1) return { kind: "unclosed", end: len };
+      if (closeTick === p + 1) return { kind: "complex" };
+      p = closeTick + 1;
+      continue;
+    }
+    if (ch === "*") {
+      if (rawBody[p + 1] === "*") {
+        if (rawBody[p + 2] === "*") return { kind: "complex" };
+        return { kind: "closed", close: p };
+      }
+      if (p === len - 1) return { kind: "unclosed", end: p };
+      return { kind: "complex" };
+    }
+    p += 1;
+  }
+  return { kind: "unclosed", end: len };
 }
 
 /**
- * Parse lightweight inline `**bold**` and `` `code` `` spans so normal prose,
+ * Parse lightweight inline `**bold**`, `` `code` ``, `` **`bold-code`** ``,
+ * `*italic*`, and (while streaming) plain `[label](url)` spans so normal prose,
  * headings, lists, and blockquotes stream smoothly character-by-character
  * instead of popping in as whole-block `<RichMarkdownBlock>` jumps.
  *
- * Returns `null` for complex inline Markdown (links, images, italics, math,
- * escapes, multi-backtick code, `__bold__`) so host `<Markdown>` owns those faithfully.
+ * Returns `null` for complex inline Markdown (images, formatted links like
+ * `[**doc**](url)`, math, escapes, multi-backtick code, `__bold__`, or any link
+ * once `streaming === false`) so host `<Markdown>` owns those faithfully.
  * When `streaming` is `false` (complete), unmatched `` ` ``, `*`, or `**` are
  * preserved verbatim so completed replies never drop source characters.
  */
@@ -524,7 +802,8 @@ export function parseSimpleInlineSpans(
 ): { text: string; spans: readonly StyledInlineSpan[] } | null {
   if (rawBody.length === 0) return null;
   if (hasComplexMarkdownOutsideCode(rawBody, streaming)) return null;
-  if (!SIMPLE_INLINE_MD_RE.test(rawBody)) {
+  const triggerRe = streaming ? STREAMING_INLINE_MD_RE : SIMPLE_INLINE_MD_RE;
+  if (!triggerRe.test(rawBody)) {
     return { text: rawBody, spans: [] };
   }
 
@@ -547,6 +826,31 @@ export function parseSimpleInlineSpans(
       spans.push({ text: seg, style, start, end: start + seg.length });
     }
     out += seg;
+  };
+
+  /** Emit bold inner text, turning paired `` `code` `` spans inside into `"bold-code"`. */
+  const appendBoldContent = (inner: string, allowUnclosedCode: boolean): boolean => {
+    let p = 0;
+    const n = inner.length;
+    while (p < n) {
+      const tick = inner.indexOf("`", p);
+      if (tick === -1) {
+        appendSpan(inner.slice(p), "bold");
+        return true;
+      }
+      if (tick > p) appendSpan(inner.slice(p, tick), "bold");
+      if (inner[tick + 1] === "`") return false;
+      const closeTick = inner.indexOf("`", tick + 1);
+      if (closeTick === -1) {
+        if (!allowUnclosedCode) return false;
+        appendSpan(inner.slice(tick + 1), "bold-code");
+        return true;
+      }
+      if (closeTick === tick + 1) return false;
+      appendSpan(inner.slice(tick + 1, closeTick), "bold-code");
+      p = closeTick + 1;
+    }
+    return true;
   };
 
   while (i < len) {
@@ -572,6 +876,49 @@ export function parseSimpleInlineSpans(
       i = close + 1;
       continue;
     }
+    if (streaming && ch === "[") {
+      // Plain `[label](url)` links stream smoothly in link color and hand off to
+      // host `<Markdown>` once ink finishes so completed links stay interactive.
+      let closeBracket = -1;
+      for (let p = i + 1; p < len; p += 1) {
+        const c = rawBody[p]!;
+        if (c === "\n" || c === "[") break;
+        if (c === "]") {
+          closeBracket = p;
+          break;
+        }
+      }
+      if (closeBracket > i && rawBody[closeBracket + 1] === "(") {
+        const label = rawBody.slice(i + 1, closeBracket);
+        // Formatted links (`[**doc**](url)`, `` [`code`](url) ``) or empty labels stay on host `<Markdown>`.
+        if (label.length === 0 || /[*`[\]\n]/.test(label)) {
+          return null;
+        }
+        const urlStart = closeBracket + 2;
+        let closeParen = -1;
+        for (let p = urlStart; p < len; p += 1) {
+          const c = rawBody[p]!;
+          if (c === "\n" || c === "(" || /\s/.test(c)) return null;
+          if (c === ")") {
+            closeParen = p;
+            break;
+          }
+        }
+        if (closeParen === -1) {
+          // Mid-stream URL still arriving: show clean styled label without exposing raw URL.
+          appendSpan(label, "link");
+          break;
+        }
+        if (closeParen === urlStart) return null;
+        appendSpan(label, "link");
+        i = closeParen + 1;
+        continue;
+      }
+      // Plain `[text]` not followed by `(`: emit literal `[` and continue.
+      appendSpan("[", "plain");
+      i += 1;
+      continue;
+    }
     if (ch === "*") {
       if (rawBody[i + 1] !== "*") {
         // Bare trailing `*`: withhold mid-stream, preserve verbatim once complete (`src/*`).
@@ -583,7 +930,53 @@ export function parseSimpleInlineSpans(
           }
           break;
         }
-        return null;
+        // CommonMark flanking & glob safety: reject `a * b`, `src/*.ts`, `a*(b+c)*d`, `x*(-1)*y`.
+        if (!isLeftFlankingSingleStar(rawBody, i) || (i > 0 && rawBody[i - 1] === "/")) {
+          return null;
+        }
+        // Scan for matching closing single `*` (no nested `*` or backticks).
+        let closeItalic = -1;
+        for (let p = i + 1; p < len; p += 1) {
+          const c = rawBody[p]!;
+          if (c === "`") return null;
+          if (c === "*") {
+            if (rawBody[p + 1] === "*") return null;
+            closeItalic = p;
+            break;
+          }
+        }
+        if (closeItalic === -1) {
+          if (!streaming) {
+            appendSpan("*", "plain");
+            i += 1;
+            continue;
+          }
+          // Mid-stream unclosed `*` after an identifier char (e.g. `Markdown*斜体`):
+          // keep literal `*` on the Ink path instead of flipping to RichMarkdownBlock
+          // and back once the closing `*` arrives.
+          const prevCh = i > 0 ? rawBody[i - 1]! : "";
+          if (i > 0 && /[A-Za-z0-9_/]/.test(prevCh)) {
+            appendSpan("*", "plain");
+            i += 1;
+            continue;
+          }
+          appendSpan(rawBody.slice(i + 1), "italic");
+          break;
+        }
+        if (!isRightFlankingSingleStar(rawBody, closeItalic)) {
+          return null;
+        }
+        const innerItalic = rawBody.slice(i + 1, closeItalic);
+        if (
+          innerItalic.length === 0 ||
+          /\s/.test(innerItalic[0]!) ||
+          /\s/.test(innerItalic[innerItalic.length - 1]!)
+        ) {
+          return null;
+        }
+        appendSpan(innerItalic, "italic");
+        i = closeItalic + 1;
+        continue;
       }
       if (rawBody[i + 2] === "*") return null;
       // CommonMark flanking rule: `**` followed by whitespace (e.g. Python `x ** 2 + y ** 2`
@@ -591,37 +984,41 @@ export function parseSimpleInlineSpans(
       if (i + 2 < len && /\s/.test(rawBody[i + 2]!)) {
         return null;
       }
-      const close = rawBody.indexOf("**", i + 2);
-      if (close === -1) {
+      const boldScan = scanBoldClose(rawBody, i + 2);
+      if (boldScan.kind === "complex") return null;
+      if (boldScan.kind === "unclosed") {
         if (!streaming) {
           // Completed message: unmatched `**` (`abc**`) stays literal verbatim.
           appendSpan("**", "plain");
           i += 2;
           continue;
         }
-        // Streaming mid-bold: render already-arrived bold chars smoothly.
-        let end = len;
-        if (rawBody[end - 1] === "*") end -= 1;
-        const innerOpen = rawBody.slice(i + 2, end);
-        appendSpan(innerOpen, "bold");
+        // Streaming mid-bold (including mid-`**`code`): render arrived chars smoothly.
+        const innerOpen = rawBody.slice(i + 2, boldScan.end);
+        if (!appendBoldContent(innerOpen, true)) return null;
         break;
       }
-      const inner = rawBody.slice(i + 2, close);
+      const inner = rawBody.slice(i + 2, boldScan.close);
       if (
         inner.length === 0 ||
-        inner.includes("`") ||
-        inner.includes("*") ||
         /\s/.test(inner[0]!) ||
         /\s/.test(inner[inner.length - 1]!)
       ) {
         return null;
       }
-      appendSpan(inner, "bold");
-      i = close + 2;
+      if (!appendBoldContent(inner, false)) return null;
+      i = boldScan.close + 2;
       continue;
     }
     let next = i + 1;
-    while (next < len && rawBody[next] !== "`" && rawBody[next] !== "*") next += 1;
+    while (
+      next < len &&
+      rawBody[next] !== "`" &&
+      rawBody[next] !== "*" &&
+      (!streaming || rawBody[next] !== "[")
+    ) {
+      next += 1;
+    }
     const plainChunk = rawBody.slice(i, next);
     appendSpan(plainChunk, "plain");
     i = next;

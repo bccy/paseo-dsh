@@ -27,6 +27,8 @@ const {
   isStandaloneMarkdownImage,
   parseInkBlock,
   parseSimpleInlineSpans,
+  recordPauseTailWave,
+  retainedDisplayPrefixAfterMarkupStrip,
   sanitizeStreamingMarkdownPrefix,
   selectVisibleWaveBlocks,
   shouldStreamAssistantMessage,
@@ -35,6 +37,7 @@ const {
   stepDynamicWaveWidth,
   stepRevealPacer,
   stepSmoothHeight,
+  stepTailWaves,
   totalBlockDisplayLength,
   updateStreamingMarkdownBlocks,
 } = require("../client/assistant-stream-blocks.ts");
@@ -113,7 +116,20 @@ test("parseInkBlock tracks exact bodyStart/bodyEnd for headings, lists, blockquo
       { text: " 的行", style: "plain", start: 12, end: 15 },
     ],
   });
-  assert.equal(parseInkBlock("包含 [链接](https://example.com) 的行", 0), null);
+  // Plain inline links stream on ink wave (link style), then hand off to host Markdown when complete.
+  assert.deepEqual(parseInkBlock("包含 [链接](https://example.com) 的行", 0, true), {
+    kind: "paragraph",
+    text: "包含 链接 的行",
+    bodyStart: 0,
+    bodyEnd: 8,
+    spans: [
+      { text: "包含 ", style: "plain", start: 0, end: 3 },
+      { text: "链接", style: "link", start: 3, end: 5 },
+      { text: " 的行", style: "plain", start: 5, end: 8 },
+    ],
+  });
+  assert.equal(parseInkBlock("包含 [链接](https://example.com) 的行", 0, false), null);
+  assert.equal(parseInkBlock("包含 [**链接**](https://example.com) 的行", 0, true), null);
   assert.equal(parseInkBlock("| a | b |", 0), null);
 });
 
@@ -340,11 +356,51 @@ test("parseSimpleInlineSpans and applyInlineStylesToRuns stream bold/code spans 
   assert.ok(techLine !== null, "technical inline code and range tildes must stay on smooth ink-wave path");
   assert.equal(techLine.spans.filter((s) => s.style === "code").length, 4);
 
-  // Complex inline Markdown outside backticks (links, math, strikethrough, HTML) delegates to host Markdown.
-  assert.equal(parseSimpleInlineSpans("看 [文档](https://a.b)"), null);
+  // Complex inline Markdown outside backticks (formatted links, completed links, math, strikethrough, HTML) delegates to host Markdown.
+  assert.equal(parseSimpleInlineSpans("看 [文档](https://a.b)", false), null);
+  assert.equal(parseSimpleInlineSpans("看 [**文档**](https://a.b)", true), null);
   assert.equal(parseSimpleInlineSpans("公式 $x+1$"), null);
   assert.equal(parseSimpleInlineSpans("删除 ~~旧文案~~ 内容"), null);
   assert.equal(parseSimpleInlineSpans("斜体 _emphasis_ 文本"), null);
+
+  // Bold inline code (**`code`**) and strict CommonMark *italic* stay on smooth ink-wave path.
+  const boldCode = parseSimpleInlineSpans("专为 **`efe8886`** 与 **混合 `x ** 2` 运算** 准备的 *丝滑* 段落", true);
+  assert.ok(boldCode !== null, "bold inline code and *italic* must stay on ink-wave path");
+  assert.equal(boldCode.text, "专为 efe8886 与 混合 x ** 2 运算 准备的 丝滑 段落");
+  assert.deepEqual(
+    boldCode.spans.filter((s) => s.style !== "plain").map((s) => [s.style, s.text]),
+    [
+      ["bold-code", "efe8886"],
+      ["bold", "混合 "],
+      ["bold-code", "x ** 2"],
+      ["bold", " 运算"],
+      ["italic", "丝滑"],
+    ],
+  );
+  // Mid-stream unclosed **`code` and mid-stream [label](partial-url never flip to RichMarkdownBlock or leak raw URLs.
+  assert.equal(parseSimpleInlineSpans("专为 **`efe", true)?.text, "专为 efe");
+  const partialLink = parseSimpleInlineSpans("- 入口：[assistant-stream.tsx](file:///workspace/demo/apps", true);
+  assert.ok(partialLink !== null && partialLink.text === "- 入口：assistant-stream.tsx");
+  assert.deepEqual(partialLink.spans.filter((s) => s.style === "link").map((s) => s.text), ["assistant-stream.tsx"]);
+  // Multiplication `a * b`, `a*(b+c)*d`, `x*(-1)*y`, and globs `src/*.ts` stay safely delegated (never drop `*`).
+  assert.equal(parseSimpleInlineSpans("计算 a * b * c", true), null);
+  assert.equal(parseSimpleInlineSpans("匹配 src/*.ts 文件", false), null);
+  assert.equal(parseSimpleInlineSpans("公式 a*(b+c)*d 求值", true), null);
+  assert.equal(parseSimpleInlineSpans("公式 a*(b+c)*d 求值", false), null);
+  assert.equal(parseSimpleInlineSpans("计算 x*(-1)*y 结果", true), null);
+  assert.equal(parseSimpleInlineSpans("计算 x*(-1)*y 结果", false), null);
+  // Genuine italics at punctuation/CJK boundaries stay on ink wave.
+  assert.equal(parseSimpleInlineSpans("*(重要)* 说明", false)?.text, "(重要) 说明");
+  assert.equal(parseSimpleInlineSpans("中文*斜体*测试", false)?.text, "中文斜体测试");
+  assert.equal(retainedDisplayPrefixAfterMarkupStrip("A[文档]", "A文档后续"), 3);
+  assert.equal(retainedDisplayPrefixAfterMarkupStrip("A[文档]", "A文档新"), 3);
+  assert.equal(
+    retainedDisplayPrefixAfterMarkupStrip(
+      "[文档](https://a.b) 这是已经显示的长段正文 Markdown*斜体",
+      "文档 这是已经显示的长段正文 Markdown斜体后续",
+    ),
+    "文档 这是已经显示的长段正文 Markdown斜体".length,
+  );
 
   // Applying inline styles onto alpha runs preserves exact text and monotonic alphas.
   const parsed = parseSimpleInlineSpans("这是 **重点强调** 与 `code` 示例段落");
@@ -503,7 +559,7 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
   assert.equal(preRuns.length, 1, "lookahead-only next block emits a single transparent run");
   assert.equal(preRuns[0].alpha, 0, "lookahead-only next block stays 100% transparent before cursor arrives");
 
-  const paraThenRich = splitStreamingMarkdownBlocks("第一段文字。\n\n[链接](https://a.b)", true);
+  const paraThenRich = splitStreamingMarkdownBlocks("第一段文字。\n\n[**链接**](https://a.b)", true);
   assert.equal(paraThenRich[1].ink, null);
   assert.equal(
     countVisibleWaveBlocks(paraThenRich, paraThenRich[0].displayEnd - 2, totalBlockDisplayLength(paraThenRich), 24),
@@ -863,12 +919,12 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
     assert.ok(canceledRafs.includes(rafAg2), "different text sharing only first char must not adopt old stream");
     const rafC = [...activeRafs.keys()][0];
 
-    // 3. Plain paragraph flipping to RichMarkdown mid-stream via raw append (`[文档]` -> `[文档](https://a.b)`)
+    // 3. Plain paragraph flipping to RichMarkdown mid-stream via raw append (`[**文档**]` -> `[**文档**](https://a.b)`)
     //    must keep the paragraph visible (`visibleCount >= 1`) instead of vanishing for 1 frame!
     const plainTree = renderMsg({
       ...baseProps,
       agentId: "ag-3",
-      item: { data: { text: "请看 [文档]", phase: "streaming", messageId: "msg-rich" } },
+      item: { data: { text: "请看 [**文档**]", phase: "streaming", messageId: "msg-rich" } },
     });
     assert.ok(canceledRafs.includes(rafC));
     // Advance one rAF tick so cursor > 0 and paragraph is visible.
@@ -878,11 +934,11 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
     const richTree = renderMsg({
       ...baseProps,
       agentId: "ag-3",
-      item: { data: { text: "请看 [文档](https://a.b)", phase: "streaming", messageId: "msg-rich" } },
+      item: { data: { text: "请看 [**文档**](https://a.b)", phase: "streaming", messageId: "msg-rich" } },
     });
     const proseProps = richTree?.props?.children?.props?.children?.props;
     assert.ok(proseProps && proseProps.visibleCount >= 1, `ink->rich append must not hide visible block, got visibleCount=${proseProps?.visibleCount}`);
-    assert.equal(proseProps.fullBlocks[0].ink, null, "completed link block routes to host Markdown");
+    assert.equal(proseProps.fullBlocks[0].ink, null, "formatted link block routes to host Markdown");
     void plainTree;
 
     // 3b. Decoupled 60Hz height / 30Hz prose: while inner height is growing, odd 16.67ms
@@ -1078,7 +1134,7 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       renderMsg({
         ...baseProps,
         agentId: "ag-p12-rich-para",
-        item: { data: { text: "[链接](https://a.b)\n\n第二段预挂载普通正文", phase: "streaming", messageId: "msg-rp" } },
+        item: { data: { text: "[**链接**](https://a.b)\n\n第二段预挂载普通正文", phase: "streaming", messageId: "msg-rp" } },
       });
       fakeNow += 1000 / 30;
       const [[rpId, rpCb]] = [...activeRafs.entries()];
@@ -1087,7 +1143,7 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       const rpTree = renderMsg({
         ...baseProps,
         agentId: "ag-p12-rich-para",
-        item: { data: { text: "[链接](https://a.b)\n\n第二段预挂载普通正文", phase: "streaming", messageId: "msg-rp" } },
+        item: { data: { text: "[**链接**](https://a.b)\n\n第二段预挂载普通正文", phase: "streaming", messageId: "msg-rp" } },
       });
       const rpProse = rpTree?.props?.children?.props?.children;
       const rpChildren = rpProse.type(rpProse.props).props.children;
@@ -1129,15 +1185,15 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       assert.equal(spChildren[1].props.trackNativeGeometry, true, "lookahead paragraph after settled prefix must enable trackNativeGeometry");
       assert.equal(spChildren[1].props.onNativeVisibleBottom, undefined, "lookahead paragraph stays silent until cursor enters it");
 
-      // P1-03: pre-mounted lookahead-only transparent ink block (`[文档]`) MUST NOT consume
-      // `seenRich` eligibility if it turns into a RichMarkdownBlock (`[文档](https://a.b)`)
+      // P1-03: pre-mounted lookahead-only transparent ink block (`[**文档**]`) MUST NOT consume
+      // `seenRich` eligibility if it turns into a RichMarkdownBlock (`[**文档**](https://a.b)`)
       // before cursor actually reaches it.
       const preRich1 = renderMsg({
         ...baseProps,
         agentId: "ag-p1-rich",
-        item: { data: { text: "第一段短文\n\n[文档]", phase: "streaming", messageId: "msg-pre-rich" } },
+        item: { data: { text: "第一段短文\n\n[**文档**]", phase: "streaming", messageId: "msg-pre-rich" } },
       });
-      // Advance 1 tick so cursor is inside block 1 while block 2 (`[文档]`) is pre-mounted as lookahead.
+      // Advance 1 tick so cursor is inside block 1 while block 2 (`[**文档**]`) is pre-mounted as lookahead.
       fakeNow += 1000 / 30;
       const [[prId1, prCb1]] = [...activeRafs.entries()];
       activeRafs.delete(prId1);
@@ -1145,16 +1201,16 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       const preRichMid = renderMsg({
         ...baseProps,
         agentId: "ag-p1-rich",
-        item: { data: { text: "第一段短文\n\n[文档]", phase: "streaming", messageId: "msg-pre-rich" } },
+        item: { data: { text: "第一段短文\n\n[**文档**]", phase: "streaming", messageId: "msg-pre-rich" } },
       });
       const proseComp = preRichMid?.props?.children?.props?.children;
       const midRendered = proseComp.type(proseComp.props);
       assert.equal(midRendered.props.children.length, 2, "block 2 pre-mounts as transparent lookahead");
-      // Now block 2 completes into a Markdown link BEFORE cursor reaches block 2.
+      // Now block 2 completes into a formatted Markdown link BEFORE cursor reaches block 2.
       renderMsg({
         ...baseProps,
         agentId: "ag-p1-rich",
-        item: { data: { text: "第一段短文\n\n[文档](https://a.b)", phase: "streaming", messageId: "msg-pre-rich" } },
+        item: { data: { text: "第一段短文\n\n[**文档**](https://a.b)", phase: "streaming", messageId: "msg-pre-rich" } },
       });
       // Advance cursor into block 2 so RichMarkdownBlock mounts.
       let richChildEl = null;
@@ -1166,7 +1222,7 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
         const tNow = renderMsg({
           ...baseProps,
           agentId: "ag-p1-rich",
-          item: { data: { text: "第一段短文\n\n[文档](https://a.b)", phase: "streaming", messageId: "msg-pre-rich" } },
+          item: { data: { text: "第一段短文\n\n[**文档**](https://a.b)", phase: "streaming", messageId: "msg-pre-rich" } },
         });
         const pc = tNow?.props?.children?.props?.children;
         const rendered = pc.type(pc.props);
@@ -1182,6 +1238,319 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
         "P1-03: lookahead-only pre-mount must NOT consume RichMarkdownBlock first-appearance fade-in",
       );
       void preRich1;
+
+      // 3e. Plain link deferred handoff: streams on ink wave (including while completing tail fade),
+      //     then cleanly hands off to host RichMarkdownBlock once ink settles with animate=false and 0 new rAFs.
+      const linkText = "- 正文入口：[assistant-stream.tsx](file:///workspace/demo/a.tsx) 后续正文";
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-link-handoff",
+        item: { data: { text: "- 正文入口：[assistant-stream.tsx](file:///workspace/demo", phase: "streaming", messageId: "msg-lh" } },
+      });
+      fakeNow += 1000 / 30;
+      const [[lhId1, lhCb1]] = [...activeRafs.entries()];
+      activeRafs.delete(lhId1);
+      lhCb1(fakeNow);
+      const lhMid = renderMsg({
+        ...baseProps,
+        agentId: "ag-link-handoff",
+        item: { data: { text: linkText, phase: "complete", messageId: "msg-lh" } },
+      });
+      const lhMidProse = lhMid?.props?.children?.props?.children?.props;
+      assert.ok(lhMidProse.fullBlocks[0].ink !== null, "link block stays on ink wave while completion tail is still fading");
+      assert.ok(activeRafs.size === 1, "completion tail keeps rAF running until ink finishes");
+      for (let step = 0; step < 60 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+      }
+      assert.equal(activeRafs.size, 0, "rAF stops cleanly once completion ink finishes");
+      const lhFinal = renderMsg({
+        ...baseProps,
+        agentId: "ag-link-handoff",
+        item: { data: { text: linkText, phase: "complete", messageId: "msg-lh" } },
+      });
+      const lhFinalProse = lhFinal?.props?.children?.props?.children;
+      assert.equal(lhFinalProse.props.fullBlocks[0].ink, null, "settled completed link block hands off to host Markdown");
+      const lhFinalChildren = lhFinalProse.type(lhFinalProse.props).props.children;
+      assert.equal(lhFinalChildren[0].props.animate, false, "completed link handoff must not replay mount fade-in");
+      assert.equal(activeRafs.size, 0, "completed link handoff must NOT restart rAF loop");
+
+      // P1-01: link + trailing paragraph already settled BEFORE `phase: "complete"` arrives unchanged
+      // must hand off directly to host Markdown WITHOUT rolling cursor back or restarting rAF.
+      const preSettledLink = "请看 [说明文档](https://example.com/very/long/url/path)\n\n第二段正文内容";
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-p1-01",
+        item: { data: { text: preSettledLink, phase: "streaming", messageId: "msg-p101" } },
+      });
+      for (let step = 0; step < 80 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+      }
+      assert.equal(activeRafs.size, 0, "P1-01 setup: streaming link + trailing paragraph settled completely");
+      const p101Complete = renderMsg({
+        ...baseProps,
+        agentId: "ag-p1-01",
+        item: { data: { text: preSettledLink, phase: "complete", messageId: "msg-p101" } },
+      });
+      const p101Prose = p101Complete?.props?.children?.props?.children?.props;
+      assert.equal(p101Prose.fullBlocks[0].ink, null, "P1-01: settled link hands off to host Markdown on complete");
+      assert.equal(p101Prose.visibleCount, 2, "P1-01: trailing paragraph stays visible without disappearing");
+      assert.equal(p101Prose.effectiveCursor, Number.POSITIVE_INFINITY, "P1-01: cursor stays settled (no replay)");
+      assert.equal(activeRafs.size, 0, "P1-01: complete handoff must NOT restart rAF");
+
+      // P1-02: cross-packet link formation where total display length stays equal (`A[文档]` -> `A[文档](u)后续`, 5 -> 5)
+      // or shrinks with new trailing chars (`A[文档]` -> `A[文档](u)新`, 5 -> 4) must fade new chars from 0.
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-p1-02-eq",
+        item: { data: { text: "A[文档]", phase: "streaming", messageId: "msg-p102a" } },
+      });
+      for (let step = 0; step < 60 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+      }
+      assert.equal(activeRafs.size, 0, "P1-02 setup: A[文档] settled at display len 5");
+      const p102Eq = renderMsg({
+        ...baseProps,
+        agentId: "ag-p1-02-eq",
+        item: { data: { text: "A[文档](https://a.b)后续", phase: "streaming", messageId: "msg-p102a" } },
+      });
+      const p102EqProse = p102Eq?.props?.children?.props?.children?.props;
+      assert.equal(p102EqProse.fullBlocks[0].ink?.text, "A文档后续");
+      assert.equal(p102EqProse.effectiveCursor, 3, "P1-02 equal-len: cursor maps to retained prefix 'A文档' (3)");
+      assert.ok(p102EqProse.effectiveSettled <= 3, `P1-02 equal-len: settledFloor must not cover new '后续', got ${p102EqProse.effectiveSettled}`);
+      assert.equal(activeRafs.size, 1, "P1-02 equal-len: schedules rAF to fade new '后续'");
+
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-p1-02-sh",
+        item: { data: { text: "A[文档]", phase: "streaming", messageId: "msg-p102b" } },
+      });
+      for (let step = 0; step < 60 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+      }
+      const p102Sh = renderMsg({
+        ...baseProps,
+        agentId: "ag-p1-02-sh",
+        item: { data: { text: "A[文档](https://a.b)新", phase: "streaming", messageId: "msg-p102b" } },
+      });
+      const p102ShProse = p102Sh?.props?.children?.props?.children?.props;
+      assert.equal(p102ShProse.fullBlocks[0].ink?.text, "A文档新");
+      assert.equal(p102ShProse.effectiveCursor, 3, "P1-02 shorter-len: cursor maps to retained prefix 'A文档' (3)");
+      assert.ok(p102ShProse.effectiveSettled <= 3, "P1-02 shorter-len: settledFloor must not cover new '新'");
+      assert.equal(activeRafs.size, 1, "P1-02 shorter-len: schedules rAF to fade new '新'");
+
+      // Unclosed `*` after a Latin char (`Markdown*斜体`, `- Markdown*斜体`, or mixed
+      // `[文档](url) ... Markdown*斜体`) MUST stay on the Ink path from frame 1 (keeping
+      // literal `*` until closing `*` arrives) instead of transiently flipping to Rich
+      // and interrupting mount fade-ins. Already-shown prefix stays solid while new `后续` fades.
+      for (const [agKey, msgKey, part1, part2, expectedInkText, expectedRetained] of [
+        [
+          "ag-ink-italic-para",
+          "msg-i2i-p",
+          "这是正文 Markdown*斜体",
+          "这是正文 Markdown*斜体*后续",
+          "这是正文 Markdown斜体后续",
+          15,
+        ],
+        [
+          "ag-ink-italic-bullet",
+          "msg-i2i-b",
+          "- Markdown*斜体",
+          "- Markdown*斜体*后续",
+          "Markdown斜体后续",
+          10,
+        ],
+        [
+          "ag-ink-italic-mixed-link",
+          "msg-i2i-ml",
+          "[文档](https://a.b) 这是已经显示的长段正文 Markdown*斜体",
+          "[文档](https://a.b) 这是已经显示的长段正文 Markdown*斜体*后续",
+          "文档 这是已经显示的长段正文 Markdown斜体后续",
+          "文档 这是已经显示的长段正文 Markdown斜体".length,
+        ],
+      ]) {
+        const initTree = renderMsg({
+          ...baseProps,
+          agentId: agKey,
+          item: { data: { text: part1, phase: "streaming", messageId: msgKey } },
+        });
+        assert.ok(
+          initTree?.props?.children?.props?.children?.props?.fullBlocks[0].ink !== null,
+          `${agKey}: unclosed '*' after Latin char must stay on Ink path (no transient Rich flip)`,
+        );
+        for (let step = 0; step < 60 && activeRafs.size > 0; step += 1) {
+          fakeNow += 1000 / 30;
+          const [[id, cb]] = [...activeRafs.entries()];
+          activeRafs.delete(id);
+          cb(fakeNow);
+        }
+        const flipped = renderMsg({
+          ...baseProps,
+          agentId: agKey,
+          item: { data: { text: part2, phase: "streaming", messageId: msgKey } },
+        });
+        const flippedProse = flipped?.props?.children?.props?.children?.props;
+        assert.equal(flippedProse.fullBlocks[0].ink?.text, expectedInkText);
+        assert.equal(flippedProse.visibleCount, 1, `${agKey}: closing italic keeps block visible`);
+        assert.equal(
+          flippedProse.effectiveCursor,
+          expectedRetained,
+          `${agKey}: retains visible prefix (${expectedRetained}) without replaying from 0`,
+        );
+        assert.ok(
+          flippedProse.effectiveSettled <= expectedRetained,
+          `${agKey}: settledFloor does not leak into newly appended suffix`,
+        );
+        assert.equal(activeRafs.size, 1, `${agKey}: schedules rAF for newly appended suffix`);
+      }
+
+      // Continuous 3-packet streaming (`prose` -> `+ Markdown*斜体` -> `+ *后续`, ~100ms apart):
+      // stays on Ink throughout with ZERO transient RichMarkdownBlock flip, never replays shown prose,
+      // and fades only trailing `后续` smoothly from 0.
+      const tri1 = "这是一段已经完全显示的长正文内容，用于验证三连包连续切换，";
+      const tri2 = tri1 + "Markdown*斜体";
+      const tri3 = tri2 + "*后续";
+      const triExpectedRetained = (tri1 + "Markdown斜体").length;
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-tri-ink",
+        item: { data: { text: tri1, phase: "streaming", messageId: "msg-tri" } },
+      });
+      for (let step = 0; step < 80 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+      }
+      const triMidTree = renderMsg({
+        ...baseProps,
+        agentId: "ag-tri-ink",
+        item: { data: { text: tri2, phase: "streaming", messageId: "msg-tri" } },
+      });
+      assert.ok(
+        triMidTree?.props?.children?.props?.children?.props?.fullBlocks[0].ink !== null,
+        "3-packet stream stays on Ink (never flips transiently to Rich on unclosed '*')",
+      );
+      for (let step = 0; step < 3 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+      }
+      const triBackTree = renderMsg({
+        ...baseProps,
+        agentId: "ag-tri-ink",
+        item: { data: { text: tri3, phase: "streaming", messageId: "msg-tri" } },
+      });
+      const triBackProse = triBackTree?.props?.children?.props?.children?.props;
+      assert.equal(triBackProse.fullBlocks[0].ink?.text, tri1 + "Markdown斜体后续");
+      assert.ok(
+        triBackProse.effectiveCursor >= tri1.length && triBackProse.effectiveCursor <= triExpectedRetained,
+        `3-packet stream keeps earlier prose visible without replaying (cursor=${triBackProse.effectiveCursor})`,
+      );
+      assert.ok(
+        triBackProse.effectiveSettled >= tri1.length - 1 && triBackProse.effectiveSettled <= triExpectedRetained,
+        `3-packet stream keeps tri1 settled while new suffix fades (settled=${triBackProse.effectiveSettled})`,
+      );
+      assert.equal(activeRafs.size, 1, "3-packet stream schedules rAF for trailing '后续'");
+
+      // Multi-paragraph unclosed `*` while paragraph 1 is STILL mid-fade:
+      // paragraph 2 (`Markdown*斜体` -> `Markdown*斜体*后续`) stays on Ink throughout,
+      // never triggers a Rich mount fade-in, never snaps paragraph 1 OR paragraph 2 to alpha=1,
+      // and retires cleanly once complete.
+      const mp1 = "第一段正在渐显尚未完全落定的中文正文内容用于测试跨段护栏。";
+      const mpPart1 = `${mp1}\n\nMarkdown*斜体`;
+      const mpPart2 = `${mp1}\n\nMarkdown*斜体*后续`;
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-mp-ink",
+        item: { data: { text: mpPart1, phase: "streaming", messageId: "msg-mp-ink" } },
+      });
+      let mpMidProse = null;
+      for (let step = 0; step < 30 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+        const t = renderMsg({
+          ...baseProps,
+          agentId: "ag-mp-ink",
+          item: { data: { text: mpPart1, phase: "streaming", messageId: "msg-mp-ink" } },
+        });
+        mpMidProse = t?.props?.children?.props?.children?.props;
+        if (mpMidProse && mpMidProse.effectiveCursor > mp1.length + 2) break;
+      }
+      assert.ok(mpMidProse && mpMidProse.fullBlocks[1].ink !== null, "paragraph 2 stays on Ink from frame 1");
+      assert.ok(mpMidProse.effectiveSettled < mp1.length, "setup: paragraph 1 still mid-fade");
+      const settledBeforeFlip = mpMidProse.effectiveSettled;
+      const mpFlipped = renderMsg({
+        ...baseProps,
+        agentId: "ag-mp-ink",
+        item: { data: { text: mpPart2, phase: "streaming", messageId: "msg-mp-ink" } },
+      });
+      const mpFlipProse = mpFlipped?.props?.children?.props?.children?.props;
+      assert.equal(mpFlipProse.effectiveSettled, settledBeforeFlip, "paragraph 1 settledFloor untouched");
+      const p1Runs = buildWaveInkRuns(
+        mpFlipProse.fullBlocks[0].ink.text,
+        mpFlipProse.fullBlocks[0].displayStart,
+        mpFlipProse.effectiveCursor,
+        mpFlipProse.effectiveSettled,
+        mpFlipProse.activeWaveWidth,
+        mpFlipProse.activeLookahead,
+        mpFlipProse.activeTailWaves,
+      );
+      assert.ok(p1Runs.some((r) => r.alpha > 0 && r.alpha < 0.995), "paragraph 1 remains mid-fade");
+      const p2Runs = buildWaveInkRuns(
+        mpFlipProse.fullBlocks[1].ink.text,
+        mpFlipProse.fullBlocks[1].displayStart,
+        mpFlipProse.effectiveCursor,
+        mpFlipProse.effectiveSettled,
+        mpFlipProse.activeWaveWidth,
+        mpFlipProse.activeLookahead,
+        mpFlipProse.activeTailWaves,
+      );
+      assert.ok(
+        p2Runs.some((r) => r.alpha > 0 && r.alpha < 0.995),
+        `paragraph 2 itself continues fading smoothly instead of snapping to alpha=1, got ${JSON.stringify(p2Runs)}`,
+      );
+      for (let step = 0; step < 80 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+      }
+      assert.equal(activeRafs.size, 0, "multi-paragraph ink stream retires cleanly to idle");
+
+      // 3f. Mid-stream huge reconnect (>600 chars) skips replaying old text, while a
+      //     fresh first streaming packet up to 600 chars starts ink reveal at cursor 0.
+      const hugeReconnect = "中途切回超长会话内容".repeat(75); // 750 chars (> 600 cap)
+      const hugeTree = renderMsg({
+        ...baseProps,
+        agentId: "ag-huge-reconnect",
+        item: { data: { text: hugeReconnect, phase: "streaming", messageId: "msg-hr" } },
+      });
+      const hugeProse = hugeTree?.props?.children?.props?.children?.props;
+      assert.equal(hugeProse.effectiveCursor, Number.POSITIVE_INFINITY, "750-char mid-stream reconnect skips replaying old text");
+      const bigFirstPacket = "首包长段落测试内容".repeat(28); // 252 chars (> old 120 cap, <= 600)
+      const bigTree = renderMsg({
+        ...baseProps,
+        agentId: "ag-big-first",
+        item: { data: { text: bigFirstPacket, phase: "streaming", messageId: "msg-bf" } },
+      });
+      const bigProse = bigTree?.props?.children?.props?.children?.props;
+      assert.equal(bigProse.effectiveCursor, 0, "252-char first streaming packet must start ink reveal at cursor 0");
+      assert.equal(activeRafs.size, 1, "252-char first streaming packet schedules rAF loop");
     } finally {
       performance.now = prevPerfNow;
     }
@@ -1212,4 +1581,187 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
     globalThis.requestAnimationFrame = prevRaf;
     globalThis.cancelAnimationFrame = prevCancelRaf;
   }
+});
+
+test("per-glyph alpha zero-pop gate: >220ms pauses and resumed chunks never snap fading chars to 1.0 or dim backwards", () => {
+  // Simulate realistic burst-and-pause streaming with 3 pauses (>220ms each, including
+  // back-to-back short pauses that overlap multiple TailWaves) on a long Chinese paragraph
+  // with **`bold-code`**, *italic*, and a plain [label](url) link.
+  const chunks = [
+    "这是一段专为 **`efe8886`** 最终定版准备的真实流式测试，第一包到达后故意停顿三百毫秒模拟模型思考间歇。",
+    "紧接着第二包继续输出，包含 **`INK_ALPHA_MERGE_TOLERANCE = 0.048`** 以及 *丝滑* 过渡说明，验证之前正在淡入的三行绝不会瞬间变黑。",
+    "第三包在短停顿后再续写一小句，测试连续双停顿下多条独立尾波护航互不干扰。",
+    "最后第四包补上行内链接 [assistant-stream.tsx](file:///workspace/demo/paseo-plugin/client/assistant-stream.tsx) 与柔和收尾。",
+  ];
+  // Arrival schedule (ms): 0ms, 850ms (cursor in tail), 1650ms (cursor in tail), 2150ms (back-to-back pause)
+  const arrivalMs = [0, 850, 1650, 2150];
+  const completeAtMs = 2400;
+
+  let rawText = chunks[0];
+  let blocks = splitStreamingMarkdownBlocks(rawText, true);
+  let targetLen = totalBlockDisplayLength(blocks);
+  let prevTargetLen = targetLen;
+  let cursor = 0;
+  let settledFloor = 0;
+  let tailWaves = [];
+  let rate = 0;
+  let waveWidth = 24;
+  let nextChunkIdx = 1;
+
+  const prevAlphas = new Map();
+  let maxSingleFrameJump = 0;
+  let pauseResumeEvents = 0;
+  const dt = 1000 / 30;
+
+  for (let frame = 0, tMs = 0; frame < 240; frame += 1, tMs += dt) {
+    while (nextChunkIdx < chunks.length && tMs >= arrivalMs[nextChunkIdx]) {
+      const nextRaw = rawText + chunks[nextChunkIdx];
+      blocks = updateStreamingMarkdownBlocks(rawText, blocks, nextRaw, true, true);
+      rawText = nextRaw;
+      assert.equal(blocks.length, 1);
+      assert.ok(blocks[0].ink !== null, `chunk ${nextChunkIdx} must remain on ink-wave path (no RichMarkdownBlock pop)`);
+      targetLen = totalBlockDisplayLength(blocks);
+      if (targetLen > prevTargetLen && cursor > prevTargetLen) {
+        const paused = recordPauseTailWave(tailWaves, settledFloor, prevTargetLen, cursor, waveWidth);
+        tailWaves = paused.tailWaves;
+        settledFloor = paused.settledFloor;
+        cursor = prevTargetLen;
+        pauseResumeEvents += 1;
+      }
+      prevTargetLen = targetLen;
+      nextChunkIdx += 1;
+    }
+
+    const isComplete = tMs >= completeAtMs;
+    const step = stepRevealPacer(cursor, rate, targetLen, dt, isComplete, waveWidth);
+    cursor = step.cursorUtf16;
+    rate = step.rateCps;
+    if (cursor < targetLen) {
+      waveWidth = stepDynamicWaveWidth(waveWidth, rate, dt);
+    }
+    const baseSettled = Math.max(settledFloor, Math.min(targetLen, Math.floor(cursor - waveWidth)));
+    const advanced = stepTailWaves(tailWaves, baseSettled, cursor, dt, waveWidth);
+    tailWaves = advanced.tailWaves;
+    settledFloor = advanced.settledFloor;
+
+    const inkText = blocks[0].ink.text;
+    const runs = buildWaveInkRuns(inkText, 0, cursor, settledFloor, waveWidth, 36, tailWaves);
+    // Expand per-character alpha map and assert strict monotonicity + bounded per-frame jump.
+    let offset = 0;
+    for (const run of runs) {
+      for (let k = 0; k < run.text.length; k += 1) {
+        const idx = offset + k;
+        const prevA = prevAlphas.get(idx) ?? 0;
+        const nextA = run.alpha;
+        // Allow tiny quantization jitter from span merging (0.048 tolerance) and dynamic wave widening,
+        // while strictly forbidding any visible dimming backwards (> 0.08) or abrupt pop-in.
+        assert.ok(
+          nextA >= prevA - 0.08,
+          `glyph #${idx} dimmed visibly backwards on frame ${frame}: ${prevA} -> ${nextA}`,
+        );
+        const delta = nextA - prevA;
+        if (delta > maxSingleFrameJump) maxSingleFrameJump = delta;
+        assert.ok(
+          !(prevA < 0.45 && nextA >= 0.995),
+          `glyph #${idx} popped abruptly from ${prevA} to ${nextA} on frame ${frame}`,
+        );
+        assert.ok(
+          delta <= 0.35,
+          `glyph #${idx} alpha jump ${delta.toFixed(3)} exceeded 0.35 on frame ${frame} (${prevA} -> ${nextA})`,
+        );
+        prevAlphas.set(idx, nextA);
+      }
+      offset += run.text.length;
+    }
+
+    if (isComplete && cursor >= targetLen + waveWidth - 0.05 && tailWaves.length === 0) {
+      break;
+    }
+  }
+
+  assert.ok(pauseResumeEvents >= 2, `expected >= 2 pause-resume tail-wave events, got ${pauseResumeEvents}`);
+  assert.equal(tailWaves.length, 0, "all pause tail waves must finish cleanly");
+  assert.ok(
+    maxSingleFrameJump <= 0.35,
+    `max single-frame per-glyph alpha delta should stay smooth (<= 0.35), got ${maxSingleFrameJump.toFixed(3)}`,
+  );
+  // Every single glyph in the final text must settle at full alpha = 1.
+  const finalLen = blocks[0].ink.text.length;
+  for (let i = 0; i < finalLen; i += 1) {
+    assert.equal(prevAlphas.get(i), 1, `glyph #${i} must settle at alpha=1`);
+  }
+
+  // P1-03: short opening glyph paused at narrow waveWidth=25 (cursor=19, alpha ~0.85)
+  // followed by a sudden 400-char burst widening the main wave must NEVER dim glyph #0 backwards.
+  const burstText = "首" + "高速突发长文内容测试段落".repeat(34);
+  let twList = [];
+  let sFloor = 0;
+  let cur = 19;
+  let bRate = 24;
+  let bWave = 25;
+  const beforeRuns = buildWaveInkRuns("首", 0, cur, sFloor, bWave, 36, twList);
+  let prevGlyph0Alpha = beforeRuns[0].alpha;
+  assert.ok(prevGlyph0Alpha > 0.8, `P1-03 setup: glyph 0 should start near 0.85, got ${prevGlyph0Alpha}`);
+  // 400-char burst arrives while cursor > prevEnd (1).
+  const pausedBurst = recordPauseTailWave(twList, sFloor, 1, cur, bWave);
+  twList = pausedBurst.tailWaves;
+  sFloor = pausedBurst.settledFloor;
+  cur = 1;
+  for (let f = 0; f < 40; f += 1) {
+    const step = stepRevealPacer(cur, bRate, burstText.length, dt, false, bWave);
+    cur = step.cursorUtf16;
+    bRate = step.rateCps;
+    bWave = stepDynamicWaveWidth(bWave, bRate, dt);
+    const baseS = Math.max(sFloor, Math.min(burstText.length, Math.floor(cur - bWave)));
+    const adv = stepTailWaves(twList, baseS, cur, dt, bWave);
+    twList = adv.tailWaves;
+    sFloor = adv.settledFloor;
+    const runsNow = buildWaveInkRuns(burstText, 0, cur, sFloor, bWave, 36, twList);
+    const g0Alpha = runsNow[0].alpha;
+    assert.ok(
+      g0Alpha >= prevGlyph0Alpha - 0.001,
+      `P1-03: glyph #0 dimmed backwards during 400-char burst wave widening (frame ${f}, waveWidth=${bWave}): ${prevGlyph0Alpha} -> ${g0Alpha}`,
+    );
+    prevGlyph0Alpha = g0Alpha;
+  }
+  assert.equal(prevGlyph0Alpha, 1, "P1-03: glyph #0 finishes cleanly at alpha=1");
+
+  // Piecewise-linear saturation breakpoint check: settledFloor=36, narrow tailWave
+  // (end=60, cursor=75, width=25) vs wide main wave (cursor=96, width=60). At both
+  // endpoints (36 and 60) main >= tail (1.0 >= 1.0 and 0.6 >= 0.6), yet at interior
+  // saturation breakpoint x=50 tail is 1.0 while main is only 0.767. `stepTailWaves`
+  // MUST retain the tailWave so every glyph in [36, 60) remains strictly monotonic.
+  const satText = "饱和折点追越校验字符".repeat(12); // 120 chars
+  let satWaves = [{ end: 60, cursor: 75, waveWidth: 25 }];
+  let satFloor = 36;
+  let satMainCur = 96;
+  const satMainW = 60;
+  const expandAlphas = (runs) => {
+    const out = [];
+    for (const r of runs) {
+      for (let k = 0; k < r.text.length; k += 1) out.push(r.alpha);
+    }
+    return out;
+  };
+  let prevSatAlphas = expandAlphas(buildWaveInkRuns(satText, 0, satMainCur, satFloor, satMainW, 36, satWaves));
+  assert.equal(prevSatAlphas[50], 1, "setup: interior breakpoint x=50 starts at alpha=1.0 via tailWave");
+  // Step with dt=0 first (pure eviction check at exact counterexample coordinates).
+  const adv0 = stepTailWaves(satWaves, satFloor, satMainCur, 0, satMainW);
+  assert.equal(adv0.tailWaves.length, 1, "must NOT evict narrow tailWave while interior breakpoint x=50 > main wave");
+  // Now advance both waves to completion and assert zero dimming on every glyph in [0, 60).
+  for (let f = 0; f < 30; f += 1) {
+    satMainCur += 2.5;
+    const adv = stepTailWaves(satWaves, satFloor, satMainCur, dt, satMainW);
+    satWaves = adv.tailWaves;
+    satFloor = Math.max(adv.settledFloor, Math.floor(satMainCur - satMainW));
+    const curAlphas = expandAlphas(buildWaveInkRuns(satText, 0, satMainCur, satFloor, satMainW, 36, satWaves));
+    for (let i = 0; i < 60; i += 1) {
+      assert.ok(
+        (curAlphas[i] ?? 0) >= (prevSatAlphas[i] ?? 0) - 0.001,
+        `saturation breakpoint eviction check: glyph #${i} dimmed on frame ${f}: ${prevSatAlphas[i]} -> ${curAlphas[i]}`,
+      );
+    }
+    prevSatAlphas = curAlphas;
+  }
+  assert.equal(satWaves.length, 0, "tailWave eventually retires cleanly once genuinely overtaken or complete");
 });

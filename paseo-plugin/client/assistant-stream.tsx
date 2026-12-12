@@ -29,16 +29,20 @@ import {
   countVisibleWaveBlocks,
   dynamicLookaheadForWave,
   inkChromeAlpha,
+  recordPauseTailWave,
+  retainedDisplayPrefixAfterMarkupStrip,
   sanitizeStreamingMarkdownPrefix,
   stepDynamicWaveWidth,
   stepRevealPacer,
   stepSmoothHeight,
+  stepTailWaves,
   totalBlockDisplayLength,
   updateStreamingMarkdownBlocks,
   type InkAlphaRun,
   type InkBlockKind,
   type StreamingMarkdownBlock,
   type StyledInlineSpan,
+  type TailWave,
 } from "./assistant-stream-blocks";
 import { withAlpha } from "./tokens";
 
@@ -57,7 +61,10 @@ const CODE_LINE_HEIGHT = 19;
 const ASSISTANT_CASCADE_MAX_DELAY_MS = 220;
 const VISIBLE_BOTTOM_SAFETY_PX = 4;
 const VISIBLE_FLOOR_ALPHA_MIN = 0.05;
+const FRESH_STREAM_MAX_INITIAL_LEN = 600;
+const EMPTY_TAIL_WAVES: readonly TailWave[] = [];
 const BOLD_TEXT_STYLE: TextStyle = { fontWeight: "600" };
+const ITALIC_TEXT_STYLE: TextStyle = { fontStyle: "italic" };
 const TRANSPARENT_TEXT_STYLE: TextStyle = { color: "transparent" };
 const FLEX_ONE_STYLE: TextStyle = { flex: 1 };
 const HEADING_SCALES: Record<1 | 2 | 3 | 4 | 5 | 6, number> = {
@@ -183,6 +190,7 @@ function renderAlphaRuns(
   runs: readonly InkAlphaRun[],
   baseColor: string,
   inlineCodeBg: string,
+  linkColor: string,
 ) {
   if (runs.length === 0) return "";
   if (runs.length === 1 && runs[0]!.alpha >= 0.995 && (!runs[0]!.style || runs[0]!.style === "plain")) {
@@ -207,18 +215,31 @@ function renderAlphaRuns(
         </Text>
       );
     }
+    if (isFull && styleKind === "italic") {
+      return (
+        <Text key={idx} style={ITALIC_TEXT_STYLE}>
+          {run.text}
+        </Text>
+      );
+    }
 
     const styleObj: TextStyle = {};
+    const targetColor = styleKind === "link" ? linkColor : baseColor;
     if (isTransparent) {
       styleObj.color = "transparent";
     } else if (!isFull) {
-      const tinted = withAlpha(baseColor, run.alpha);
+      const tinted = withAlpha(targetColor, run.alpha);
       if (tinted !== "transparent") styleObj.color = tinted;
       else styleObj.opacity = run.alpha;
+    } else if (styleKind === "link") {
+      styleObj.color = linkColor;
     }
-    if (styleKind === "bold") {
+    if (styleKind === "bold" || styleKind === "bold-code") {
       styleObj.fontWeight = "600";
-    } else if (styleKind === "code") {
+    } else if (styleKind === "italic") {
+      styleObj.fontStyle = "italic";
+    }
+    if (styleKind === "code" || styleKind === "bold-code") {
       styleObj.fontFamily = MONO_FONT_FAMILY;
       styleObj.fontSize = Math.max(12, CONTENT_FONT_SIZE - 2);
       if (!isTransparent) {
@@ -238,6 +259,7 @@ function renderSettledInlineSpans(
   text: string,
   spans: readonly StyledInlineSpan[] | undefined,
   inlineCodeBg: string,
+  linkColor: string,
 ) {
   if (!spans || spans.length === 0) return text;
   return spans.map((span, idx) => {
@@ -249,6 +271,20 @@ function renderSettledInlineSpans(
         </Text>
       );
     }
+    if (span.style === "italic") {
+      return (
+        <Text key={idx} style={ITALIC_TEXT_STYLE}>
+          {span.text}
+        </Text>
+      );
+    }
+    if (span.style === "link") {
+      return (
+        <Text key={idx} style={{ color: linkColor }}>
+          {span.text}
+        </Text>
+      );
+    }
     return (
       <Text
         key={idx}
@@ -256,6 +292,7 @@ function renderSettledInlineSpans(
           fontFamily: MONO_FONT_FAMILY,
           fontSize: Math.max(12, CONTENT_FONT_SIZE - 2),
           backgroundColor: inlineCodeBg,
+          ...(span.style === "bold-code" ? { fontWeight: "600" as const } : {}),
         }}
       >
         {span.text}
@@ -276,6 +313,7 @@ interface InkBlockViewProps {
   gapPx: number;
   foregroundColor: string;
   mutedColor: string;
+  linkColor: string;
   surface1Color: string;
   surface2Color: string;
   borderColor: string;
@@ -299,6 +337,7 @@ const InkBlockView = memo(function InkBlockView({
   gapPx,
   foregroundColor,
   mutedColor,
+  linkColor,
   surface1Color,
   surface2Color,
   borderColor,
@@ -410,7 +449,7 @@ const InkBlockView = memo(function InkBlockView({
             lineHeight: CODE_LINE_HEIGHT,
           }}
         >
-          {runs === null ? text : renderAlphaRuns(runs, baseColor, surface2Color)}
+          {runs === null ? text : renderAlphaRuns(runs, baseColor, surface2Color, linkColor)}
         </Text>
       </View>
     );
@@ -418,8 +457,8 @@ const InkBlockView = memo(function InkBlockView({
 
   const content =
     runs === null
-      ? renderSettledInlineSpans(text, spans, surface2Color)
-      : renderAlphaRuns(runs, baseColor, surface2Color);
+      ? renderSettledInlineSpans(text, spans, surface2Color, linkColor)
+      : renderAlphaRuns(runs, baseColor, surface2Color, linkColor);
 
   if (kind === "blockquote") {
     return (
@@ -554,6 +593,7 @@ interface ProseBlocksContentProps {
   visibleCount: number;
   effectiveCursor: number;
   effectiveSettled: number;
+  activeTailWaves: readonly TailWave[];
   activeWaveWidth: number;
   activeLookahead: number;
   isComplete: boolean;
@@ -563,6 +603,7 @@ interface ProseBlocksContentProps {
   styleSig: string;
   foregroundColor: string;
   mutedColor: string;
+  linkColor: string;
   surface1Color: string;
   surface2Color: string;
   borderColor: string;
@@ -594,6 +635,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
   visibleCount,
   effectiveCursor,
   effectiveSettled,
+  activeTailWaves,
   activeWaveWidth,
   activeLookahead,
   isComplete,
@@ -603,6 +645,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
   styleSig,
   foregroundColor,
   mutedColor,
+  linkColor,
   surface1Color,
   surface2Color,
   borderColor,
@@ -718,6 +761,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
               gapPx={gapPx}
               foregroundColor={foregroundColor}
               mutedColor={mutedColor}
+              linkColor={linkColor}
               surface1Color={surface1Color}
               surface2Color={surface2Color}
               borderColor={borderColor}
@@ -737,9 +781,18 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
         effectiveSettled,
         activeWaveWidth,
         activeLookahead,
+        activeTailWaves,
       );
       const runs = applyInlineStylesToRuns(rawRuns, ink.spans);
-      const chromeAlpha = inkChromeAlpha(effectiveCursor, block.displayStart, ink.kind === "code" ? 10 : 14);
+      let chromeAlpha = inkChromeAlpha(effectiveCursor, block.displayStart, ink.kind === "code" ? 10 : 14);
+      const chromeSpan = ink.kind === "code" ? 10 : 14;
+      for (let ti = 0; ti < activeTailWaves.length; ti += 1) {
+        const tw = activeTailWaves[ti]!;
+        if ((tw.start ?? 0) <= block.displayStart && tw.end > block.displayStart) {
+          const tailChrome = inkChromeAlpha(tw.cursor, block.displayStart, chromeSpan);
+          if (tailChrome > chromeAlpha) chromeAlpha = tailChrome;
+        }
+      }
 
       children.push(
         <InkBlockView
@@ -755,6 +808,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
           gapPx={gapPx}
           foregroundColor={foregroundColor}
           mutedColor={mutedColor}
+          linkColor={linkColor}
           surface1Color={surface1Color}
           surface2Color={surface2Color}
           borderColor={borderColor}
@@ -774,12 +828,13 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
     if (el === undefined) {
       const seen = seenRich.has(block.startOffset);
       if (!seen) seenRich.add(block.startOffset);
+      const settledComplete = isComplete && !Number.isFinite(effectiveCursor);
       el = (
         <RichMarkdownBlock
           key={block.startOffset}
           text={block.text}
           gapPx={gapPx}
-          animate={!reducedMotion && !seen && block.startOffset >= initialRawLen}
+          animate={!reducedMotion && !seen && !settledComplete && block.startOffset >= initialRawLen}
           fallbackColor={foregroundColor}
         />
       );
@@ -806,30 +861,6 @@ export function StreamingAssistantMessage({
   layout,
 }: PluginTimelineItemProps<AssistantStreamData>): ReactElement {
   const isComplete = item.data.phase === "complete";
-  const streaming = !isComplete;
-  const fullText = useMemo(() => {
-    const norm = item.data.text.replace(/\r\n?/g, "\n");
-    return isComplete ? norm : sanitizeStreamingMarkdownPrefix(norm);
-  }, [item.data.text, isComplete]);
-
-  // Incremental Markdown block parsing: reuses settled prefix block references
-  // across 10Hz streaming deltas, and re-parses on `streaming -> complete` even
-  // when `fullText` is unchanged so complete-state verbatim fidelity always holds.
-  const blocksCacheRef = useRef<{
-    text: string;
-    streaming: boolean;
-    blocks: readonly StreamingMarkdownBlock[];
-  }>({ text: "", streaming: true, blocks: [] });
-  const fullBlocks = useMemo(() => {
-    const prev = blocksCacheRef.current;
-    const next = updateStreamingMarkdownBlocks(prev.text, prev.blocks, fullText, streaming, prev.streaming);
-    blocksCacheRef.current = { text: fullText, streaming, blocks: next };
-    return next;
-  }, [fullText, streaming]);
-
-  // Unified display coordinates: every pacer/wave/settled offset lives in display
-  // space so stripped inline markers (`**`/` `) never make appended text skip fade-in.
-  const targetLen = totalBlockDisplayLength(fullBlocks);
   const reducedMotion = prefersReducedMotion();
   const hasRaf = typeof globalThis.requestAnimationFrame === "function";
   // Prefer the stable `messageId` forwarded by the transformer so host timestamp
@@ -860,6 +891,7 @@ export function StreamingAssistantMessage({
     isComplete: boolean;
     cursorFloat: number;
     settledFloor: number;
+    tailWaves: readonly TailWave[];
     rate: number;
     waveWidth: number;
     rafId: number | null;
@@ -871,6 +903,7 @@ export function StreamingAssistantMessage({
     seenRich: Set<number>;
     fullBlocks: readonly StreamingMarkdownBlock[];
     everStreamed: boolean;
+    textSettledAfterComplete: boolean;
     heightSettledAfterComplete: boolean;
     measuredHeight: number;
     visibleBottomHeight: number;
@@ -895,6 +928,68 @@ export function StreamingAssistantMessage({
 
   const stateRef = useRef<StreamLoopState | null>(null);
   const innerDomRef = useRef<unknown>(null);
+
+  // Keep streaming-mode parsing active while a completed reply is still gliding
+  // through its final ~450ms ink tail so trailing links/syntax don't snap to
+  // full-bright host `<Markdown>` mid-fade. Once ink finishes (`textSettledAfterComplete`),
+  // re-parse with `streaming = false` so links become interactive and unmatched
+  // syntax stays verbatim with zero visual jump.
+  const normalizedItemText = item.data.text.replace(/\r\n?/g, "\n");
+  const prevStateForParse = stateRef.current;
+  const parseIdentityCompatible =
+    prevStateForParse !== null &&
+    prevStateForParse.agentId === agentId &&
+    (prevStateForParse.rowKey === rowKey ||
+      (((prevStateForParse.knownMessageId === undefined && messageId !== undefined) ||
+        (prevStateForParse.knownMessageId !== undefined && messageId === undefined) ||
+        (prevStateForParse.knownMessageId !== undefined && prevStateForParse.knownMessageId === messageId)) &&
+        prevStateForParse.prevRawText.length > 0 &&
+        (normalizedItemText.startsWith(prevStateForParse.prevRawText) ||
+          prevStateForParse.prevRawText.startsWith(normalizedItemText))));
+  const prevPendingText =
+    prevStateForParse !== null &&
+    prevStateForParse.targetLen > 0 &&
+    (prevStateForParse.cursorFloat < prevStateForParse.targetLen + prevStateForParse.waveWidth - 0.05 ||
+      prevStateForParse.tailWaves.length > 0);
+  const sameLiveStreamStillFading =
+    isComplete &&
+    !reducedMotion &&
+    hasRaf &&
+    parseIdentityCompatible &&
+    prevStateForParse !== null &&
+    prevStateForParse.everStreamed &&
+    !prevStateForParse.textSettledAfterComplete &&
+    (prevPendingText || normalizedItemText !== prevStateForParse.prevRawText);
+  const parseStreaming = !isComplete || sameLiveStreamStillFading;
+
+  const fullText = useMemo(() => {
+    return parseStreaming ? sanitizeStreamingMarkdownPrefix(normalizedItemText) : normalizedItemText;
+  }, [normalizedItemText, parseStreaming]);
+
+  // Incremental Markdown block parsing: reuses settled prefix block references
+  // across 10Hz streaming deltas, and re-parses on `streaming -> complete` even
+  // when `fullText` is unchanged so complete-state verbatim fidelity always holds.
+  const blocksCacheRef = useRef<{
+    text: string;
+    streaming: boolean;
+    blocks: readonly StreamingMarkdownBlock[];
+  }>({ text: "", streaming: true, blocks: [] });
+  const fullBlocks = useMemo(() => {
+    const prev = blocksCacheRef.current;
+    const next = updateStreamingMarkdownBlocks(
+      prev.text,
+      prev.blocks,
+      fullText,
+      parseStreaming,
+      prev.streaming,
+    );
+    blocksCacheRef.current = { text: fullText, streaming: parseStreaming, blocks: next };
+    return next;
+  }, [fullText, parseStreaming]);
+
+  // Unified display coordinates: every pacer/wave/settled offset lives in display
+  // space so stripped inline markers (`**`/` `) never make appended text skip fade-in.
+  const targetLen = totalBlockDisplayLength(fullBlocks);
 
   if (stateRef.current === null || stateRef.current.rowKey !== rowKey) {
     // Adopt an updated `rowKey` in-place ONLY when the exact same live stream
@@ -924,7 +1019,8 @@ export function StreamingAssistantMessage({
       if (prevState !== null) {
         stopStreamState(prevState);
       }
-      const isFresh = !isComplete && !reducedMotion && hasRaf && fullText.length <= 120;
+      const isFresh =
+        !isComplete && !reducedMotion && hasRaf && fullText.length <= FRESH_STREAM_MAX_INITIAL_LEN;
       const initialRawLen = isFresh ? 0 : fullText.length;
       const initialDisplayLen = isFresh ? 0 : targetLen;
       const leadDelayMs = isFresh
@@ -945,6 +1041,7 @@ export function StreamingAssistantMessage({
         isComplete,
         cursorFloat: isFresh ? 0 : targetLen + INK_WAVE_WIDTH,
         settledFloor: initialDisplayLen,
+        tailWaves: [],
         rate: 0,
         waveWidth: isFresh ? INK_WAVE_MIN_WIDTH : INK_WAVE_WIDTH,
         rafId: null,
@@ -956,6 +1053,7 @@ export function StreamingAssistantMessage({
         seenRich: new Set<number>(),
         fullBlocks,
         everStreamed: !isComplete,
+        textSettledAfterComplete: isComplete,
         heightSettledAfterComplete: isComplete,
         measuredHeight: 0,
         visibleBottomHeight: 0,
@@ -970,31 +1068,148 @@ export function StreamingAssistantMessage({
   s.fullBlocks = fullBlocks;
   if (!isComplete) {
     s.everStreamed = true;
+    s.textSettledAfterComplete = false;
     s.heightSettledAfterComplete = false;
+  } else if (!parseStreaming && s.everStreamed && !s.textSettledAfterComplete) {
+    // P1-01: if prose had already finished fading BEFORE `phase: "complete"`
+    // arrived unchanged, lock `textSettledAfterComplete` BEFORE comparing block
+    // lengths so link blocks handing off from label-length ink to raw-length
+    // host `<Markdown>` never look like newly appended text or restart rAF.
+    s.textSettledAfterComplete = true;
   }
 
   // Pause/growth protection in unified display coordinates:
-  // - On monotonic raw appends (including a trailing ink block flipping to a
-  //   rich Markdown block when `[label]` completes into `[label](url)` or a
-  //   table forms), NEVER roll `cursorFloat` back behind already-visible blocks.
+  // - After ink has finished on a completed message (`textSettledAfterComplete`),
+  //   keep display cursors pinned to the settled end so handing streaming link
+  //   blocks to host `<Markdown>` never restarts the rAF loop.
+  // - On monotonic raw appends:
+  //   * If a trailing ink block collapsed inline markup (e.g. `A[文档]` + `(url)后续`
+  //     -> `A文档后续`), map `settledFloor`/`cursorFloat`/`tailWaves` to the exact
+  //     retained display boundary so newly appended `后续` still fades from 0 even
+  //     when total display length stays equal or shrinks (P1-02).
+  //   * If a trailing ink block flipped to a `RichMarkdownBlock`, never pull
+  //     `cursorFloat` behind that block's start so it stays visible without flicker.
+  //   * After a >220ms pause (`cursorFloat > prev`), attach a frozen-width
+  //     `TailWave` instead of slamming `settledFloor = prev`.
   // - Only genuine non-append rewrites shrink `settledFloor` and `cursorFloat`
   //   to the longest common display prefix.
   if (fullBlocks !== s.prevBlocks) {
     const prev = s.prevTargetLen;
+    const prevBlocksRef = s.prevBlocks;
     const isRawMonotonicAppend =
       s.prevRawText.length > 0 && fullText.startsWith(s.prevRawText);
-    const common = isRawMonotonicAppend ? prev : commonDisplayPrefixLen(s.prevBlocks, fullBlocks);
+    const common = commonDisplayPrefixLen(prevBlocksRef, fullBlocks);
     s.prevBlocks = fullBlocks;
     s.prevRawText = fullText;
     s.prevTargetLen = targetLen;
     s.targetLen = targetLen;
-    if (isRawMonotonicAppend) {
-      if (targetLen < prev) {
+    if (isComplete && s.textSettledAfterComplete) {
+      s.cursorFloat = targetLen + s.waveWidth;
+      s.settledFloor = targetLen;
+      s.tailWaves = [];
+      s.rate = 0;
+    } else if (isRawMonotonicAppend) {
+      if (common < prev) {
+        // Tail block re-parsed during raw append: compute the exact display
+        // boundary of text that was already visible before this chunk arrived.
+        let retainedEnd = common;
+        let visibleRichToInk = false;
+        let richToInkBlockStart = 0;
+        for (let bi = 0; bi < fullBlocks.length; bi += 1) {
+          const nb = fullBlocks[bi]!;
+          if (nb.displayEnd <= common) continue;
+          const pb = prevBlocksRef[bi];
+          if (pb !== undefined && pb.displayStart === nb.displayStart) {
+            if (pb.ink !== null && nb.ink !== null) {
+              retainedEnd =
+                nb.displayStart + retainedDisplayPrefixAfterMarkupStrip(pb.ink.text, nb.ink.text);
+            } else if (pb.ink !== null && nb.ink === null) {
+              // Ink -> RichMarkdownBlock flip: keep the rich block mounted/visible.
+              retainedEnd = Math.min(nb.displayEnd, Math.max(common, nb.displayStart + 1));
+            } else if (pb.ink === null && nb.ink !== null) {
+              // RichMarkdownBlock -> Ink flip on raw append (e.g. `Markdown*斜体` ->
+              // `Markdown*斜体*后续` or `- Markdown*斜体` -> `- Markdown*斜体*后续`):
+              // strip the same leading block chrome offset and retain already-visible
+              // text so the paragraph never vanishes/replays while new chars fade from 0.
+              const bodyOffset = Math.max(0, nb.ink.bodyStart - nb.startOffset);
+              const pbBody = bodyOffset < pb.text.length ? pb.text.slice(bodyOffset) : pb.text;
+              retainedEnd =
+                nb.displayStart + retainedDisplayPrefixAfterMarkupStrip(pbBody, nb.ink.text);
+              richToInkBlockStart = nb.displayStart;
+              // Only treat a Rich -> Ink block as already at full opacity once the
+              // wave has actually traversed the Rich block; if it was still in its
+              // 540ms mount fade-in, let the cursor continue fading it smoothly.
+              visibleRichToInk = s.cursorFloat >= pb.displayEnd;
+            }
+          }
+          break;
+        }
+        const safeRetained = Math.min(targetLen, retainedEnd);
+        if (s.tailWaves.length > 0) {
+          s.tailWaves = s.tailWaves.filter((tw) => tw.end <= safeRetained);
+        }
+        if (visibleRichToInk) {
+          if (s.settledFloor >= richToInkBlockStart) {
+            // Earlier blocks are already 100% solid: safely align global floor & cursor
+            // to `safeRetained` (never past it, so stripped `*` never leaks into new suffix).
+            s.settledFloor = safeRetained;
+            s.cursorFloat = targetLen > safeRetained ? safeRetained : targetLen + s.waveWidth;
+          } else {
+            // An earlier block is STILL fading: keep global `settledFloor` untouched
+            // and attach a block-scoped solid guard `[richToInkBlockStart, safeRetained)`
+            // so earlier blocks finish fading smoothly without ever snapping to 1.0.
+            if (s.cursorFloat > safeRetained) {
+              const pausedPrev = recordPauseTailWave(
+                s.tailWaves,
+                s.settledFloor,
+                richToInkBlockStart,
+                s.cursorFloat,
+                s.waveWidth,
+              );
+              s.tailWaves = pausedPrev.tailWaves;
+              s.settledFloor = pausedPrev.settledFloor;
+              s.cursorFloat = safeRetained;
+            }
+            if (safeRetained > richToInkBlockStart) {
+              const guardWave = Math.max(1, s.waveWidth);
+              s.tailWaves = [
+                ...s.tailWaves,
+                {
+                  start: richToInkBlockStart,
+                  end: safeRetained,
+                  cursor: safeRetained + guardWave,
+                  waveWidth: guardWave,
+                },
+              ];
+            }
+          }
+        } else {
+          s.settledFloor = Math.min(s.settledFloor, safeRetained);
+          if (targetLen > safeRetained && s.cursorFloat > safeRetained) {
+            const paused = recordPauseTailWave(
+              s.tailWaves,
+              s.settledFloor,
+              safeRetained,
+              Math.min(s.cursorFloat, safeRetained + s.waveWidth),
+              s.waveWidth,
+            );
+            s.tailWaves = paused.tailWaves;
+            s.settledFloor = paused.settledFloor;
+            s.cursorFloat = safeRetained;
+          } else {
+            s.cursorFloat = Math.min(s.cursorFloat, targetLen + s.waveWidth);
+          }
+        }
+      } else if (targetLen < prev) {
         s.settledFloor = Math.min(s.settledFloor, targetLen);
         s.cursorFloat = Math.min(s.cursorFloat, targetLen + s.waveWidth);
-        s.rate = 0;
+        if (s.tailWaves.length > 0) {
+          s.tailWaves = s.tailWaves.filter((tw) => tw.end <= targetLen);
+        }
       } else if (targetLen > prev && s.cursorFloat > prev) {
-        s.settledFloor = Math.max(s.settledFloor, prev);
+        const paused = recordPauseTailWave(s.tailWaves, s.settledFloor, prev, s.cursorFloat, s.waveWidth);
+        s.tailWaves = paused.tailWaves;
+        s.settledFloor = paused.settledFloor;
         s.cursorFloat = prev;
       }
       if (s.richScanIdx >= fullBlocks.length) {
@@ -1002,6 +1217,9 @@ export function StreamingAssistantMessage({
       }
     } else if (targetLen < prev || common < prev) {
       s.settledFloor = Math.min(s.settledFloor, common);
+      if (s.tailWaves.length > 0) {
+        s.tailWaves = s.tailWaves.filter((tw) => tw.end <= common);
+      }
       if (targetLen < prev) {
         s.cursorFloat = Math.min(s.cursorFloat, targetLen + s.waveWidth);
         s.rate = 0;
@@ -1012,7 +1230,9 @@ export function StreamingAssistantMessage({
       s.visibleBottomHeight = 0;
       s.visibleBottomBlockOffset = -1;
     } else if (targetLen > prev && s.cursorFloat > prev) {
-      s.settledFloor = Math.max(s.settledFloor, prev);
+      const paused = recordPauseTailWave(s.tailWaves, s.settledFloor, prev, s.cursorFloat, s.waveWidth);
+      s.tailWaves = paused.tailWaves;
+      s.settledFloor = paused.settledFloor;
       s.cursorFloat = prev;
     }
   } else {
@@ -1025,13 +1245,17 @@ export function StreamingAssistantMessage({
   // ALWAYS re-checks and restarts even if `onLayout` batches with the frame that
   // just stopped the rAF (preventing a stuck clipped height after text completes).
   const [layoutWake, setLayoutWake] = useState<number>(0);
-  const textNeedsLoop = targetLen > 0 && s.cursorFloat < targetLen + s.waveWidth - 0.05;
+  const textNeedsLoop =
+    targetLen > 0 && (s.cursorFloat < targetLen + s.waveWidth - 0.05 || s.tailWaves.length > 0);
   const heightNeedsLoop =
     s.everStreamed &&
     !s.heightSettledAfterComplete &&
     s.measuredHeight > 0 &&
     (s.displayHeight < s.measuredHeight - SMOOTH_HEIGHT_EPSILON_PT ||
       Math.abs(s.heightVel) > SMOOTH_HEIGHT_VEL_EPSILON);
+  if (isComplete && !textNeedsLoop && s.everStreamed && !s.textSettledAfterComplete) {
+    s.textSettledAfterComplete = true;
+  }
   if (isComplete && !textNeedsLoop && !heightNeedsLoop && s.everStreamed) {
     s.heightSettledAfterComplete = true;
   }
@@ -1105,14 +1329,29 @@ export function StreamingAssistantMessage({
   useEffect(() => {
     if (!needsLoop || !appActive) {
       cancelPending();
-      if (!appActive && (s.cursorFloat < s.targetLen + s.waveWidth || s.displayHeight < s.measuredHeight)) {
+      if (
+        !appActive &&
+        (s.cursorFloat < s.targetLen + s.waveWidth ||
+          s.tailWaves.length > 0 ||
+          s.displayHeight < s.measuredHeight)
+      ) {
         s.delayPending = false;
         s.cursorFloat = s.targetLen + s.waveWidth;
         s.settledFloor = s.targetLen;
+        s.tailWaves = [];
         s.rate = 0;
+        if (s.isComplete) {
+          s.textSettledAfterComplete = true;
+          s.heightSettledAfterComplete = true;
+        }
         s.displayHeight = s.measuredHeight;
         s.visibleBottomHeight = 0;
         s.heightVel = 0;
+        setFrameTick((v) => (v + 1) & 0x7fffffff);
+      } else if (isComplete && !textNeedsLoop && parseStreaming) {
+        // Ensure a final complete-mode re-parse runs immediately if text settled
+        // on the very frame `phase: "complete"` arrived.
+        s.textSettledAfterComplete = true;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
       }
       return;
@@ -1149,7 +1388,9 @@ export function StreamingAssistantMessage({
         s.measuredHeight > 0 &&
         (heightGap > SMOOTH_HEIGHT_EPSILON_PT || Math.abs(s.heightVel) > SMOOTH_HEIGHT_VEL_EPSILON);
       const heightMoving = heightActive && (heightGap >= 0.8 || s.heightVel >= 10);
-      const textAlreadyDone = s.targetLen <= 0 || s.cursorFloat >= s.targetLen + s.waveWidth - 0.05;
+      const textAlreadyDone =
+        s.targetLen <= 0 ||
+        (s.cursorFloat >= s.targetLen + s.waveWidth - 0.05 && s.tailWaves.length === 0);
 
       const peakAlphaSlopePerSec = (1.5 * Math.max(0, s.rate)) / Math.max(1, s.waveWidth);
       const proseIntervalMs =
@@ -1184,7 +1425,10 @@ export function StreamingAssistantMessage({
       // (e.g. a native visible-bottom callback or layout shrink settled height between
       // frames), exit immediately instead of spinning an idle rAF loop forever.
       if (textAlreadyDone && !heightActive) {
-        if (s.isComplete) s.heightSettledAfterComplete = true;
+        if (s.isComplete) {
+          s.textSettledAfterComplete = true;
+          s.heightSettledAfterComplete = true;
+        }
         s.displayHeight = s.measuredHeight;
         s.heightVel = 0;
         s.lastFrame = null;
@@ -1259,12 +1503,20 @@ export function StreamingAssistantMessage({
 
         s.cursorFloat = nextCursor;
         s.rate = step.rateCps;
-        s.settledFloor = Math.max(s.settledFloor, Math.min(s.targetLen, Math.floor(s.cursorFloat - s.waveWidth)));
-        textDone = s.cursorFloat >= s.targetLen + s.waveWidth - 0.05;
+        const baseSettled = Math.max(
+          s.settledFloor,
+          Math.min(s.targetLen, Math.floor(s.cursorFloat - s.waveWidth)),
+        );
+        const advancedTails = stepTailWaves(s.tailWaves, baseSettled, s.cursorFloat, inkDt, s.waveWidth);
+        s.tailWaves = advancedTails.tailWaves;
+        s.settledFloor = advancedTails.settledFloor;
+        textDone = s.cursorFloat >= s.targetLen + s.waveWidth - 0.05 && s.tailWaves.length === 0;
         if (textDone) {
           s.cursorFloat = s.targetLen + s.waveWidth;
           s.settledFloor = s.targetLen;
+          s.tailWaves = [];
           s.rate = 0;
+          if (s.isComplete) s.textSettledAfterComplete = true;
           proseBudget = null;
           s.lastInkStepMs = null;
           lastProseIntervalMs = 0;
@@ -1308,7 +1560,10 @@ export function StreamingAssistantMessage({
       }
 
       if (textDone && heightDone) {
-        if (s.isComplete) s.heightSettledAfterComplete = true;
+        if (s.isComplete) {
+          s.textSettledAfterComplete = true;
+          s.heightSettledAfterComplete = true;
+        }
         s.lastFrame = null;
         s.lastInkStepMs = null;
         s.visibleBottomHeight = 0;
@@ -1333,10 +1588,11 @@ export function StreamingAssistantMessage({
     } else {
       s.rafId = globalThis.requestAnimationFrame(tick);
     }
-  }, [s, needsLoop, appActive, targetLen, layoutWake]);
+  }, [s, needsLoop, appActive, targetLen, fullBlocks, layoutWake, isComplete, textNeedsLoop, parseStreaming]);
 
   const effectiveCursor = reducedMotion || !hasRaf || !textNeedsLoop ? Number.POSITIVE_INFINITY : s.cursorFloat;
   const effectiveSettled = reducedMotion || !hasRaf || !textNeedsLoop ? targetLen : s.settledFloor;
+  const activeTailWaves = reducedMotion || !hasRaf || !textNeedsLoop ? EMPTY_TAIL_WAVES : s.tailWaves;
   const activeWaveWidth = s.waveWidth;
   const activeLookahead = dynamicLookaheadForWave(activeWaveWidth);
   const visibleCount = countVisibleWaveBlocks(fullBlocks, effectiveCursor, targetLen, activeLookahead);
@@ -1344,11 +1600,15 @@ export function StreamingAssistantMessage({
   const colors = theme?.colors;
   const foregroundColor = colors?.foreground ?? "#e5e5e5";
   const mutedColor = colors?.foregroundMuted ?? foregroundColor;
+  const linkColor =
+    (colors as { accentBright?: string; accent?: string } | undefined)?.accentBright ??
+    (colors as { accent?: string } | undefined)?.accent ??
+    foregroundColor;
   const surface1Color = colors?.surface1 ?? "rgba(128,128,128,0.10)";
   const surface2Color = colors?.surface2 ?? "rgba(128,128,128,0.16)";
   const borderColor = colors?.border ?? "rgba(128,128,128,0.25)";
   const paragraphGap = layout?.compact ? 12 : 16;
-  const styleSig = `${foregroundColor}|${mutedColor}|${surface1Color}|${surface2Color}|${borderColor}|${paragraphGap}|${isComplete ? 1 : 0}`;
+  const styleSig = `${foregroundColor}|${mutedColor}|${linkColor}|${surface1Color}|${surface2Color}|${borderColor}|${paragraphGap}|${isComplete ? 1 : 0}`;
 
   // Keep the outer clip height pinned throughout active streaming once the
   // first layout is measured so new wrapped lines or blocks never cause a
@@ -1399,6 +1659,7 @@ export function StreamingAssistantMessage({
           visibleCount={visibleCount}
           effectiveCursor={effectiveCursor}
           effectiveSettled={effectiveSettled}
+          activeTailWaves={activeTailWaves}
           activeWaveWidth={activeWaveWidth}
           activeLookahead={activeLookahead}
           isComplete={isComplete}
@@ -1408,6 +1669,7 @@ export function StreamingAssistantMessage({
           styleSig={styleSig}
           foregroundColor={foregroundColor}
           mutedColor={mutedColor}
+          linkColor={linkColor}
           surface1Color={surface1Color}
           surface2Color={surface2Color}
           borderColor={borderColor}
