@@ -313,7 +313,7 @@ test("ThinkingTranslator honors PASEO_HOME for default cache path and refuses to
   assert.deepEqual(Object.values(persisted), ["完整且未截断的译文"]);
 });
 
-test("client/thinking-translate.ts short-circuits oversized text, cools down empty/echo responses, and bounds failureCooldown", async (t) => {
+function loadTranslationHooks(context) {
   const { stub, mount } = createReactStub();
   const originalLoad = Module._load;
   const modPath = require.resolve("../client/thinking-translate.ts");
@@ -328,10 +328,75 @@ test("client/thinking-translate.ts short-circuits oversized text, cools down emp
   } finally {
     Module._load = originalLoad;
   }
-  t.after(() => {
+  context.after(() => {
     delete require.cache[modPath];
   });
+  return { mod, mount };
+}
 
+test("background translation holds closed sentences, previews and tail timers until foreground", async (context) => {
+  const { mod, mount } = loadTranslationHooks(context);
+  const calls = [];
+  const timers = new Set();
+  const timeout = globalThis.setTimeout;
+  const clear = globalThis.clearTimeout;
+  globalThis.setTimeout = (callback) => {
+    timers.add(callback);
+    return callback;
+  };
+  globalThis.clearTimeout = (callback) => timers.delete(callback);
+  const unregister = mod.registerThinkingTranslator(async (text) => {
+    calls.push(text);
+    return `译文${text}`;
+  });
+  let active = false;
+  let text = "Old draft that will be replaced.";
+  let phase = "streaming";
+  const preview = "This is a separate historical preview.";
+  const render = () => mod.useStreamingTranslatedThinking(text, phase, true, "row", active);
+  const stream = mount(render, { autoRerender: true });
+  const history = mount(() => mod.useTranslatedThinking(preview, true, active), { autoRerender: true });
+  try {
+    text = "First completed sentence.\nSecond completed sentence.";
+    stream.render();
+    phase = "complete";
+    stream.render();
+    assert.deepEqual(calls, []);
+    assert.equal(timers.size, 0);
+    active = true;
+    stream.render();
+    history.render();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, [...text.split("\n"), preview]);
+    assert.equal(stream.current().translated, "译文First completed sentence.\n译文Second completed sentence.");
+    assert.equal(history.current(), `译文${preview}`);
+    assert.equal(timers.size, 0);
+    phase = "streaming";
+    text = "Another unclosed sentence covering the live tail";
+    stream.render();
+    assert.ok(timers.size > 0);
+    active = false;
+    stream.render();
+    assert.equal(timers.size, 0);
+    text += " while backgrounded";
+    stream.render();
+    active = true;
+    stream.render();
+    for (const callback of [...timers]) callback();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls.slice(3), [text]);
+    assert.equal(stream.current().translated, `译文${text}`);
+  } finally {
+    stream.unmount();
+    history.unmount();
+    unregister();
+    globalThis.setTimeout = timeout;
+    globalThis.clearTimeout = clear;
+  }
+});
+
+test("client/thinking-translate.ts short-circuits oversized text, cools down empty/echo responses, and bounds failureCooldown", async (t) => {
+  const { mod, mount } = loadTranslationHooks(t);
   const seen = [];
   let behavior = "echo";
   const unregister = mod.registerThinkingTranslator(async (text) => {
@@ -453,23 +518,7 @@ test("shared/translate-text.ts preserves trailing unclosed code fences as isCode
 });
 
 test("client/thinking-translate.ts useStreamingTranslatedThinking preserves failed segments & leading spaces on complete, keeps in-flight liveTail across token growth, and resets on rowKey switch", async (t) => {
-  const { stub, mount } = createReactStub();
-  const originalLoad = Module._load;
-  const modPath = require.resolve("../client/thinking-translate.ts");
-  delete require.cache[modPath];
-  Module._load = function patchedLoad(id, parent, isMain) {
-    if (id === "react") return stub;
-    return originalLoad.call(this, id, parent, isMain);
-  };
-  let mod;
-  try {
-    mod = require(modPath);
-  } finally {
-    Module._load = originalLoad;
-  }
-  t.after(() => {
-    delete require.cache[modPath];
-  });
+  const { mod, mount } = loadTranslationHooks(t);
 
   // Scenario A: Partial segment failure on complete must fall back verbatim (no dropped segment) and keep leading spaces.
   const seg1 = "  First indented thought line that translates.";
@@ -731,23 +780,7 @@ test("ThinkingTranslator translates long DSH texts in parallel chunks and retrie
 });
 
 test("client/thinking-translate.ts progressively renders long settled thoughts paragraph-by-paragraph and supports prefetchThinkingTranslation", async (t) => {
-  const { stub, mount } = createReactStub();
-  const originalLoad = Module._load;
-  const modPath = require.resolve("../client/thinking-translate.ts");
-  delete require.cache[modPath];
-  Module._load = function patchedLoad(id, parent, isMain) {
-    if (id === "react") return stub;
-    return originalLoad.call(this, id, parent, isMain);
-  };
-  let mod;
-  try {
-    mod = require(modPath);
-  } finally {
-    Module._load = originalLoad;
-  }
-  t.after(() => {
-    delete require.cache[modPath];
-  });
+  const { mod, mount } = loadTranslationHooks(t);
 
   const resolvers = [];
   const unregister = mod.registerThinkingTranslator(

@@ -62,6 +62,14 @@ export interface AssistantStreamData {
 }
 
 const ASSISTANT_PADDING_VERTICAL = 12;
+const NATURAL_BODY_STYLE = { paddingVertical: ASSISTANT_PADDING_VERTICAL };
+const CLIPPED_BODY_STYLE = {
+  ...NATURAL_BODY_STYLE,
+  position: "absolute" as const,
+  top: 0,
+  left: 0,
+  right: 0,
+};
 const CONTENT_FONT_SIZE = 15;
 const CONTENT_LINE_HEIGHT = Math.round(CONTENT_FONT_SIZE * 1.4);
 const CODE_FONT_SIZE = 12;
@@ -375,7 +383,7 @@ const InkBlockView = memo(function InkBlockView({
   const blockOffsetRef = useRef<number>(blockOffset);
   blockOffsetRef.current = blockOffset;
 
-  const emitNativeVisibleBottom = () => {
+  const emitNativeVisibleBottom = useCallback(() => {
     const report = reporterRef.current;
     const blockTop = blockTopRef.current;
     const lines = linesRef.current;
@@ -402,7 +410,7 @@ const InkBlockView = memo(function InkBlockView({
       lastSublineRef.current = nextSubline;
       report(blockOffsetRef.current, res.visibleBottomPt, res.predictedBottomPt, res.sublineTargetPt);
     }
-  };
+  }, [kind]);
 
   // RN 0.86 ParagraphEventEmitter skips emitting `onTextLayout` when line metrics
   // are unchanged (e.g. alpha advancing over already pre-laid-out transparent text).
@@ -417,32 +425,36 @@ const InkBlockView = memo(function InkBlockView({
     ) {
       emitNativeVisibleBottom();
     }
-  }, [shouldMeasureNative, onNativeVisibleBottom, visibleChars, predictedChars, clampedCursorChars, allowSublineTarget]);
+  }, [
+    shouldMeasureNative,
+    onNativeVisibleBottom,
+    visibleChars,
+    predictedChars,
+    clampedCursorChars,
+    allowSublineTarget,
+    emitNativeVisibleBottom,
+  ]);
 
-  const handleBlockLayout = shouldMeasureNative
-    ? (e: LayoutChangeEvent) => {
-        const y = e?.nativeEvent?.layout?.y;
-        const w = e?.nativeEvent?.layout?.width;
-        if (Number.isFinite(w) && w > 0) {
-          if (Math.abs(w - blockWidthRef.current) > 1) {
-            lastSublineRef.current = -1;
-          }
-          blockWidthRef.current = w;
-        }
-        if (Number.isFinite(y)) {
-          blockTopRef.current = y;
-          emitNativeVisibleBottom();
-        }
-      }
-    : undefined;
-  const handleTextLayout = shouldMeasureNative
-    ? (e: { nativeEvent?: TextLayoutEventData }) => {
-        const lines = e?.nativeEvent?.lines;
-        if (!Array.isArray(lines) || lines.length === 0) return;
-        linesRef.current = lines;
-        emitNativeVisibleBottom();
-      }
-    : undefined;
+  const measureBlock = useCallback((event: LayoutChangeEvent) => {
+    const top = event?.nativeEvent?.layout?.y;
+    const width = event?.nativeEvent?.layout?.width;
+    if (Number.isFinite(width) && width > 0) {
+      if (Math.abs(width - blockWidthRef.current) > 1) lastSublineRef.current = -1;
+      blockWidthRef.current = width;
+    }
+    if (Number.isFinite(top)) {
+      blockTopRef.current = top;
+      emitNativeVisibleBottom();
+    }
+  }, [emitNativeVisibleBottom]);
+  const measureText = useCallback((event: { nativeEvent?: TextLayoutEventData }) => {
+    const lines = event?.nativeEvent?.lines;
+    if (!Array.isArray(lines) || lines.length === 0) return;
+    linesRef.current = lines;
+    emitNativeVisibleBottom();
+  }, [emitNativeVisibleBottom]);
+  const handleBlockLayout = shouldMeasureNative ? measureBlock : undefined;
+  const handleTextLayout = shouldMeasureNative ? measureText : undefined;
   const baseColor =
     kind === "heading" && level === 6
       ? mutedColor
@@ -651,6 +663,7 @@ interface ProseBlocksContentProps {
 interface SettledBlockCache {
   styleSig: string;
   elements: WeakMap<StreamingMarkdownBlock, ReactElement | null>;
+  transparent: WeakMap<StreamingMarkdownBlock, ReactElement>;
   prefixCount: number;
   prefixBlocks: readonly StreamingMarkdownBlock[];
   prefixNodes: Array<ReactElement | null>;
@@ -697,6 +710,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
     settledCacheRef.current = {
       styleSig: "",
       elements: new WeakMap(),
+      transparent: new WeakMap(),
       prefixCount: 0,
       prefixBlocks: [],
       prefixNodes: [],
@@ -709,6 +723,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
   if (cache.styleSig !== styleSig) {
     cache.styleSig = styleSig;
     cache.elements = new WeakMap();
+    cache.transparent = new WeakMap();
     cache.prefixCount = 0;
     cache.prefixBlocks = [];
     cache.prefixNodes = [];
@@ -851,6 +866,19 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
         activeWaveWidth,
         allowWideParagraphLookahead,
       );
+      const fullyPrelaid =
+        onNativeVisibleBottom !== undefined &&
+        activeTailWaves.length === 0 &&
+        effectiveSettled <= block.displayStart &&
+        effectiveCursor <= block.displayStart &&
+        Math.ceil(effectiveCursor - block.displayStart + blockLookahead) >= ink.text.length;
+      if (fullyPrelaid) {
+        const cached = cache.transparent.get(block);
+        if (cached !== undefined) {
+          children.push(cached);
+          continue;
+        }
+      }
       const rawRuns = buildWaveInkRuns(
         ink.text,
         block.displayStart,
@@ -875,7 +903,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
       const isVisibleReporter = i === lastVisibleBlockIdx;
       const reportNative = isCursorReporter || isVisibleReporter;
 
-      children.push(
+      const element = (
         <InkBlockView
           key={block.startOffset}
           kind={ink.kind}
@@ -908,8 +936,10 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
           }
           allowSublineTarget={isCursorReporter && allowSublineTarget}
           predictedAdvanceChars={isVisibleReporter && !allowSublineTarget ? predictedAdvanceChars : 0}
-        />,
+        />
       );
+      if (fullyPrelaid) cache.transparent.set(block, element);
+      children.push(element);
       continue;
     }
 
@@ -1080,9 +1110,9 @@ export function StreamingAssistantMessage({
   }, [isComplete, agentId, rowAt, rowKey]);
 
   const stateRef = useRef<StreamLoopState | null>(null);
-  const innerDomRef = useRef<unknown>(null);
+  const innerDomRef = useRef<View | null>(null);
 
-  const normalizedItemText = item.data.text.replace(/\r\n?/g, "\n");
+  const normalizedItemText = useMemo(() => item.data.text.replace(/\r\n?/g, "\n"), [item.data.text]);
   const prevStateForParse = stateRef.current;
   const parseIdentityCompatible =
     prevStateForParse !== null &&
@@ -1890,15 +1920,9 @@ export function StreamingAssistantMessage({
       }
     >
       <View
-        ref={(node: unknown) => {
-          innerDomRef.current = node;
-        }}
+        ref={innerDomRef}
         collapsable={false}
-        style={
-          clippedHeight !== undefined
-            ? { position: "absolute", top: 0, left: 0, right: 0, paddingVertical: ASSISTANT_PADDING_VERTICAL }
-            : { paddingVertical: ASSISTANT_PADDING_VERTICAL }
-        }
+        style={clippedHeight !== undefined ? CLIPPED_BODY_STYLE : NATURAL_BODY_STYLE}
         onLayout={handleInnerLayout}
       >
         <ProseBlocksContent

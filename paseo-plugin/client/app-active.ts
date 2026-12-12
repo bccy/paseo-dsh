@@ -13,7 +13,7 @@
  *
  * @module dsh-paseo/client/app-active
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AppState, Platform } from "react-native";
 
 interface WebVisibilityDocument {
@@ -137,27 +137,20 @@ export function subscribeAppActive(listener: Listener): () => void {
  */
 export function useAppActive(enabled = true): boolean {
   const [active, setActive] = useState<boolean>(() => (enabled ? isAppActiveNow() : true));
+  const subscribed = useRef(false);
 
   useEffect(() => {
-    if (!enabled) {
-      setActive((prev) => (prev ? prev : true));
-      return;
-    }
-    ensurePlatformListener();
-    const current = isAppActiveNow();
-    cachedActive = current;
-    setActive((prev) => (prev === current ? prev : current));
-    const onChange: Listener = (next) => {
-      setActive((prev) => (prev === next ? prev : next));
-    };
-    listeners.add(onChange);
+    if (!enabled) return;
+    const unsubscribe = subscribeAppActive(setActive);
+    subscribed.current = true;
+    setActive(cachedActive);
     return () => {
-      listeners.delete(onChange);
-      releasePlatformListenerIfIdle();
+      subscribed.current = false;
+      unsubscribe();
     };
   }, [enabled]);
 
-  return enabled ? active : true;
+  return !enabled || (subscribed.current ? active : isAppActiveNow());
 }
 
 /** Test-only helper to clear shared listeners between isolated harness runs. */

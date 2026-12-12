@@ -160,13 +160,13 @@ function rememberFailureCooldown(source: string, now = Date.now()): void {
  * true and a live translator is registered; returns `""` otherwise so callers
  * fall back cleanly to the original text with zero flicker.
  */
-export function useTranslatedThinking(text: string, enabled: boolean): string {
+export function useTranslatedThinking(text: string, enabled: boolean, appActive = true): string {
   const translator = activeTranslator;
-  const eligible =
-    enabled &&
-    translator !== null &&
-    text.length <= MAX_TRANSLATE_TEXT_LENGTH &&
-    needsChineseTranslation(text);
+  const eligible = useMemo(
+    () => enabled && translator !== null && text.length <= MAX_TRANSLATE_TEXT_LENGTH &&
+      needsChineseTranslation(text),
+    [enabled, translator, text],
+  );
   const cached = eligible ? clientCache.get(text) ?? "" : "";
   const [resolved, setResolved] = useState<{ source: string; translated: string }>(() => ({
     source: text,
@@ -174,7 +174,7 @@ export function useTranslatedThinking(text: string, enabled: boolean): string {
   }));
 
   useEffect(() => {
-    if (!eligible || translator === null) return;
+    if (!appActive || !eligible || translator === null) return;
     const hit = clientCache.get(text);
     if (hit !== undefined) {
       setResolved((prev) =>
@@ -182,39 +182,9 @@ export function useTranslatedThinking(text: string, enabled: boolean): string {
       );
       return;
     }
-    const failedAt = failureCooldown.get(text);
-    if (failedAt !== undefined) {
-      if (Date.now() - failedAt < FAILURE_COOLDOWN_MS) {
-        return;
-      }
-      failureCooldown.delete(text);
-    }
-
+    const request = requestCachedTranslation(translator, text);
+    if (!request) return;
     let cancelled = false;
-    let request = clientInflight.get(text);
-    if (!request) {
-      request = translator(text, "zh-CN")
-        .then((out) => {
-          const clean = typeof out === "string" ? out.trim() : "";
-          if (clean && clean !== text) {
-            rememberClientTranslation(text, clean);
-            failureCooldown.delete(text);
-            return clean;
-          }
-          // Empty or unchanged responses (e.g. untranslated echo) enter cooldown so
-          // virtualized list remounts do not repeatedly fire duplicate RPCs.
-          rememberFailureCooldown(text);
-          return "";
-        })
-        .catch(() => {
-          rememberFailureCooldown(text);
-          return "";
-        })
-        .finally(() => {
-          clientInflight.delete(text);
-        });
-      clientInflight.set(text, request);
-    }
 
     void request.then((translated) => {
       if (cancelled || !translated) return;
@@ -228,7 +198,7 @@ export function useTranslatedThinking(text: string, enabled: boolean): string {
     return () => {
       cancelled = true;
     };
-  }, [eligible, translator, text]);
+  }, [appActive, eligible, translator, text]);
 
   if (!eligible) return "";
   if (cached !== "") return cached;
@@ -350,11 +320,11 @@ export function useStreamingTranslatedThinking(
     translator !== null &&
     phase === "streaming" &&
     isLikelyStartingEnglish(text);
-  const eligible =
-    enabled &&
-    translator !== null &&
-    text.length <= MAX_TRANSLATE_TEXT_LENGTH &&
-    needsChineseTranslation(text);
+  const eligible = useMemo(
+    () => enabled && translator !== null && text.length <= MAX_TRANSLATE_TEXT_LENGTH &&
+      needsChineseTranslation(text),
+    [enabled, translator, text],
+  );
 
   const mountedRef = useRef<boolean>(true);
   const rowEpochRef = useRef<number>(0);
@@ -448,6 +418,21 @@ export function useStreamingTranslatedThinking(
     fullCacheHit === "" &&
     (phase === "streaming" || wasStreamingRef.current || segments.length > 1);
 
+  const lastClassification = useRef<{ segments: typeof segments; flags: boolean[] } | null>(null);
+  const translatable = useMemo(() => {
+    const previous = lastClassification.current;
+    const flags = segments.map((segment, index) => {
+      if (!segment.text || segment.isCode) return false;
+      const earlier = previous?.segments[index];
+      if (previous && earlier && !earlier.isCode && earlier.text === segment.text) {
+        return previous.flags[index]!;
+      }
+      return needsChineseTranslation(segment.text);
+    });
+    lastClassification.current = { segments, flags };
+    return flags;
+  }, [segments]);
+
   const openTailInfo = useMemo(() => {
     if (!useIncremental || phase !== "streaming" || segments.length === 0) {
       return { index: -1, text: "" };
@@ -459,17 +444,17 @@ export function useStreamingTranslatedThinking(
     // a partial tail that is blocked behind the in-order barrier anyway.
     for (let i = 0; i < index; i += 1) {
       const seg = segments[i]!;
-      if (seg.closed && !seg.isCode && needsChineseTranslation(seg.text) && !clientCache.has(seg.text)) {
+      if (seg.closed && translatable[i] && !clientCache.has(seg.text)) {
         return { index: -1, text: "" };
       }
     }
     const trimmed = last.text.trim();
     const minChars = index === 0 ? LIVE_TAIL_MIN_CHARS : LIVE_TAIL_MIN_CHARS_SUBSEQUENT;
-    if (trimmed.length < minChars || !needsChineseTranslation(trimmed)) {
+    if (trimmed.length < minChars || !translatable[index]) {
       return { index: -1, text: "" };
     }
     return { index, text: trimmed };
-  }, [useIncremental, phase, segments, version]);
+  }, [useIncremental, phase, segments, translatable, version, appActive]);
 
   const latestTailRef = useRef<{
     epoch: number;
@@ -496,7 +481,6 @@ export function useStreamingTranslatedThinking(
   liveTailRef.current = liveTail;
   const appActiveRef = useRef<boolean>(appActive);
   appActiveRef.current = appActive;
-  const tailPausedRef = useRef<boolean>(false);
 
   const clearTailTimer = () => {
     if (tailTimerRef.current !== null) {
@@ -533,7 +517,7 @@ export function useStreamingTranslatedThinking(
 
   // Effect 1: Translate closed segments (incremental mode) or whole text (historical complete mode).
   useEffect(() => {
-    if (!eligible || translator === null || fullCacheHit !== "") return;
+    if (!appActive || !eligible || translator === null || fullCacheHit !== "") return;
     let cancelled = false;
     const bump = () => {
       if (!cancelled) setVersion((v) => v + 1);
@@ -551,10 +535,10 @@ export function useStreamingTranslatedThinking(
       };
     }
 
-    for (const seg of segments) {
-      if (!seg.closed || seg.isCode) continue;
+    for (let index = 0; index < segments.length; index += 1) {
+      const seg = segments[index]!;
+      if (!seg.closed || !translatable[index]) continue;
       if (clientCache.has(seg.text)) continue;
-      if (!needsChineseTranslation(seg.text)) continue;
       const req = requestCachedTranslation(translator, seg.text);
       if (req) {
         void req.then(() => {
@@ -566,16 +550,7 @@ export function useStreamingTranslatedThinking(
     return () => {
       cancelled = true;
     };
-  }, [eligible, translator, fullCacheHit, useIncremental, segments, text]);
-
-  // Background pause ends: finish the tail that arrived while the app was away.
-  // The live the plugin shows while backgrounded is not visible anyway, so this
-  // only changes *when* the same final translation is asked for.
-  useEffect(() => {
-    if (!appActive || !tailPausedRef.current) return;
-    tailPausedRef.current = false;
-    scheduleLiveTailRef.current();
-  }, [appActive]);
+  }, [appActive, eligible, translator, fullCacheHit, useIncremental, segments, translatable, text]);
 
   // Effect 2: Fixed-deadline throttle + trailing translation of the live unclosed tail.
   // Never cancels an in-flight RPC merely because more tokens arrived on the same sentence,
@@ -583,15 +558,7 @@ export function useStreamingTranslatedThinking(
   const scheduleLiveTailRef = useRef<() => void>(() => undefined);
   scheduleLiveTailRef.current = () => {
     const latest = latestTailRef.current;
-    if (!mountedRef.current || !latest.eligible || latest.translator === null || !latest.text) {
-      clearTailTimer();
-      return;
-    }
-    if (!appActiveRef.current) {
-      // Backgrounded: hold the unclosed-tail translation. Nothing is lost — the
-      // target text is read from `latestTailRef` and the resume effect below
-      // schedules the same trailing run when the app is active again.
-      tailPausedRef.current = true;
+    if (!appActiveRef.current || !mountedRef.current || !latest.eligible || latest.translator === null || !latest.text) {
       clearTailTimer();
       return;
     }
@@ -649,13 +616,7 @@ export function useStreamingTranslatedThinking(
     tailTimerRef.current = setTimeout(() => {
       tailTimerRef.current = null;
       tailDeadlineRef.current = 0;
-      if (!appActiveRef.current) {
-        // The deadline fired after the app went away: pause instead of spending
-        // one RPC the user cannot see. The resume effect reschedules this tail.
-        tailPausedRef.current = true;
-        clearTailTimer();
-        return;
-      }
+      if (!appActiveRef.current) return;
       const current = latestTailRef.current;
       if (
         !mountedRef.current ||
@@ -740,7 +701,7 @@ export function useStreamingTranslatedThinking(
       clearTailTimer();
     }
     scheduleLiveTailRef.current();
-  }, [eligible, translator, rowEpoch, openTailInfo.index, openTailInfo.text]);
+  }, [appActive, eligible, translator, rowEpoch, openTailInfo.index, openTailInfo.text]);
 
   const computeResult = (): {
     output: StreamingThinkingTranslation;
@@ -800,7 +761,7 @@ export function useStreamingTranslatedThinking(
         if (!marqueeStopped) marqueeAssembled += seg.sep;
         continue;
       }
-      if (seg.isCode || !needsChineseTranslation(seg.text)) {
+      if (!translatable[i]) {
         // Keep code blocks / already-Chinese text verbatim; suppress tiny trailing
         // English fragments while streaming so raw English words don't pop in at the end.
         if (!seg.isCode && !seg.closed && phase === "streaming" && isLikelyStartingEnglish(seg.text)) {
@@ -956,19 +917,19 @@ export function useStreamingTranslatedThinking(
   // Safety timeout 1: if initial translation stalls before any segment resolves,
   // drop `pending` so the user gracefully sees the original text.
   useEffect(() => {
-    if (!result.pending) return;
+    if (!appActive || !result.pending) return;
     const waitMs = phase === "streaming" ? PENDING_FALLBACK_STREAMING_MS : PENDING_FALLBACK_SETTLED_MS;
     const timer = setTimeout(() => {
       setPlaceholderTimedOutState({ epoch: rowEpoch, timedOut: true });
     }, waitMs);
     return () => clearTimeout(timer);
-  }, [result.pending, phase, rowEpoch]);
+  }, [appActive, result.pending, phase, rowEpoch]);
 
   // Safety timeout 2: when a thought has completed in incremental mode and some
   // segments are still unresolved (even though earlier segments resolved and
   // `result.pending` is false), guarantee fallback to verbatim source segments.
   const needsSettledFallbackTimer =
-    useIncremental && phase === "complete" && !allTranslatableResolved && !settledTimedOut;
+    appActive && useIncremental && phase === "complete" && !allTranslatableResolved && !settledTimedOut;
   useEffect(() => {
     if (!needsSettledFallbackTimer) return;
     const timer = setTimeout(() => {

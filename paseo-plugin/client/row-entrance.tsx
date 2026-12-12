@@ -47,6 +47,7 @@ import {
   calcStreamDurationMs,
   splitRowStreamProgress,
   streamCursorAt,
+  visibleSummaryCodePoints,
   type FrameBudgetState,
 } from "./stream-reveal";
 import { withAlpha } from "./tokens";
@@ -1027,9 +1028,7 @@ export function useInkStreamReveal({
         cachedSummary = current.summary;
         cachedStreamSummary = current.streamSummary;
         const labelChars = Array.from(current.label);
-        const summaryChars = current.streamSummary
-          ? Array.from(current.summary).slice(0, STREAM_MAX_VISIBLE_CHARS)
-          : [];
+        const summaryChars = current.streamSummary ? visibleSummaryCodePoints(current.summary) : [];
         cachedTotalChars = labelChars.length + summaryChars.length;
         cachedStreamMs =
           cachedTotalChars > 0
@@ -1082,7 +1081,7 @@ export function useInkStreamReveal({
     };
   }, [enabled, animate, delayMs, appActive]);
 
-  if (!enabled) {
+  if (!enabled || !Number.isFinite(cursor)) {
     return {
       active: false,
       labelProgress: Number.POSITIVE_INFINITY,

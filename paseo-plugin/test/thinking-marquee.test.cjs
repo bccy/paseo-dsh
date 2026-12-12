@@ -485,7 +485,7 @@ function createNativeThinkingHarness(translation) {
       };
     }
     if (req === "@getpaseo/plugin/client") return { useSettings: () => ({ status: "loading", values: undefined }) };
-    if (req === "./app-active") return { useAppActive: () => appActiveFlag };
+    if (req === "./app-active") return { useAppActive: () => appActiveFlag, isAppActiveNow: () => appActiveFlag };
     if (req === "./shared-native-clock") {
       const shared = new FakeAnimatedValue(0);
       return { useNativeClock: (active) => (active ? shared : null) };
@@ -696,6 +696,25 @@ const makeProps = ({ text, phase = "streaming", timestamp = 1_700_000_000_000, a
 // ---------------------------------------------------------------------------
 // 3. Focused behavioral & regression tests
 // ---------------------------------------------------------------------------
+
+test("history mounts without a settle timer and starts scrolling on live continuation", async () => {
+  const harness = createNativeThinkingHarness();
+  try {
+    const text = "已完成的历史记录。";
+    harness.render(makeProps({ text, phase: "complete" }));
+    harness.layoutChrome();
+    await harness.flushMicrotasks();
+    assert.equal(harness.timers.size, 0);
+    assert.equal(harness.baseLine(), undefined);
+    harness.render(makeProps({ text: text + "继续输出。" }));
+    harness.layoutChunks(() => 210);
+    await harness.flushMicrotasks();
+    assert.ok(harness.getRevealed());
+    assert.equal(harness.timingLog.length, 1);
+  } finally {
+    harness.cleanup();
+  }
+});
 
 test("fast 450-char Chinese thought accelerates dynamically to keep up and smoothly drains to the very end on settle", async () => {
   const h = createNativeThinkingHarness();

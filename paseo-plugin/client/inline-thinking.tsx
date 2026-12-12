@@ -41,7 +41,7 @@ import {
   TIMELINE_STYLE_DEFAULTS,
   timelineStyleSettings,
 } from "../shared/settings";
-import { useAppActive } from "./app-active";
+import { isAppActiveNow, useAppActive } from "./app-active";
 import { subscribeDurationTick } from "./shared-duration-ticker";
 import { normalizeRowTimestamp, noteRender, useIsPulseOwner } from "./newest";
 import {
@@ -310,7 +310,7 @@ function useGrowing(
           },
     );
 
-    if (phase !== "complete") return;
+    if (phase !== "complete" || !nextGrowing) return;
     const timer = setTimeout(() => {
       prevGrowing.current = false;
       setState((prev) =>
@@ -819,7 +819,7 @@ function useNativeSmoothMarquee(
   const appActive = useAppActive(effectiveActive);
 
   const revealedRef = useRef<Animated.Value | null>(null);
-  if (canUseNative && revealedRef.current === null) {
+  if (effectiveActive && revealedRef.current === null) {
     revealedRef.current = new Animated.Value(0);
   }
 
@@ -853,8 +853,12 @@ function useNativeSmoothMarquee(
     retiredWidth: 0,
     windowSize: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
   });
-  const retireTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const handoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retireTimerRef = useRef<{ handle: ReturnType<typeof setTimeout>; deadline: number } | null>(null);
+  const handoffTimerRef = useRef<{
+    handle: ReturnType<typeof setTimeout>;
+    deadline: number;
+    runId: number;
+  } | null>(null);
   const kickScheduledRef = useRef<boolean>(false);
   const kickTokenRef = useRef<number>(0);
   const prevResetKeyRef = useRef<string | number>(resetKey);
@@ -949,13 +953,13 @@ function useNativeSmoothMarquee(
 
   const clearRetireTimer = () => {
     if (retireTimerRef.current !== null) {
-      clearTimeout(retireTimerRef.current);
+      clearTimeout(retireTimerRef.current.handle);
       retireTimerRef.current = null;
     }
   };
   const clearHandoffTimer = () => {
     if (handoffTimerRef.current !== null) {
-      clearTimeout(handoffTimerRef.current);
+      clearTimeout(handoffTimerRef.current.handle);
       handoffTimerRef.current = null;
     }
   };
@@ -1108,52 +1112,62 @@ function useNativeSmoothMarquee(
   };
 
   scheduleRetireRef.current = () => {
-    clearRetireTimer();
-    if (!effectiveActiveRef.current) return;
+    if (!effectiveActiveRef.current) return clearRetireTimer();
     const {
       retiredCount: rCount,
       retiredWidth: rWidth,
       windowSize: curWin,
     } = retireStateRef.current;
     const totalChunks = allChunksRef.current.length;
-    if (totalChunks - rCount <= curWin) return;
+    if (totalChunks - rCount <= curWin) return clearRetireTimer();
     const maxRetirable = Math.max(0, totalChunks - 2);
-    if (rCount >= maxRetirable) return;
+    if (rCount >= maxRetirable) return clearRetireTimer();
     const oldestW = chunkWidthsRef.current[rCount];
-    if (!(typeof oldestW === "number" && Number.isFinite(oldestW) && oldestW >= 0)) return;
+    if (!(typeof oldestW === "number" && Number.isFinite(oldestW) && oldestW >= 0)) return clearRetireTimer();
 
     const thresholdPx = rWidth + oldestW + lineWidthRef.current + NATIVE_MARQUEE_RETIRE_MARGIN_PX;
     const currentPx = estimateRevealedPx();
     if (currentPx >= thresholdPx) {
+      clearRetireTimer();
       tryRetireRef.current();
       return;
     }
     const st = animStateRef.current;
     if (!st.running || st.toPx < thresholdPx) {
+      clearRetireTimer();
       ensureAdaptiveWindowRef.current();
       return;
     }
     const speedPxPerMs =
       st.durationMs > 0 ? Math.max(0.05, (st.toPx - st.fromPx) / st.durationMs) : 0.3;
     const etaMs = Math.min(2000, Math.max(24, Math.ceil((thresholdPx - currentPx) / speedPxPerMs)));
+    const deadline = Math.floor(nowMonotonicMs()) + etaMs;
+    if (retireTimerRef.current?.deadline === deadline) return;
+    clearRetireTimer();
     const capturedResetKey = resetKeyRef.current;
-    retireTimerRef.current = setTimeout(() => {
+    const handle = setTimeout(() => {
+      if (retireTimerRef.current?.handle !== handle) return;
       retireTimerRef.current = null;
       if (!effectiveActiveRef.current || resetKeyRef.current !== capturedResetKey) return;
       tryRetireRef.current();
     }, etaMs);
+    retireTimerRef.current = { handle, deadline };
   };
 
   scheduleHandoffRef.current = (remainingMs: number) => {
-    clearHandoffTimer();
-    if (!effectiveActiveRef.current) return;
+    if (!effectiveActiveRef.current) return clearHandoffTimer();
     const delayMs = Math.min(
       2000,
       Math.max(16, Math.ceil(remainingMs - NATIVE_MARQUEE_HANDOFF_LEAD_MS)),
     );
     const capturedResetKey = resetKeyRef.current;
     const capturedRunId = animStateRef.current.runId;
-    handoffTimerRef.current = setTimeout(() => {
+    const deadline = Math.floor(nowMonotonicMs()) + delayMs;
+    const pending = handoffTimerRef.current;
+    if (pending?.deadline === deadline && pending.runId === capturedRunId) return;
+    clearHandoffTimer();
+    const handle = setTimeout(() => {
+      if (handoffTimerRef.current?.handle !== handle) return;
       handoffTimerRef.current = null;
       if (
         !effectiveActiveRef.current ||
@@ -1164,6 +1178,7 @@ function useNativeSmoothMarquee(
       }
       kickAnimationRef.current();
     }, delayMs);
+    handoffTimerRef.current = { handle, deadline, runId: capturedRunId };
   };
 
   scheduleCoalescedKickRef.current = () => {
@@ -1371,7 +1386,7 @@ function useNativeSmoothMarquee(
   }, [resetKey]);
 
   useEffect(() => {
-    if (!canUseNative) return;
+    if (!canUseNative || !revealedRef.current) return;
     effectiveActiveRef.current = effectiveActive && appActive;
     const revealed = revealedRef.current;
     if (!keepAlive) {
@@ -1468,8 +1483,8 @@ function useNativeSmoothMarquee(
     [resetKey],
   );
 
+  const revealed = revealedRef.current;
   const interpolations = useMemo(() => {
-    const revealed = revealedRef.current;
     if (!canUseNative || !revealed || lineWidth <= 0) {
       return {
         clipX: null,
@@ -1505,7 +1520,7 @@ function useNativeSmoothMarquee(
       extrapolateRight: "clamp",
     });
     return { clipX, innerX, leftFadeOpacity, rightFadeOpacity };
-  }, [canUseNative, lineWidth]);
+  }, [canUseNative, revealed, lineWidth]);
 
   // Stabilize the mounted window array reference so off-screen tail appends
   // never trigger reconciliation across the 25 mounted SweepNative marquee trees.
@@ -2841,9 +2856,9 @@ export function InlineThinking({
   // changes re-render the label and screen-reader strings live.
   const copy = useLocaleText();
   const isZhLocale = currentLocale() === "zh-CN";
-  // Only live thinking rows need the foreground signal; disabled elsewhere so a
-  // settled row adds no AppState subscription.
-  const translationAppActive = useAppActive(isZhLocale && (phase === "streaming" || growing));
+  const translationAppActive = useAppActive(
+    isZhLocale && (phase === "streaming" || growing || !isAppActiveNow()),
+  );
   const settledPreview = useMemo(() => reasoningPreview(text, false), [text]);
   const isSingleLineThought = text.trim() === settledPreview.trim();
   const effectivePhase: "streaming" | "complete" = growing ? "streaming" : phase;
@@ -2888,7 +2903,7 @@ export function InlineThinking({
     isZhLocale &&
     !streamingTranslateEnabled &&
     isPreviewReadyForTranslation(text, settledPreview, phase);
-  const fallbackTranslatedPreview = useTranslatedThinking(settledPreview, previewReady);
+  const fallbackTranslatedPreview = useTranslatedThinking(settledPreview, previewReady, translationAppActive);
   const translatedPreview = useMemo(
     () =>
       liveTranslatedFull !== ""

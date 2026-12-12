@@ -4,7 +4,10 @@ const {
   INDICATOR_STEP_MS,
   MAX_60HZ_FRAME_INTERVAL_MS,
   advanceFrameBudget,
+  buildInkTrailSegments,
   getIndicatorSteps,
+  splitRowStreamProgress,
+  visibleSummaryCodePoints,
 } = require("../client/stream-reveal.ts");
 
 const {
@@ -51,6 +54,24 @@ const {
   totalBlockDisplayLength,
   updateStreamingMarkdownBlocks,
 } = require("../client/assistant-stream-blocks.ts");
+
+test("long summaries retain the original Unicode reveal, visible budget and full handoff", () => {
+  for (const prefix of ["a", "🚀", "字🐱‍👤🇨🇳", "Z".repeat(95) + "🌙"]) {
+    const text = prefix.repeat(60) + "后续内容".repeat(1000);
+    const chars = Array.from(text);
+    assert.deepEqual(visibleSummaryCodePoints(text), chars.slice(0, 48));
+    for (const cursor of [0, 0.1, 10, 47.5, 48, 51, 55, 90, Infinity]) {
+      const progress = splitRowStreamProgress("运行", text, cursor);
+      assert.deepEqual(progress, splitRowStreamProgress("运行", chars.slice(0, 48).join(""), cursor));
+      const segments = buildInkTrailSegments(text, progress.summaryProgress);
+      if (Number.isFinite(progress.summaryProgress)) {
+        assert.deepEqual(segments, buildInkTrailSegments(chars.slice(0, 100).join(""), progress.summaryProgress));
+      } else {
+        assert.equal(segments[0].text, text);
+      }
+    }
+  }
+});
 
 test("hasGenUiFence detects ui/app fences (closed or streaming) and ignores normal code fences", () => {
   assert.equal(hasGenUiFence("Plain prose response"), false);
@@ -1075,10 +1096,28 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
         item: { data: { text: "第一段短文\n\n第二段两行内容测试长度足够换行", phase: "streaming", messageId: "msg-p12" } },
       });
       const p12Prose = p12Mid?.props?.children?.props?.children;
+      const proseRefIndex = refIdx;
       const p12Children = p12Prose.type(p12Prose.props).props.children;
       assert.equal(p12Children.length, 2, "second paragraph pre-mounted with lookahead");
       assert.equal(p12Children[1].props.trackNativeGeometry, true, "lookahead block enables native geometry caching");
       assert.equal(p12Children[1].props.onNativeVisibleBottom, undefined, "lookahead block does not emit before active");
+      const replayProse = (overrides) => {
+        refIdx = proseRefIndex;
+        return p12Prose.type({ ...p12Prose.props, ...overrides }).props.children[1];
+      };
+      const ahead = replayProse({ effectiveCursor: p12Prose.props.effectiveCursor + 0.1 });
+      assert.equal(ahead, p12Children[1], "fully transparent pre-layout stays mounted without rebuilding");
+      assert.ok(ahead.props.runs.every((run) => run.alpha === 0));
+      const secondStart = p12Prose.props.fullBlocks[1].displayStart;
+      const entered = replayProse({ effectiveCursor: secondStart + 4 });
+      assert.notEqual(entered, ahead);
+      assert.equal(typeof entered.props.onNativeVisibleBottom, "function");
+      const tail = replayProse({ activeTailWaves: [{ start: secondStart, end: secondStart + 3, cursor: secondStart + 10, waveWidth: 8 }] });
+      assert.ok(tail.props.runs.some((run) => run.alpha > 0));
+      const changedTheme = replayProse({ styleSig: "light", foregroundColor: "#123456" });
+      assert.equal(changedTheme.props.foregroundColor, "#123456");
+      assert.notEqual(changedTheme, ahead);
+      assert.equal(replayProse({ onNativeVisibleBottom: undefined }).props.trackNativeGeometry, false);
       // Mount InkBlockView in isolated hook state to verify cached `(blockTop, lines)` emit on alpha advance.
       const InkBlockFn = p12Children[1].type;
       const savedIdx = { s: stateIdx, r: refIdx, m: memoIdx, e: effectIdx };

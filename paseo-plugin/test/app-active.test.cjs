@@ -174,6 +174,18 @@ test("useAppActive shares one AppState listener, tracks background/foreground, a
   resetAppActiveForTests();
 });
 
+test("enabling a previously idle hook in the background never exposes one active render", () => {
+  const mini = createMiniReact();
+  const appState = { currentState: "active", addEventListener: () => ({ remove() {} }) };
+  const { useAppActive } = loadWithStubs(appActivePath, { Platform: { OS: "ios" }, AppState: appState }, mini.hooks);
+  mini.render(() => useAppActive(false));
+  appState.currentState = "background";
+  const renders = [];
+  mini.render(() => renders.push(useAppActive(true)));
+  assert.ok(renders.length > 0 && renders.every((active) => !active));
+  mini.unmount();
+});
+
 test("SweepNative pauses loop in background and builds highlight subtree once per render (not 24x)", async () => {
   const mini = createMiniReact();
   let appStateValue = "active";

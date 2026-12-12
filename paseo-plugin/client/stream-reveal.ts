@@ -131,6 +131,11 @@ function toCodePoints(text: string): readonly string[] {
   return chars;
 }
 
+export function visibleSummaryCodePoints(text: string): readonly string[] {
+  const prefix = toCodePoints(text.slice(0, STREAM_MAX_VISIBLE_CHARS * 2));
+  return prefix.length <= STREAM_MAX_VISIBLE_CHARS ? prefix : prefix.slice(0, STREAM_MAX_VISIBLE_CHARS);
+}
+
 export interface InkTrailSegment {
   readonly text: string;
   /** Smoothly ramped opacity in `[0.14, 1]`. */
@@ -210,7 +215,9 @@ export function buildInkTrailSegments(
   if (!Number.isFinite(progressChars)) {
     return [{ text, opacity: 1, highlight: 0 }];
   }
-  const chars = toCodePoints(text);
+  const chars = toCodePoints(
+    text.length > CODE_POINTS_CACHE_MAX_LEN ? text.slice(0, Math.ceil(progressChars) * 2) : text,
+  );
   const len = chars.length;
   if (progressChars >= len + trailWidth) {
     return [{ text, opacity: 1, highlight: 0 }];
@@ -265,8 +272,9 @@ export function splitRowStreamProgress(
   trailWidth = STREAM_TRAIL_WIDTH,
 ): RowStreamProgress {
   const labelLen = toCodePoints(label).length;
-  const rawSummaryLen = streamSummary ? toCodePoints(summary).length : 0;
-  const effectiveSummaryLen = Math.min(rawSummaryLen, maxSummaryChars);
+  const effectiveSummaryLen = streamSummary
+    ? Math.min(toCodePoints(summary.slice(0, 2 * Math.ceil(maxSummaryChars))).length, maxSummaryChars)
+    : 0;
   const totalChars = labelLen + effectiveSummaryLen;
 
   if (!Number.isFinite(cursor)) {
