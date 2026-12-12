@@ -117,6 +117,7 @@ function createNativeThinkingHarness() {
   const timers = new Map();
   const activeDurationSubs = new Set();
   let appActiveFlag = true;
+  let pulseOwnerFlag = true;
   let strictDoubleEffect = false;
 
   const saved = {
@@ -456,7 +457,11 @@ function createNativeThinkingHarness() {
       };
     }
     if (req === "./newest") {
-      return { normalizeRowTimestamp: (t) => (t instanceof Date ? t.getTime() : Number(t) || 0), noteRender: () => {}, useIsPulseOwner: (_a, active) => active };
+      return {
+        normalizeRowTimestamp: (t) => (t instanceof Date ? t.getTime() : Number(t) || 0),
+        noteRender: () => {},
+        useIsPulseOwner: () => pulseOwnerFlag,
+      };
     }
     if (req === "./row-entrance") {
       return {
@@ -588,6 +593,9 @@ function createNativeThinkingHarness() {
     getRevealed,
     setAppActive: (v) => {
       appActiveFlag = v;
+    },
+    setPulseOwner: (v) => {
+      pulseOwnerFlag = v;
     },
     setStrictDoubleEffect: (v) => {
       strictDoubleEffect = v;
@@ -816,6 +824,30 @@ test("lifecycle safety: StrictMode replay, background/foreground, expand/collaps
     await h.advanceTime(2_000);
     assert.equal(h.timingLog.length, timingsBeforeUnmount);
     assert.equal(h.timers.size, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("next message or tool row arriving (pulse ownership lost) stops thinking marquee immediately", async () => {
+  const h = createNativeThinkingHarness();
+  try {
+    const text = "正在思考很长的一段分析内容".repeat(12);
+    h.render(makeProps({ text }));
+    h.layoutChrome({ rowWidth: 300, labelWidth: 28 });
+    h.layoutChunks(() => 300);
+    await h.flushMicrotasks();
+    assert.ok(h.findComponents("NativeSmoothMarqueeLine").length >= 1, "marquee running while newest row");
+
+    // Next assistant message or tool row appears below -> pulse ownership flips false.
+    h.setPulseOwner(false);
+    h.render(makeProps({ text, phase: "complete" }));
+    await h.flushMicrotasks();
+    assert.equal(
+      h.findComponents("NativeSmoothMarqueeLine").length,
+      0,
+      "thinking marquee must stop & unmount immediately once next message/tool row arrives",
+    );
   } finally {
     h.cleanup();
   }

@@ -813,7 +813,11 @@ test("client/thinking-text.ts left-scroll stream normalizer and adaptive cursor 
 
   assert.equal(
     normalizeLeftScrollStream("**先检查**第一段。\n\n再检查第二段…"),
-    "先检查第一段。 再检查第二段",
+    "先检查第一段。再检查第二段",
+  );
+  assert.equal(
+    normalizeLeftScrollStream("### 排查思路\n- 检查 `foo`\n- 核对 **bar**。"),
+    "排查思路 检查 foo 核对 bar。",
   );
 
   // Fallback char cursor spreads paragraph chunks smoothly (~1.35s cushion) while scaling with fast streams

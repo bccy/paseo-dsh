@@ -2941,8 +2941,15 @@ export function InlineThinking({
     typeof Animated?.View !== "undefined" &&
     typeof Easing?.linear === "function";
   const hasLiveMarquee = hasRaf || isNativeSmoothMarquee;
+  // Ownership flips to `false` immediately when a newer tool row, thinking row,
+  // or assistant reply mounts below this row (or when the agent turns idle).
+  const thinkingPulseOwner = useIsPulseOwner(agentId, growing && !open, rowAt, !open);
   const isLiveCollapsedStream =
-    growing && (hasLiveMarquee ? true : phase === "streaming") && !open && lineWidth > 0;
+    growing &&
+    thinkingPulseOwner &&
+    (hasLiveMarquee ? true : phase === "streaming") &&
+    !open &&
+    lineWidth > 0;
   const rowLineHeight = Math.min(ROW_LINE_HEIGHT, style.toolRowMinHeight);
   // Hold the collapsed marquee on the calm placeholder until the first closed
   // Chinese segment commits (`marqueeTranslated !== ""`), preventing mid-sentence
@@ -2967,15 +2974,16 @@ export function InlineThinking({
         : text;
   const marqueeResetKey = `${translateRowEpoch}:${scrollSourceKind}`;
 
-  // When thinking finishes (`growing: true -> false`) while collapsed, keep the
-  // marquee alive briefly to smoothly finish scrolling any remaining tail to the
-  // very end (bounded to 1800ms max) before settling back to the static first line.
+  // When thinking finishes (`growing: true -> false`) while still the newest
+  // row, drain any remaining tail briefly (up to 1200ms) — and stop immediately
+  // the instant a newer tool row or assistant message appears (`!thinkingPulseOwner`).
   const [drainKey, setDrainKey] = useState<string | null>(null);
   const prevGrowingForDrainRef = useRef<boolean>(growing);
   const prevDrainKeyRef = useRef<string>(marqueeResetKey);
   const enteringDrain =
     prevGrowingForDrainRef.current &&
     !growing &&
+    thinkingPulseOwner &&
     !open &&
     hasLiveMarquee &&
     lineWidth > 0 &&
@@ -2985,6 +2993,7 @@ export function InlineThinking({
   prevDrainKeyRef.current = marqueeResetKey;
   const marqueeDraining =
     !growing &&
+    thinkingPulseOwner &&
     !open &&
     hasLiveMarquee &&
     lineWidth > 0 &&
@@ -2997,17 +3006,17 @@ export function InlineThinking({
   useEffect(() => {
     if (enteringDrain) {
       setDrainKey(marqueeResetKey);
-    } else if ((growing || open || scrollSource === "") && drainKey !== null) {
+    } else if ((!thinkingPulseOwner || growing || open || scrollSource === "") && drainKey !== null) {
       setDrainKey(null);
     }
-  }, [enteringDrain, growing, open, scrollSource, marqueeResetKey, drainKey]);
+  }, [enteringDrain, thinkingPulseOwner, growing, open, scrollSource, marqueeResetKey, drainKey]);
   useEffect(() => {
     if (!marqueeDraining) return;
-    const safetyTimer = setTimeout(() => setDrainKey(null), 1800);
+    const safetyTimer = setTimeout(() => setDrainKey(null), 1200);
     return () => clearTimeout(safetyTimer);
   }, [marqueeDraining, marqueeResetKey]);
 
-  const marqueeKeepAlive = growing || marqueeDraining;
+  const marqueeKeepAlive = (growing && thinkingPulseOwner) || marqueeDraining;
   const marqueeActive = (isLiveCollapsedStream || marqueeDraining) && scrollSource !== "";
   const webMarquee = useSmoothWebMarquee(
     scrollSource,
@@ -3179,12 +3188,6 @@ export function InlineThinking({
     [bodyInk.active, bodyInk.frozenText, styles.full],
   );
 
-  const thinkingPulseOwner = useIsPulseOwner(
-    agentId,
-    (growing || marqueeDraining) && !open,
-    rowAt,
-    !open,
-  );
   const thinkingIconStatus = resolveThinkingIconStatus(growing);
   const thinkingStatusLabel =
     thinkingIconStatus === "idle" ? "" : copy.rowStatus[thinkingIconStatus];

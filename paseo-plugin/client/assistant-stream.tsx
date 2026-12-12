@@ -11,6 +11,7 @@ import * as PluginUi from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { Animated, Easing, PixelRatio, Platform, Text, View, type LayoutChangeEvent, type TextLayoutEventData, type TextStyle } from "react-native";
 import { useAppActive } from "./app-active";
+import { normalizeRowTimestamp, yieldRowPulse } from "./newest";
 import { claimCascadeDelay } from "./row-cascade";
 import { advanceFrameBudget, type FrameBudgetState } from "./stream-reveal";
 import {
@@ -1057,6 +1058,7 @@ export function StreamingAssistantMessage({
   layout,
 }: PluginTimelineItemProps<AssistantStreamData>): ReactElement {
   const isComplete = item.data.phase === "complete";
+  const rowAt = normalizeRowTimestamp(timestamp);
   const reducedMotion = prefersReducedMotion();
   const hasRaf = typeof globalThis.requestAnimationFrame === "function";
   const messageId =
@@ -1068,6 +1070,14 @@ export function StreamingAssistantMessage({
     messageId !== undefined
       ? `assistant:${agentId}:id:${messageId}`
       : `assistant:${timestamp instanceof Date ? timestamp.getTime() : String(timestamp)}`;
+
+  // Hand off pulse/marquee ownership immediately when a live assistant reply
+  // starts rendering below an active thinking or tool row.
+  useEffect(() => {
+    if (!isComplete && typeof agentId === "string" && agentId !== "") {
+      yieldRowPulse(agentId, rowAt);
+    }
+  }, [isComplete, agentId, rowAt, rowKey]);
 
   const stateRef = useRef<StreamLoopState | null>(null);
   const innerDomRef = useRef<unknown>(null);

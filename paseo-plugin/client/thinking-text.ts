@@ -107,14 +107,20 @@ export function streamingTail(text: string, width: number, fontSize: number): st
 
 /**
  * Flatten a live thinking stream (either raw DSH text or accumulated Chinese
- * translation) into one clean single-line string for character-by-character
- * leftward scrolling.
+ * translation) into one clean single-line string for leftward marquee
+ * scrolling: removes line breaks, line-start Markdown prefixes (`#`, `>`,
+ * unordered bullets), `**` / `` ` `` markers, and awkward ASCII spaces after
+ * full-width CJK punctuation so the single-line stream reads cleanly.
  */
 export function normalizeLeftScrollStream(text: string): string {
   return text
+    .replace(/^[ \t]*(?:#{1,6}[ \t]+|>[ \t]+|[-*•][ \t]+)/gmu, "")
+    .replace(/\r?\n+/gu, " ")
     .replaceAll("**", "")
+    .replaceAll("`", "")
     .replace(/…+$/u, "")
-    .replace(/\s+/gu, " ")
+    .replace(/[ \t]+/gu, " ")
+    .replace(/([。！？；：，、）】》」』])[ ]+/gu, "$1")
     .trim();
 }
 
