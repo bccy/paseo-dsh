@@ -129,21 +129,31 @@ export const INK_LOOKAHEAD_CHARS = 36;
 export const INK_LOOKAHEAD_MIN_CHARS = 24;
 export const INK_LOOKAHEAD_MAX_CHARS = 58;
 /** Proportional backlog-drain horizons (ms): smooths 100ms bridge packets and glides gently to a finish. */
-export const PACER_DEJITTER_HORIZON_MS = 220;
+export const PACER_DEJITTER_HORIZON_MS = 260;
 export const PACER_COMPLETE_HORIZON_MS = 460;
 export const PACER_OPENING_RATE_CPS = 42;
+/**
+ * Frame-rate invariant ODE acceleration cap (`dr/dt <= k*r + a0`) for live
+ * streaming bursts: eliminates single-frame 9x rate spikes while preserving
+ * uncapped backlog-proportional catch-up.
+ */
+const PACER_ACCEL_EXP_RATE = 5.3;
+const PACER_ACCEL_BASE_CPS_PER_SEC = 500;
+const VISIBLE_FLOOR_CUSHION_BAND_PT = 16;
+const VISIBLE_FLOOR_PULL_TAU_MS = 36;
 export const INK_TAIL_SETTLE_MS = INK_GLYPH_FADE_MS;
 export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
 /**
  * Critically-damped natural angular frequency (rad/s) for normal single-line wraps
  * (`gap <= 1 line`, zero overshoot) plus smoothstep high-throughput chase ceiling
- * (`SMOOTH_HEIGHT_MAX_OMEGA`) engaged smoothly between 1 and 2 lines of lag so
- * fast bursts stay inside the transparent lookahead cushion without clipping visible lines.
+ * (`SMOOTH_HEIGHT_MAX_OMEGA`) engaged gently across 1 to 3 lines of lag so
+ * fast bursts stay inside the transparent lookahead cushion without jerk spikes.
  */
 export const SMOOTH_HEIGHT_OMEGA = 10.5;
-export const SMOOTH_HEIGHT_MAX_OMEGA = 26;
+export const SMOOTH_HEIGHT_MAX_OMEGA = 24;
 export const SMOOTH_HEIGHT_LINE_PX = 21;
+const SMOOTH_HEIGHT_RAMP_SPAN_PT = SMOOTH_HEIGHT_LINE_PX * 2;
 export const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
 export const SMOOTH_HEIGHT_VEL_EPSILON = 4;
 /** Keep gradient span count bounded (~21 steps) while preserving full silky ink-wave smoothness. */
@@ -248,10 +258,10 @@ export function stepSmoothHeight(
   if (omega !== undefined) {
     resolvedOmega = omega;
   } else if (gap > SMOOTH_HEIGHT_LINE_PX) {
-    // C1-continuous smoothstep between 1 line (21pt) and 2 lines (42pt) of lag:
-    // preserves the calm 10.5 rad/s single-line feel while tightening smoothly
-    // on fast multi-line bursts so height never falls past the transparent buffer.
-    const u = Math.max(0, Math.min(1, (gap - SMOOTH_HEIGHT_LINE_PX) / SMOOTH_HEIGHT_LINE_PX));
+    // C1-continuous smoothstep between 1 line (21pt) and 3 lines (63pt) of lag:
+    // preserves the calm 10.5 rad/s single-line feel and halves acceleration jerk
+    // on 2-line wraps while still keeping sustained fast bursts inside the buffer.
+    const u = Math.max(0, Math.min(1, (gap - SMOOTH_HEIGHT_LINE_PX) / SMOOTH_HEIGHT_RAMP_SPAN_PT));
     const s = u * u * (3 - 2 * u);
     resolvedOmega = SMOOTH_HEIGHT_OMEGA + (SMOOTH_HEIGHT_MAX_OMEGA - SMOOTH_HEIGHT_OMEGA) * s;
   } else {
@@ -270,6 +280,70 @@ export function stepSmoothHeight(
     return { height: targetHeight, velocity: 0, settled: true };
   }
   return { height: nextHeight, velocity: Math.max(0, nextVel), settled: false };
+}
+
+/**
+ * Unified 60Hz height step combining the adaptive critically-damped spring,
+ * an early soft pre-chase cushion (16pt ahead of `visibleFloorHeight`), and a
+ * final hard safety floor so visible glyphs (`alpha >= 0.05`) are never clipped
+ * while normal playback glides cleanly past wraps without sawtooth snaps.
+ */
+export function stepHeightWithFloor(
+  currentHeight: number,
+  currentVelocity: number,
+  measuredHeight: number,
+  visibleFloorHeight: number,
+  dtMs: number,
+): SmoothHeightStep {
+  if (!Number.isFinite(measuredHeight) || measuredHeight <= 0) {
+    return { height: 0, velocity: 0, settled: true };
+  }
+  const safeFloor =
+    Number.isFinite(visibleFloorHeight) && visibleFloorHeight > 0
+      ? Math.min(measuredHeight, visibleFloorHeight)
+      : 0;
+  const hStep = stepSmoothHeight(currentHeight, currentVelocity, measuredHeight, dtMs);
+  let nextHeight = hStep.height;
+  let nextVel = hStep.velocity;
+  let hitHardFloor = false;
+
+  const clampedDt = Number.isFinite(dtMs) && dtMs > 0 ? Math.min(dtMs, 80) : 0;
+  const dtSec = Math.max(0.001, clampedDt / 1000);
+
+  // Early soft pre-chase cushion across the full 16pt band: gently lifts toward
+  // `min(measuredHeight, safeFloor + 16pt)` as soon as `nextHeight` enters the
+  // 16pt warning band, absorbing wrap gaps smoothly BEFORE hitting the hard floor.
+  const cushionTarget = safeFloor > 0 ? Math.min(measuredHeight, safeFloor + VISIBLE_FLOOR_CUSHION_BAND_PT) : 0;
+  if (clampedDt > 0 && cushionTarget > nextHeight) {
+    const prox = Math.max(0, Math.min(1, (cushionTarget - nextHeight) / VISIBLE_FLOOR_CUSHION_BAND_PT));
+    const smoothProx = prox * prox * (3 - 2 * prox);
+    const blend = (1 - Math.exp(-clampedDt / VISIBLE_FLOOR_PULL_TAU_MS)) * smoothProx;
+    const lifted = nextHeight + (cushionTarget - nextHeight) * blend;
+    if (lifted > nextHeight) {
+      nextHeight = lifted;
+      const pullVel = (nextHeight - currentHeight) / dtSec;
+      const critCap = SMOOTH_HEIGHT_MAX_OMEGA * Math.max(0, measuredHeight - nextHeight);
+      nextVel = Math.max(nextVel, Math.min(pullVel, critCap));
+    }
+  }
+
+  // Final hard safety floor: strictly protects visible glyphs from ever clipping.
+  if (safeFloor > nextHeight) {
+    nextHeight = safeFloor;
+    hitHardFloor = true;
+    const pullVel = (nextHeight - currentHeight) / dtSec;
+    const critCap = SMOOTH_HEIGHT_MAX_OMEGA * Math.max(0, measuredHeight - nextHeight);
+    nextVel = Math.max(nextVel, Math.min(pullVel, critCap));
+  }
+
+  const settled =
+    (hStep.settled && !hitHardFloor && nextHeight >= safeFloor) ||
+    (measuredHeight - nextHeight <= SMOOTH_HEIGHT_EPSILON_PT &&
+      Math.abs(nextVel) <= SMOOTH_HEIGHT_VEL_EPSILON);
+  if (settled) {
+    return { height: measuredHeight, velocity: 0, settled: true };
+  }
+  return { height: nextHeight, velocity: nextHeight >= measuredHeight ? 0 : Math.max(0, nextVel), settled: false };
 }
 
 /** Smoothstep opacity (`0 -> 1`) for code/blockquote/list chrome alongside first chars. */
@@ -381,14 +455,25 @@ export function stepRevealPacer(
   const safeRate =
     Number.isFinite(currentRateCps) && currentRateCps > 0
       ? currentRateCps
-      : Math.min(desiredRate, Math.max(PACER_OPENING_RATE_CPS, desiredRate * 0.35));
-  // Frame-rate invariant continuous-time EMA so physics stay identical across 22..60fps.
-  // Keep completion acceleration gentle (tau=130ms) so finishing a turn carries
-  // cruising momentum smoothly to the bottom instead of slamming into a sudden sprint.
-  const tauMs = isComplete ? 130 : desiredRate > safeRate ? 95 : 160;
+      : isComplete
+        ? Math.min(desiredRate, Math.max(PACER_OPENING_RATE_CPS, desiredRate * 0.35))
+        : Math.min(desiredRate, PACER_OPENING_RATE_CPS);
+  // Frame-rate invariant continuous-time EMA + exact ODE acceleration cap so
+  // both cruising bursts and resumed-from-zero (`rate=0`) bursts glide smoothly
+  // upward (S-curve feel) across 20..60fps, while post-complete keeps its 460ms glide.
+  const tauMs = isComplete ? 130 : desiredRate > safeRate ? 190 : 180;
   const blend = 1 - Math.exp(-clampedDt / tauMs);
-  const nextRate = Number((safeRate + (desiredRate - safeRate) * blend).toFixed(2));
-  const nextCursor = Math.min(settledTarget, safeCursor + (nextRate * clampedDt) / 1000);
+  let rawNextRate = safeRate + (desiredRate - safeRate) * blend;
+  if (!isComplete && rawNextRate > safeRate) {
+    const dtSec = clampedDt / 1000;
+    const baseRatio = PACER_ACCEL_BASE_CPS_PER_SEC / PACER_ACCEL_EXP_RATE;
+    const smoothAccelCap = (safeRate + baseRatio) * Math.exp(PACER_ACCEL_EXP_RATE * dtSec) - baseRatio;
+    rawNextRate = Math.min(rawNextRate, smoothAccelCap);
+  }
+  const nextRate = Number(rawNextRate.toFixed(2));
+  // Trapezoidal midpoint velocity integration improves frame-rate invariance of cursor position too.
+  const avgRate = (safeRate + nextRate) * 0.5;
+  const nextCursor = Math.min(settledTarget, safeCursor + (avgRate * clampedDt) / 1000);
   return { cursorUtf16: nextCursor, rateCps: nextCursor >= settledTarget ? 0 : nextRate };
 }
 

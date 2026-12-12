@@ -33,8 +33,8 @@ import {
   retainedDisplayPrefixAfterMarkupStrip,
   sanitizeStreamingMarkdownPrefix,
   stepDynamicWaveWidth,
+  stepHeightWithFloor,
   stepRevealPacer,
-  stepSmoothHeight,
   stepTailWaves,
   totalBlockDisplayLength,
   updateStreamingMarkdownBlocks,
@@ -1305,16 +1305,18 @@ export function StreamingAssistantMessage({
       if (blockOffset < s.visibleBottomBlockOffset) return;
       s.visibleBottomBlockOffset = blockOffset;
       s.visibleBottomHeight = bottomPt;
+      // Never mutate `s.displayHeight` directly from an async layout callback
+      // (that caused +21pt sawtooth snaps during bursts); let the 60Hz VSync
+      // spring glide smoothly up to `visibleBottomHeight` instead.
       if (
         s.everStreamed &&
         !s.heightSettledAfterComplete &&
         s.measuredHeight > 0 &&
-        s.displayHeight < Math.min(s.measuredHeight, bottomPt)
+        s.rafId === null &&
+        s.delayTimer === null &&
+        s.displayHeight < Math.min(s.measuredHeight, bottomPt) - SMOOTH_HEIGHT_EPSILON_PT
       ) {
-        s.displayHeight = Math.min(s.measuredHeight, bottomPt);
-        if (s.rafId === null && s.delayTimer === null) {
-          setLayoutWake((v) => (v + 1) & 0x7fffffff);
-        }
+        setLayoutWake((v) => (v + 1) & 0x7fffffff);
       }
     },
     [s],
@@ -1467,11 +1469,15 @@ export function StreamingAssistantMessage({
       const shouldStepProse = proseFrame !== null;
       if (proseFrame !== null) {
         proseBudget = proseFrame.state;
+        const spedUpCadence = lastProseIntervalMs > proseIntervalMs;
         lastProseIntervalMs = proseIntervalMs;
-        const inkDt =
+        const rawInkDt =
           s.lastInkStepMs === null
             ? Math.min(34, proseIntervalMs)
             : Math.min(80, Math.max(1, now - s.lastInkStepMs));
+        // When stepping up from calm 20Hz (50ms) to 30Hz (33.3ms) at burst onset,
+        // cap the first step to the new cadence so acceleration never opens with a 1.5x lurch.
+        const inkDt = spedUpCadence ? Math.min(rawInkDt, proseIntervalMs) : rawInkDt;
         s.lastInkStepMs = now;
 
         const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, inkDt, s.isComplete, s.waveWidth);
@@ -1530,25 +1536,16 @@ export function StreamingAssistantMessage({
         const hDt =
           s.lastFrame === null ? Math.min(34, INK_FAST_FRAME_INTERVAL_MS) : Math.max(1, now - s.lastFrame);
         s.lastFrame = now;
-        const hStep = stepSmoothHeight(s.displayHeight, s.heightVel, s.measuredHeight, hDt);
-        let nextHeight = hStep.height;
-        const safeFloor =
-          s.visibleBottomHeight > 0 && s.measuredHeight > 0
-            ? Math.min(s.measuredHeight, s.visibleBottomHeight)
-            : 0;
-        if (nextHeight < safeFloor) {
-          nextHeight = safeFloor;
-        }
-        s.displayHeight = nextHeight;
-        s.heightVel = nextHeight >= s.measuredHeight ? 0 : hStep.velocity;
-        heightDone =
-          hStep.settled ||
-          (s.measuredHeight - s.displayHeight <= SMOOTH_HEIGHT_EPSILON_PT &&
-            Math.abs(s.heightVel) <= SMOOTH_HEIGHT_VEL_EPSILON);
-        if (heightDone) {
-          s.displayHeight = s.measuredHeight;
-          s.heightVel = 0;
-        }
+        const hStep = stepHeightWithFloor(
+          s.displayHeight,
+          s.heightVel,
+          s.measuredHeight,
+          s.visibleBottomHeight,
+          hDt,
+        );
+        s.displayHeight = hStep.height;
+        s.heightVel = hStep.velocity;
+        heightDone = hStep.settled;
         const nextRenderedHeight = roundToPhysicalPixel(s.displayHeight);
         if (nextRenderedHeight !== s.lastRenderedHeight) {
           s.lastRenderedHeight = nextRenderedHeight;
@@ -1623,12 +1620,7 @@ export function StreamingAssistantMessage({
     hasRaf &&
     (!isComplete || textNeedsLoop || heightNeedsLoop);
   const keepHeightClip = trackNativeFloor && s.measuredHeight > 0;
-  const safeFloorNow =
-    keepHeightClip && s.visibleBottomHeight > 0
-      ? Math.min(s.measuredHeight, s.visibleBottomHeight)
-      : 0;
-  const effectiveDisplayHeight = Math.max(s.displayHeight, safeFloorNow);
-  const clippedHeight = keepHeightClip ? roundToPhysicalPixel(effectiveDisplayHeight) : undefined;
+  const clippedHeight = keepHeightClip ? roundToPhysicalPixel(s.displayHeight) : undefined;
   if (clippedHeight !== undefined) {
     s.lastRenderedHeight = clippedHeight;
   }

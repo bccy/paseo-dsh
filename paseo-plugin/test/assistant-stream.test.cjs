@@ -35,6 +35,7 @@ const {
   snapUtf16GraphemeBoundary,
   splitStreamingMarkdownBlocks,
   stepDynamicWaveWidth,
+  stepHeightWithFloor,
   stepRevealPacer,
   stepSmoothHeight,
   stepTailWaves,
@@ -567,8 +568,8 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
     "RichMarkdownBlock must not pre-mount before cursor reaches it",
   );
 
-  // Adaptive smoothstep spring keeps fast 340px/s steady-state lag compact (< 32px)
-  // while preserving gentle single-line wrap acceleration.
+  // Adaptive smoothstep spring across 1..3 lines keeps sustained 340px/s lag inside
+  // the 2-line transparent cushion (< 40px) while halving 2-line wrap jerk.
   let chaseH = 24;
   let chaseV = 0;
   let targetH = 24;
@@ -580,7 +581,7 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
     chaseV = st.velocity;
     maxLag = Math.max(maxLag, targetH - chaseH);
   }
-  assert.ok(maxLag < 32, `adaptive spring steady-state lag at 340px/s should stay < 32px, got ${maxLag.toFixed(1)}px`);
+  assert.ok(maxLag < 40, `adaptive spring steady-state lag at 340px/s should stay < 40px, got ${maxLag.toFixed(1)}px`);
 });
 
 test("complete-state Markdown fidelity preserves unmatched syntax and routes formatted links/dunder bold to host", () => {
@@ -1001,22 +1002,40 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       assert.ok(h3 > h2, `expected height to keep advancing at frame 3 (h2=${h2}, h3=${h3})`);
       assert.ok(c3 > c2, `expected prose cursor to advance at exact 30Hz (c2=${c2}, c3=${c3})`);
 
-      // Native visible-bottom safety floor (P1-02): report `(blockOffset, bottomPt)` lifts
-      // clippedHeight >= 96pt AND rejects stale callbacks from earlier blocks (`offset < 10`)
-      // even when the stale callback carries a LARGER height (115 > 96).
+      // Native visible-bottom safety floor (P1-02 + zero-sawtooth smooth pull):
+      // report `(blockOffset, bottomPt)` MUST NOT teleport `clippedHeight` synchronously
+      // inside the async layout callback, MUST smoothly pull height across 60Hz ticks,
+      // and MUST reject stale callbacks from earlier blocks (`offset < 10`) even when larger (115 > 96).
       const reportVisibleBottom = t3?.props?.children?.props?.children?.props?.onNativeVisibleBottom;
       assert.equal(typeof reportVisibleBottom, "function");
       reportVisibleBottom(10, 96);
       reportVisibleBottom(0, 115); // stale earlier block callback with larger height must be ignored
-      const t4 = renderMsg({
+      const t4Sync = renderMsg({
         ...baseProps,
         agentId: "ag-decoupled",
         item: { data: { text: "第一段测试文字正在流式输出中，高度将从40增长到120", phase: "streaming", messageId: "msg-dec" } },
       });
-      const h4 = t4?.props?.style?.height;
-      assert.equal(h4, 96, `visible-bottom floor must lift to 96pt and reject larger stale block (115), got ${h4}`);
+      const h4Sync = t4Sync?.props?.style?.height;
+      assert.equal(h4Sync, h3, `async visible-bottom callback must NEVER teleport clippedHeight synchronously (${h3} -> ${h4Sync})`);
+      // Advance 60Hz VSync ticks: first frame reaches the 96pt visible floor (zero clipping)
+      // while rejecting stale 115pt earlier-block callback (lands at 96pt, NOT 115pt).
+      fakeNow += 1000 / 60;
+      const [[f1Id, f1Cb]] = [...activeRafs.entries()];
+      activeRafs.delete(f1Id);
+      f1Cb(fakeNow);
+      const t4Tick = renderMsg({
+        ...baseProps,
+        agentId: "ag-decoupled",
+        item: { data: { text: "第一段测试文字正在流式输出中，高度将从40增长到120", phase: "streaming", messageId: "msg-dec" } },
+      });
+      const h4Tick = t4Tick?.props?.style?.height;
+      assert.equal(
+        h4Tick,
+        96,
+        `60Hz stepHeightWithFloor must protect 96pt floor and reject stale 115pt callback, got ${h4Tick}`,
+      );
 
-      // P1-01: when text finishes AND height settles between frames (via visible-bottom floor
+      // P1-01: when text finishes AND height settles between frames (via layout shrink
       // WITHOUT an intervening render), the next rAF tick MUST exit cleanly (`activeRafs.size === 0`)
       // instead of spinning an idle rAF forever.
       const doneTree = renderMsg({
@@ -1042,16 +1061,15 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
         item: { data: { text: "短句", phase: "streaming", messageId: "msg-exit" } },
       });
       assert.equal(activeRafs.size, 1, "late layout starts height-only rAF while textAlreadyDone=true");
-      const rep = chasingTree?.props?.children?.props?.children?.props?.onNativeVisibleBottom;
-      assert.equal(typeof rep, "function");
-      // 3. Native visible-bottom callback lifts displayHeight to 400 BEFORE next rAF fires (no render).
-      rep(0, 400);
+      // 3. Layout shrinks back to 40 BEFORE next rAF fires (settling height between frames without render).
+      exitOnLayout({ nativeEvent: { layout: { height: 40 } } });
       assert.equal(activeRafs.size, 1, "one rAF pending right after mid-frame height settle");
       fakeNow += 1000 / 60;
       const [[finalId, finalCb]] = [...activeRafs.entries()];
       activeRafs.delete(finalId);
       finalCb(fakeNow);
       assert.equal(activeRafs.size, 0, "P1-01: idle dual-budget tick (textDone && !heightActive) must exit instead of spinning");
+      void chasingTree;
 
       // P1-02: InkBlockView pre-mounted as transparent lookahead (`trackNativeGeometry=true`,
       // `onNativeVisibleBottom=undefined`) caches `(blockTop, lines)` from initial layout;
@@ -1532,6 +1550,43 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       }
       assert.equal(activeRafs.size, 0, "multi-paragraph ink stream retires cleanly to idle");
 
+      // P1-02 component regression: after prose fully settles (`rate = 0`), resuming with a
+      // sudden +240-char burst must ramp smoothly from ~42 cps instead of jumping ~13+ chars on frame 1.
+      const baseResume = "静止前的已收敛短句。";
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-zero-resume",
+        item: { data: { text: baseResume, phase: "streaming", messageId: "msg-zr" } },
+      });
+      for (let step = 0; step < 60 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 30;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+      }
+      assert.equal(activeRafs.size, 0, "P1-02 setup: short prose settled with rate=0");
+      const hugeResume = baseResume + "突发大包续写测试正文内容".repeat(20); // +240 chars
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-zero-resume",
+        item: { data: { text: hugeResume, phase: "streaming", messageId: "msg-zr" } },
+      });
+      assert.equal(activeRafs.size, 1, "P1-02: resuming +240 chars restarts rAF");
+      fakeNow += 1000 / 30;
+      const [[zrId, zrCb]] = [...activeRafs.entries()];
+      activeRafs.delete(zrId);
+      zrCb(fakeNow);
+      const zrAfter1 = renderMsg({
+        ...baseProps,
+        agentId: "ag-zero-resume",
+        item: { data: { text: hugeResume, phase: "streaming", messageId: "msg-zr" } },
+      });
+      const zrCursor1 = zrAfter1?.props?.children?.props?.children?.props?.effectiveCursor;
+      assert.ok(
+        zrCursor1 - baseResume.length > 0 && zrCursor1 - baseResume.length <= 4,
+        `P1-02: frame 1 after rate=0 +240-char burst must advance gently (<= 4 chars), got +${(zrCursor1 - baseResume.length).toFixed(2)}`,
+      );
+
       // 3f. Mid-stream huge reconnect (>600 chars) skips replaying old text, while a
       //     fresh first streaming packet up to 600 chars starts ink reveal at cursor 0.
       const hugeReconnect = "中途切回超长会话内容".repeat(75); // 750 chars (> 600 cap)
@@ -1764,4 +1819,120 @@ test("per-glyph alpha zero-pop gate: >220ms pauses and resumed chunks never snap
     prevSatAlphas = curAlphas;
   }
   assert.equal(satWaves.length, 0, "tailWave eventually retires cleanly once genuinely overtaken or complete");
+});
+
+test("smooth S-curve burst acceleration gate: sudden +240/+400 bursts (cruising, rate=0, delayed floor) stay zero-clip with sub-1pt hard-floor intervention", () => {
+  const dt60 = 1000 / 60;
+  const dt30 = 1000 / 30;
+
+  // Verify full 16pt pre-chase warning band activates at 10pt away from floor (inside 6..16pt).
+  const baseSpring = stepSmoothHeight(90, 0, 140, dt60).height;
+  const preChased = stepHeightWithFloor(90, 0, 140, 82, dt60).height;
+  assert.ok(
+    preChased > baseSpring,
+    `16pt warning band must already gently lift when 8pt above floor (base=${baseSpring.toFixed(2)}, lifted=${preChased.toFixed(2)})`,
+  );
+
+  for (const [label, initialRate, burstSize, floorDelayFrames, maxStepLimit, maxJerkLimit] of [
+    ["cruise-240", 40, 240, 0, 15.5, 7.5],
+    ["zero-resume-240", 0, 240, 0, 15.5, 5.5],
+    ["delayed-floor-240", 40, 240, 2, 14.5, 4.0],
+    ["zero-resume-400", 0, 400, 0, 21.0, 6.5],
+  ]) {
+    let cur = 40;
+    let rate = initialRate;
+    let wave = 28;
+    const target = 40 + burstSize;
+    let h = 42;
+    let v = initialRate > 0 ? 30 : 0;
+    let targetH = 42;
+    let floorH = 42;
+    let trueFloorH = 42;
+    const floorQueue = [];
+
+    const rates = [];
+    const dHs = [];
+    let maxClip = 0;
+    let hardFloorHits = 0;
+    let maxHardFloorShiftPt = 0;
+
+    for (let f = 0; f < 90; f += 1) {
+      if (f % 2 === 0) {
+        const st = stepRevealPacer(cur, rate, target, dt30, false, wave);
+        cur = st.cursorUtf16;
+        rate = st.rateCps;
+        wave = stepDynamicWaveWidth(wave, rate, dt30);
+        rates.push(rate);
+        const lookahead = dynamicLookaheadForWave(wave);
+        // Realistic discrete wraps (20 chars/line) + paragraph gaps (+16pt every 80 chars).
+        const reached = Math.min(target, cur + lookahead);
+        targetH = Math.max(targetH, Math.ceil(reached / 20) * 21 + Math.floor(reached / 80) * 16);
+        // Low-alpha visible bottom (`alpha >= 0.05` => `t >= 0.13`) + 4pt descent cushion.
+        const visChar = Math.max(0, cur - wave * 0.13);
+        const rawFloor = Math.ceil(visChar / 20) * 21 + Math.floor(visChar / 80) * 16 + 4;
+        trueFloorH = Math.max(trueFloorH, rawFloor);
+        floorQueue.push({ at: f + floorDelayFrames, val: rawFloor });
+      }
+      while (floorQueue.length > 0 && floorQueue[0].at <= f) {
+        floorH = Math.max(floorH, floorQueue.shift().val);
+      }
+      const safeFloor = Math.min(targetH, floorH);
+      const trueSafeFloor = Math.min(targetH, trueFloorH);
+      const springOnly = stepSmoothHeight(h, v, targetH, dt60).height;
+      const hs = stepHeightWithFloor(h, v, targetH, floorH, dt60);
+      if (hs.height === safeFloor && springOnly < safeFloor) {
+        hardFloorHits += 1;
+        maxHardFloorShiftPt = Math.max(maxHardFloorShiftPt, safeFloor - springOnly);
+      }
+      dHs.push(hs.height - h);
+      h = hs.height;
+      v = hs.velocity;
+      maxClip = Math.max(maxClip, Math.max(0, trueSafeFloor - h));
+    }
+
+    assert.ok(rates[0] <= 80, `${label}: frame 1 must accelerate gently (<= 80 cps), got ${rates[0]}`);
+    for (let i = 1; i < 6; i += 1) {
+      assert.ok(rates[i] > rates[i - 1], `${label}: burst frame ${i} should ramp smoothly`);
+      assert.ok(
+        rates[i] / rates[i - 1] <= 1.65,
+        `${label}: burst frame ${i} rate ratio ${(rates[i] / rates[i - 1]).toFixed(2)}x too abrupt`,
+      );
+    }
+    if (floorDelayFrames === 0) {
+      assert.equal(maxClip, 0, `${label}: production stepHeightWithFloor must guarantee 0pt visible clipping`);
+    } else {
+      // With a 2-frame (33ms) async floor-callback delay, the spring + 16pt band still keeps
+      // transient deficit against the un-delayed floor (+4pt safety pad) within <= 6pt (~1.6pt glyph).
+      assert.ok(
+        maxClip <= 6.0,
+        `${label}: 2-frame delayed floor callback must keep transient deficit <= 6pt, got ${maxClip.toFixed(2)}pt`,
+      );
+    }
+    assert.ok(
+      hardFloorHits <= 1 && maxHardFloorShiftPt <= 1.0,
+      `${label}: 16pt warning band should prevent hard-floor snaps (hits=${hardFloorHits}, maxShift=${maxHardFloorShiftPt.toFixed(2)}pt)`,
+    );
+    assert.ok(cur >= target, `${label}: burst must catch up cleanly within 1.5s (${cur}/${target})`);
+
+    const maxStep = Math.max(...dHs);
+    let maxJerk = 0;
+    for (let i = 1; i < dHs.length; i += 1) {
+      maxJerk = Math.max(maxJerk, Math.abs(dHs[i] - dHs[i - 1]));
+    }
+    assert.ok(maxStep <= maxStepLimit, `${label}: max 60Hz height step ${maxStep.toFixed(2)}pt > ${maxStepLimit}pt`);
+    assert.ok(maxJerk <= maxJerkLimit, `${label}: max 60Hz height jerk ${maxJerk.toFixed(2)}pt > ${maxJerkLimit}pt`);
+  }
+
+  // Exact ODE + trapezoidal midpoint invariance during burst acceleration (both rate AND cursor).
+  const one = stepRevealPacer(24, 40, 270, 33, false, 38);
+  const h1 = stepRevealPacer(24, 40, 270, 16.5, false, 38);
+  const h2 = stepRevealPacer(h1.cursorUtf16, h1.rateCps, 270, 16.5, false, 38);
+  assert.ok(
+    Math.abs(one.rateCps - h2.rateCps) < 2,
+    `ODE burst rate must be frame-rate invariant (${one.rateCps} vs ${h2.rateCps})`,
+  );
+  assert.ok(
+    Math.abs(one.cursorUtf16 - h2.cursorUtf16) < 0.1,
+    `trapezoidal burst cursor must be frame-rate invariant (${one.cursorUtf16.toFixed(3)} vs ${h2.cursorUtf16.toFixed(3)})`,
+  );
 });
