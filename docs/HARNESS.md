@@ -321,6 +321,16 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
       断言（仅展示观测事实、启动回执不作报告、原地展开任务与报告、复制与双语状态 chip）。**动了
       `client/subagent-card.tsx`、`client/tool-call-data.ts` / `client/tool-call.tsx` 的子代理分支、
       或 `index.client.tsx` 的 `dsh-tool` schema 必跑。**
+- `paseo-plugin/test/thinking-marquee.test.cjs` 和 `paseo-plugin/test/row-entrance-expand.test.cjs`
+  覆盖原生跑马灯、展开正文和面板淡入。用 `node --test paseo-plugin/test/{thinking-marquee,row-entrance-expand,translate}.test.cjs`
+  跑离线回归。24 个高亮切片共享文字元素，只有底层测宽。累计长度按 UTF-16 计算，分块仍按码点。
+  增量清洗从前一帧末尾向前跳过空白、Markdown 标记和省略号，保留最后一个稳定字符一同清洗，
+  以延续中文标点和行首语义。改写前缀时整串重算。修改清洗规则时同步检查边界和逐次追加的全量对照。
+  同一行短暂落定、译文暂缺或展开时停动画，仍持有当前行时保留滚动位置，续写不能从头播放。
+  折叠滚动预览只合并同一条思考里去掉首尾空白后完全相同、至少 24 个码点的行。流式尾部若与旧长行
+  前缀相同，等到分歧或结束再显示。短行、不同数字、切换会话、展开正文与原始时间线分别验证。
+  展开墨迹帧只更新正文，收起后取消待执行帧，重开时已有文字立即显示。思考、工具、子代理共用的
+  淡入容器在正文更新时复用样式，保持每次展开只启动一次动画。模拟不覆盖真机合成与耗电。
 - `harness/thinking-check.cjs` — 思考行折叠预览、右侧思考时长与计时生命周期：结束后取**第一行**、
   运行中取最后一个首行已终结的段落（都是 DSH 的行为，逐字移植在 `client/thinking-text.ts`），
   折叠行在流式中的宽度接线（行测自己的宽度、标签与右侧时长盒各自测宽、行宽由行宽扣减图标/标签/时长

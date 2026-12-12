@@ -124,6 +124,58 @@ export function normalizeLeftScrollStream(text: string): string {
     .trim();
 }
 
+export function normalizeMarqueeUpdate(
+  text: string,
+  previous: { source: string; normalized: string } | null,
+): string {
+  if (!previous || !text.startsWith(previous.source)) return normalizeLeftScrollStream(text);
+  if (text === previous.source) return previous.normalized;
+  let boundary = previous.source.length - 1;
+  while (boundary >= 0 && /[\s#>*•`…-]/u.test(previous.source[boundary]!)) boundary -= 1;
+  if (boundary < 0) return normalizeLeftScrollStream(text);
+  const anchor = previous.source[boundary]!;
+  const prefixEnd = previous.normalized.lastIndexOf(anchor);
+  if (prefixEnd < 0) return normalizeLeftScrollStream(text);
+  return previous.normalized.slice(0, prefixEnd) + normalizeLeftScrollStream(text.slice(boundary));
+}
+
+export function createMarqueeLineFilter() {
+  const seen = new Set<string>();
+  let previous = "";
+  let lineStart = 0;
+  let committed = "";
+  return (source: string, finished: boolean): string => {
+    if (!source.startsWith(previous)) {
+      seen.clear();
+      lineStart = 0;
+      committed = "";
+    }
+    const scanFrom = previous.length;
+    previous = source;
+    let newline = source.indexOf("\n", scanFrom);
+    while (newline !== -1) {
+      const line = source.slice(lineStart, newline);
+      const key = line.trim();
+      if (!seen.has(key)) {
+        committed += line + "\n";
+        if (key.length >= 24 && countCodePoints(key) >= 24) seen.add(key);
+      }
+      lineStart = newline + 1;
+      newline = source.indexOf("\n", lineStart);
+    }
+    if (lineStart === 0) return source;
+    const tail = source.slice(lineStart);
+    const candidate = tail.trim();
+    if (seen.has(candidate)) return committed;
+    if (!finished && candidate !== "") {
+      for (const line of seen) {
+        if (line.startsWith(candidate)) return committed;
+      }
+    }
+    return committed + tail;
+  };
+}
+
 /**
  * Buffered generation-rate character cursor for the fallback collapsed thinking stream.
  *
@@ -499,7 +551,7 @@ export interface ExpandedBloomSegment {
  * `rgba(...)` text surfaces smoothly from the front half with zero popping.
  */
 export function buildExpandedBloomSegments(
-  text: string,
+  text: string | readonly string[],
   waveProgress: number,
   waveWidth = EXPANDED_BLOOM_WAVE_WIDTH,
   settledFloor = 0,
@@ -507,12 +559,12 @@ export function buildExpandedBloomSegments(
 ): ExpandedBloomSegment[] {
   if (text.length === 0) return [];
   if (!Number.isFinite(waveProgress)) {
-    return [{ text, alpha: 1 }];
+    return [{ text: typeof text === "string" ? text : text.join(""), alpha: 1 }];
   }
-  const chars = Array.from(text);
+  const chars = typeof text === "string" ? Array.from(text) : text;
   const len = chars.length;
   if (waveProgress >= len + waveWidth) {
-    return [{ text, alpha: 1 }];
+    return [{ text: typeof text === "string" ? text : chars.join(""), alpha: 1 }];
   }
 
   const floorEnd = Number.isFinite(settledFloor) ? Math.max(0, Math.floor(settledFloor)) : 0;

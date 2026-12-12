@@ -63,6 +63,13 @@ function createHooksRuntime() {
       if (!(i in refs)) refs[i] = { current: initial };
       return refs[i];
     },
+    useMemo(create, deps) {
+      const slot = reactStub.useRef(null);
+      if (!slot.current || deps.some((value, index) => !Object.is(slot.current.deps[index], value))) {
+        slot.current = { deps, value: create() };
+      }
+      return slot.current.value;
+    },
     useEffect(fn, deps) {
       const i = effectIdx++;
       pendingEffects.push({ i, fn, deps });
@@ -299,5 +306,26 @@ test("AnimatedBodyParagraph forwards custom durationMs on Web and honors reduced
     assert.equal(panelReduced.type, "Fragment");
   } finally {
     hReduced.restore();
+  }
+});
+
+test("expanded panels reuse fade styles and only restart on reopen", () => {
+  for (const platformOS of ["ios", "android", "web"]) {
+    const runtime = loadHarness({ platformOS });
+    try {
+      const render = (children) => runtime.hooks.renderToStable(() =>
+        runtime.mod.AnimatedBodyParagraph({ animate: true, durationMs: 260, children }),
+      );
+      const initial = render("start");
+      const update = render("updated");
+      assert.equal(update.props.children, "updated");
+      assert.equal(update.props.style, initial.props.style);
+      assert.equal(runtime.timingCalls.length, platformOS === "web" ? 0 : 1);
+      runtime.hooks.unmount();
+      render("reopened");
+      assert.equal(runtime.timingCalls.length, platformOS === "web" ? 0 : 2);
+    } finally {
+      runtime.restore();
+    }
   }
 });

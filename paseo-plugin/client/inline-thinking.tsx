@@ -77,9 +77,10 @@ import {
   computeBucketedTrackWidth,
   computePacedMarqueeStep,
   countCodePoints,
+  createMarqueeLineFilter,
   findSettledBodySplit,
   formatThinkingDuration,
-  normalizeLeftScrollStream,
+  normalizeMarqueeUpdate,
   reasoningPreview,
   splitNativeMarqueeChunks,
   streamingTail,
@@ -384,13 +385,25 @@ function setDomMask(node: WebMarqueeDomNode, mask: string): void {
   }
 }
 
+function useNormalizedMarquee(source: string, finished: boolean): string {
+  const cache = useRef<{ source: string; normalized: string } | null>(null);
+  const enabled = source !== "";
+  const filter = useMemo(() => enabled ? createMarqueeLineFilter() : null, [enabled]);
+  return useMemo(() => {
+    const preview = filter?.(source, finished) ?? "";
+    const normalized = normalizeMarqueeUpdate(preview, cache.current);
+    cache.current = source ? { source: preview, normalized } : null;
+    return normalized;
+  }, [source, finished, filter]);
+}
+
 /**
  * Drives up-to-60fps sub-pixel GPU `translate3d` leftward marquee scrolling on
  * Web/Safari with ZERO React re-renders per frame. Both layers rendered by
  * `TextShimmer` register their DOM refs here and stay sub-pixel synchronized.
  */
 function useSmoothWebMarquee(
-  source: string,
+  normalized: string,
   active: boolean,
   keepAlive: boolean,
   lineWidth: number,
@@ -402,10 +415,6 @@ function useSmoothWebMarquee(
     Platform?.OS === "web" &&
     typeof globalThis.requestAnimationFrame === "function" &&
     typeof globalThis.cancelAnimationFrame === "function";
-  const normalized = useMemo(
-    () => (isWeb && keepAlive ? normalizeLeftScrollStream(source) : ""),
-    [isWeb, keepAlive, source],
-  );
   const text =
     normalized.length > WEB_MARQUEE_MAX_CHARS
       ? normalized.slice(normalized.length - WEB_MARQUEE_MAX_CHARS)
@@ -773,7 +782,7 @@ interface NativeMarqueeController {
  * adaptively expands narrow-Latin windows to avoid retirement deadlocks.
  */
 function useNativeSmoothMarquee(
-  source: string,
+  normalized: string,
   active: boolean,
   keepAlive: boolean,
   lineWidth: number,
@@ -790,42 +799,21 @@ function useNativeSmoothMarquee(
     typeof Animated?.View !== "undefined" &&
     typeof Easing?.linear === "function";
 
-  const normalized = useMemo(
-    () => (canUseNative && keepAlive ? normalizeLeftScrollStream(source) : ""),
-    [canUseNative, keepAlive, source],
-  );
-  const chunkCacheRef = useRef<{ source: string; chunks: string[]; lastChunkStart: number }>({
+  const chunkCacheRef = useRef<{ source: string; chunks: { text: string; end: number }[] }>({
     source: "",
     chunks: [],
-    lastChunkStart: 0,
   });
   const allChunks = useMemo(() => {
-    if (!normalized) {
-      chunkCacheRef.current = { source: "", chunks: [], lastChunkStart: 0 };
-      return [] as string[];
-    }
     const prev = chunkCacheRef.current;
     if (prev.source === normalized) return prev.chunks;
-    if (prev.source !== "" && normalized.startsWith(prev.source) && prev.chunks.length > 0) {
-      const tail = normalized.slice(prev.lastChunkStart);
-      const tailChunks = splitNativeMarqueeChunks(tail, NATIVE_MARQUEE_CHUNK_CHARS);
-      const nextChunks = prev.chunks.slice(0, -1).concat(tailChunks);
-      const lastLen = tailChunks.length > 0 ? tailChunks[tailChunks.length - 1]!.length : 0;
-      chunkCacheRef.current = {
-        source: normalized,
-        chunks: nextChunks,
-        lastChunkStart: normalized.length - lastLen,
-      };
-      return nextChunks;
+    const chunks = normalized.startsWith(prev.source) ? prev.chunks.slice(0, -1) : [];
+    let end = chunks[chunks.length - 1]?.end ?? 0;
+    for (const text of splitNativeMarqueeChunks(normalized.slice(end), NATIVE_MARQUEE_CHUNK_CHARS)) {
+      end += text.length;
+      chunks.push({ text, end });
     }
-    const fresh = splitNativeMarqueeChunks(normalized, NATIVE_MARQUEE_CHUNK_CHARS);
-    const lastLen = fresh.length > 0 ? fresh[fresh.length - 1]!.length : 0;
-    chunkCacheRef.current = {
-      source: normalized,
-      chunks: fresh,
-      lastChunkStart: normalized.length - lastLen,
-    };
-    return fresh;
+    chunkCacheRef.current = { source: normalized, chunks };
+    return chunks;
   }, [normalized]);
   const effectiveActive = canUseNative && active && lineWidth > 0 && allChunks.length > 0;
   const appActive = useAppActive(effectiveActive);
@@ -876,7 +864,7 @@ function useNativeSmoothMarquee(
   resetKeyRef.current = resetKey;
   const lineWidthRef = useRef<number>(lineWidth);
   lineWidthRef.current = lineWidth;
-  const allChunksRef = useRef<readonly string[]>(allChunks);
+  const allChunksRef = useRef(allChunks);
   allChunksRef.current = allChunks;
   const effectiveActiveRef = useRef<boolean>(effectiveActive && appActive);
   effectiveActiveRef.current = effectiveActive && appActive;
@@ -1008,7 +996,7 @@ function useNativeSmoothMarquee(
         contentSum += w;
         measuredCount += 1;
         measuredW += w;
-        measuredChars += chunks[i]?.length ?? 0;
+        measuredChars += chunks[i]!.text.length;
       }
     }
     const hasQueuedTail = endIdx < chunks.length;
@@ -1025,10 +1013,7 @@ function useNativeSmoothMarquee(
         measuredChars > 0 && measuredW > 0
           ? Math.max(4, Math.min(24, measuredW / measuredChars))
           : ROW_FONT_SIZE;
-      let queuedChars = 0;
-      for (let i = endIdx; i < chunks.length; i += 1) {
-        queuedChars += chunks[i]?.length ?? 0;
-      }
+      const queuedChars = chunks[chunks.length - 1]!.end - (chunks[endIdx - 1]?.end ?? 0);
       queuedEstimatePx = queuedChars * avgCharPx + MARQUEE_RIGHT_FADE_PX;
     }
     return { targetW: maxTargetWRef.current, queuedEstimatePx, hasQueuedTail };
@@ -1532,14 +1517,15 @@ function useNativeSmoothMarquee(
       }
       return mountedChunksCacheRef.current;
     }
-    const next = allChunks.slice(
-      effectiveRetiredCount,
-      effectiveRetiredCount + effectiveWindowSize,
-    );
+    const end = Math.min(allChunks.length, effectiveRetiredCount + effectiveWindowSize);
     const prev = mountedChunksCacheRef.current;
-    if (prev.length === next.length && prev.every((c, i) => c === next[i])) {
+    if (
+      prev.length === end - effectiveRetiredCount &&
+      prev.every((text, index) => text === allChunks[effectiveRetiredCount + index]!.text)
+    ) {
       return prev;
     }
+    const next = allChunks.slice(effectiveRetiredCount, end).map((chunk) => chunk.text);
     mountedChunksCacheRef.current = next;
     return next;
   }, [effectiveActive, allChunks, effectiveRetiredCount, effectiveWindowSize]);
@@ -1605,6 +1591,7 @@ function useNativeSmoothMarquee(
  */
 function useLeftScrollText(
   source: string,
+  normalized: string,
   active: boolean,
   keepAlive: boolean,
   resetKey: string | number,
@@ -1612,10 +1599,6 @@ function useLeftScrollText(
   const hasRaf =
     typeof globalThis.requestAnimationFrame === "function" &&
     typeof globalThis.cancelAnimationFrame === "function";
-  const normalized = useMemo(
-    () => (keepAlive ? normalizeLeftScrollStream(source) : ""),
-    [keepAlive, source],
-  );
   const chars = useMemo(() => (normalized ? Array.from(normalized) : []), [normalized]);
   const targetLen = chars.length;
 
@@ -1778,7 +1761,6 @@ const EXPANDED_INK_FRAME_INTERVAL_MS = 33;
  */
 function useExpandedBodyInkReveal(
   text: string,
-  open: boolean,
   growing: boolean,
   isPlaceholder: boolean,
   resetKey: string | number,
@@ -1787,15 +1769,12 @@ function useExpandedBodyInkReveal(
     typeof globalThis.requestAnimationFrame === "function" &&
     typeof globalThis.cancelAnimationFrame === "function";
 
-  const prevOpenRef = useRef<boolean>(open);
   const prevResetKeyRef = useRef<string | number>(resetKey);
   const prevTextRef = useRef<string>(text);
   const prevPlaceholderRef = useRef<boolean>(isPlaceholder);
-  // Lazily initialize code-point count so collapsed/settled re-renders never
-  // scan the full thinking body on every React render.
   const totalCpRef = useRef<number>(-1);
   if (totalCpRef.current === -1) {
-    totalCpRef.current = open ? countCodePoints(text) : text.length;
+    totalCpRef.current = countCodePoints(text);
   }
   const cursorRef = useRef<number>(totalCpRef.current + EXPANDED_BLOOM_WAVE_WIDTH);
   const settledFloorRef = useRef<number>(totalCpRef.current);
@@ -1810,8 +1789,8 @@ function useExpandedBodyInkReveal(
   const lastFrameRef = useRef<number>(0);
   const [, setTick] = useState(0);
 
-  const snapSettled = (nextText: string, computeExact = true) => {
-    const total = computeExact ? countCodePoints(nextText) : nextText.length;
+  const snapSettled = (nextText: string) => {
+    const total = countCodePoints(nextText);
     totalCpRef.current = total;
     cursorRef.current = total + EXPANDED_BLOOM_WAVE_WIDTH;
     settledFloorRef.current = total;
@@ -1826,24 +1805,9 @@ function useExpandedBodyInkReveal(
 
   if (prevResetKeyRef.current !== resetKey) {
     prevResetKeyRef.current = resetKey;
-    prevOpenRef.current = open;
     prevTextRef.current = text;
     prevPlaceholderRef.current = isPlaceholder;
-    snapSettled(text, open);
-  } else if (!open) {
-    const wasOpen = prevOpenRef.current;
-    const textChanged = text !== prevTextRef.current;
-    prevOpenRef.current = false;
-    prevTextRef.current = text;
-    prevPlaceholderRef.current = isPlaceholder;
-    if (wasOpen || textChanged) {
-      snapSettled(text, false);
-    }
-  } else if (!prevOpenRef.current && open) {
-    prevOpenRef.current = true;
-    prevTextRef.current = text;
-    prevPlaceholderRef.current = isPlaceholder;
-    snapSettled(text, true);
+    snapSettled(text);
   } else if (text !== prevTextRef.current) {
     const prevText = prevTextRef.current;
     const wasPlaceholder = prevPlaceholderRef.current;
@@ -1913,7 +1877,7 @@ function useExpandedBodyInkReveal(
     prevPlaceholderRef.current = isPlaceholder;
   }
 
-  if (open && hasRaf && !isPlaceholder && cursorRef.current < totalCpRef.current + EXPANDED_BLOOM_WAVE_WIDTH) {
+  if (hasRaf && !isPlaceholder && cursorRef.current < totalCpRef.current + EXPANDED_BLOOM_WAVE_WIDTH) {
     const f = frozenRef.current;
     const currentActive = text.slice(f.activeStartUtf16);
     const settledGlobalCp = Math.max(
@@ -1937,17 +1901,16 @@ function useExpandedBodyInkReveal(
   }
 
   const f = frozenRef.current;
-  const activeText = open ? text.slice(f.activeStartUtf16) : "";
+  const activeText = text.slice(f.activeStartUtf16);
   const settledTarget = totalCpRef.current + EXPANDED_BLOOM_WAVE_WIDTH;
   const needsAnim =
-    open &&
     hasRaf &&
     !isPlaceholder &&
     text.length > 0 &&
     cursorRef.current < settledTarget - 0.05 &&
     activeText.length <= EXPANDED_INK_MAX_ACTIVE_CHARS;
 
-  if (!needsAnim && open && cursorRef.current < settledTarget) {
+  if (!needsAnim && cursorRef.current < settledTarget) {
     cursorRef.current = settledTarget;
     settledFloorRef.current = totalCpRef.current;
     frozenRef.current = {
@@ -2058,13 +2021,13 @@ function useExpandedBodyInkReveal(
  * fades newly arrived phrases smoothly from their front half to their tail.
  */
 function renderExpandedBloomText(
-  text: string,
+  chars: readonly string[],
   progress: number,
   baseColor: string,
   settledFloor: number,
 ) {
   const segments = buildExpandedBloomSegments(
-    text,
+    chars,
     progress,
     EXPANDED_BLOOM_WAVE_WIDTH,
     settledFloor,
@@ -2092,6 +2055,49 @@ function renderExpandedBloomText(
       </Text>
     );
   });
+}
+
+function ExpandedThinkingBody({
+  text,
+  growing,
+  isPlaceholder,
+  resetKey,
+  style,
+}: {
+  text: string;
+  growing: boolean;
+  isPlaceholder: boolean;
+  resetKey: string;
+  style: TextStyle & { color: string; lineHeight: number };
+}) {
+  const ink = useExpandedBodyInkReveal(text, growing, isPlaceholder, resetKey);
+  const chars = useMemo(() => Array.from(ink.activeText), [ink.activeText]);
+  const frozen = useMemo(
+    () => ink.frozenText !== "" ? (
+      <Text style={style} selectable>
+        {ink.frozenText}
+      </Text>
+    ) : null,
+    [ink.frozenText, style],
+  );
+  if (!ink.active) {
+    return (
+      <Text style={style} selectable>
+        {text}
+      </Text>
+    );
+  }
+  return (
+    <>
+      {frozen}
+      <Text
+        style={frozen && ink.gapLines > 0 ? [style, { marginTop: ink.gapLines * style.lineHeight }] : style}
+        selectable
+      >
+        {renderExpandedBloomText(chars, ink.localProgress, style.color, ink.localSettledFloor)}
+      </Text>
+    </>
+  );
 }
 
 /** Distance (px) from the bottom edge that still counts as following the tail. */
@@ -2918,14 +2924,6 @@ export function InlineThinking({
     effectiveFullTranslation === "" &&
     pendingPlaceholder !== "" &&
     fallbackTranslatedPreview === "";
-  const bodyInk = useExpandedBodyInkReveal(
-    displayText,
-    open,
-    growing,
-    isBodyPlaceholder,
-    `${translateRowEpoch}:${showOriginal ? "orig" : "zh"}`,
-  );
-
 
   // While streaming the collapsed line is a **tail window** advancing character
   // by character to the left — identical for both DSH native streams and
@@ -2966,9 +2964,24 @@ export function InlineThinking({
         ? "推理中…"
         : "正在加载译文…"
       : pendingPlaceholder;
-  const scrollSourceKind = !showOriginal && marqueeTranslated !== "" ? "zh" : "raw";
-  const scrollSource =
-    scrollSourceKind === "zh"
+  const lastScroll = useRef<{
+    epoch: number;
+    kind: "zh" | "raw";
+    input: string;
+    source: string;
+  } | null>(null);
+  const previousScroll = lastScroll.current?.epoch === translateRowEpoch ? lastScroll.current : null;
+  const holdTranslation =
+    !showOriginal &&
+    previousScroll?.kind === "zh" &&
+    (translationPending || liveTranslatedFull !== "" || marqueeTranslated !== "") &&
+    marqueeTranslated.length < previousScroll.source.length &&
+    previousScroll.source.startsWith(marqueeTranslated) &&
+    text.startsWith(previousScroll.input);
+  const scrollSourceKind = !showOriginal && (holdTranslation || marqueeTranslated !== "") ? "zh" : "raw";
+  const scrollSource = holdTranslation
+    ? previousScroll.source
+    : scrollSourceKind === "zh"
       ? marqueeTranslated
       : collapsedPlaceholder !== ""
         ? ""
@@ -3017,40 +3030,57 @@ export function InlineThinking({
     return () => clearTimeout(safetyTimer);
   }, [marqueeDraining, marqueeResetKey]);
 
-  const marqueeKeepAlive = (growing && thinkingPulseOwner) || marqueeDraining;
   const marqueeActive = (isLiveCollapsedStream || marqueeDraining) && scrollSource !== "";
+  const retainPosition = previousScroll !== null && (thinkingPulseOwner || growing || open);
+  const marqueeKeepAlive = marqueeActive || retainPosition;
+  const retainedSource = marqueeActive ? scrollSource : retainPosition ? previousScroll.source : "";
+  const retainedKey = !marqueeActive && retainPosition
+    ? `${translateRowEpoch}:${previousScroll.kind}`
+    : marqueeResetKey;
+  useCommitLayoutEffect(() => {
+    if (marqueeActive) {
+      lastScroll.current = { epoch: translateRowEpoch, kind: scrollSourceKind, input: text, source: scrollSource };
+    } else if (!retainPosition) {
+      lastScroll.current = null;
+    }
+  }, [marqueeActive, retainPosition, translateRowEpoch, scrollSourceKind, text, scrollSource]);
+  const useFallbackLeftScroll = !isWebSmoothMarquee && !isNativeSmoothMarquee;
+  const normalized = useNormalizedMarquee(retainedSource, !growing);
   const webMarquee = useSmoothWebMarquee(
-    scrollSource,
+    isWebSmoothMarquee ? normalized : "",
     marqueeActive,
     marqueeKeepAlive,
     lineWidth,
-    marqueeResetKey,
+    retainedKey,
     marqueeDraining,
     completeMarqueeDrain,
   );
   const nativeMarquee = useNativeSmoothMarquee(
-    scrollSource,
+    isNativeSmoothMarquee ? normalized : "",
     marqueeActive,
     marqueeKeepAlive,
     lineWidth,
     rowLineHeight,
-    marqueeResetKey,
+    retainedKey,
     marqueeDraining,
     completeMarqueeDrain,
   );
-  const useFallbackLeftScroll = !isWebSmoothMarquee && !isNativeSmoothMarquee;
   const pacedStream = useLeftScrollText(
     scrollSource,
+    useFallbackLeftScroll ? normalized : "",
     useFallbackLeftScroll && isLiveCollapsedStream && scrollSource !== "",
-    useFallbackLeftScroll && growing,
-    marqueeResetKey,
+    useFallbackLeftScroll && marqueeKeepAlive,
+    retainedKey,
   );
+  const showMarquee = webMarquee.active || nativeMarquee.active;
   const rawLine = useMemo(
-    () =>
-      growing && phase === "streaming" && lineWidth > 0
+    () => {
+      if (open || (showMarquee && growing)) return "";
+      return growing && phase === "streaming" && lineWidth > 0
         ? streamingTail(text, lineWidth, ROW_FONT_SIZE)
-        : reasoningPreview(text, growing && phase === "streaming"),
-    [growing, phase, lineWidth, text],
+        : reasoningPreview(text, growing && phase === "streaming");
+    },
+    [open, showMarquee, growing, phase, lineWidth, text],
   );
   const streamingScrolledLine =
     isLiveCollapsedStream && pacedStream.text !== ""
@@ -3077,8 +3107,7 @@ export function InlineThinking({
   const tailSliding =
     growing &&
     lineWidth > 0 &&
-    (webMarquee.active ||
-      nativeMarquee.active ||
+    (showMarquee ||
       pacedStream.active ||
       (phase === "streaming" && line.endsWith("…")));
   const stream = useInkStreamReveal({
@@ -3178,17 +3207,6 @@ export function InlineThinking({
     expandedMaxHeight,
   ]);
 
-  const bodyLineHeight = layout.compact ? 19 : 21;
-  const frozenBodyElement = useMemo(
-    () =>
-      bodyInk.active && bodyInk.frozenText !== "" ? (
-        <Text style={styles.full} selectable>
-          {bodyInk.frozenText}
-        </Text>
-      ) : null,
-    [bodyInk.active, bodyInk.frozenText, styles.full],
-  );
-
   const thinkingIconStatus = resolveThinkingIconStatus(growing);
   const thinkingStatusLabel =
     thinkingIconStatus === "idle" ? "" : copy.rowStatus[thinkingIconStatus];
@@ -3197,10 +3215,12 @@ export function InlineThinking({
     () => [styles.line, { color: theme.colors.foreground }],
     [styles.line, theme.colors.foreground],
   );
+  const baseChunks = useNativeMarqueeChunks(nativeMarquee, styles.line, true);
+  const highlightChunks = useNativeMarqueeChunks(nativeMarquee, marqueeHighlightLineStyle, false);
   // While the marquee is active, `renderThinkingShimmerMain` never renders the
   // fallback `line` text; keeping it constant avoids busting `shimmerMainNode`
   // and re-reconciling SweepNative's 24 highlight slices on every incoming token.
-  const shimmerFallbackLine = webMarquee.active || nativeMarquee.active ? "" : line;
+  const shimmerFallbackLine = showMarquee ? "" : line;
 
   // Memoize the shimmer + marquee main slot so 10Hz thinking-duration ticks
   // and off-window marquee token arrivals only update affected leaves instead
@@ -3225,6 +3245,8 @@ export function InlineThinking({
         unrevealedLabelTail,
         webMarquee,
         nativeMarquee,
+        baseChunks,
+        highlightChunks,
         line: shimmerFallbackLine,
         labelWidth,
         toolRowGap: style.toolRowGap,
@@ -3248,6 +3270,8 @@ export function InlineThinking({
       unrevealedLabelTail,
       webMarquee,
       nativeMarquee,
+      baseChunks,
+      highlightChunks,
       shimmerFallbackLine,
       labelWidth,
       style.toolRowGap,
@@ -3357,30 +3381,13 @@ export function InlineThinking({
               onPress={collapseBody}
             >
               <AnimatedBodyParagraph animate durationMs={260}>
-                {bodyInk.active ? (
-                  <>
-                    {frozenBodyElement}
-                    <Text
-                      style={
-                        bodyInk.frozenText !== "" && bodyInk.gapLines > 0
-                          ? [styles.full, { marginTop: bodyInk.gapLines * bodyLineHeight }]
-                          : styles.full
-                      }
-                      selectable
-                    >
-                      {renderExpandedBloomText(
-                        bodyInk.activeText,
-                        bodyInk.localProgress,
-                        theme.colors.foregroundMuted,
-                        bodyInk.localSettledFloor,
-                      )}
-                    </Text>
-                  </>
-                ) : (
-                  <Text style={styles.full} selectable>
-                    {displayText}
-                  </Text>
-                )}
+                <ExpandedThinkingBody
+                  text={displayText}
+                  growing={growing}
+                  isPlaceholder={isBodyPlaceholder}
+                  resetKey={`${translateRowEpoch}:${showOriginal ? "orig" : "zh"}`}
+                  style={styles.full}
+                />
               </AnimatedBodyParagraph>
             </Pressable>
           </ScrollView>
@@ -3474,6 +3481,8 @@ function renderThinkingShimmerMain({
   unrevealedLabelTail,
   webMarquee,
   nativeMarquee,
+  baseChunks,
+  highlightChunks,
   line,
   labelWidth,
   toolRowGap,
@@ -3508,6 +3517,8 @@ function renderThinkingShimmerMain({
   unrevealedLabelTail: string;
   webMarquee: SmoothMarqueeController;
   nativeMarquee: NativeMarqueeController;
+  baseChunks: ReactElement[] | null;
+  highlightChunks: ReactElement[] | null;
   line: string;
   labelWidth: number;
   toolRowGap: number;
@@ -3559,8 +3570,7 @@ function renderThinkingShimmerMain({
               ) : nativeMarquee.active ? (
                 <NativeSmoothMarqueeLine
                   controller={nativeMarquee}
-                  style={color === null ? lineStyle : highlightLineStyle}
-                  measure={color === null}
+                  chunks={color === null ? baseChunks : highlightChunks}
                 />
               ) : (
                 <Text
@@ -3643,14 +3653,40 @@ const NativeMarqueeChunk = safeMemo(function NativeMarqueeChunk({
   );
 });
 
+function useNativeMarqueeChunks(
+  controller: NativeMarqueeController,
+  style: StyleProp<TextStyle>,
+  measure: boolean,
+) {
+  const chunkStyle = useMemo<StyleProp<TextStyle>>(
+    () => [style, NATIVE_MARQUEE_CHUNK_FLEX_STYLE],
+    [style],
+  );
+  const { active, mountedChunks, retiredCount, resetKey, onChunkLayout } = controller;
+  return useMemo(() => {
+    if (!active) return null;
+    return mountedChunks.map((chunk, localIndex) => {
+      const chunkIndex = retiredCount + localIndex;
+      return (
+        <NativeMarqueeChunk
+          key={`${resetKey}:${chunkIndex}`}
+          chunkIndex={chunkIndex}
+          text={chunk}
+          style={chunkStyle}
+          measure={measure}
+          onChunkLayout={onChunkLayout}
+        />
+      );
+    });
+  }, [active, mountedChunks, retiredCount, resetKey, chunkStyle, measure, onChunkLayout]);
+}
+
 const NativeSmoothMarqueeLine = safeMemo(function NativeSmoothMarqueeLine({
   controller,
-  style,
-  measure,
+  chunks,
 }: {
   controller: NativeMarqueeController;
-  style: StyleProp<TextStyle>;
-  measure: boolean;
+  chunks: ReactElement[] | null;
 }) {
   const outerStyle = useMemo<ViewStyle>(
     () => ({
@@ -3692,10 +3728,6 @@ const NativeSmoothMarqueeLine = safeMemo(function NativeSmoothMarqueeLine({
         : null,
     [controller.trackWidth, controller.innerX],
   );
-  const chunkTextStyle = useMemo<StyleProp<TextStyle>>(
-    () => [style, NATIVE_MARQUEE_CHUNK_FLEX_STYLE],
-    [style],
-  );
   const retiredSpacerStyle = useMemo<ViewStyle | null>(
     () =>
       controller.retiredWidth > 0
@@ -3714,19 +3746,7 @@ const NativeSmoothMarqueeLine = safeMemo(function NativeSmoothMarqueeLine({
       <Animated.View style={clipStyle}>
         <Animated.View style={innerStyle}>
           {retiredSpacerStyle !== null ? <View style={retiredSpacerStyle} /> : null}
-          {controller.mountedChunks.map((chunk, localIdx) => {
-            const chunkIndex = controller.retiredCount + localIdx;
-            return (
-              <NativeMarqueeChunk
-                key={`${controller.resetKey}:${chunkIndex}`}
-                chunkIndex={chunkIndex}
-                text={chunk}
-                style={chunkTextStyle}
-                measure={measure}
-                onChunkLayout={controller.onChunkLayout}
-              />
-            );
-          })}
+          {chunks}
           {controller.hasTailPad ? <View style={NATIVE_MARQUEE_TAIL_PAD_STYLE} /> : null}
         </Animated.View>
       </Animated.View>

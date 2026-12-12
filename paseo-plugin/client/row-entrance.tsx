@@ -22,6 +22,7 @@ import {
   type ReactNode,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -169,8 +170,7 @@ const ROW_ENTRANCE_CSS = `
 }
 
 [data-testid="${BODY_PARA_ENTER_TEST_ID}"] {
-  animation: dsh-body-para-enter 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  will-change: opacity;
+  animation: dsh-body-para-enter 480ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 @keyframes dsh-body-para-enter {
@@ -774,9 +774,13 @@ export function AnimatedBodyParagraph({
     };
   }, [canNative, durationMs]);
 
+  const opacity = opacityRef.current;
+  const nativeStyle = useMemo(() => opacity ? { opacity } : undefined, [opacity]);
+  const webStyle = useMemo(
+    () => web && durationMs !== 480 ? ({ animationDuration: `${durationMs}ms` } as never) : undefined,
+    [web, durationMs],
+  );
   if (web && active) {
-    const webStyle =
-      durationMs !== 480 ? ({ animationDuration: `${durationMs}ms` } as never) : undefined;
     return (
       <View testID={BODY_PARA_ENTER_TEST_ID} style={webStyle}>
         {children}
@@ -787,7 +791,7 @@ export function AnimatedBodyParagraph({
   if (canNative && opacityRef.current !== null) {
     const AnimatedView = Animated.View;
     return (
-      <AnimatedView style={{ opacity: opacityRef.current }}>
+      <AnimatedView style={nativeStyle}>
         {children}
       </AnimatedView>
     );

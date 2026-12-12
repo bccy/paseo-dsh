@@ -786,10 +786,11 @@ console.log("the row settles when the last frame both grows and completes");
       bodySibling?.props?.style?.maxHeight === 260,
       String(bodySibling?.props?.style?.maxHeight),
     );
-    const bodyText = findNode(bodySibling, (n) => n.type === "Text");
+    const body = findNode(bodySibling, (node) => node.type?.name === "ExpandedThinkingBody");
+    const bodyText = body && body.type(body.props);
     check(
       "expanded body renders selectable raw text",
-      bodyText?.props?.selectable === true && bodyText?.props?.children === longThought,
+      bodyText?.type === "Text" && bodyText.props.selectable === true && bodyText.props.children === longThought,
     );
 
     // When settings provide `expandedMaxHeight`, the ScrollView adopts it.

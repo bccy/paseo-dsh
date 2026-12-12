@@ -15,6 +15,10 @@ const {
   computeBucketedTrackWidth,
   computeDynamicMarqueeVelocityPxPerSec,
   computePacedMarqueeStep,
+  normalizeLeftScrollStream,
+  normalizeMarqueeUpdate,
+  createMarqueeLineFilter,
+  buildExpandedBloomSegments,
 } = require("../client/thinking-text.ts");
 
 const {
@@ -26,6 +30,54 @@ const {
 // ---------------------------------------------------------------------------
 // 1. Pure math: dynamic catch-up, drain velocity, adaptive window, bucketing
 // ---------------------------------------------------------------------------
+
+test("incremental marquee matches full cleanup at every split, revision and reset", () => {
+  const samples = [
+    "  ### **思考**\r\n- `one`…\n\n> two。  三， 四！",
+    "a…**`**…\t  \r\n\t* # headline\n•  item",
+    "🐱‍👤🙌🏻 **`a`**\u00a0\u2028> 💬  end…",
+    "…*…*…*…*…*…*\r\n   ###### title\n### ",
+    "字。  …**````…     #\n-   > 第一行\n- * **  ",
+  ];
+  let previous = null;
+  for (const sample of [...samples, "", "译文替换", "译文…", "译文改写"]) {
+    for (let end = 0; end <= sample.length; end += 1) {
+      const source = sample.slice(0, end);
+      const normalized = normalizeMarqueeUpdate(source, previous);
+      assert.equal(normalized, normalizeLeftScrollStream(source));
+      previous = { source, normalized };
+    }
+  }
+  assert.equal(normalizeMarqueeUpdate("译文改写后", previous), "译文改写后");
+  assert.equal(normalizeMarqueeUpdate("译文更新", previous), "译文更新");
+});
+
+test("collapsed preview suppresses exact long lines across chunks without swallowing changes", () => {
+  const filter = createMarqueeLineFilter();
+  const original = "This long line contains the result for row 12.";
+  const different = original.replace("12", "13");
+  const prefix = `${original}\r\nshort\nshort\n`;
+  assert.equal(filter(prefix, false), prefix);
+  assert.equal(filter(prefix + original.slice(0, 7), false), prefix);
+  assert.equal(filter(prefix + original + "\n", false), prefix);
+  assert.equal(filter(prefix + original + "\n" + different, false), prefix + different);
+  assert.equal(filter(original, false), original);
+  assert.equal(filter(original + "\nThis", true), original + "\nThis");
+  assert.equal(filter("🙂".repeat(12) + "\n" + "🙂".repeat(12), false), "🙂".repeat(12) + "\n" + "🙂".repeat(12));
+});
+
+test("cached code points preserve bloom segments, alpha and transparent lookahead", () => {
+  const text = "文字🙌🏻，\r\n\n`line` 🐱‍👤 \n".repeat(8);
+  const chars = Array.from(text);
+  for (const progress of [0, 3.25, 8, 50.99, 100, 176, Infinity]) {
+    for (const floor of [0, 15, 41]) {
+      assert.deepEqual(
+        buildExpandedBloomSegments(chars, progress, 24, floor),
+        buildExpandedBloomSegments(text, progress, 24, floor),
+      );
+    }
+  }
+});
 
 test("dynamic marquee velocity stays gentle for small tails, accelerates on large backlogs, and drains briskly", () => {
   assert.equal(computeDynamicMarqueeVelocityPxPerSec(0), 0);
@@ -106,7 +158,7 @@ test("computeAdaptiveNativeWindowSize keeps 4 for CJK, expands for narrow Latin 
 // 2. Compact Native InlineThinking + SweepNative + Animated harness
 // ---------------------------------------------------------------------------
 
-function createNativeThinkingHarness() {
+function createNativeThinkingHarness(translation) {
   const inlineThinkingPath = require.resolve("../client/inline-thinking.tsx");
   const sweepNativePath = require.resolve("../client/sweep-native.tsx");
   const textShimmerPath = require.resolve("../client/text-shimmer.tsx");
@@ -250,6 +302,7 @@ function createNativeThinkingHarness() {
   let latestProps = null;
   let latestTree = null;
   const renderCounts = new Map();
+  const stateUpdates = new Set();
   const pendingEffects = [];
   const pendingLayoutEffects = [];
 
@@ -284,6 +337,7 @@ function createNativeThinkingHarness() {
         (v) => {
           const next = typeof v === "function" ? v(f.states[i]) : v;
           if (!Object.is(f.states[i], next)) {
+            stateUpdates.add(f.type.name);
             f.states[i] = next;
             dirty = true;
           }
@@ -410,6 +464,9 @@ function createNativeThinkingHarness() {
     delete require.cache[p];
   }
   Module._load = function load(req, parent, isMain) {
+    if (req === "./thinking-translate" && translation) {
+      return { ...originalLoad.call(this, req, parent, isMain), useStreamingTranslatedThinking: translation };
+    }
     if (req === "react") return hooks;
     if (req === "react/jsx-runtime") {
       return { jsx: (t, p, k) => ({ type: t, props: p, key: k }), jsxs: (t, p, k) => ({ type: t, props: p, key: k }), Fragment: "Fragment" };
@@ -542,8 +599,10 @@ function createNativeThinkingHarness() {
     findHost("View").find((v) => v.props?.onLayout)?.props.onLayout({ nativeEvent: { layout: { width: sweepWidth, height: sweepHeight } } });
     rerenderIfDirty();
   }
+  const baseLine = () => findComponents("NativeSmoothMarqueeLine")
+    .find((line) => line.props.chunks[0]?.props.measure);
   function layoutChunks(widthFn) {
-    const base = findComponents("NativeSmoothMarqueeLine").find((l) => l.props.measure === true);
+    const base = baseLine();
     if (!base) return 0;
     const chunks = [];
     walk(base, (n) => {
@@ -579,8 +638,7 @@ function createNativeThinkingHarness() {
     rerenderIfDirty();
     await flushMicrotasks();
   }
-  const getRevealed = () =>
-    findComponents("NativeSmoothMarqueeLine").find((l) => l.props.measure === true)?.props?.controller?.innerX?.source ?? null;
+  const getRevealed = () => baseLine()?.props.controller.innerX?.source ?? null;
 
   return {
     render,
@@ -591,6 +649,7 @@ function createNativeThinkingHarness() {
     findHost,
     layoutChrome,
     layoutChunks,
+    baseLine,
     getRevealed,
     setAppActive: (v) => {
       appActiveFlag = v;
@@ -604,6 +663,7 @@ function createNativeThinkingHarness() {
     timingLog,
     timers,
     renderCounts,
+    stateUpdates,
     unmount() {
       unmountFiber(root);
       root = makeFiber("ROOT");
@@ -732,7 +792,7 @@ test("narrow Latin 4x80pt and 18x30pt chunks adaptively expand past retirement t
       h.layoutChunks(() => 80);
       await h.flushMicrotasks();
     }
-    const base = h.findComponents("NativeSmoothMarqueeLine").find((l) => l.props.measure === true);
+    const base = h.baseLine();
     assert.ok(base.props.controller.mountedChunks.length >= 6);
     await h.advanceTime(5_000, () => 80);
     assert.equal(h.getRevealed().getNativeValue(), 10 * 80 + MARQUEE_RIGHT_FADE_PX);
@@ -754,6 +814,11 @@ test("25-copy SweepNative visual contract, retirement screen continuity, and off
     const rings = concentricBeamLayers(SWEEP_PEAK_OPACITY_DARK).filter((r) => r.alpha > 0.005).length;
     assert.equal(rings, 6);
     assert.equal(h.findComponents("NativeSmoothMarqueeLine").length, 1 + (SWEEP_BEAMS + 1) * rings);
+    const lines = h.findComponents("NativeSmoothMarqueeLine");
+    const highlights = lines.filter((line) => line !== h.baseLine());
+    assert.equal(new Set(highlights.map((line) => line.props.chunks)).size, 1);
+    assert.notEqual(highlights[0].props.chunks, h.baseLine().props.chunks);
+    assert.equal(lines.filter((line) => line.props.chunks[0].props.measure).length, 1);
     assert.equal(buildHermiteEdgeFadeAlphas(16, "left").length, 16);
     assert.equal(buildHermiteEdgeFadeAlphas(14, "right").length, 14);
 
@@ -771,14 +836,14 @@ test("25-copy SweepNative visual contract, retirement screen continuity, and off
 
     // Screen X of chunk 1 stays continuous across chunk 0 retirement.
     const sampleChunk1X = () => {
-      const c = h.findComponents("NativeSmoothMarqueeLine").find((l) => l.props.measure === true).props.controller;
+      const c = h.baseLine().props.controller;
       return c.clipX.evaluate() + c.innerX.evaluate() + c.retiredWidth + (1 - c.retiredCount) * 300;
     };
     await h.advanceTime(300, () => 300);
     const xPre = sampleChunk1X();
     const posPre = h.getRevealed().getNativeValue();
     await h.advanceTime(1_000, () => 300);
-    const cPost = h.findComponents("NativeSmoothMarqueeLine").find((l) => l.props.measure === true).props.controller;
+    const cPost = h.baseLine().props.controller;
     assert.ok(cPost.retiredCount >= 1, "chunk 0 must have retired");
     const xPost = sampleChunk1X();
     const posPost = h.getRevealed().getNativeValue();
@@ -827,6 +892,111 @@ test("lifecycle safety: StrictMode replay, background/foreground, expand/collaps
     assert.equal(h.timers.size, 0);
   } finally {
     h.cleanup();
+  }
+});
+
+test("a resumed thought keeps its scroll position after settle, drain and timestamp advance", async () => {
+  const harness = createNativeThinkingHarness();
+  try {
+    const text = "正在逐项核对已收到的内容。".repeat(18);
+    const width = (_index, chunk) => Array.from(chunk).length * 13;
+    harness.render(makeProps({ text }));
+    harness.layoutChrome();
+    harness.layoutChunks(width);
+    await harness.flushMicrotasks();
+    await harness.advanceTime(1100, width);
+    const before = harness.getRevealed().getNativeValue();
+    assert.ok(before > 600);
+    harness.render(makeProps({ text, phase: "complete" }));
+    await harness.advanceTime(1800, width);
+    assert.equal(harness.baseLine(), undefined);
+    const starts = harness.timingLog.length;
+    await harness.advanceTime(300, width);
+    assert.equal(harness.timingLog.length, starts);
+    harness.render(makeProps({ text: text + "继续核对下一项。", timestamp: 1_700_000_004_000 }));
+    harness.layoutChunks(width);
+    await harness.flushMicrotasks();
+    assert.ok(harness.getRevealed().getNativeValue() >= before);
+    assert.ok(harness.baseLine().props.controller.retiredCount > 0);
+    harness.render(makeProps({ text: "另一条思考从头开始。", timestamp: 1_700_000_006_000 }));
+    assert.equal(harness.getRevealed().getNativeValue(), 0);
+    assert.equal(harness.baseLine().props.controller.retiredCount, 0);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("temporary translation gaps keep the committed marquee, never another agent's text", async () => {
+  const first = "第一段已经翻译完成。";
+  const whole = first + "第二段接着显示。".repeat(10);
+  let current = whole;
+  const harness = createNativeThinkingHarness(() => ({
+    translated: current,
+    marqueeTranslated: current,
+    latestTranslatedLine: current,
+    pending: current === "",
+  }));
+  try {
+    let text = "A new sentence is ready. ";
+    const width = (_index, chunk) => chunk.length * 13;
+    harness.render(makeProps({ text }));
+    harness.layoutChrome();
+    harness.layoutChunks(width);
+    await harness.flushMicrotasks();
+    await harness.advanceTime(460, width);
+    const prior = harness.getRevealed().getNativeValue();
+    assert.ok(prior > 0);
+    for (current of ["", first, whole + "下一段。"]) {
+      text += "More. ";
+      harness.render(makeProps({ text }));
+      harness.layoutChunks(width);
+      await harness.flushMicrotasks();
+      assert.ok(harness.getRevealed().getNativeValue() >= prior);
+      assert.ok(harness.baseLine().props.controller.mountedChunks.join("").startsWith(whole));
+    }
+    current = "";
+    harness.render(makeProps({ text, agentId: "other" }));
+    assert.equal(harness.baseLine(), undefined);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("only the expanded body requests ink frames and collapse cancels the pending frame", () => {
+  const harness = createNativeThinkingHarness();
+  const frames = new Map();
+  let nextId = 0;
+  globalThis.requestAnimationFrame = (callback) => {
+    frames.set(++nextId, callback);
+    return nextId;
+  };
+  globalThis.cancelAnimationFrame = (id) => frames.delete(id);
+  try {
+    const initial = "已显示的第一段。\n\n第二段";
+    harness.render(makeProps({ text: initial }));
+    const head = harness.findHost("Pressable").find((node) => node.props.onPress);
+    head.props.onPress();
+    harness.rerenderIfDirty();
+    assert.equal(frames.size, 0);
+    const text = initial + "后续追加的文字应逐字显示，保留已显示的段落。";
+    harness.render(makeProps({ text }));
+    assert.equal(frames.size, 1);
+    harness.stateUpdates.clear();
+    const [id, nextFrame] = frames.entries().next().value;
+    frames.delete(id);
+    nextFrame(1040);
+    assert.deepEqual([...harness.stateUpdates], ["ExpandedThinkingBody"]);
+    harness.rerenderIfDirty();
+    assert.equal(frames.size, 1);
+    head.props.onPress();
+    harness.rerenderIfDirty();
+    assert.equal(frames.size, 0);
+    head.props.onPress();
+    harness.rerenderIfDirty();
+    assert.ok(harness.findHost("Text").some((node) => node.props.selectable && node.props.children === text));
+    assert.equal(frames.size, 0);
+  } finally {
+    harness.cleanup();
   }
 });
 
