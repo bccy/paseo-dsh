@@ -738,10 +738,11 @@ export function AnimatedBodyParagraph({
   durationMs?: number;
   children: ReactNode;
 }): ReactElement {
+  const active = animate && !prefersReducedMotion();
   const web = isWebPlatform();
   const canNative =
     !web &&
-    animate &&
+    active &&
     typeof Animated?.View !== "undefined" &&
     typeof Animated?.Value === "function" &&
     typeof Animated?.timing === "function";
@@ -752,8 +753,8 @@ export function AnimatedBodyParagraph({
   }
 
   useEffect(() => {
-    if (web && animate) ensureRowEntranceStyles();
-  }, [web, animate]);
+    if (web && active) ensureRowEntranceStyles();
+  }, [web, active]);
 
   useEffect(() => {
     if (!canNative || opacityRef.current === null) return;
@@ -773,8 +774,14 @@ export function AnimatedBodyParagraph({
     };
   }, [canNative, durationMs]);
 
-  if (web && animate) {
-    return <View testID={BODY_PARA_ENTER_TEST_ID}>{children}</View>;
+  if (web && active) {
+    const webStyle =
+      durationMs !== 480 ? ({ animationDuration: `${durationMs}ms` } as never) : undefined;
+    return (
+      <View testID={BODY_PARA_ENTER_TEST_ID} style={webStyle}>
+        {children}
+      </View>
+    );
   }
 
   if (canNative && opacityRef.current !== null) {

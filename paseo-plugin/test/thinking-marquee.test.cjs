@@ -465,6 +465,7 @@ function createNativeThinkingHarness() {
     }
     if (req === "./row-entrance") {
       return {
+        AnimatedBodyParagraph: ({ children }) => children,
         RowEntrance: ({ children }) => children,
         SCROLL_BOX_TEST_ID: "scroll-box",
         renderInkTrailText: (t) => t,

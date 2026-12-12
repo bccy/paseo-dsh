@@ -4082,6 +4082,7 @@ console.log("runtime component checks (expandedMaxHeight, Read/HighlightedLine a
         },
       }),
       "./row-entrance": () => ({
+        AnimatedBodyParagraph: ({ children }) => children,
         RowEntrance: "RowEntrance",
         SCROLL_BOX_TEST_ID: SCROLL_BOX_TEST_ID_STUB,
         renderInkTrailText: (text) => text,
@@ -5078,7 +5079,10 @@ console.log("Phase 4: subagent expandable card & status chips (data layer + real
       "react/jsx-runtime": () => jsxRuntimeStub,
       "react-native": () => rnStub,
       "@getpaseo/plugin/client/ui": () => uiStub,
-      "./row-entrance": () => ({ SCROLL_BOX_TEST_ID: "dsh-scroll-box" }),
+      "./row-entrance": () => ({
+        AnimatedBodyParagraph: ({ children }) => children,
+        SCROLL_BOX_TEST_ID: "dsh-scroll-box",
+      }),
       "./status-ring": () => ({ StatusRingMark: "StatusRingMark" }),
       "./subagent-live": () => ({ useLiveSubagentCard: (_agentId, _callId, initial) => initial }),
     };

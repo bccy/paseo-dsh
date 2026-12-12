@@ -54,6 +54,7 @@ import { shouldPulse, useRowPulse } from "./newest";
 import { PASEO_MARK_ICON } from "./paseo-mark";
 import { hasRecentLiveActivity } from "./row-cascade";
 import {
+  AnimatedBodyParagraph,
   RowEntrance,
   SCROLL_BOX_TEST_ID,
   renderInkTrailText,
@@ -1885,7 +1886,8 @@ export function InlineToolCall({
           </Pressable>
           {expanded && canExpand ? (
             <View style={styles.body}>
-              <Pressable style={styles.bodyInner} onPress={collapseBody}>
+              <AnimatedBodyParagraph animate durationMs={260}>
+                <Pressable style={styles.bodyInner} onPress={collapseBody}>
                 {/* The whole failure reason first, selectable. */}
                 {data.errorHint !== "" ? (
                   <Text style={styles.hintText} selectable>
@@ -2055,6 +2057,7 @@ export function InlineToolCall({
                   </View>
                 ) : null}
               </Pressable>
+              </AnimatedBodyParagraph>
             </View>
           ) : null}
         </View>

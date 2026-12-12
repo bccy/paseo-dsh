@@ -45,6 +45,7 @@ import { useAppActive } from "./app-active";
 import { subscribeDurationTick } from "./shared-duration-ticker";
 import { normalizeRowTimestamp, noteRender, useIsPulseOwner } from "./newest";
 import {
+  AnimatedBodyParagraph,
   RowEntrance,
   SCROLL_BOX_TEST_ID,
   renderInkTrailText,
@@ -3355,30 +3356,32 @@ export function InlineThinking({
               accessibilityLabel={copy.collapseThinking}
               onPress={collapseBody}
             >
-              {bodyInk.active ? (
-                <>
-                  {frozenBodyElement}
-                  <Text
-                    style={
-                      bodyInk.frozenText !== "" && bodyInk.gapLines > 0
-                        ? [styles.full, { marginTop: bodyInk.gapLines * bodyLineHeight }]
-                        : styles.full
-                    }
-                    selectable
-                  >
-                    {renderExpandedBloomText(
-                      bodyInk.activeText,
-                      bodyInk.localProgress,
-                      theme.colors.foregroundMuted,
-                      bodyInk.localSettledFloor,
-                    )}
+              <AnimatedBodyParagraph animate durationMs={260}>
+                {bodyInk.active ? (
+                  <>
+                    {frozenBodyElement}
+                    <Text
+                      style={
+                        bodyInk.frozenText !== "" && bodyInk.gapLines > 0
+                          ? [styles.full, { marginTop: bodyInk.gapLines * bodyLineHeight }]
+                          : styles.full
+                      }
+                      selectable
+                    >
+                      {renderExpandedBloomText(
+                        bodyInk.activeText,
+                        bodyInk.localProgress,
+                        theme.colors.foregroundMuted,
+                        bodyInk.localSettledFloor,
+                      )}
+                    </Text>
+                  </>
+                ) : (
+                  <Text style={styles.full} selectable>
+                    {displayText}
                   </Text>
-                </>
-              ) : (
-                <Text style={styles.full} selectable>
-                  {displayText}
-                </Text>
-              )}
+                )}
+              </AnimatedBodyParagraph>
             </Pressable>
           </ScrollView>
         ) : null}

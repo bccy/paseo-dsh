@@ -40,7 +40,7 @@ import {
 } from "./console-theme";
 import { Badge, Expandable } from "./console-ui";
 import type { Locale } from "./locale";
-import { SCROLL_BOX_TEST_ID } from "./row-entrance";
+import { AnimatedBodyParagraph, SCROLL_BOX_TEST_ID } from "./row-entrance";
 import { StatusRingMark } from "./status-ring";
 import { useLiveSubagentCard } from "./subagent-live";
 import type { SubagentCardData, SubagentStatusChipsData } from "./tool-call-data";
@@ -868,8 +868,9 @@ export function SubagentCard({
       </Pressable>
 
       {expanded && canExpand ? (
-        <View
-          testID={SUBAGENT_CARD_BODY_TEST_ID}
+        <AnimatedBodyParagraph animate durationMs={260}>
+          <View
+            testID={SUBAGENT_CARD_BODY_TEST_ID}
           style={{
             borderTopWidth: hairline,
             borderTopColor: colors.border,
@@ -988,7 +989,8 @@ export function SubagentCard({
               {copy.runningNoReport}
             </Text>
           ) : null}
-        </View>
+          </View>
+        </AnimatedBodyParagraph>
       ) : null}
     </View>
   );
