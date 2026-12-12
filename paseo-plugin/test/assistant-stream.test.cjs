@@ -20,6 +20,7 @@ const {
   buildWaveInkRuns,
   commonDisplayPrefixLen,
   computeBreathingFrameIntervalMs,
+  computeNativeLineFloorTargets,
   countVisibleWaveBlocks,
   createLiveStreamTracker,
   dynamicLookaheadForWave,
@@ -1633,8 +1634,341 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
         `P1-02: frame 1 after rate=0 +240-char burst must advance gently (<= 4 chars), got +${(zrCursor1 - baseResume.length).toFixed(2)}`,
       );
 
+      // 3g. Sub-line continuous target component lifecycle:
+      //     (1) stays at active sublineTargetFloor during a streaming pause without prematurely jumping to measuredHeight,
+      //     (2) glides monotonically UPWARD to exact natural measuredHeight on complete with 0pt downward rebound,
+      //     (3) immediately releases sublineTargetActive when a trailing RichMarkdownBlock or non-paragraph block appears,
+      //     (4) resets monotonic sublineTargetFloor cleanly on orientation/width change.
+      const subText1 = "这是一段用于测试行内进度提前占位的普通长段落，包含足够文字触发两行排版。";
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-lifecycle",
+        item: { data: { text: subText1, phase: "streaming", messageId: "msg-sub-1" } },
+      });
+      // Advance 1 prose frame so block 0 mounts (`visibleCount === 1`).
+      fakeNow += 1000 / 30;
+      const [[subInitId, subInitCb]] = [...activeRafs.entries()];
+      activeRafs.delete(subInitId);
+      subInitCb(fakeNow);
+      const subTree0 = renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-lifecycle",
+        item: { data: { text: subText1, phase: "streaming", messageId: "msg-sub-1" } },
+      });
+      const subInner0 = subTree0?.props?.children;
+      // Initial 1-line layout (12 top + 21 line + 12 bottom = 45pt), then 2-line transparent lookahead (66pt).
+      subInner0.props.onLayout({ nativeEvent: { layout: { height: 45, width: 340 } } });
+      subInner0.props.onLayout({ nativeEvent: { layout: { height: 66, width: 340 } } });
+      const subProse0 = subInner0?.props?.children?.props;
+      assert.equal(subProse0.allowSublineTarget, true, "streaming plain paragraph enables sub-line target");
+      assert.equal(typeof subProse0.onNativeVisibleBottom, "function");
+      // Report continuous sub-line targets (52pt -> 61pt < 66pt measuredHeight) while streaming.
+      subProse0.onNativeVisibleBottom(0, 37, 58, 52);
+      subProse0.onNativeVisibleBottom(0, 58, 58, 61);
+      // Run rAF until prose + sub-line height (61pt) settle while still streaming (simulating a pause).
+      let prevSubH = 45;
+      let maxDownwardBounce = 0;
+      for (let step = 0; step < 120 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 60;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+        const curTree = renderMsg({
+          ...baseProps,
+          agentId: "ag-subline-lifecycle",
+          item: { data: { text: subText1, phase: "streaming", messageId: "msg-sub-1" } },
+        });
+        const curH = curTree?.props?.style?.height;
+        if (typeof curH === "number") {
+          if (curH < prevSubH) maxDownwardBounce = Math.max(maxDownwardBounce, prevSubH - curH);
+          prevSubH = curH;
+        }
+      }
+      assert.equal(activeRafs.size, 0, "sub-line streaming pause retires rAF cleanly once prose + 61pt target settle");
+      assert.equal(maxDownwardBounce, 0, "streaming sub-line glide must be strictly monotonic upward (0pt bounce)");
+      assert.ok(
+        prevSubH >= 60 && prevSubH <= 62,
+        `streaming pause stays at active sub-line target (~61pt) without prematurely jumping to 66pt, got ${prevSubH}`,
+      );
+
+      // Now receive `phase: "complete"` with final line still unfinished (~61pt < 66pt natural height):
+      // height MUST wake rAF, glide monotonically UPWARD to 66pt (0pt downward rebound), then release clip.
+      const subComplete0 = renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-lifecycle",
+        item: { data: { text: subText1, phase: "complete", messageId: "msg-sub-1" } },
+      });
+      assert.equal(
+        subComplete0?.props?.children?.props?.children?.props?.allowSublineTarget,
+        false,
+        "phase=complete disables sub-line cap so target returns monotonically upward to natural measuredHeight",
+      );
+      assert.equal(activeRafs.size, 1, "complete at 61pt < 66pt wakes rAF to finish the remaining +5pt upward glide");
+      let completeRebound = 0;
+      let lastCompleteH = prevSubH;
+      let finalCompleteTree = subComplete0;
+      for (let step = 0; step < 90 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 60;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+        finalCompleteTree = renderMsg({
+          ...baseProps,
+          agentId: "ag-subline-lifecycle",
+          item: { data: { text: subText1, phase: "complete", messageId: "msg-sub-1" } },
+        });
+        const hNow = finalCompleteTree?.props?.style?.height;
+        if (typeof hNow === "number") {
+          if (hNow < lastCompleteH) completeRebound = Math.max(completeRebound, lastCompleteH - hNow);
+          lastCompleteH = hNow;
+        }
+      }
+      assert.equal(completeRebound, 0, "completion must have ZERO downward rebound (0pt)");
+      assert.equal(activeRafs.size, 0, "completion glides to natural height and leaves 0 active rAFs");
+      assert.equal(
+        finalCompleteTree?.props?.style,
+        undefined,
+        "settled completion releases height clip to exact unconstrained natural height",
+      );
+
+      // Trailing RichMarkdownBlock & orientation width-change boundary:
+      const subRichText1 = "普通段落第一行文字内容";
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-rich-release",
+        item: { data: { text: subRichText1, phase: "streaming", messageId: "msg-sub-rich" } },
+      });
+      fakeNow += 1000 / 30;
+      const [[subRichInitId, subRichInitCb]] = [...activeRafs.entries()];
+      activeRafs.delete(subRichInitId);
+      subRichInitCb(fakeNow);
+      const subRichTree0 = renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-rich-release",
+        item: { data: { text: subRichText1, phase: "streaming", messageId: "msg-sub-rich" } },
+      });
+      const subRichInner0 = subRichTree0?.props?.children;
+      subRichInner0.props.onLayout({ nativeEvent: { layout: { height: 45, width: 340 } } });
+      subRichInner0.props.onLayout({ nativeEvent: { layout: { height: 140, width: 340 } } });
+      subRichInner0.props.children.props.onNativeVisibleBottom(0, 37, 58, 52);
+      // Append a trailing RichMarkdownBlock (`[**复杂链接**](https://example.com)`):
+      // while cursor is still in paragraph 0 (`visibleCount === 1`), Rich block is not mounted yet;
+      // the instant cursor reaches block 1 (`visibleCount === 2`), `allowSublineTarget` flips false
+      // and height chases all the way to measuredHeight (140pt) without clipping at 52pt.
+      const subRichFull = `${subRichText1}\n\n[**复杂链接**](https://example.com)`;
+      const subRichTree1 = renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-rich-release",
+        item: { data: { text: subRichFull, phase: "streaming", messageId: "msg-sub-rich" } },
+      });
+      assert.equal(
+        subRichTree1?.props?.children?.props?.children?.props?.visibleCount,
+        1,
+        "RichMarkdownBlock waits until cursor reaches it (never pre-mounted in lookahead)",
+      );
+      let sawRichRelease = false;
+      let reachedRichH = 0;
+      for (let step = 0; step < 160 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 60;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+        const t = renderMsg({
+          ...baseProps,
+          agentId: "ag-subline-rich-release",
+          item: { data: { text: subRichFull, phase: "streaming", messageId: "msg-sub-rich" } },
+        });
+        const proseProps = t?.props?.children?.props?.children?.props;
+        if (proseProps && proseProps.visibleCount >= 2) {
+          assert.equal(
+            proseProps.allowSublineTarget,
+            false,
+            "trailing RichMarkdownBlock immediately disables sub-line cap once mounted",
+          );
+          sawRichRelease = true;
+        }
+        if (typeof t?.props?.style?.height === "number") reachedRichH = t.props.style.height;
+      }
+      assert.equal(sawRichRelease, true, "cursor reached trailing RichMarkdownBlock and released sub-line cap");
+      assert.ok(
+        reachedRichH >= 139,
+        `trailing RichMarkdownBlock must chase all the way to measuredHeight (140pt), got ${reachedRichH}`,
+      );
+
+      // Width/orientation change resets monotonic sublineTargetFloor cleanly:
+      const subRotText = "用于验证横竖屏宽度变化重置行内占位单调下界的普通段落内容测试文本。";
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-rotate",
+        item: { data: { text: subRotText, phase: "streaming", messageId: "msg-sub-rot" } },
+      });
+      fakeNow += 1000 / 30;
+      const [[subRotInitId, subRotInitCb]] = [...activeRafs.entries()];
+      activeRafs.delete(subRotInitId);
+      subRotInitCb(fakeNow);
+      const subRotTree0 = renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-rotate",
+        item: { data: { text: subRotText, phase: "streaming", messageId: "msg-sub-rot" } },
+      });
+      const subRotInner0 = subRotTree0?.props?.children;
+      subRotInner0.props.onLayout({ nativeEvent: { layout: { height: 66, width: 320 } } });
+      subRotInner0.props.onLayout({ nativeEvent: { layout: { height: 108, width: 320 } } });
+      subRotInner0.props.children.props.onNativeVisibleBottom(0, 79, 100, 96);
+      // Rotate to wider container (640pt): inner height shrinks to 66pt; floor must reset cleanly without clipping or lockup.
+      subRotInner0.props.onLayout({ nativeEvent: { layout: { height: 66, width: 640 } } });
+      const subRotAfter = renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-rotate",
+        item: { data: { text: subRotText, phase: "streaming", messageId: "msg-sub-rot" } },
+      });
+      assert.ok(
+        (subRotAfter?.props?.style?.height ?? 66) <= 66,
+        `width rotation to 640pt resets height <= 66pt, got ${subRotAfter?.props?.style?.height}`,
+      );
+
+      // 3h. Adjacent plain paragraph transparent lookahead handoff (P1 regression):
+      //     Short paragraph 0 (40% line width -> 45.4pt sub-line cap) fully pauses ->
+      //     append `\n\n` + paragraph 1 -> while paragraph 1 is STILL transparent in lookahead
+      //     (visibleChars === 0), old paragraph 0's cap MUST release immediately so height
+      //     smoothly pre-absorbs the paragraph gap + first line BEFORE paragraph 1 becomes visible ->
+      //     no single-frame +28.6pt jump when paragraph 1's first glyph hits alpha >= 0.05 ->
+      //     stale callbacks from paragraph 0 (blockOffset=0) are rejected ->
+      //     complete finishes with 0pt downward rebound and 0 active rAFs.
+      const adjPara0 = "短段落测试。";
+      const adjPara1 = "第二段正文内容，用来验证跨段透明预排版提前吸收段间距与首行高度。";
+      const adjFull = `${adjPara0}\n\n${adjPara1}`;
+      renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-adj-para",
+        item: { data: { text: adjPara0, phase: "streaming", messageId: "msg-adj" } },
+      });
+      fakeNow += 1000 / 30;
+      {
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+      }
+      const adjTree0 = renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-adj-para",
+        item: { data: { text: adjPara0, phase: "streaming", messageId: "msg-adj" } },
+      });
+      const adjInner0 = adjTree0?.props?.children;
+      // Paragraph 0 natural height = 45pt (12 top + 21 line + 12 bottom), 40% line width -> sublineTargetPt = 45.4pt.
+      adjInner0.props.onLayout({ nativeEvent: { layout: { height: 45, width: 340 } } });
+      adjInner0.props.children.props.onNativeVisibleBottom(0, 37, 37, 45.4);
+      // Let paragraph 0 fully settle & pause.
+      for (let step = 0; step < 80 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 60;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+        renderMsg({
+          ...baseProps,
+          agentId: "ag-subline-adj-para",
+          item: { data: { text: adjPara0, phase: "streaming", messageId: "msg-adj" } },
+        });
+      }
+      assert.equal(activeRafs.size, 0, "3h setup: short paragraph 0 settled cleanly at 45pt");
+
+      // Now append `\n\n` + paragraph 1: block 1 pre-mounts in transparent lookahead (`visibleCount === 2`).
+      // Inner layout grows to 103pt (45 + 16 gap + 42 two lines).
+      const adjTree1 = renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-adj-para",
+        item: { data: { text: adjFull, phase: "streaming", messageId: "msg-adj" } },
+      });
+      const adjProse1 = adjTree1?.props?.children?.props?.children?.props;
+      assert.equal(adjProse1.visibleCount, 2, "3h: paragraph 1 pre-mounts in lookahead immediately");
+      assert.equal(
+        adjProse1.allowSublineTarget,
+        false,
+        "3h: trailing lookahead paragraph immediately releases paragraph 0's sub-line cap",
+      );
+      adjTree1.props.children.props.onLayout({ nativeEvent: { layout: { height: 103, width: 340 } } });
+      // Stale late callback from paragraph 0 (blockOffset=0) must NOT re-lock height at 45.4pt.
+      adjProse1.onNativeVisibleBottom(0, 37, 37, 45.4);
+
+      // Step 6 frames (100ms) while paragraph 1 starts fading in (before paragraph 1 reports floor 74pt):
+      // verify height is ALREADY gliding smoothly upward past 45.4pt during the transparent/early window!
+      let adjPrevH = 45;
+      let adjMaxStep = 0;
+      let adjMaxBounce = 0;
+      let preVisibleH = 45;
+      let reportedPara1Floor = false;
+      const para1Offset = adjProse1.fullBlocks[1].startOffset;
+      for (let step = 0; step < 90 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 60;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+        const curTree = renderMsg({
+          ...baseProps,
+          agentId: "ag-subline-adj-para",
+          item: { data: { text: adjFull, phase: "streaming", messageId: "msg-adj" } },
+        });
+        const curH = curTree?.props?.style?.height;
+        if (typeof curH === "number") {
+          adjMaxStep = Math.max(adjMaxStep, curH - adjPrevH);
+          if (curH < adjPrevH) adjMaxBounce = Math.max(adjMaxBounce, adjPrevH - curH);
+          adjPrevH = curH;
+        }
+        if (step === 4) {
+          preVisibleH = adjPrevH;
+        }
+        const curProse = curTree?.props?.children?.props?.children?.props;
+        // Once cursor enters paragraph 1 (~step 5), report paragraph 1's first visible line (74pt)
+        // and verify that stale blockOffset=0 callbacks are rejected.
+        if (!reportedPara1Floor && step === 5 && curProse?.onNativeVisibleBottom) {
+          reportedPara1Floor = true;
+          curProse.onNativeVisibleBottom(0, 37, 37, 45.4); // stale block 0
+          curProse.onNativeVisibleBottom(para1Offset, 74, 95, 86); // live block 1
+        }
+      }
+      assert.ok(
+        preVisibleH > 55,
+        `3h: spring must already pre-absorb gap + first line before paragraph 1 floor arrives (got ${preVisibleH}pt)`,
+      );
+      assert.ok(
+        adjMaxStep <= 14,
+        `3h: cross-paragraph handoff must have ZERO single-frame ~28.6pt jump (maxStep=${adjMaxStep.toFixed(2)}pt)`,
+      );
+      assert.equal(adjMaxBounce, 0, "3h: cross-paragraph streaming glide has 0pt downward bounce");
+
+      // Complete on paragraph 1 (e.g. stopped at 86pt < 103pt natural height):
+      // glides monotonically upward to 103pt, 0pt rebound, 0 active rAFs.
+      const adjComplete0 = renderMsg({
+        ...baseProps,
+        agentId: "ag-subline-adj-para",
+        item: { data: { text: adjFull, phase: "complete", messageId: "msg-adj" } },
+      });
+      let adjCompleteBounce = 0;
+      let adjCompleteLastH = adjPrevH;
+      let adjFinalTree = adjComplete0;
+      for (let step = 0; step < 90 && activeRafs.size > 0; step += 1) {
+        fakeNow += 1000 / 60;
+        const [[id, cb]] = [...activeRafs.entries()];
+        activeRafs.delete(id);
+        cb(fakeNow);
+        adjFinalTree = renderMsg({
+          ...baseProps,
+          agentId: "ag-subline-adj-para",
+          item: { data: { text: adjFull, phase: "complete", messageId: "msg-adj" } },
+        });
+        const hNow = adjFinalTree?.props?.style?.height;
+        if (typeof hNow === "number") {
+          if (hNow < adjCompleteLastH) adjCompleteBounce = Math.max(adjCompleteBounce, adjCompleteLastH - hNow);
+          adjCompleteLastH = hNow;
+        }
+      }
+      assert.equal(adjCompleteBounce, 0, "3h: complete after cross-paragraph handoff has 0pt downward rebound");
+      assert.equal(activeRafs.size, 0, "3h: complete leaves 0 active rAFs");
+      assert.equal(adjFinalTree?.props?.style, undefined, "3h: complete releases height clip cleanly");
+
       // 3f. Mid-stream huge reconnect (>600 chars) skips replaying old text, while a
-      //     fresh first streaming packet up to 600 chars starts ink reveal at cursor 0.
+      //     fresh first streaming packet up to 600 chars starts ink reveal at cursor 0
+      //     (also leaves an active streaming rAF for the StrictMode replay check below).
       const hugeReconnect = "中途切回超长会话内容".repeat(75); // 750 chars (> 600 cap)
       const hugeTree = renderMsg({
         ...baseProps,
@@ -2039,4 +2373,152 @@ test("native scroll quantization (>0.5pt threshold) and predicted next-line floo
     tallPredDelta <= 12,
     `tall predicted floor must stay smoothly capped per 60Hz frame (<= 12pt), got +${tallPredDelta.toFixed(2)}pt`,
   );
+});
+
+test("computeNativeLineFloorTargets: continuous sub-line target across wraps, short lines, pause width-ratio, and non-paragraph exclusion", () => {
+  const availableWidth = 340;
+  const blockTop = 12;
+  const safety = 4;
+
+  // 1. Multi-line wrap continuity with transparent pre-laid-out next line:
+  //    line 0 (full width 340pt, 20 chars) -> line 1 (full width 340pt, 20 chars).
+  //    As cursor crosses end of line 0 (`f=1`) into start of line 1 (`f=0`),
+  //    `Y0 + 4 + 1.0*21` (58pt) connects seamlessly to `Y1 + 4 + 0.0*21` (58pt) with 0pt step jump!
+  const twoFullLines = [
+    { text: "第一行满宽文字内容测试长度二十个字左右啊", y: 0, width: 340, height: 21 },
+    { text: "第二行透明预排版文字内容测试长度二十个字", y: 21, width: 340, height: 21 },
+  ];
+  const line0Start = computeNativeLineFloorTargets({
+    kind: "paragraph",
+    blockTopPt: blockTop,
+    availableWidthPt: availableWidth,
+    lines: twoFullLines,
+    visibleChars: 1,
+    predictedChars: 5,
+    cursorCharsInBlock: 1,
+    safetyPx: safety,
+  });
+  const line0Half = computeNativeLineFloorTargets({
+    kind: "paragraph",
+    blockTopPt: blockTop,
+    availableWidthPt: availableWidth,
+    lines: twoFullLines,
+    visibleChars: 8,
+    predictedChars: 12,
+    cursorCharsInBlock: 10,
+    safetyPx: safety,
+  });
+  const line0End = computeNativeLineFloorTargets({
+    kind: "paragraph",
+    blockTopPt: blockTop,
+    availableWidthPt: availableWidth,
+    lines: twoFullLines,
+    visibleChars: 18,
+    predictedChars: 20,
+    cursorCharsInBlock: 20,
+    safetyPx: safety,
+  });
+  const line1Start = computeNativeLineFloorTargets({
+    kind: "paragraph",
+    blockTopPt: blockTop,
+    availableWidthPt: availableWidth,
+    lines: twoFullLines,
+    visibleChars: 20,
+    predictedChars: 24,
+    cursorCharsInBlock: 20.25,
+    safetyPx: safety,
+  });
+  assert.ok(line0Start && line0Half && line0End && line1Start);
+  assert.ok(line0Start.sublineTargetPt < line0Half.sublineTargetPt);
+  assert.ok(line0Half.sublineTargetPt < line0End.sublineTargetPt);
+  assert.equal(line0End.sublineTargetPt, 12 + 21 + 4 + 21, "end of full line 0 reaches exact next-line baseline 58pt");
+  assert.ok(
+    Math.abs(line1Start.sublineTargetPt - line0End.sublineTargetPt) < 0.5,
+    `wrap boundary must be continuous (line0End=${line0End.sublineTargetPt}, line1Start=${line1Start.sublineTargetPt})`,
+  );
+
+  // 2. Early explicit newline / half-line pause (40% width):
+  //    Even when cursor reaches the end of the paused 6-char line (or tail wave overshoots),
+  //    widthRatio (`136 / 340 = 0.4`) prevents falsely reporting 100% progress.
+  const pausedHalfLine = [{ text: "短句暂停示例", y: 0, width: 136, height: 21 }];
+  const pausedAtEnd = computeNativeLineFloorTargets({
+    kind: "paragraph",
+    blockTopPt: blockTop,
+    availableWidthPt: availableWidth,
+    lines: pausedHalfLine,
+    visibleChars: 6,
+    predictedChars: 6,
+    cursorCharsInBlock: 6,
+    safetyPx: safety,
+  });
+  const pausedOvershoot = computeNativeLineFloorTargets({
+    kind: "paragraph",
+    blockTopPt: blockTop,
+    availableWidthPt: availableWidth,
+    lines: pausedHalfLine,
+    visibleChars: 6,
+    predictedChars: 6,
+    cursorCharsInBlock: 40, // simulated tail-wave overshoot clamped by charRatio
+    safetyPx: safety,
+  });
+  assert.ok(pausedAtEnd && pausedOvershoot);
+  assert.equal(pausedAtEnd.sublineTargetPt, 12 + 21 + 4 + 0.4 * 21, "40% half-line uses widthRatio=0.4 (45.4pt, not 58pt)");
+  assert.equal(pausedOvershoot.sublineTargetPt, pausedAtEnd.sublineTargetPt, "tail wave cannot fabricate extra progress past laid-out width");
+
+  // 3. Early explicit newline followed by line 2: stays monotonic with no overshoot.
+  const explicitBreak = [
+    { text: "短行结束\n", y: 0, width: 136, height: 21 },
+    { text: "下一行继续写", y: 21, width: 170, height: 21 },
+  ];
+  const beforeBreak = computeNativeLineFloorTargets({
+    kind: "paragraph",
+    blockTopPt: blockTop,
+    availableWidthPt: availableWidth,
+    lines: explicitBreak,
+    visibleChars: 4,
+    predictedChars: 5,
+    cursorCharsInBlock: 5,
+    safetyPx: safety,
+  });
+  const afterBreak = computeNativeLineFloorTargets({
+    kind: "paragraph",
+    blockTopPt: blockTop,
+    availableWidthPt: availableWidth,
+    lines: explicitBreak,
+    visibleChars: 6,
+    predictedChars: 8,
+    cursorCharsInBlock: 6,
+    safetyPx: safety,
+  });
+  assert.ok(beforeBreak && afterBreak);
+  assert.ok(afterBreak.sublineTargetPt > beforeBreak.sublineTargetPt, "explicit newline advances monotonically without backward jump");
+
+  // 4. Non-paragraph blocks disable sub-line target cleanly.
+  for (const kind of ["heading", "code", "blockquote", "bullet", "ordered"]) {
+    const res = computeNativeLineFloorTargets({
+      kind,
+      blockTopPt: blockTop,
+      availableWidthPt: availableWidth,
+      lines: twoFullLines,
+      visibleChars: 10,
+      predictedChars: 14,
+      cursorCharsInBlock: 12,
+      safetyPx: safety,
+    });
+    assert.ok(res, `${kind} still returns visible/predicted floors`);
+    assert.equal(res.sublineTargetPt, undefined, `${kind} must disable sub-line target`);
+  }
+
+  // 5. Missing/disabled availableWidthPt (`0`) safely disables sub-line target.
+  const disabledWidth = computeNativeLineFloorTargets({
+    kind: "paragraph",
+    blockTopPt: blockTop,
+    availableWidthPt: 0,
+    lines: twoFullLines,
+    visibleChars: 10,
+    predictedChars: 14,
+    cursorCharsInBlock: 12,
+    safetyPx: safety,
+  });
+  assert.equal(disabledWidth?.sublineTargetPt, undefined, "availableWidthPt=0 disables sub-line target");
 });

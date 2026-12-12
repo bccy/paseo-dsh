@@ -379,6 +379,130 @@ export function stepHeightWithFloor(
   return { height: nextHeight, velocity: nextHeight >= measuredHeight ? 0 : Math.max(0, nextVel), settled: false };
 }
 
+export interface NativeTextLineMetrics {
+  readonly text?: string;
+  readonly y: number;
+  readonly width?: number;
+  readonly height: number;
+}
+
+export interface SublineTargetResult {
+  readonly visibleBottomPt: number;
+  readonly predictedBottomPt: number;
+  /** Continuous sub-line target `Y + safety + f * L` for plain paragraphs (`undefined` for non-paragraphs). */
+  readonly sublineTargetPt?: number;
+}
+
+/**
+ * Pure geometry helper computing visible bottom, +1-line capped prediction,
+ * and (for plain paragraphs) the continuous sub-line height target
+ * `Y + safetyPx + f * L`, where `f` uses actual laid-out line width ratio so
+ * paused half-lines never falsely report 100% progress and trailing wave tails
+ * never push past real text length.
+ */
+export function computeNativeLineFloorTargets(input: {
+  readonly kind: InkBlockKind;
+  readonly blockTopPt: number;
+  readonly availableWidthPt: number;
+  readonly lines: readonly NativeTextLineMetrics[];
+  readonly visibleChars: number;
+  readonly predictedChars: number;
+  readonly cursorCharsInBlock: number;
+  readonly safetyPx: number;
+}): SublineTargetResult | null {
+  const {
+    kind,
+    blockTopPt,
+    availableWidthPt,
+    lines,
+    visibleChars,
+    predictedChars,
+    cursorCharsInBlock,
+    safetyPx,
+  } = input;
+  if (!Number.isFinite(blockTopPt) || lines.length === 0 || visibleChars <= 0) return null;
+
+  let acc = 0;
+  let targetLineIdx = lines.length - 1;
+  let predictedLineIdx = lines.length - 1;
+  let cursorLineIdx = lines.length - 1;
+  let cursorLineStart = 0;
+  let cursorLineEnd = 0;
+  let foundVis = false;
+  let foundPred = false;
+  let foundCur = false;
+  const clampedCursorChars = Math.max(0, cursorCharsInBlock);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const ln = lines[i]!;
+    const lineStart = acc;
+    const lineLen = typeof ln.text === "string" ? ln.text.length : 0;
+    const lineEnd = lineStart + lineLen;
+    acc = lineEnd;
+    if (!foundVis && lineEnd >= visibleChars) {
+      targetLineIdx = i;
+      foundVis = true;
+    }
+    if (!foundPred && lineEnd >= predictedChars) {
+      predictedLineIdx = i;
+      foundPred = true;
+    }
+    if (!foundCur && (lineEnd >= clampedCursorChars || i === lines.length - 1)) {
+      cursorLineIdx = i;
+      cursorLineStart = lineStart;
+      cursorLineEnd = lineEnd;
+      foundCur = true;
+    }
+    if (foundVis && foundPred && foundCur) break;
+  }
+
+  const clampedPredictedIdx = Math.min(
+    lines.length - 1,
+    targetLineIdx + 1,
+    Math.max(targetLineIdx, predictedLineIdx),
+  );
+  const targetLine = lines[targetLineIdx]!;
+  const predictedLine = lines[clampedPredictedIdx]!;
+  if (!Number.isFinite(targetLine.y) || !Number.isFinite(targetLine.height)) return null;
+
+  const padExtra = kind === "code" || kind === "blockquote" ? 12 : 0;
+  const visibleBottomPt =
+    Math.ceil(blockTopPt + padExtra + targetLine.y + targetLine.height) + safetyPx;
+  const predictedBottomPt =
+    Number.isFinite(predictedLine.y) && Number.isFinite(predictedLine.height)
+      ? Math.max(
+          visibleBottomPt,
+          Math.ceil(blockTopPt + padExtra + predictedLine.y + predictedLine.height) + safetyPx,
+        )
+      : visibleBottomPt;
+
+  let sublineTargetPt: number | undefined;
+  if (kind === "paragraph" && Number.isFinite(availableWidthPt) && availableWidthPt > 0) {
+    const curLine = lines[cursorLineIdx]!;
+    if (
+      Number.isFinite(curLine.y) &&
+      Number.isFinite(curLine.height) &&
+      curLine.height > 0 &&
+      typeof curLine.width === "number" &&
+      Number.isFinite(curLine.width) &&
+      curLine.width >= 0
+    ) {
+      const widthRatio = clamp01(curLine.width / availableWidthPt);
+      const lineSpan = Math.max(1, cursorLineEnd - cursorLineStart);
+      const charRatio = clamp01((clampedCursorChars - cursorLineStart) / lineSpan);
+      const f = clamp01(widthRatio * charRatio);
+      const lineBottomY = blockTopPt + curLine.y + curLine.height;
+      sublineTargetPt = Math.max(visibleBottomPt, Number((lineBottomY + safetyPx + f * curLine.height).toFixed(2)));
+    }
+  }
+
+  return {
+    visibleBottomPt,
+    predictedBottomPt,
+    ...(sublineTargetPt !== undefined ? { sublineTargetPt } : {}),
+  };
+}
+
 /**
  * Quantize a continuous height update before committing it to React Native layout.
  * On Web, commits every physical-pixel change immediately. On Native, holds back
