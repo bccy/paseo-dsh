@@ -748,6 +748,21 @@ const NATIVE_MARQUEE_RETIRE_MARGIN_PX = 48;
 const NATIVE_MARQUEE_HANDOFF_LEAD_MS = 140;
 const NATIVE_MARQUEE_KEEP_RUNNING_MIN_MS = 160;
 
+type MarqueeEdge = Animated.AnimatedInterpolation<number> | number | null;
+
+function createMarqueePosition() {
+  const node = new Animated.Value(0, { useNativeDriver: true });
+  return {
+    node,
+    current: 0,
+    setValue(position: number) {
+      if (position === this.current) return;
+      node.setValue(position);
+      this.current = position;
+    },
+  };
+}
+
 interface NativeMarqueeController {
   readonly active: boolean;
   readonly resetKey: string | number;
@@ -758,10 +773,10 @@ interface NativeMarqueeController {
   readonly mountedChunks: readonly string[];
   readonly hasTailPad: boolean;
   readonly trackWidth: number;
-  readonly clipX: Animated.AnimatedInterpolation<number> | null;
+  readonly clipX: MarqueeEdge;
   readonly innerX: Animated.AnimatedInterpolation<number> | null;
-  readonly leftFadeOpacity: Animated.AnimatedInterpolation<number> | null;
-  readonly rightFadeOpacity: Animated.AnimatedInterpolation<number> | null;
+  readonly leftFadeOpacity: MarqueeEdge;
+  readonly rightFadeOpacity: MarqueeEdge;
   readonly onChunkLayout: (chunkIndex: number, width: number) => void;
 }
 
@@ -808,11 +823,11 @@ function useNativeSmoothMarquee(
   const effectiveActive = canUseNative && active && lineWidth > 0 && allChunks.length > 0;
   const appActive = useAppActive(effectiveActive);
 
-  const revealedRef = useRef<Animated.Value | null>(null);
+  const revealed = useMemo(
+    () => canUseNative && keepAlive ? createMarqueePosition() : null,
+    [canUseNative, keepAlive, resetKey],
+  );
   const cancelMotion = useRef<(() => void) | null>(null);
-  if (effectiveActive && revealedRef.current === null) {
-    revealedRef.current = new Animated.Value(0, { useNativeDriver: true });
-  }
 
   const chunkWidthsRef = useRef<number[]>([]);
   const maxTargetWRef = useRef<number>(0);
@@ -1188,7 +1203,6 @@ function useNativeSmoothMarquee(
   };
 
   kickAnimationRef.current = () => {
-    const revealed = revealedRef.current;
     if (!revealed || !effectiveActiveRef.current) return;
     ensureAdaptiveWindowRef.current();
     const { targetW, queuedEstimatePx, hasQueuedTail } = computeMeasuredTotalWidth();
@@ -1350,32 +1364,14 @@ function useNativeSmoothMarquee(
       };
       cancelMotion.current?.();
       cancelMotion.current = null;
-      revealedRef.current?.setValue(0);
     };
-  }, [resetKey]);
+  }, [revealed]);
 
   useEffect(() => {
-    if (!canUseNative || !revealedRef.current) return;
+    if (!canUseNative) return;
     effectiveActiveRef.current = effectiveActive && appActive;
-    const revealed = revealedRef.current;
-    if (!keepAlive) {
-      clearAllTimers();
-      runIdRef.current += 1;
-      chunkWidthsRef.current = [];
-      maxTargetWRef.current = 0;
-      animStateRef.current = {
-        runId: runIdRef.current,
-        fromPx: 0,
-        toPx: 0,
-        startedAt: 0,
-        durationMs: 0,
-        velocityPxPerSec: 0,
-        lastVelocityAt: 0,
-        running: false,
-      };
-      cancelMotion.current?.();
-      cancelMotion.current = null;
-      revealed?.setValue(0);
+    if (!keepAlive && !needsReset && retireState.epoch === resetKey) return;
+    if (!keepAlive || retireOutOfRange || retireState.epoch !== resetKey) {
       setRetireState((prev) =>
         prev.epoch === resetKey &&
         prev.retiredCount === 0 &&
@@ -1389,7 +1385,7 @@ function useNativeSmoothMarquee(
               windowSize: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
             },
       );
-      return;
+      if (!keepAlive) return;
     }
     if (!effectiveActive || !appActive) {
       clearAllTimers();
@@ -1412,27 +1408,13 @@ function useNativeSmoothMarquee(
       }
       return;
     }
-    if (retireOutOfRange || retireState.epoch !== resetKey) {
-      setRetireState((prev) =>
-        prev.epoch === resetKey &&
-        prev.retiredCount === 0 &&
-        prev.retiredWidth === 0 &&
-        prev.windowSize === NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS
-          ? prev
-          : {
-              epoch: resetKey,
-              retiredCount: 0,
-              retiredWidth: 0,
-              windowSize: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
-            },
-      );
-    }
     kickAnimationRef.current();
   }, [
     canUseNative,
     effectiveActive,
     appActive,
     keepAlive,
+    revealed,
     allChunks.length,
     lineWidth,
     resetKey,
@@ -1454,7 +1436,6 @@ function useNativeSmoothMarquee(
     [resetKey],
   );
 
-  const revealed = revealedRef.current;
   const interpolations = useMemo(() => {
     if (!canUseNative || !revealed || lineWidth <= 0) {
       return {
@@ -1466,25 +1447,25 @@ function useNativeSmoothMarquee(
     }
     const leftEdgeW = Math.min(MARQUEE_LEFT_FADE_PX, Math.max(12, Math.floor(lineWidth * 0.28)));
     const rightEdgeW = Math.min(MARQUEE_RIGHT_FADE_PX, Math.max(12, Math.floor(lineWidth * 0.24)));
-    const clipX = revealed.interpolate({
+    const clipX = revealed.node.interpolate({
       inputRange: [0, lineWidth],
       outputRange: [-lineWidth, 0],
       extrapolateLeft: "clamp",
       extrapolateRight: "clamp",
     });
-    const innerX = revealed.interpolate({
+    const innerX = revealed.node.interpolate({
       inputRange: [0, lineWidth],
       outputRange: [lineWidth, 0],
       extrapolateLeft: "extend",
       extrapolateRight: "extend",
     });
-    const leftFadeOpacity = revealed.interpolate({
+    const leftFadeOpacity = revealed.node.interpolate({
       inputRange: [lineWidth, lineWidth + leftEdgeW],
       outputRange: [0, 1],
       extrapolateLeft: "clamp",
       extrapolateRight: "clamp",
     });
-    const rightFadeOpacity = revealed.interpolate({
+    const rightFadeOpacity = revealed.node.interpolate({
       inputRange: [0, rightEdgeW],
       outputRange: [0, 1],
       extrapolateLeft: "clamp",
@@ -1492,6 +1473,9 @@ function useNativeSmoothMarquee(
     });
     return { clipX, innerX, leftFadeOpacity, rightFadeOpacity };
   }, [canUseNative, revealed, lineWidth]);
+
+  const edgeLimit = lineWidth + MARQUEE_LEFT_FADE_PX;
+  const fixedEdges = effectiveRetiredWidth >= edgeLimit && (revealed?.current ?? 0) >= edgeLimit;
 
   // Stabilize the mounted window array reference so off-screen tail appends
   // never trigger reconciliation across the 25 mounted SweepNative marquee trees.
@@ -1541,16 +1525,17 @@ function useNativeSmoothMarquee(
       mountedChunks,
       hasTailPad,
       trackWidth,
-      clipX: interpolations.clipX,
+      clipX: fixedEdges ? 0 : interpolations.clipX,
       innerX: interpolations.innerX,
-      leftFadeOpacity: interpolations.leftFadeOpacity,
-      rightFadeOpacity: interpolations.rightFadeOpacity,
+      leftFadeOpacity: fixedEdges ? 1 : interpolations.leftFadeOpacity,
+      rightFadeOpacity: fixedEdges ? 1 : interpolations.rightFadeOpacity,
       onChunkLayout,
     }),
     [
       effectiveActive,
       resetKey,
       interpolations,
+      fixedEdges,
       lineWidth,
       rowLineHeight,
       effectiveRetiredCount,
@@ -3684,7 +3669,7 @@ const NativeSmoothMarqueeLine = safeMemo(function NativeSmoothMarqueeLine({
   );
   const clipStyle = useMemo(
     () =>
-      controller.clipX
+      controller.clipX !== null
         ? {
             position: "absolute" as const,
             left: 0,
@@ -3753,9 +3738,9 @@ const NativeMarqueeEdgeVeil = safeMemo(function NativeMarqueeEdgeVeil({
   offsetLeft,
 }: {
   lineWidth: number;
-  clipX: Animated.AnimatedInterpolation<number> | null;
-  leftFadeOpacity: Animated.AnimatedInterpolation<number> | null;
-  rightFadeOpacity: Animated.AnimatedInterpolation<number> | null;
+  clipX: MarqueeEdge;
+  leftFadeOpacity: MarqueeEdge;
+  rightFadeOpacity: MarqueeEdge;
   surfaceColor: string;
   offsetLeft: number;
 }) {
@@ -3818,7 +3803,7 @@ const NativeMarqueeEdgeVeil = safeMemo(function NativeMarqueeEdgeVeil({
 
   const leftCurtainStyle = useMemo(
     () =>
-      leftFadeOpacity
+      leftFadeOpacity !== null
         ? {
             position: "absolute" as const,
             top: 0,
@@ -3834,7 +3819,7 @@ const NativeMarqueeEdgeVeil = safeMemo(function NativeMarqueeEdgeVeil({
 
   const rightTrackStyle = useMemo(
     () =>
-      clipX
+      clipX !== null
         ? {
             position: "absolute" as const,
             top: 0,
@@ -3849,7 +3834,7 @@ const NativeMarqueeEdgeVeil = safeMemo(function NativeMarqueeEdgeVeil({
 
   const rightCurtainStyle = useMemo(
     () =>
-      rightFadeOpacity
+      rightFadeOpacity !== null
         ? {
             position: "absolute" as const,
             top: 0,

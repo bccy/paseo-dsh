@@ -406,7 +406,7 @@ function createNativeThinkingHarness(translation) {
       return {
         ...frames,
         animateNativeValue(value, from, to, duration, easing, finish) {
-          assert.equal(value.native, true);
+          assert.equal((value.node ?? value).native, true);
           const run = { from, to, duration, startedAt: nowMs, settled: false };
           timingLog.push(run);
           return frames.animateNativeValue(value, from, to, duration, easing, () => {
@@ -808,7 +808,8 @@ test("25-copy SweepNative visual contract, retirement screen continuity, and off
     // Screen X of chunk 1 stays continuous across chunk 0 retirement.
     const sampleChunk1X = () => {
       const c = h.baseLine().props.controller;
-      return c.clipX.evaluate() + c.innerX.evaluate() + c.retiredWidth + (1 - c.retiredCount) * 300;
+      const clip = typeof c.clipX === "number" ? c.clipX : c.clipX.evaluate();
+      return clip + c.innerX.evaluate() + c.retiredWidth + (1 - c.retiredCount) * 300;
     };
     await h.advanceTime(300, () => 300);
     const xPre = sampleChunk1X();
@@ -821,6 +822,61 @@ test("25-copy SweepNative visual contract, retirement screen continuity, and off
     assert.ok(Math.abs((xPost - xPre) + (posPost - posPre)) < 1e-6);
   } finally {
     h.cleanup();
+  }
+});
+
+test("marquee detaches saturated edge transforms, restores them on resize, and never clears the old row", async () => {
+  const harness = createNativeThinkingHarness();
+  try {
+    const width = (_index, chunk) => Array.from(chunk).length * 13;
+    const text = "一二三四五六七八九十".repeat(40);
+    const current = () => harness.baseLine().props.controller;
+    const sample = (value) => typeof value === "number" ? value : value.evaluate();
+    const checkEdges = () => {
+      const controller = current();
+      const position = harness.getRevealed().getNativeValue();
+      const limit = controller.lineWidth;
+      const clamp = (amount) => Math.min(1, Math.max(0, amount));
+      assert.ok(Math.abs(sample(controller.clipX) - (clamp(position / limit) * limit - limit)) < 1e-6);
+      assert.equal(sample(controller.leftFadeOpacity), clamp((position - limit) / 36));
+      assert.equal(sample(controller.rightFadeOpacity), clamp(position / 28));
+      assert.equal(harness.findComponents("NativeSmoothMarqueeLine").length, 25);
+      assert.equal(harness.findComponents("NativeMarqueeEdgeVeil").length, 1);
+    };
+    harness.render(makeProps({ text }));
+    harness.layoutChrome();
+    harness.layoutChunks(width);
+    await harness.flushMicrotasks();
+    const motion = harness.getRevealed();
+    for (let frame = 0; frame < 40; frame++) {
+      await harness.advanceTime(17, width);
+      checkEdges();
+    }
+    assert.equal(current().clipX, 0);
+    assert.equal(current().leftFadeOpacity, 1);
+    assert.equal(current().rightFadeOpacity, 1);
+    const position = motion.getNativeValue();
+    await harness.advanceTime(150, width);
+    assert.ok(motion.getNativeValue() > position);
+    harness.layoutChrome({ rowWidth: 1500 });
+    checkEdges();
+    assert.ok(sample(current().clipX) < 0);
+    harness.layoutChrome({ rowWidth: 300 });
+    checkEdges();
+    assert.equal(current().clipX, 0);
+    const count = motion.writes.length;
+    harness.render(makeProps({ text: "新的思考行", timestamp: 1_700_000_009_999 }));
+    assert.equal(harness.getRevealed().getNativeValue(), 0);
+    assert.equal(sample(current().clipX), -current().lineWidth);
+    assert.equal(sample(current().leftFadeOpacity), 0);
+    assert.equal(sample(current().rightFadeOpacity), 0);
+    harness.layoutChunks(width);
+    await harness.flushMicrotasks();
+    await harness.advanceTime(100, width);
+    assert.equal(motion.writes.length, count);
+    assert.ok(harness.getRevealed().getNativeValue() > 0);
+  } finally {
+    harness.cleanup();
   }
 });
 

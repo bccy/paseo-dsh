@@ -73,7 +73,7 @@ export function subscribeNativeFrames(listener: FrameListener): () => void {
 }
 
 export function animateNativeValue(
-  value: Animated.Value,
+  value: Pick<Animated.Value, "setValue">,
   from: number,
   to: number,
   durationMs: number,
