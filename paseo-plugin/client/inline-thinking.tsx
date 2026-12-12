@@ -72,7 +72,6 @@ import {
   buildExpandedBloomSegments,
   buildHermiteEdgeFadeAlphas,
   buildSmoothMarqueeMask,
-  commonChunkPrefixCount,
   computeAdaptiveNativeWindowSize,
   computeBucketedTrackWidth,
   computePacedMarqueeStep,
@@ -395,6 +394,8 @@ function useSmoothWebMarquee(
   keepAlive: boolean,
   lineWidth: number,
   resetKey: string | number,
+  draining = false,
+  onDrainComplete?: () => void,
 ): SmoothMarqueeController {
   const isWeb =
     Platform?.OS === "web" &&
@@ -418,6 +419,10 @@ function useSmoothWebMarquee(
   const rafRef = useRef<number | null>(null);
   const lineWidthRef = useRef<number>(lineWidth);
   lineWidthRef.current = lineWidth;
+  const drainingRef = useRef<boolean>(draining);
+  drainingRef.current = draining;
+  const onDrainCompleteRef = useRef<(() => void) | undefined>(onDrainComplete);
+  onDrainCompleteRef.current = onDrainComplete;
   const effectiveActive = isWeb && active && text !== "";
   const appActive = useAppActive(effectiveActive);
   const activeRef = useRef<boolean>(effectiveActive && appActive);
@@ -535,8 +540,9 @@ function useSmoothWebMarquee(
     // so newly mounted highlight overlays or `lineWidth` updates never paint out of alignment.
     const targetW = syncAllSlots();
     if (rafRef.current !== null) return;
-    if (targetW <= 0 || revealedPxRef.current >= targetW) {
+    if (targetW <= 0 || revealedPxRef.current >= targetW - 0.25) {
       lastFrameRef.current = 0;
+      if (drainingRef.current) onDrainCompleteRef.current?.();
       return;
     }
     if (velocityPxRef.current <= 0) {
@@ -567,7 +573,14 @@ function useSmoothWebMarquee(
       const dt = lastFrameRef.current === 0 ? 16 : Math.max(1, now - lastFrameRef.current);
       lastFrameRef.current = now;
       const prevPx = revealedPxRef.current;
-      const nextPx = advanceSmoothPixelOffset(prevPx, curTargetW, dt, velocityPxRef.current);
+      const nextPx = advanceSmoothPixelOffset(
+        prevPx,
+        curTargetW,
+        dt,
+        velocityPxRef.current,
+        true,
+        drainingRef.current,
+      );
       const clampedDt = Math.min(dt, 50);
       velocityPxRef.current = clampedDt > 0 ? ((nextPx - prevPx) / clampedDt) * 1000 : 0;
       revealedPxRef.current = nextPx;
@@ -584,6 +597,7 @@ function useSmoothWebMarquee(
         }
         lastFrameRef.current = 0;
         lastEmitRef.current = null;
+        if (drainingRef.current) onDrainCompleteRef.current?.();
       }
     };
     lastFrameRef.current = 0;
@@ -620,7 +634,7 @@ function useSmoothWebMarquee(
       return;
     }
     startLoopRef.current();
-  }, [effectiveActive, appActive, keepAlive, text, lineWidth, resetKey]);
+  }, [effectiveActive, appActive, keepAlive, text, lineWidth, resetKey, draining]);
 
   const register = useMemo(
     () => (slot: WebMarqueeSlot) => {
@@ -738,28 +752,24 @@ interface NativeMarqueeController {
   readonly retiredCount: number;
   readonly retiredWidth: number;
   readonly mountedChunks: readonly string[];
-  readonly mountedChunkKeys: readonly string[];
-  readonly mountedChunkRevisions: readonly number[];
   readonly hasTailPad: boolean;
   readonly trackWidth: number;
   readonly clipX: Animated.AnimatedInterpolation<number> | null;
   readonly innerX: Animated.AnimatedInterpolation<number> | null;
   readonly leftFadeOpacity: Animated.AnimatedInterpolation<number> | null;
   readonly rightFadeOpacity: Animated.AnimatedInterpolation<number> | null;
-  readonly onChunkLayout: (chunkIndex: number, width: number, expectedRevision?: number) => void;
+  readonly onChunkLayout: (chunkIndex: number, width: number) => void;
 }
 
 /**
  * Drives 60/120fps native-driver leftward marquee scrolling on iOS/Android via
  * a single shared `Animated.Value` with `useNativeDriver: true`.
  *
- * Uses the same double-counter-translate clip trick as `SweepNative` so both
- * the initial left-to-right reveal (`0..lineWidth`) and the continuous leftward
- * glide (`> lineWidth`) run on native transforms with ZERO per-frame JS thread
- * callbacks, frozen mounted-window/chunk references during off-screen appends,
- * coalesced layout kicks, adaptive pixel-based window expansion (preventing
- * narrow-Latin retirement deadlocks), and velocity-continuous handoffs so
- * deferred targets never stall or stutter.
+ * Uses dynamic backlog catch-up (including estimated off-window queued chunks)
+ * so fast reasoning stays near the live tail, drains remaining tail smoothly on
+ * settle before switching to static preview, freezes mounted-window/chunk
+ * references across all 25 SweepNative copies, coalesces layout kicks, and
+ * adaptively expands narrow-Latin windows to avoid retirement deadlocks.
  */
 function useNativeSmoothMarquee(
   source: string,
@@ -768,6 +778,8 @@ function useNativeSmoothMarquee(
   lineWidth: number,
   rowLineHeight: number,
   resetKey: string | number,
+  draining = false,
+  onDrainComplete?: () => void,
 ): NativeMarqueeController {
   const canUseNative =
     typeof Platform?.OS === "string" &&
@@ -781,13 +793,11 @@ function useNativeSmoothMarquee(
     () => (canUseNative && keepAlive ? normalizeLeftScrollStream(source) : ""),
     [canUseNative, keepAlive, source],
   );
-  // Incremental O(delta) chunk cache so 15k-char DSH thinking streams never
-  // re-split the entire string on every arriving token.
-  const chunkCacheRef = useRef<{
-    source: string;
-    chunks: string[];
-    lastChunkStart: number;
-  }>({ source: "", chunks: [], lastChunkStart: 0 });
+  const chunkCacheRef = useRef<{ source: string; chunks: string[]; lastChunkStart: number }>({
+    source: "",
+    chunks: [],
+    lastChunkStart: 0,
+  });
   const allChunks = useMemo(() => {
     if (!normalized) {
       chunkCacheRef.current = { source: "", chunks: [], lastChunkStart: 0 };
@@ -799,12 +809,11 @@ function useNativeSmoothMarquee(
       const tail = normalized.slice(prev.lastChunkStart);
       const tailChunks = splitNativeMarqueeChunks(tail, NATIVE_MARQUEE_CHUNK_CHARS);
       const nextChunks = prev.chunks.slice(0, -1).concat(tailChunks);
-      const lastChunkLen = tailChunks.length > 0 ? tailChunks[tailChunks.length - 1]!.length : 0;
-      const nextLastStart = normalized.length - lastChunkLen;
+      const lastLen = tailChunks.length > 0 ? tailChunks[tailChunks.length - 1]!.length : 0;
       chunkCacheRef.current = {
         source: normalized,
         chunks: nextChunks,
-        lastChunkStart: nextLastStart,
+        lastChunkStart: normalized.length - lastLen,
       };
       return nextChunks;
     }
@@ -827,9 +836,7 @@ function useNativeSmoothMarquee(
 
   const chunkWidthsRef = useRef<number[]>([]);
   const maxTargetWRef = useRef<number>(0);
-  const allowTargetShrinkRef = useRef<boolean>(false);
   const prevNormalizedRef = useRef<string>("");
-  const prevChunksRef = useRef<readonly string[]>([]);
   const runIdRef = useRef<number>(0);
   const animStateRef = useRef({
     runId: 0,
@@ -861,10 +868,6 @@ function useNativeSmoothMarquee(
   const handoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const kickScheduledRef = useRef<boolean>(false);
   const kickTokenRef = useRef<number>(0);
-  const retireNeedsRebaseRef = useRef<boolean>(false);
-  const revisionCountRef = useRef<number>(0);
-  const pendingRevisedChunksRef = useRef<Set<number>>(new Set());
-  const chunkRevMapRef = useRef<Map<number, number>>(new Map());
   const prevResetKeyRef = useRef<string | number>(resetKey);
   const prevKeepAliveRef = useRef<boolean>(keepAlive);
 
@@ -872,10 +875,14 @@ function useNativeSmoothMarquee(
   resetKeyRef.current = resetKey;
   const lineWidthRef = useRef<number>(lineWidth);
   lineWidthRef.current = lineWidth;
-  const allChunksLenRef = useRef<number>(allChunks.length);
-  allChunksLenRef.current = allChunks.length;
+  const allChunksRef = useRef<readonly string[]>(allChunks);
+  allChunksRef.current = allChunks;
   const effectiveActiveRef = useRef<boolean>(effectiveActive && appActive);
   effectiveActiveRef.current = effectiveActive && appActive;
+  const drainingRef = useRef<boolean>(draining);
+  drainingRef.current = draining;
+  const onDrainCompleteRef = useRef<(() => void) | undefined>(onDrainComplete);
+  onDrainCompleteRef.current = onDrainComplete;
 
   const needsReset =
     prevResetKeyRef.current !== resetKey || (!keepAlive && prevKeepAliveRef.current);
@@ -884,12 +891,7 @@ function useNativeSmoothMarquee(
     prevKeepAliveRef.current = keepAlive;
     chunkWidthsRef.current = [];
     maxTargetWRef.current = 0;
-    allowTargetShrinkRef.current = false;
     prevNormalizedRef.current = normalized;
-    prevChunksRef.current = allChunks;
-    retireNeedsRebaseRef.current = false;
-    pendingRevisedChunksRef.current.clear();
-    chunkRevMapRef.current.clear();
     retireStateRef.current = {
       retiredCount: 0,
       retiredWidth: 0,
@@ -909,74 +911,35 @@ function useNativeSmoothMarquee(
   } else {
     prevKeepAliveRef.current = keepAlive;
     if (prevNormalizedRef.current !== "" && !normalized.startsWith(prevNormalizedRef.current)) {
-      // Non-append revision within the same thought (e.g. trailing `*` closing into `**`
-      // or deleting trailing blocks while shortening a surviving tail block): bump a local
-      // revision key ONLY on surviving chunks whose content actually changed so Fabric
-      // remounts & re-measures them, while holding `allowTargetShrinkRef` open until every
-      // revised chunk in the mounted window reports its fresh width.
-      const commonPrefix = commonChunkPrefixCount(prevChunksRef.current, allChunks);
       if (chunkWidthsRef.current.length > allChunks.length) {
         chunkWidthsRef.current.length = allChunks.length;
       }
-      for (const idx of [...pendingRevisedChunksRef.current]) {
-        if (idx >= allChunks.length) pendingRevisedChunksRef.current.delete(idx);
-      }
-      // Tombstone deleted chunk indices with a bumped revision (never delete from
-      // `chunkRevMapRef` within the same `resetKey`) so re-appending at the same
-      // index never reuses an old revision (e.g. rev 0) and rejects late layouts.
-      for (let i = allChunks.length; i < prevChunksRef.current.length; i += 1) {
-        chunkRevMapRef.current.set(i, (chunkRevMapRef.current.get(i) ?? 0) + 1);
-      }
-      for (let i = commonPrefix; i < allChunks.length; i += 1) {
-        if (i < prevChunksRef.current.length && prevChunksRef.current[i] !== allChunks[i]) {
-          pendingRevisedChunksRef.current.add(i);
-          chunkRevMapRef.current.set(i, (chunkRevMapRef.current.get(i) ?? 0) + 1);
-        }
-      }
-      allowTargetShrinkRef.current = true;
-      revisionCountRef.current += 1;
-      if (
-        retireStateRef.current.retiredCount > commonPrefix ||
-        retireStateRef.current.retiredCount >= allChunks.length
-      ) {
-        retireNeedsRebaseRef.current = true;
-      }
-    } else {
-      if (chunkWidthsRef.current.length > allChunks.length) {
-        chunkWidthsRef.current.length = allChunks.length;
-        for (const idx of [...pendingRevisedChunksRef.current]) {
-          if (idx >= allChunks.length) pendingRevisedChunksRef.current.delete(idx);
-        }
-        for (let i = allChunks.length; i < prevChunksRef.current.length; i += 1) {
-          chunkRevMapRef.current.set(i, (chunkRevMapRef.current.get(i) ?? 0) + 1);
-        }
-        allowTargetShrinkRef.current = true;
-        revisionCountRef.current += 1;
-        if (retireStateRef.current.retiredCount >= allChunks.length) {
-          retireNeedsRebaseRef.current = true;
-        }
-      }
+      maxTargetWRef.current = 0;
+    } else if (chunkWidthsRef.current.length > allChunks.length) {
+      chunkWidthsRef.current.length = allChunks.length;
+      maxTargetWRef.current = 0;
     }
     prevNormalizedRef.current = normalized;
-    prevChunksRef.current = allChunks;
   }
 
-  const revisionVersion = revisionCountRef.current;
   const retireOutOfRange =
     retireState.epoch === resetKey &&
     retireState.retiredCount > 0 &&
     retireState.retiredCount >= allChunks.length;
-  const rebased = retireNeedsRebaseRef.current || retireOutOfRange;
   const effectiveRetiredCount =
-    !needsReset && !rebased && keepAlive && retireState.epoch === resetKey
+    !needsReset && !retireOutOfRange && keepAlive && retireState.epoch === resetKey
       ? retireState.retiredCount
       : 0;
   const effectiveRetiredWidth =
-    !needsReset && !rebased && keepAlive && retireState.epoch === resetKey && effectiveRetiredCount > 0
+    !needsReset &&
+    !retireOutOfRange &&
+    keepAlive &&
+    retireState.epoch === resetKey &&
+    effectiveRetiredCount > 0
       ? retireState.retiredWidth
       : 0;
   const baseWindowSize =
-    !needsReset && !rebased && keepAlive && retireState.epoch === resetKey
+    !needsReset && !retireOutOfRange && keepAlive && retireState.epoch === resetKey
       ? Math.max(NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS, retireState.windowSize)
       : NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS;
   const adaptiveWindowSize = computeAdaptiveNativeWindowSize({
@@ -1001,14 +964,12 @@ function useNativeSmoothMarquee(
       retireTimerRef.current = null;
     }
   };
-
   const clearHandoffTimer = () => {
     if (handoffTimerRef.current !== null) {
       clearTimeout(handoffTimerRef.current);
       handoffTimerRef.current = null;
     }
   };
-
   const clearAllTimers = () => {
     clearRetireTimer();
     clearHandoffTimer();
@@ -1024,41 +985,52 @@ function useNativeSmoothMarquee(
     return st.fromPx + (st.toPx - st.fromPx) * frac;
   };
 
-  const computeMeasuredTotalWidth = (): number => {
+  const computeMeasuredTotalWidth = (): {
+    readonly targetW: number;
+    readonly queuedEstimatePx: number;
+    readonly hasQueuedTail: boolean;
+  } => {
+    const chunks = allChunksRef.current;
     const {
       retiredCount: rCount,
       retiredWidth: rWidth,
       windowSize: winSize,
     } = retireStateRef.current;
-    const endIdx = Math.min(allChunksLenRef.current, rCount + winSize);
-    const expectedCount = Math.max(0, endIdx - rCount);
+    const endIdx = Math.min(chunks.length, rCount + winSize);
     let contentSum = rWidth;
     let measuredCount = 0;
+    let measuredW = 0;
+    let measuredChars = 0;
     for (let i = rCount; i < endIdx; i += 1) {
       const w = chunkWidthsRef.current[i];
       if (typeof w === "number" && Number.isFinite(w) && w >= 0) {
         contentSum += w;
         measuredCount += 1;
+        measuredW += w;
+        measuredChars += chunks[i]?.length ?? 0;
       }
     }
+    const hasQueuedTail = endIdx < chunks.length;
     let sum = contentSum;
-    if (contentSum > 0 && measuredCount > 0 && endIdx >= allChunksLenRef.current) {
+    if (contentSum > 0 && measuredCount > 0 && !hasQueuedTail) {
       sum += MARQUEE_RIGHT_FADE_PX;
     }
-    if (allowTargetShrinkRef.current) {
-      if (expectedCount > 0 && measuredCount === expectedCount) {
-        const shrank = sum < maxTargetWRef.current;
-        maxTargetWRef.current = sum;
-        // Never consume shrink permission while ANY surviving revised chunk
-        // (including off-window tails awaiting retirement/remount) still needs fresh layout.
-        if (shrank && pendingRevisedChunksRef.current.size === 0) {
-          allowTargetShrinkRef.current = false;
-        }
-      }
-    } else if (sum > maxTargetWRef.current) {
+    if (sum > maxTargetWRef.current) {
       maxTargetWRef.current = sum;
     }
-    return maxTargetWRef.current;
+    let queuedEstimatePx = 0;
+    if (hasQueuedTail) {
+      const avgCharPx =
+        measuredChars > 0 && measuredW > 0
+          ? Math.max(4, Math.min(24, measuredW / measuredChars))
+          : ROW_FONT_SIZE;
+      let queuedChars = 0;
+      for (let i = endIdx; i < chunks.length; i += 1) {
+        queuedChars += chunks[i]?.length ?? 0;
+      }
+      queuedEstimatePx = queuedChars * avgCharPx + MARQUEE_RIGHT_FADE_PX;
+    }
+    return { targetW: maxTargetWRef.current, queuedEstimatePx, hasQueuedTail };
   };
 
   const ensureAdaptiveWindowRef = useRef<() => boolean>(() => false);
@@ -1077,7 +1049,7 @@ function useNativeSmoothMarquee(
     } = retireStateRef.current;
     const neededWin = computeAdaptiveNativeWindowSize({
       retiredCount: rCount,
-      totalChunks: allChunksLenRef.current,
+      totalChunks: allChunksRef.current.length,
       chunkWidths: chunkWidthsRef.current,
       lineWidth: lineWidthRef.current,
       retireMarginPx: NATIVE_MARQUEE_RETIRE_MARGIN_PX,
@@ -1085,11 +1057,7 @@ function useNativeSmoothMarquee(
       maxWindow: NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS,
     });
     if (neededWin > curWin) {
-      retireStateRef.current = {
-        retiredCount: rCount,
-        retiredWidth: rWidth,
-        windowSize: neededWin,
-      };
+      retireStateRef.current = { retiredCount: rCount, retiredWidth: rWidth, windowSize: neededWin };
       setRetireState({
         epoch: resetKeyRef.current,
         retiredCount: rCount,
@@ -1103,8 +1071,9 @@ function useNativeSmoothMarquee(
 
   tryRetireRef.current = () => {
     if (!effectiveActiveRef.current) return;
+    const totalChunks = allChunksRef.current.length;
     const { retiredCount: rCount, retiredWidth: rWidth } = retireStateRef.current;
-    const maxRetirable = Math.max(0, allChunksLenRef.current - 2);
+    const maxRetirable = Math.max(0, totalChunks - 2);
     if (rCount >= maxRetirable) return;
 
     const currentPx = estimateRevealedPx();
@@ -1122,26 +1091,28 @@ function useNativeSmoothMarquee(
       }
     }
     if (nextCount > rCount) {
-      const nextWin = computeAdaptiveNativeWindowSize({
-        retiredCount: nextCount,
-        totalChunks: allChunksLenRef.current,
-        chunkWidths: chunkWidthsRef.current,
-        lineWidth: lineWidthRef.current,
-        retireMarginPx: NATIVE_MARQUEE_RETIRE_MARGIN_PX,
-        minWindow: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
-        maxWindow: NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS,
-      });
-      const resolvedWin = Math.max(NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS, nextWin);
+      const nextWin = Math.max(
+        NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
+        computeAdaptiveNativeWindowSize({
+          retiredCount: nextCount,
+          totalChunks,
+          chunkWidths: chunkWidthsRef.current,
+          lineWidth: lineWidthRef.current,
+          retireMarginPx: NATIVE_MARQUEE_RETIRE_MARGIN_PX,
+          minWindow: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
+          maxWindow: NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS,
+        }),
+      );
       retireStateRef.current = {
         retiredCount: nextCount,
         retiredWidth: nextWidth,
-        windowSize: resolvedWin,
+        windowSize: nextWin,
       };
       setRetireState({
         epoch: resetKeyRef.current,
         retiredCount: nextCount,
         retiredWidth: nextWidth,
-        windowSize: resolvedWin,
+        windowSize: nextWin,
       });
       scheduleCoalescedKickRef.current();
     } else {
@@ -1158,8 +1129,7 @@ function useNativeSmoothMarquee(
       retiredWidth: rWidth,
       windowSize: curWin,
     } = retireStateRef.current;
-    const totalChunks = allChunksLenRef.current;
-    // Only schedule periodic retirement when queued tail chunks exist past the mounted window.
+    const totalChunks = allChunksRef.current.length;
     if (totalChunks - rCount <= curWin) return;
     const maxRetirable = Math.max(0, totalChunks - 2);
     if (rCount >= maxRetirable) return;
@@ -1174,14 +1144,12 @@ function useNativeSmoothMarquee(
     }
     const st = animStateRef.current;
     if (!st.running || st.toPx < thresholdPx) {
-      // If queued chunks exist but the current mounted window cannot clear the
-      // retirement threshold (e.g. narrow Latin chunks), expand the window instead of deadlocking.
       ensureAdaptiveWindowRef.current();
       return;
     }
     const speedPxPerMs =
       st.durationMs > 0 ? Math.max(0.05, (st.toPx - st.fromPx) / st.durationMs) : 0.3;
-    const etaMs = Math.min(2000, Math.max(32, Math.ceil((thresholdPx - currentPx) / speedPxPerMs)));
+    const etaMs = Math.min(2000, Math.max(24, Math.ceil((thresholdPx - currentPx) / speedPxPerMs)));
     const capturedResetKey = resetKeyRef.current;
     retireTimerRef.current = setTimeout(() => {
       retireTimerRef.current = null;
@@ -1218,10 +1186,7 @@ function useNativeSmoothMarquee(
     const capturedToken = kickTokenRef.current;
     const capturedResetKey = resetKeyRef.current;
     void Promise.resolve().then(() => {
-      if (
-        kickTokenRef.current !== capturedToken ||
-        resetKeyRef.current !== capturedResetKey
-      ) {
+      if (kickTokenRef.current !== capturedToken || resetKeyRef.current !== capturedResetKey) {
         return;
       }
       kickScheduledRef.current = false;
@@ -1234,7 +1199,7 @@ function useNativeSmoothMarquee(
     const revealed = revealedRef.current;
     if (!revealed || !effectiveActiveRef.current) return;
     ensureAdaptiveWindowRef.current();
-    const targetW = computeMeasuredTotalWidth();
+    const { targetW, queuedEstimatePx, hasQueuedTail } = computeMeasuredTotalWidth();
     if (targetW <= 0) return;
 
     const now = nowMonotonicMs();
@@ -1255,18 +1220,14 @@ function useNativeSmoothMarquee(
       };
       revealed.stopAnimation();
       revealed.setValue(targetW);
-      // If queued chunks still sit past the mounted window (e.g. after a rebase
-      // from 10 chunks down to 6), re-check retirement so remaining chunks drain.
       scheduleRetireRef.current();
+      if (drainingRef.current && !hasQueuedTail) onDrainCompleteRef.current?.();
       return;
     }
 
     const remainingPx = targetW - currentPx;
     if (remainingPx < 0.5) {
       clearHandoffTimer();
-      // If a running animation is heading toward a stale further-away endpoint
-      // while the revised target now lands right at `currentPx`, stop it
-      // immediately so it cannot overshoot past `targetW`.
       if (prevState.running && Math.abs(prevState.toPx - targetW) >= 0.5) {
         runIdRef.current += 1;
         animStateRef.current = {
@@ -1283,42 +1244,44 @@ function useNativeSmoothMarquee(
         revealed.setValue(targetW);
       }
       scheduleRetireRef.current();
+      if (drainingRef.current && !hasQueuedTail) onDrainCompleteRef.current?.();
       return;
     }
+
+    const totalBacklogPx = remainingPx + queuedEstimatePx;
     const dtSinceVel =
       prevState.lastVelocityAt > 0 ? Math.max(0, now - prevState.lastVelocityAt) : 0;
     const pacedStep = computePacedMarqueeStep(
       remainingPx,
       dtSinceVel,
       prevState.velocityPxPerSec,
+      totalBacklogPx,
+      drainingRef.current,
     );
 
     if (prevState.running) {
-      if (Math.abs(prevState.toPx - targetW) < 0.5) {
+      const curSpeedPxPerSec =
+        prevState.velocityPxPerSec > 0
+          ? prevState.velocityPxPerSec
+          : prevState.durationMs > 0
+            ? ((prevState.toPx - prevState.fromPx) / prevState.durationMs) * 1000
+            : 0;
+      const speedSimilar =
+        curSpeedPxPerSec > 0 &&
+        Math.abs(pacedStep.velocityPxPerSec - curSpeedPxPerSec) / curSpeedPxPerSec < 0.16;
+      const needsSpeedBoost =
+        curSpeedPxPerSec > 0 && pacedStep.velocityPxPerSec > curSpeedPxPerSec * 1.25;
+
+      if (Math.abs(prevState.toPx - targetW) < 0.5 && !needsSpeedBoost) {
         clearHandoffTimer();
         scheduleRetireRef.current();
         return;
       }
-      // Keep the active native timing running uninterrupted ONLY when the new
-      // target is strictly further ahead (`targetW > prevState.toPx + 0.5`) and
-      // ample runway remains at nearly the same speed — avoiding RCTFrameAnimation's
-      // zero-delta restart frame while guaranteeing a shrunk target retargets
-      // immediately without overshooting into blank space.
-      if (targetW > prevState.toPx + 0.5) {
+      if (targetW > prevState.toPx + 0.5 && speedSimilar) {
         const prevRunwayPx = Math.max(0, prevState.toPx - currentPx);
-        const curSpeedPxPerSec =
-          prevState.velocityPxPerSec > 0
-            ? prevState.velocityPxPerSec
-            : prevState.durationMs > 0
-              ? ((prevState.toPx - prevState.fromPx) / prevState.durationMs) * 1000
-              : 0;
         const prevRemainingMs =
           curSpeedPxPerSec > 0 ? (prevRunwayPx / curSpeedPxPerSec) * 1000 : 0;
-        if (
-          prevRemainingMs > NATIVE_MARQUEE_KEEP_RUNNING_MIN_MS &&
-          curSpeedPxPerSec > 0 &&
-          Math.abs(pacedStep.velocityPxPerSec - curSpeedPxPerSec) / curSpeedPxPerSec < 0.16
-        ) {
+        if (prevRemainingMs > NATIVE_MARQUEE_KEEP_RUNNING_MIN_MS) {
           scheduleHandoffRef.current(prevRemainingMs);
           scheduleRetireRef.current();
           return;
@@ -1355,9 +1318,6 @@ function useNativeSmoothMarquee(
         return;
       }
       if (!finished) {
-        // Passive native cancellation (e.g. `AnimatedValue.__detach()` on view
-        // unmount before React's pause effect runs): preserve the in-flight
-        // estimated position instead of treating the unreached `toPx` as current.
         const cancelledPx = estimateRevealedPx();
         const cancelledAt = nowMonotonicMs();
         clearHandoffTimer();
@@ -1391,20 +1351,19 @@ function useNativeSmoothMarquee(
       };
       if (!effectiveActiveRef.current) return;
       tryRetireRef.current();
-      const latestW = computeMeasuredTotalWidth();
-      if (Math.abs(latestW - targetW) > 0.5) {
+      const after = computeMeasuredTotalWidth();
+      if (Math.abs(after.targetW - targetW) > 0.5) {
         kickAnimationRef.current();
       } else {
-        animStateRef.current = {
-          ...animStateRef.current,
-          velocityPxPerSec: 0,
-        };
+        animStateRef.current = { ...animStateRef.current, velocityPxPerSec: 0 };
+        if (drainingRef.current && !after.hasQueuedTail) {
+          onDrainCompleteRef.current?.();
+        }
       }
     });
     scheduleRetireRef.current();
   };
 
-  // Stop native animation, reset native offset, and clear timers on unmount or row/source switch.
   useEffect(() => {
     return () => {
       effectiveActiveRef.current = false;
@@ -1425,7 +1384,6 @@ function useNativeSmoothMarquee(
     };
   }, [resetKey]);
 
-  // Sync activation / settle / reset / rebase transitions.
   useEffect(() => {
     if (!canUseNative) return;
     effectiveActiveRef.current = effectiveActive && appActive;
@@ -1435,10 +1393,6 @@ function useNativeSmoothMarquee(
       runIdRef.current += 1;
       chunkWidthsRef.current = [];
       maxTargetWRef.current = 0;
-      allowTargetShrinkRef.current = false;
-      retireNeedsRebaseRef.current = false;
-      pendingRevisedChunksRef.current.clear();
-      chunkRevMapRef.current.clear();
       animStateRef.current = {
         runId: runIdRef.current,
         fromPx: 0,
@@ -1486,8 +1440,7 @@ function useNativeSmoothMarquee(
       }
       return;
     }
-    if (rebased || retireState.epoch !== resetKey) {
-      retireNeedsRebaseRef.current = false;
+    if (retireOutOfRange || retireState.epoch !== resetKey) {
       setRetireState((prev) =>
         prev.epoch === resetKey &&
         prev.retiredCount === 0 &&
@@ -1511,23 +1464,17 @@ function useNativeSmoothMarquee(
     allChunks.length,
     lineWidth,
     resetKey,
-    rebased,
-    revisionVersion,
+    retireOutOfRange,
+    draining,
   ]);
 
   const onChunkLayout = useMemo(
-    () => (chunkIndex: number, width: number, expectedRevision?: number) => {
+    () => (chunkIndex: number, width: number) => {
       if (resetKeyRef.current !== resetKey) return;
-      if (chunkIndex < 0 || chunkIndex >= allChunksLenRef.current) return;
+      if (chunkIndex < 0 || chunkIndex >= allChunksRef.current.length) return;
       if (!Number.isFinite(width) || width < 0) return;
-      const currentRev = chunkRevMapRef.current.get(chunkIndex) ?? 0;
-      if (expectedRevision !== undefined && expectedRevision !== currentRev) return;
-      const wasPendingRevised = pendingRevisedChunksRef.current.delete(chunkIndex);
-      if (wasPendingRevised) {
-        allowTargetShrinkRef.current = true;
-      }
       const prev = chunkWidthsRef.current[chunkIndex];
-      if (!wasPendingRevised && typeof prev === "number" && Math.abs(prev - width) < 0.25) return;
+      if (typeof prev === "number" && Math.abs(prev - width) < 0.25) return;
       chunkWidthsRef.current[chunkIndex] = width;
       ensureAdaptiveWindowRef.current();
       scheduleCoalescedKickRef.current();
@@ -1589,74 +1536,12 @@ function useNativeSmoothMarquee(
       effectiveRetiredCount + effectiveWindowSize,
     );
     const prev = mountedChunksCacheRef.current;
-    if (prev.length === next.length) {
-      let same = true;
-      for (let i = 0; i < next.length; i += 1) {
-        if (prev[i] !== next[i]) {
-          same = false;
-          break;
-        }
-      }
-      if (same) return prev;
+    if (prev.length === next.length && prev.every((c, i) => c === next[i])) {
+      return prev;
     }
     mountedChunksCacheRef.current = next;
     return next;
   }, [effectiveActive, allChunks, effectiveRetiredCount, effectiveWindowSize]);
-
-  const mountedChunkKeysCacheRef = useRef<readonly string[]>([]);
-  const mountedChunkRevisionsCacheRef = useRef<readonly number[]>([]);
-  const { mountedChunkKeys, mountedChunkRevisions } = useMemo(() => {
-    if (!effectiveActive || mountedChunks.length === 0) {
-      if (mountedChunkKeysCacheRef.current.length !== 0) {
-        mountedChunkKeysCacheRef.current = [];
-      }
-      if (mountedChunkRevisionsCacheRef.current.length !== 0) {
-        mountedChunkRevisionsCacheRef.current = [];
-      }
-      return {
-        mountedChunkKeys: mountedChunkKeysCacheRef.current,
-        mountedChunkRevisions: mountedChunkRevisionsCacheRef.current,
-      };
-    }
-    const nextKeys: string[] = [];
-    const nextRevs: number[] = [];
-    for (let localIdx = 0; localIdx < mountedChunks.length; localIdx += 1) {
-      const chunkIndex = effectiveRetiredCount + localIdx;
-      const rev = chunkRevMapRef.current.get(chunkIndex) ?? 0;
-      nextRevs.push(rev);
-      nextKeys.push(rev > 0 ? `${resetKey}:${chunkIndex}:r${rev}` : `${resetKey}:${chunkIndex}`);
-    }
-    const prevKeys = mountedChunkKeysCacheRef.current;
-    let keysSame = prevKeys.length === nextKeys.length;
-    if (keysSame) {
-      for (let i = 0; i < nextKeys.length; i += 1) {
-        if (prevKeys[i] !== nextKeys[i]) {
-          keysSame = false;
-          break;
-        }
-      }
-    }
-    if (!keysSame) {
-      mountedChunkKeysCacheRef.current = nextKeys;
-    }
-    const prevRevs = mountedChunkRevisionsCacheRef.current;
-    let revsSame = prevRevs.length === nextRevs.length;
-    if (revsSame) {
-      for (let i = 0; i < nextRevs.length; i += 1) {
-        if (prevRevs[i] !== nextRevs[i]) {
-          revsSame = false;
-          break;
-        }
-      }
-    }
-    if (!revsSame) {
-      mountedChunkRevisionsCacheRef.current = nextRevs;
-    }
-    return {
-      mountedChunkKeys: mountedChunkKeysCacheRef.current,
-      mountedChunkRevisions: mountedChunkRevisionsCacheRef.current,
-    };
-  }, [effectiveActive, mountedChunks, effectiveRetiredCount, resetKey, revisionVersion]);
 
   const hasTailPad =
     effectiveActive &&
@@ -1681,8 +1566,6 @@ function useNativeSmoothMarquee(
       retiredCount: effectiveRetiredCount,
       retiredWidth: effectiveRetiredWidth,
       mountedChunks,
-      mountedChunkKeys,
-      mountedChunkRevisions,
       hasTailPad,
       trackWidth,
       clipX: interpolations.clipX,
@@ -1700,8 +1583,6 @@ function useNativeSmoothMarquee(
       effectiveRetiredCount,
       effectiveRetiredWidth,
       mountedChunks,
-      mountedChunkKeys,
-      mountedChunkRevisions,
       hasTailPad,
       trackWidth,
       onChunkLayout,
@@ -3085,20 +2966,67 @@ export function InlineThinking({
         ? ""
         : text;
   const marqueeResetKey = `${translateRowEpoch}:${scrollSourceKind}`;
+
+  // When thinking finishes (`growing: true -> false`) while collapsed, keep the
+  // marquee alive briefly to smoothly finish scrolling any remaining tail to the
+  // very end (bounded to 1800ms max) before settling back to the static first line.
+  const [drainKey, setDrainKey] = useState<string | null>(null);
+  const prevGrowingForDrainRef = useRef<boolean>(growing);
+  const prevDrainKeyRef = useRef<string>(marqueeResetKey);
+  const enteringDrain =
+    prevGrowingForDrainRef.current &&
+    !growing &&
+    !open &&
+    hasLiveMarquee &&
+    lineWidth > 0 &&
+    scrollSource !== "" &&
+    prevDrainKeyRef.current === marqueeResetKey;
+  prevGrowingForDrainRef.current = growing;
+  prevDrainKeyRef.current = marqueeResetKey;
+  const marqueeDraining =
+    !growing &&
+    !open &&
+    hasLiveMarquee &&
+    lineWidth > 0 &&
+    scrollSource !== "" &&
+    (drainKey === marqueeResetKey || enteringDrain);
+  const completeMarqueeDrain = useMemo(
+    () => () => setDrainKey((prev) => (prev === null ? prev : null)),
+    [],
+  );
+  useEffect(() => {
+    if (enteringDrain) {
+      setDrainKey(marqueeResetKey);
+    } else if ((growing || open || scrollSource === "") && drainKey !== null) {
+      setDrainKey(null);
+    }
+  }, [enteringDrain, growing, open, scrollSource, marqueeResetKey, drainKey]);
+  useEffect(() => {
+    if (!marqueeDraining) return;
+    const safetyTimer = setTimeout(() => setDrainKey(null), 1800);
+    return () => clearTimeout(safetyTimer);
+  }, [marqueeDraining, marqueeResetKey]);
+
+  const marqueeKeepAlive = growing || marqueeDraining;
+  const marqueeActive = (isLiveCollapsedStream || marqueeDraining) && scrollSource !== "";
   const webMarquee = useSmoothWebMarquee(
     scrollSource,
-    isLiveCollapsedStream && scrollSource !== "",
-    growing,
+    marqueeActive,
+    marqueeKeepAlive,
     lineWidth,
     marqueeResetKey,
+    marqueeDraining,
+    completeMarqueeDrain,
   );
   const nativeMarquee = useNativeSmoothMarquee(
     scrollSource,
-    isLiveCollapsedStream && scrollSource !== "",
-    growing,
+    marqueeActive,
+    marqueeKeepAlive,
     lineWidth,
     rowLineHeight,
     marqueeResetKey,
+    marqueeDraining,
+    completeMarqueeDrain,
   );
   const useFallbackLeftScroll = !isWebSmoothMarquee && !isNativeSmoothMarquee;
   const pacedStream = useLeftScrollText(
@@ -3204,7 +3132,7 @@ export function InlineThinking({
         color: mutedColor,
         fontSize: ROW_FONT_SIZE,
         lineHeight: rowLineHeight,
-        opacity: growing ? 0.95 : 0.7,
+        opacity: growing || marqueeDraining ? 0.95 : 0.7,
       },
       durationBox: {
         flexShrink: 0,
@@ -3231,6 +3159,7 @@ export function InlineThinking({
     mutedColor,
     layout.compact,
     growing,
+    marqueeDraining,
     rowLineHeight,
     rowMarginY,
     toolRowPaddingY,
@@ -3250,7 +3179,12 @@ export function InlineThinking({
     [bodyInk.active, bodyInk.frozenText, styles.full],
   );
 
-  const thinkingPulseOwner = useIsPulseOwner(agentId, growing && !open, rowAt, !open);
+  const thinkingPulseOwner = useIsPulseOwner(
+    agentId,
+    (growing || marqueeDraining) && !open,
+    rowAt,
+    !open,
+  );
   const thinkingIconStatus = resolveThinkingIconStatus(growing);
   const thinkingStatusLabel =
     thinkingIconStatus === "idle" ? "" : copy.rowStatus[thinkingIconStatus];
@@ -3677,26 +3611,24 @@ const safeMemo: <P extends object>(
 
 const NativeMarqueeChunk = safeMemo(function NativeMarqueeChunk({
   chunkIndex,
-  chunkRevision,
   text,
   style,
   measure,
   onChunkLayout,
 }: {
   chunkIndex: number;
-  chunkRevision: number;
   text: string;
   style: StyleProp<TextStyle>;
   measure: boolean;
-  onChunkLayout: (chunkIndex: number, width: number, expectedRevision?: number) => void;
+  onChunkLayout: (chunkIndex: number, width: number) => void;
 }) {
   const handleLayout = useMemo(
     () =>
       measure
         ? (event: { nativeEvent: { layout: { width: number } } }) =>
-            onChunkLayout(chunkIndex, event.nativeEvent.layout.width, chunkRevision)
+            onChunkLayout(chunkIndex, event.nativeEvent.layout.width)
         : undefined,
-    [measure, chunkIndex, chunkRevision, onChunkLayout],
+    [measure, chunkIndex, onChunkLayout],
   );
   return (
     <Text style={style} onLayout={handleLayout}>
@@ -3778,14 +3710,10 @@ const NativeSmoothMarqueeLine = safeMemo(function NativeSmoothMarqueeLine({
           {retiredSpacerStyle !== null ? <View style={retiredSpacerStyle} /> : null}
           {controller.mountedChunks.map((chunk, localIdx) => {
             const chunkIndex = controller.retiredCount + localIdx;
-            const chunkKey =
-              controller.mountedChunkKeys[localIdx] ?? `${controller.resetKey}:${chunkIndex}`;
-            const chunkRevision = controller.mountedChunkRevisions[localIdx] ?? 0;
             return (
               <NativeMarqueeChunk
-                key={chunkKey}
+                key={`${controller.resetKey}:${chunkIndex}`}
                 chunkIndex={chunkIndex}
-                chunkRevision={chunkRevision}
                 text={chunk}
                 style={chunkTextStyle}
                 measure={measure}

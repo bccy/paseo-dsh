@@ -157,16 +157,53 @@ export const SMOOTH_MARQUEE_MAX_PX_PER_SEC = 340;
  */
 export const SMOOTH_MARQUEE_HORIZON_SEC = 1.35;
 
+/** High-backlog adaptive catch-up ceiling (px/s, ~108 Chinese chars/sec) so fast reasoning stays near the live tail. */
+export const SMOOTH_MARQUEE_CATCHUP_MAX_PX_PER_SEC = 1400;
+/** Drain-phase velocity bounds when finishing remaining thinking tail after stream settles. */
+export const SMOOTH_MARQUEE_DRAIN_MIN_PX_PER_SEC = 280;
+export const SMOOTH_MARQUEE_DRAIN_MAX_PX_PER_SEC = 1600;
+
+/**
+ * Dynamic marquee velocity curve: gentle `[85, 340] px/s` for small/normal
+ * tails, ramping smoothly up to `1400 px/s` when large model bursts pile up
+ * so collapsed thinking stays right behind the live tail, and accelerating
+ * cleanly during final drain (`draining = true`) to reach the very end.
+ */
+export function computeDynamicMarqueeVelocityPxPerSec(
+  totalBacklogPx: number,
+  draining = false,
+): number {
+  if (!Number.isFinite(totalBacklogPx) || totalBacklogPx <= 0) return 0;
+  if (draining) {
+    return Math.min(
+      SMOOTH_MARQUEE_DRAIN_MAX_PX_PER_SEC,
+      Math.max(SMOOTH_MARQUEE_DRAIN_MIN_PX_PER_SEC, totalBacklogPx / 0.65),
+    );
+  }
+  if (totalBacklogPx <= 420) {
+    return Math.min(
+      SMOOTH_MARQUEE_MAX_PX_PER_SEC,
+      Math.max(SMOOTH_MARQUEE_MIN_PX_PER_SEC, totalBacklogPx / 1.2),
+    );
+  }
+  return Math.min(
+    SMOOTH_MARQUEE_CATCHUP_MAX_PX_PER_SEC,
+    SMOOTH_MARQUEE_MAX_PX_PER_SEC + (totalBacklogPx - 420) * 1.15,
+  );
+}
+
 /**
  * Continuous sub-pixel advancement (in CSS pixels) for 60/120fps GPU-composited
- * leftward marquee scrolling on Web/Safari, with optional velocity smoothing so
- * paragraph arrivals accelerate silkily without jolting or stalling between chunks.
+ * leftward marquee scrolling on Web/Safari, with optional velocity smoothing and
+ * adaptive backlog catch-up so fast bursts keep up with the live tail.
  */
 export function advanceSmoothPixelOffset(
   currentPx: number,
   targetPx: number,
   dtMs: number,
   prevVelocityPxPerSec?: number,
+  adaptiveCatchup = false,
+  draining = false,
 ): number {
   if (!Number.isFinite(targetPx) || targetPx <= 0) return 0;
   if (!Number.isFinite(currentPx) || currentPx < 0) return 0;
@@ -174,10 +211,12 @@ export function advanceSmoothPixelOffset(
   if (!Number.isFinite(dtMs) || dtMs <= 0) return currentPx;
   const clampedDt = Math.min(dtMs, 50);
   const backlogPx = targetPx - currentPx;
-  const desiredPxPerSec = Math.min(
-    SMOOTH_MARQUEE_MAX_PX_PER_SEC,
-    Math.max(SMOOTH_MARQUEE_MIN_PX_PER_SEC, backlogPx / SMOOTH_MARQUEE_HORIZON_SEC),
-  );
+  const desiredPxPerSec = adaptiveCatchup
+    ? computeDynamicMarqueeVelocityPxPerSec(backlogPx, draining)
+    : Math.min(
+        SMOOTH_MARQUEE_MAX_PX_PER_SEC,
+        Math.max(SMOOTH_MARQUEE_MIN_PX_PER_SEC, backlogPx / SMOOTH_MARQUEE_HORIZON_SEC),
+      );
   const pxPerSec =
     prevVelocityPxPerSec !== undefined &&
     Number.isFinite(prevVelocityPxPerSec) &&
@@ -209,52 +248,45 @@ export interface PacedMarqueeStep {
 
 /**
  * Velocity-continuous segment planner for native-driver leftward marquee
- * handoffs. Shares the `[85, 340] px/s` & `1.35s` horizon with
- * {@link advanceSmoothPixelOffset} and applies time-independent 90ms EMA
- * smoothing when continuing from an active velocity so mid-stream restarts
- * avoid sharp linear speed kinks.
+ * handoffs. Uses `totalBacklogPx` (mounted + estimated queued off-window tail)
+ * for dynamic catch-up speed, and `segmentPx` (current measured target delta)
+ * for the active timing duration.
  */
 export function computePacedMarqueeStep(
-  remainingPx: number,
+  segmentPx: number,
   dtSinceLastMs: number,
   prevVelocityPxPerSec = 0,
+  totalBacklogPx = segmentPx,
+  draining = false,
 ): PacedMarqueeStep {
-  if (!Number.isFinite(remainingPx) || remainingPx <= 0) {
+  if (!Number.isFinite(segmentPx) || segmentPx <= 0) {
     return { velocityPxPerSec: 0, durationMs: 0 };
   }
-  const desired = Math.min(
-    SMOOTH_MARQUEE_MAX_PX_PER_SEC,
-    Math.max(SMOOTH_MARQUEE_MIN_PX_PER_SEC, remainingPx / SMOOTH_MARQUEE_HORIZON_SEC),
-  );
+  const effectiveBacklog =
+    Number.isFinite(totalBacklogPx) && totalBacklogPx > segmentPx ? totalBacklogPx : segmentPx;
+  const desired = computeDynamicMarqueeVelocityPxPerSec(effectiveBacklog, draining);
   let velocity = desired;
   if (Number.isFinite(prevVelocityPxPerSec) && prevVelocityPxPerSec > 1) {
-    // Native handoffs happen per segment rather than every 16ms frame, so enforce
-    // a 90ms floor (~63% blend) so sudden bursts ramp up cleanly without locking an
-    // entire 1.35s timing segment at low speed.
     const rawDt = Number.isFinite(dtSinceLastMs) && dtSinceLastMs > 0 ? dtSinceLastMs : 0;
     const dt = Math.min(Math.max(rawDt, 90), 250);
     const alpha = 1 - Math.exp(-dt / 90);
     velocity = prevVelocityPxPerSec + (desired - prevVelocityPxPerSec) * alpha;
   }
-  const clampedVelocity = Math.min(
-    SMOOTH_MARQUEE_MAX_PX_PER_SEC,
-    Math.max(SMOOTH_MARQUEE_MIN_PX_PER_SEC, velocity),
-  );
+  const minVel = draining ? SMOOTH_MARQUEE_DRAIN_MIN_PX_PER_SEC : SMOOTH_MARQUEE_MIN_PX_PER_SEC;
+  const maxVel = draining
+    ? SMOOTH_MARQUEE_DRAIN_MAX_PX_PER_SEC
+    : SMOOTH_MARQUEE_CATCHUP_MAX_PX_PER_SEC;
+  const clampedVelocity = Math.min(maxVel, Math.max(minVel, velocity));
   return {
     velocityPxPerSec: clampedVelocity,
-    durationMs: Math.max(16, Math.round((remainingPx / clampedVelocity) * 1000)),
+    durationMs: Math.max(16, Math.round((segmentPx / clampedVelocity) * 1000)),
   };
 }
 
 /**
  * Computes the adaptive number of mounted native marquee chunks so standard
- * CJK streams stay at `minWindow` (4 chunks) while narrow Latin or zero-width
- * chunks never deadlock below the first-chunk retirement threshold
- * (`w0 + lineWidth + margin`).
- *
- * Keeps `minWindow` (4) for normal text, expands up to `maxWindow` (8) for
- * comfortable runway (`+ runwayPadPx`), and continues past `maxWindow` strictly
- * as needed until the measured mounted width clears the retirement threshold.
+ * CJK streams stay at `minWindow` (4 chunks) while narrow Latin chunks expand
+ * on demand so mounted width can always clear the retirement threshold.
  */
 export function computeAdaptiveNativeWindowSize(params: {
   readonly retiredCount: number;
@@ -277,16 +309,15 @@ export function computeAdaptiveNativeWindowSize(params: {
     runwayPadPx = 64,
   } = params;
   const available = Math.max(0, totalChunks - retiredCount);
-  if (available <= minWindow) return available;
-  if (!(lineWidth > 0)) return Math.min(available, minWindow);
+  if (available <= minWindow || !(lineWidth > 0)) return Math.min(available, minWindow);
 
   const firstW = chunkWidths[retiredCount];
   if (!(typeof firstW === "number" && Number.isFinite(firstW) && firstW >= 0)) {
     return Math.min(available, minWindow);
   }
 
-  const retireThresholdFromRetired = firstW + lineWidth + retireMarginPx;
-  const comfortableTarget = retireThresholdFromRetired + runwayPadPx;
+  const retireThreshold = firstW + lineWidth + retireMarginPx;
+  const comfortableTarget = retireThreshold + runwayPadPx;
   const softLimit = Math.min(available, maxWindow);
 
   let win = minWindow;
@@ -303,26 +334,13 @@ export function computeAdaptiveNativeWindowSize(params: {
       }
     }
     if (!allMeasured) break;
-    if (win < softLimit) {
-      if (sum >= comfortableTarget) break;
-      win += 1;
-    } else {
-      // Past the soft 8-chunk cap, keep expanding one chunk at a time only until
-      // the mounted window can actually clear the first-chunk retirement threshold
-      // (preventing deadlocks on 17+ ultra-narrow or consecutive zero-width chunks
-      // without ever retiring chunks still inside the viewport).
-      if (sum > retireThresholdFromRetired + 16) break;
-      win += 1;
-    }
+    if (win < softLimit ? sum >= comfortableTarget : sum > retireThreshold + 16) break;
+    win += 1;
   }
   return win;
 }
 
-/**
- * Quantizes the native marquee track container width into coarse 1024pt
- * buckets so per-token character growth does not mutate layout widths on all
- * 25 mounted SweepNative marquee copies.
- */
+/** Quantizes the native marquee track container width into coarse 1024pt buckets. */
 export function computeBucketedTrackWidth(
   retiredWidth: number,
   windowChunkCount: number,
@@ -334,28 +352,10 @@ export function computeBucketedTrackWidth(
 ): number {
   const safeRetired = Number.isFinite(retiredWidth) && retiredWidth > 0 ? retiredWidth : 0;
   const safeLine = Number.isFinite(lineWidth) && lineWidth > 0 ? lineWidth : 0;
-  const capacityChars = Math.max(1, windowChunkCount) * Math.max(1, chunkChars);
   const minNeeded =
-    safeRetired + capacityChars * fontSize * 1.85 + safeLine + rightFadePx + 256;
+    safeRetired + Math.max(1, windowChunkCount) * Math.max(1, chunkChars) * fontSize * 1.85 + safeLine + rightFadePx + 256;
   const step = Math.max(256, bucketPx);
   return Math.ceil(minNeeded / step) * step;
-}
-
-/**
- * Counts how many leading chunks remain byte-for-byte identical between two
- * chunk arrays so in-place tail revisions (e.g. `*` closing into `**`) only
- * invalidate affected tail widths without resetting the whole marquee.
- */
-export function commonChunkPrefixCount(
-  prevChunks: readonly string[],
-  nextChunks: readonly string[],
-): number {
-  const limit = Math.min(prevChunks.length, nextChunks.length);
-  let i = 0;
-  while (i < limit && prevChunks[i] === nextChunks[i]) {
-    i += 1;
-  }
-  return i;
 }
 
 /**
