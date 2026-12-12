@@ -22,6 +22,7 @@ import {
   INK_WAVE_MIN_WIDTH,
   INK_WAVE_WIDTH,
   SMOOTH_HEIGHT_EPSILON_PT,
+  SMOOTH_HEIGHT_LINE_PX,
   SMOOTH_HEIGHT_VEL_EPSILON,
   applyInlineStylesToRuns,
   buildWaveInkRuns,
@@ -29,6 +30,7 @@ import {
   computeNativeLineFloorTargets,
   countVisibleWaveBlocks,
   dynamicLookaheadForWave,
+  dynamicParagraphLookaheadForWave,
   inkChromeAlpha,
   quantizeNativeScrollHeight,
   recordPauseTailWave,
@@ -667,6 +669,7 @@ interface ProseBlocksContentProps {
     sublineTargetPt?: number,
   ) => void;
   allowSublineTarget?: boolean;
+  allowWideParagraphLookahead?: boolean;
   predictedAdvanceChars?: number;
 }
 
@@ -711,6 +714,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
   paragraphGap,
   onNativeVisibleBottom,
   allowSublineTarget = false,
+  allowWideParagraphLookahead = false,
   predictedAdvanceChars = 0,
 }: ProseBlocksContentProps): ReactElement {
   const settledCacheRef = useRef<SettledBlockCache | null>(null);
@@ -775,12 +779,42 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
   let contiguousSettled = cache.prefixCount;
 
   let lastCursorBlockIdx = -1;
+  let lastVisibleBlockIdx = -1;
+  // `3t^2 - 2t^3 >= 0.05` (VISIBLE_FLOOR_ALPHA_MIN) holds once `t >= 0.1306`;
+  // track the last active block that actually has visible glyphs separately from
+  // `lastCursorBlockIdx` so dense short paragraphs (e.g. 8 chars under a 72-char
+  // wave) keep reporting their real visible bottom even after the cursor front has
+  // moved several paragraphs ahead.
+  const visibleFloorOffset = Math.max(0, activeWaveWidth * 0.13);
   for (let i = visibleCount - 1; i >= cache.prefixCount; i -= 1) {
     const b = fullBlocks[i]!;
-    if (b.ink !== null && (!Number.isFinite(effectiveCursor) || b.displayStart < effectiveCursor)) {
+    if (b.ink === null || (b.ink.kind === "code" && b.ink.text.length === 0)) continue;
+    if (lastCursorBlockIdx < 0 && (!Number.isFinite(effectiveCursor) || b.displayStart < effectiveCursor)) {
       lastCursorBlockIdx = i;
-      break;
     }
+    if (lastVisibleBlockIdx < 0) {
+      let hasVisible =
+        !Number.isFinite(effectiveCursor) ||
+        b.displayStart < effectiveSettled ||
+        effectiveCursor - b.displayStart >= visibleFloorOffset;
+      if (!hasVisible && activeTailWaves.length > 0) {
+        for (let ti = 0; ti < activeTailWaves.length; ti += 1) {
+          const tw = activeTailWaves[ti]!;
+          if (
+            (tw.start ?? 0) <= b.displayStart &&
+            tw.end > b.displayStart &&
+            tw.cursor - b.displayStart >= tw.waveWidth * 0.13
+          ) {
+            hasVisible = true;
+            break;
+          }
+        }
+      }
+      if (hasVisible) {
+        lastVisibleBlockIdx = i;
+      }
+    }
+    if (lastCursorBlockIdx >= 0 && lastVisibleBlockIdx >= 0) break;
   }
 
   for (let i = cache.prefixCount; i < visibleCount; i += 1) {
@@ -840,6 +874,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
         block.displayStart,
         effectiveCursor,
         activeWaveWidth,
+        allowWideParagraphLookahead,
       );
       const rawRuns = buildWaveInkRuns(
         ink.text,
@@ -860,6 +895,10 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
           if (tailChrome > chromeAlpha) chromeAlpha = tailChrome;
         }
       }
+
+      const isCursorReporter = i === lastCursorBlockIdx;
+      const isVisibleReporter = i === lastVisibleBlockIdx;
+      const reportNative = isCursorReporter || isVisibleReporter;
 
       children.push(
         <InkBlockView
@@ -882,17 +921,18 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
           blockOffset={block.startOffset}
           trackNativeGeometry={
             onNativeVisibleBottom !== undefined &&
-            (i === lastCursorBlockIdx ||
+            (reportNative ||
+              (lastVisibleBlockIdx >= 0 && i >= lastVisibleBlockIdx) ||
               (Number.isFinite(effectiveCursor) && block.displayStart >= effectiveCursor))
           }
-          onNativeVisibleBottom={i === lastCursorBlockIdx ? onNativeVisibleBottom : undefined}
+          onNativeVisibleBottom={reportNative ? onNativeVisibleBottom : undefined}
           cursorCharsInBlock={
-            i === lastCursorBlockIdx && Number.isFinite(effectiveCursor)
+            isCursorReporter && Number.isFinite(effectiveCursor)
               ? Math.max(0, Math.min(ink.text.length, Math.round((effectiveCursor - block.displayStart) * 4) / 4))
               : 0
           }
-          allowSublineTarget={i === lastCursorBlockIdx && allowSublineTarget}
-          predictedAdvanceChars={i === lastCursorBlockIdx && !allowSublineTarget ? predictedAdvanceChars : 0}
+          allowSublineTarget={isCursorReporter && allowSublineTarget}
+          predictedAdvanceChars={isVisibleReporter && !allowSublineTarget ? predictedAdvanceChars : 0}
         />,
       );
       continue;
@@ -1335,16 +1375,22 @@ export function StreamingAssistantMessage({
     s.prevRawText = fullText;
   }
 
+  // Sub-line pacing stays active during streaming AND while a completed reply still
+  // has unrevealed prose backlog (`cursorFloat < targetLen`), releasing smoothly once
+  // the cursor reaches the end of the reply so large transparent lookahead pools never
+  // unleash a sudden +300pt surge on the exact frame `phase: "complete"` arrives.
+  const isSublineWindowActive = (st: StreamLoopState): boolean =>
+    !st.isComplete || (st.targetLen > 0 && st.cursorFloat < st.targetLen - 0.05);
+
   // Single source of truth for the active 60Hz height target:
-  // - While streaming a plain paragraph with measured sub-line width progress,
-  //   use `min(measuredHeight, max(sublineTargetFloor, visibleBottomHeight))` so
-  //   height glides continuously across lines (`Y + S + f*L`) and NEVER exceeds
-  //   `measuredHeight` (zero downward bounce on completion).
-  // - On complete (or for non-paragraph blocks), converge monotonically upward
-  //   to the exact natural `measuredHeight`.
+  // - While streaming (or draining completed prose backlog) inside plain paragraphs
+  //   with measured sub-line progress, use `min(measuredHeight, max(sublineTargetFloor, visibleBottomHeight))`
+  //   so height glides continuously and NEVER exceeds `measuredHeight` (zero downward bounce).
+  // - Once cursor reaches the end on complete (or for non-paragraph blocks), converge
+  //   monotonically upward to the exact natural `measuredHeight`.
   const resolveTargetHeight = (st: StreamLoopState): number => {
     if (st.measuredHeight <= 0) return 0;
-    if (!st.everStreamed || st.isComplete || !st.sublineTargetActive || st.sublineTargetFloor <= 0) {
+    if (!st.everStreamed || !isSublineWindowActive(st) || !st.sublineTargetActive || st.sublineTargetFloor <= 0) {
       return st.measuredHeight;
     }
     return Math.min(
@@ -1365,7 +1411,21 @@ export function StreamingAssistantMessage({
   const activeTailWaves = reducedMotion || !hasRaf || !textNeedsLoop ? EMPTY_TAIL_WAVES : s.tailWaves;
   const activeWaveWidth = s.waveWidth;
   const activeLookahead = dynamicLookaheadForWave(activeWaveWidth);
-  const visibleCount = countVisibleWaveBlocks(fullBlocks, effectiveCursor, targetLen, activeLookahead);
+  // Keep Native wide paragraph pool active throughout `textNeedsLoop` — even after
+  // `phase: "complete"` arrives while prose backlog is still gliding — so already
+  // pre-laid-out transparent lines are NEVER unloaded mid-finish (zero downward shrink).
+  const keepNativeWideParagraphPool =
+    Platform?.OS !== "web" && s.everStreamed && !reducedMotion && hasRaf && textNeedsLoop;
+  const nativeParagraphLookahead = keepNativeWideParagraphPool
+    ? dynamicParagraphLookaheadForWave(activeWaveWidth)
+    : 0;
+  const visibleCount = countVisibleWaveBlocks(
+    fullBlocks,
+    effectiveCursor,
+    targetLen,
+    activeLookahead,
+    nativeParagraphLookahead,
+  );
 
   // Sub-line target applies while streaming whenever the cursor's active trailing
   // block is a plain `paragraph` AND any trailing mounted block after it is also a
@@ -1376,8 +1436,9 @@ export function StreamingAssistantMessage({
   // pre-mounting in <=44-char lookahead so the spring absorbs its upcoming height
   // smoothly instead of surging the instant the cursor crosses into it.
   let trailingAllowsSubline = false;
+  let activeBlockIsParagraph = false;
   let activeSublineBlockOffset = -1;
-  if (!isComplete && visibleCount > 0) {
+  if (visibleCount > 0) {
     let trailingActiveIdx = -1;
     let hasTrailingNonParagraph = false;
     for (let i = visibleCount - 1; i >= 0; i -= 1) {
@@ -1392,20 +1453,29 @@ export function StreamingAssistantMessage({
         hasTrailingNonParagraph = true;
       }
     }
-    if (trailingActiveIdx >= 0 && !hasTrailingNonParagraph) {
+    if (trailingActiveIdx >= 0) {
       const tb = fullBlocks[trailingActiveIdx]!;
       if (tb.ink !== null && tb.ink.kind === "paragraph") {
-        trailingAllowsSubline = true;
-        activeSublineBlockOffset = tb.startOffset;
+        activeBlockIsParagraph = true;
+        if (isSublineWindowActive(s) && !hasTrailingNonParagraph) {
+          trailingAllowsSubline = true;
+          activeSublineBlockOffset = tb.startOffset;
+        }
       }
     }
   }
+  const allowWideParagraphLookahead = keepNativeWideParagraphPool && activeBlockIsParagraph;
   s.allowSublineTarget = trailingAllowsSubline;
   s.activeSublineBlockOffset = activeSublineBlockOffset;
   if (!trailingAllowsSubline) {
     s.sublineTargetActive = false;
     s.sublineTargetBlockOffset = -1;
-    s.pacedSublineState = null;
+    // Keep `pacedSublineState` across the `cursorFloat >= targetLen` boundary on
+    // completed plain paragraphs so the 60Hz tick can finish pacing any >1-line
+    // remaining height smoothly before releasing to the pure spring.
+    if (!isComplete || !activeBlockIsParagraph) {
+      s.pacedSublineState = null;
+    }
   }
 
   const currentTargetHeight = resolveTargetHeight(s);
@@ -1480,34 +1550,38 @@ export function StreamingAssistantMessage({
       const hasBottom = Number.isFinite(bottomPt) && bottomPt > 0;
       const hasSubline = typeof sublineTargetPt === "number" && Number.isFinite(sublineTargetPt) && sublineTargetPt > 0;
       if (!hasBottom && !hasSubline) return;
-      // Ignore stale late layout callbacks from an earlier block once a newer block is active.
-      if (blockOffset < s.visibleBottomBlockOffset) return;
-      if (hasBottom) {
+      // Keep `visibleBottomBlockOffset` strictly decoupled from `sublineTargetBlockOffset`
+      // so a leading transparent paragraph reporting only `sublineTargetPt` (`bottomPt === 0`)
+      // NEVER locks out an earlier short paragraph from reporting its real `alpha >= 0.05` floor.
+      const acceptedBottom = hasBottom && blockOffset >= s.visibleBottomBlockOffset;
+      if (acceptedBottom) {
         s.visibleBottomBlockOffset = blockOffset;
         s.visibleBottomHeight = bottomPt;
       }
+      const sublineWindowOpen = isSublineWindowActive(s);
       if (
         hasSubline &&
-        !s.isComplete &&
+        sublineWindowOpen &&
         s.allowSublineTarget &&
         blockOffset === s.activeSublineBlockOffset
       ) {
-        s.visibleBottomBlockOffset = Math.max(s.visibleBottomBlockOffset, blockOffset);
         s.sublineTargetBlockOffset = blockOffset;
         s.sublineTargetActive = true;
         s.sublineTargetFloor = Math.max(
           s.sublineTargetFloor,
           s.displayHeight,
           sublineTargetPt,
-          hasBottom ? bottomPt : 0,
+          acceptedBottom ? bottomPt : 0,
         );
         // Plain paragraphs using continuous sub-line target skip redundant +1-line omega boost.
         s.predictedBottomHeight = 0;
-      } else if (!s.allowSublineTarget || s.isComplete) {
+      } else if (!s.allowSublineTarget || !sublineWindowOpen) {
         s.sublineTargetActive = false;
         s.sublineTargetBlockOffset = -1;
-        s.pacedSublineState = null;
-        if (hasBottom) {
+        if (!s.isComplete) {
+          s.pacedSublineState = null;
+        }
+        if (acceptedBottom) {
           const safePredicted =
             typeof predictedBottomPt === "number" && Number.isFinite(predictedBottomPt) && predictedBottomPt > bottomPt
               ? predictedBottomPt
@@ -1761,8 +1835,12 @@ export function StreamingAssistantMessage({
           s.lastFrame === null ? Math.min(34, INK_FAST_FRAME_INTERVAL_MS) : Math.max(1, now - s.lastFrame);
         s.lastFrame = now;
         const rawStepTarget = resolveTargetHeight(s);
+        const sublineWindowActive = isSublineWindowActive(s);
+        const keepPacedDrain =
+          (s.sublineTargetActive || s.pacedSublineState !== null) &&
+          rawStepTarget - s.displayHeight > SMOOTH_HEIGHT_LINE_PX;
         let effectiveStepTarget = rawStepTarget;
-        if (s.sublineTargetActive && !s.isComplete && rawStepTarget > 0) {
+        if (((s.sublineTargetActive && sublineWindowActive) || keepPacedDrain) && rawStepTarget > 0) {
           const nextPaced = stepPacedSublineTarget(
             s.pacedSublineState,
             rawStepTarget,
@@ -1783,7 +1861,7 @@ export function StreamingAssistantMessage({
           effectiveStepTarget,
           s.visibleBottomHeight,
           hDt,
-          s.sublineTargetActive ? 0 : s.predictedBottomHeight,
+          s.sublineTargetActive && sublineWindowActive ? 0 : s.predictedBottomHeight,
         );
         s.displayHeight = hStep.height;
         s.heightVel = hStep.velocity;
@@ -1802,10 +1880,17 @@ export function StreamingAssistantMessage({
           heightVisiblyChanged = true;
         }
       } else if (!heightActive) {
+        // Re-evaluate target AFTER prose advancement: if cursor just reached `targetLen`
+        // on complete and unlocked remaining natural height, NEVER hard-assign `displayHeight`
+        // (bypassing the spring) — keep `heightDone = false` so the 60Hz spring chases smoothly!
         const idleTarget = resolveTargetHeight(s);
-        s.displayHeight = idleTarget;
-        if (idleTarget > 0) s.lastRenderedHeight = roundToPhysicalPixel(idleTarget);
-        s.heightVel = 0;
+        if (idleTarget > s.displayHeight + SMOOTH_HEIGHT_EPSILON_PT) {
+          heightDone = false;
+        } else {
+          s.displayHeight = idleTarget;
+          if (idleTarget > 0) s.lastRenderedHeight = roundToPhysicalPixel(idleTarget);
+          s.heightVel = 0;
+        }
       }
 
       if (textDone && heightDone) {
@@ -1928,6 +2013,7 @@ export function StreamingAssistantMessage({
           paragraphGap={paragraphGap}
           onNativeVisibleBottom={trackNativeFloor ? handleNativeVisibleBottom : undefined}
           allowSublineTarget={trailingAllowsSubline}
+          allowWideParagraphLookahead={allowWideParagraphLookahead}
           predictedAdvanceChars={predictedAdvanceChars}
         />
       </View>

@@ -128,13 +128,13 @@ export const INK_GLYPH_FADE_MS = 360;
 export const INK_LOOKAHEAD_CHARS = 36;
 export const INK_LOOKAHEAD_MIN_CHARS = 24;
 export const INK_LOOKAHEAD_MAX_CHARS = 58;
-/** Wider intra-paragraph transparent lookahead (~3.3 to ~5.4 lines) used ONLY inside active plain paragraphs. */
-export const PARAGRAPH_LOOKAHEAD_MIN_CHARS = 66;
-export const PARAGRAPH_LOOKAHEAD_MAX_CHARS = 108;
-/** Cap cross-block transparent lookahead to <= 44 chars (~2 lines) for both mount timing AND pre-layout run budget. */
+/** Wider intra-paragraph transparent lookahead (~4.6 to ~7.3 lines) used ONLY for active/adjacent plain paragraphs on Native. */
+export const PARAGRAPH_LOOKAHEAD_MIN_CHARS = 112;
+export const PARAGRAPH_LOOKAHEAD_MAX_CHARS = 176;
+/** Cap non-paragraph cross-block transparent lookahead to <= 44 chars (~2 lines) for both mount timing AND pre-layout run budget. */
 export const CROSS_BLOCK_LOOKAHEAD_MAX_CHARS = 44;
-/** Extra leading headroom (in physical line heights) kept ahead of active line bottom so spring lag never touches the 16pt floor cushion even across paragraph breaks at 120cps. */
-export const SUBLINE_LEAD_LINES = 2.0;
+/** Extra leading headroom (in physical line heights) kept ahead of active line bottom so spring lag and network jitter never touch the 16pt floor cushion. */
+export const SUBLINE_LEAD_LINES = 3.0;
 /** Proportional backlog-drain horizons (ms): smooths 100ms bridge packets and glides gently to a finish. */
 export const PACER_DEJITTER_HORIZON_MS = 260;
 export const PACER_COMPLETE_HORIZON_MS = 460;
@@ -216,35 +216,38 @@ export function dynamicLookaheadForWave(waveWidth: number): number {
   );
 }
 
-/** Wider intra-paragraph transparent lookahead (~3.3 to ~5.4 lines) to cushion 2.0..3.0-line sub-line advance. */
+/** Wider plain-paragraph transparent lookahead (~4.6 to ~7.3 lines) to cushion 3.0..4.0-line sub-line advance across all screen widths. */
 export function dynamicParagraphLookaheadForWave(waveWidth: number): number {
   const safeWave = Number.isFinite(waveWidth) ? waveWidth : INK_WAVE_WIDTH;
   return Math.round(
-    Math.max(PARAGRAPH_LOOKAHEAD_MIN_CHARS, Math.min(PARAGRAPH_LOOKAHEAD_MAX_CHARS, safeWave * 0.9)),
+    Math.max(PARAGRAPH_LOOKAHEAD_MIN_CHARS, Math.min(PARAGRAPH_LOOKAHEAD_MAX_CHARS, safeWave * 1.25)),
   );
 }
 
 /**
  * Scope-isolated lookahead budget for `buildWaveInkRuns`:
- * - Unentered cross-block lookahead (`blockDisplayStart >= cursorDisplay`): capped at
- *   `min(baseLookahead, CROSS_BLOCK_LOOKAHEAD_MAX_CHARS)` (<= 44 chars) so mounting a
- *   dense short-line code block at distance 43 pre-lays out only ~1 char instead of dozens of lines.
- * - Active plain `paragraph`: uses `dynamicParagraphLookaheadForWave` (56..96 chars).
- * - Active non-paragraph blocks (`code`, `blockquote`, `bullet`, `ordered`, `heading`):
- *   keeps the compact `dynamicLookaheadForWave` (24..58 chars) budget.
+ * - When `allowWideParagraph` is true (Native plain-paragraph sub-line pacing is active):
+ *   plain `paragraph` blocks (both active and adjacent pre-mounted lookahead paragraphs)
+ *   share `dynamicParagraphLookaheadForWave` (112..176 chars) so `measuredHeight` never
+ *   hits a premature ceiling before the next paragraph mounts.
+ * - Non-paragraph blocks (`code`, `blockquote`, `bullet`, `ordered`, `heading`) OR when
+ *   `allowWideParagraph` is false (Web / non-paragraph context):
+ *   unentered cross-block mounts stay strictly capped at `min(baseLookahead, 44)` chars
+ *   and entered non-paragraph blocks stay on the compact `24..58`-char budget.
  */
 export function resolveBlockLookaheadChars(
   kind: InkBlockKind,
   blockDisplayStart: number,
   cursorDisplay: number,
   waveWidth: number,
+  allowWideParagraph = true,
 ): number {
   const baseLookahead = dynamicLookaheadForWave(waveWidth);
+  if (allowWideParagraph && kind === "paragraph") {
+    return dynamicParagraphLookaheadForWave(waveWidth);
+  }
   if (Number.isFinite(cursorDisplay) && blockDisplayStart >= cursorDisplay) {
     return Math.min(baseLookahead, CROSS_BLOCK_LOOKAHEAD_MAX_CHARS);
-  }
-  if (kind === "paragraph") {
-    return dynamicParagraphLookaheadForWave(waveWidth);
   }
   return baseLookahead;
 }
@@ -622,10 +625,24 @@ export function stepPacedSublineTarget(
 
   const baseSlope =
     slopeEma > 0 ? Math.max(slopeEma, textEstPtPerSec * 0.55) : textEstPtPerSec;
-  const capRatePtPerSec = baseSlope > 0 ? baseSlope * 1.22 + 8 : 75;
+  // When dense short paragraphs or high-density bursts push `safeRaw` more than
+  // 2 lines (42pt) ahead of `prev.pacedTarget`, add proportional smooth catch-up
+  // so height glides continuously instead of waiting for +37pt hard-floor snaps.
+  // Normal +16pt paragraph gaps stay well under 42pt (`excessBacklog === 0`).
+  const excessBacklog = Math.max(0, safeRaw - prev.pacedTarget - SMOOTH_HEIGHT_LINE_PX * 2);
+  const catchupRate = excessBacklog * 4.5;
+  const capRatePtPerSec = (baseSlope > 0 ? baseSlope * 1.18 + 4 : 75) + catchupRate;
   const maxStep = (capRatePtPerSec * clampedDt) / 1000;
-  // Never let the slew limiter hold `pacedTarget` below the real visible floor.
-  const pacedTarget = Math.min(safeRaw, Math.max(safeH, safeFloor, prev.pacedTarget + maxStep));
+  // Never let the slew limiter hold `pacedTarget` below the real visible floor plus
+  // 2 lines of spring headroom (`min(safeRaw, safeFloor + 42pt)`), so high-density
+  // short-paragraph bursts keep spring momentum smooth across odd/even 60Hz frames
+  // instead of stalling on hard-floor snaps. Normal long paragraphs stay 3 lines ahead (untouched).
+  const floorWithHeadroom =
+    safeFloor > 0 ? Math.min(safeRaw, safeFloor + SMOOTH_HEIGHT_LINE_PX * 2) : 0;
+  const pacedTarget = Math.min(
+    safeRaw,
+    Math.max(safeH, floorWithHeadroom, prev.pacedTarget + maxStep),
+  );
 
   return {
     pacedTarget,
@@ -1965,6 +1982,7 @@ export function countVisibleWaveBlocks(
   cursorDisplay: number,
   targetDisplay: number,
   lookaheadChars = 0,
+  paragraphLookaheadChars = 0,
 ): number {
   if (fullBlocks.length === 0 || targetDisplay <= 0) return 0;
   if (!Number.isFinite(cursorDisplay) || cursorDisplay >= targetDisplay) return fullBlocks.length;
@@ -1979,12 +1997,38 @@ export function countVisibleWaveBlocks(
     if (block.displayStart < reached) lo = mid + 1;
     else hi = mid;
   }
-  const crossBlockLookahead = Math.min(lookaheadChars, CROSS_BLOCK_LOOKAHEAD_MAX_CHARS);
-  if (crossBlockLookahead > 0 && lo > 0 && lo < fullBlocks.length) {
-    const nextBlock = fullBlocks[lo]!;
-    if (nextBlock.ink !== null && nextBlock.displayStart < Math.ceil(cursorDisplay + crossBlockLookahead)) {
-      return lo + 1;
+  if (lo > 0 && lo < fullBlocks.length) {
+    const activeBlock = fullBlocks[lo - 1]!;
+    let count = lo;
+    // Adjacent plain paragraphs on Native share the wide paragraph lookahead pool so
+    // `measuredHeight` never hits a premature ceiling at the end of a paragraph (or
+    // across short bridge paragraphs), while stopping immediately at any Rich or
+    // non-paragraph block.
+    if (
+      paragraphLookaheadChars > 0 &&
+      activeBlock.ink !== null &&
+      activeBlock.ink.kind === "paragraph"
+    ) {
+      const paraReach = Math.ceil(cursorDisplay + paragraphLookaheadChars);
+      while (count < fullBlocks.length) {
+        const nb = fullBlocks[count]!;
+        if (nb.ink === null || nb.ink.kind !== "paragraph") break;
+        if (nb.displayStart >= paraReach) break;
+        count += 1;
+      }
     }
+    // Continue checking `fullBlocks[count]` against the compact cross-block budget
+    // (<= 44 chars) even after spanning short bridge paragraphs, so a dense code block
+    // right behind a 5-char bridge still mounts on time and releases sub-line pacing
+    // early (Rich blocks are never pre-mounted).
+    const crossBlockLookahead = Math.min(lookaheadChars, CROSS_BLOCK_LOOKAHEAD_MAX_CHARS);
+    if (crossBlockLookahead > 0 && count < fullBlocks.length) {
+      const nextBlock = fullBlocks[count]!;
+      if (nextBlock.ink !== null && nextBlock.displayStart < Math.ceil(cursorDisplay + crossBlockLookahead)) {
+        count += 1;
+      }
+    }
+    return count;
   }
   return lo;
 }
