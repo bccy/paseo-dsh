@@ -175,19 +175,7 @@ export const SMOOTH_HEIGHT_VEL_EPSILON = 4;
 /** Keep gradient span count bounded (~21 steps) while preserving full silky ink-wave smoothness. */
 const INK_ALPHA_MERGE_TOLERANCE = 0.048;
 
-export interface BreathingFrameInput {
-  readonly rateCps: number;
-  readonly waveWidth: number;
-  readonly heightVelPtPerSec: number;
-  readonly heightGapPt: number;
-}
-
-/**
- * Self-regulating ink-wave width derived from constant per-glyph fade duration
- * (`rateCps * INK_GLYPH_FADE_MS`) with a smooth `tanh` soft-knee compression so
- * slow streams stay crisp (~18 chars / ~0.45s at 40cps), fast streams bloom across
- * ~3.5-4.5 lines, and extreme bursts never blur the whole screen.
- */
+/** Self-regulating ink-wave width (`rateCps * INK_GLYPH_FADE_MS`) with tanh soft-knee compression. */
 export function stepDynamicWaveWidth(
   currentWidth: number,
   rateCps: number,
@@ -252,42 +240,7 @@ export function resolveBlockLookaheadChars(
   return baseLookahead;
 }
 
-/**
- * Self-regulating cadence using exact integer vsync divisors (60Hz / 30Hz / 20Hz)
- * so 60Hz and 120Hz displays experience zero 3:2 pulldown alternation:
- * - Active vertical height glide (`heightGap >= 0.8pt` or `heightVel >= 10pt/s`):
- *   exact 60.000Hz (`1000 / 60` ms) for outer height smoothness while prose ink
- *   rendering stays decoupled at exact 30.000Hz inside `StreamingAssistantMessage`.
- * - Stationary horizontal ink fade: exact 30.000Hz (`1000 / 30` ms), breathing
- *   down to exact 20.000Hz (`1000 / 20` ms) on very slow streams.
- */
-export function computeBreathingFrameIntervalMs(input: BreathingFrameInput): number {
-  const rateCps = Number.isFinite(input.rateCps) && input.rateCps > 0 ? input.rateCps : 0;
-  const waveWidth =
-    Number.isFinite(input.waveWidth) && input.waveWidth > 0 ? input.waveWidth : INK_WAVE_WIDTH;
-  const heightVel =
-    Number.isFinite(input.heightVelPtPerSec) && input.heightVelPtPerSec > 0
-      ? input.heightVelPtPerSec
-      : 0;
-  const heightGap =
-    Number.isFinite(input.heightGapPt) && input.heightGapPt > 0 ? input.heightGapPt : 0;
-
-  if (heightGap >= 0.8 || heightVel >= 10) {
-    return INK_FAST_FRAME_INTERVAL_MS;
-  }
-
-  const peakAlphaSlopePerSec = (1.5 * rateCps) / Math.max(1, waveWidth);
-  if (peakAlphaSlopePerSec <= 1.45) {
-    return INK_CALM_FRAME_INTERVAL_MS;
-  }
-  return INK_FRAME_INTERVAL_MS;
-}
-
-/**
- * Exact discrete critically-damped spring step for streaming container height.
- * Automatically tightens natural frequency slightly on huge multi-paragraph jumps
- * while preserving zero overshoot on every step.
- */
+/** Exact discrete critically-damped spring step for streaming container height (zero overshoot). */
 export function stepSmoothHeight(
   currentHeight: number,
   currentVelocity: number,
@@ -2031,15 +1984,4 @@ export function countVisibleWaveBlocks(
     return count;
   }
   return lo;
-}
-
-/** O(log N) prefix selector returning all blocks reached by `cursorDisplay` with zero re-parsing. */
-export function selectVisibleWaveBlocks(
-  fullBlocks: readonly StreamingMarkdownBlock[],
-  cursorDisplay: number,
-  targetDisplay: number,
-): readonly StreamingMarkdownBlock[] {
-  const count = countVisibleWaveBlocks(fullBlocks, cursorDisplay, targetDisplay);
-  if (count <= 0) return [];
-  return count >= fullBlocks.length ? fullBlocks : fullBlocks.slice(0, count);
 }

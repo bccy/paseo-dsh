@@ -24,7 +24,6 @@ const {
   applyInlineStylesToRuns,
   buildWaveInkRuns,
   commonDisplayPrefixLen,
-  computeBreathingFrameIntervalMs,
   computeNativeLineFloorTargets,
   countVisibleWaveBlocks,
   createLiveStreamTracker,
@@ -40,7 +39,6 @@ const {
   resolveBlockLookaheadChars,
   retainedDisplayPrefixAfterMarkupStrip,
   sanitizeStreamingMarkdownPrefix,
-  selectVisibleWaveBlocks,
   shouldStreamAssistantMessage,
   snapUtf16GraphemeBoundary,
   splitStreamingMarkdownBlocks,
@@ -243,7 +241,7 @@ test("stepRevealPacer self-regulates speed from backlog without caps and is fram
   assert.equal(rate, 0);
 });
 
-test("splitStreamingMarkdownBlocks and selectVisibleWaveBlocks reuse prefix references O(log N)", () => {
+test("splitStreamingMarkdownBlocks and countVisibleWaveBlocks track prefix counts O(log N)", () => {
   const md = "# Title\n\nPlain line\n\n```ts\nconst a = 1;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
   const blocks = splitStreamingMarkdownBlocks(md);
   assert.equal(blocks.length, 4);
@@ -253,18 +251,10 @@ test("splitStreamingMarkdownBlocks and selectVisibleWaveBlocks reuse prefix refe
   assert.equal(blocks[3].ink, null);
 
   const totalDisp = totalBlockDisplayLength(blocks);
-  assert.equal(selectVisibleWaveBlocks(blocks, 0, totalDisp).length, 0);
-  const firstOnly = selectVisibleWaveBlocks(blocks, blocks[0].displayStart + 1, totalDisp);
-  assert.equal(firstOnly.length, 1);
-  assert.equal(firstOnly[0], blocks[0]);
-
-  const upToCode = selectVisibleWaveBlocks(blocks, blocks[2].displayStart + 1, totalDisp);
-  assert.equal(upToCode.length, 3);
-  assert.equal(upToCode[0], blocks[0]);
-  assert.equal(upToCode[1], blocks[1]);
-  assert.equal(upToCode[2], blocks[2]);
-
-  assert.equal(selectVisibleWaveBlocks(blocks, totalDisp, totalDisp), blocks);
+  assert.equal(countVisibleWaveBlocks(blocks, 0, totalDisp), 0);
+  assert.equal(countVisibleWaveBlocks(blocks, blocks[0].displayStart + 1, totalDisp), 1);
+  assert.equal(countVisibleWaveBlocks(blocks, blocks[2].displayStart + 1, totalDisp), 3);
+  assert.equal(countVisibleWaveBlocks(blocks, totalDisp, totalDisp), blocks.length);
 });
 
 test("updateStreamingMarkdownBlocks matches full splitStreamingMarkdownBlocks across every prefix and reuses settled block references", () => {
@@ -454,7 +444,7 @@ test("stepSmoothHeight chases line/block growth monotonically without overshoot 
   assert.deepEqual(shrunk, { height: 80, velocity: 0, settled: true });
 });
 
-test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wave lines and cadence", () => {
+test("stepDynamicWaveWidth and frame budgets self-regulate wave lines and 60/30/20Hz cadence", () => {
   // Slow streaming (40cps) stays around ~1.5 lines with soft visible leading ink.
   let slowW = INK_WAVE_WIDTH;
   for (let i = 0; i < 40; i += 1) slowW = stepDynamicWaveWidth(slowW, 40, 33);
@@ -469,41 +459,6 @@ test("stepDynamicWaveWidth and computeBreathingFrameIntervalMs self-regulate wav
   let extremeW = fastW;
   for (let i = 0; i < 40; i += 1) extremeW = stepDynamicWaveWidth(extremeW, 3000, 33);
   assert.ok(extremeW <= INK_WAVE_MAX_WIDTH && extremeW >= 155, `expected soft ceiling, got ${extremeW}`);
-
-  // Stationary horizontal ink snaps cleanly to 22fps (calm) or 30fps (normal) with zero 3:2 pulldown intervals.
-  const calmMs = computeBreathingFrameIntervalMs({
-    rateCps: 20,
-    waveWidth: slowW,
-    heightVelPtPerSec: 0,
-    heightGapPt: 0,
-  });
-  assert.equal(calmMs, INK_CALM_FRAME_INTERVAL_MS);
-
-  const normalHorizontalMs = computeBreathingFrameIntervalMs({
-    rateCps: 180,
-    waveWidth: 80,
-    heightVelPtPerSec: 0,
-    heightGapPt: 0,
-  });
-  assert.equal(normalHorizontalMs, INK_FRAME_INTERVAL_MS);
-
-  // Active vertical height glide holds exact 60.000Hz (`1000/60`) for outer height
-  // while prose ink remains decoupled at exact 30.000Hz inside `StreamingAssistantMessage`.
-  const wrapWakeMs = computeBreathingFrameIntervalMs({
-    rateCps: 80,
-    waveWidth: 50,
-    heightVelPtPerSec: 0,
-    heightGapPt: 21,
-  });
-  assert.equal(wrapWakeMs, INK_FAST_FRAME_INTERVAL_MS);
-
-  const tailGlideMs = computeBreathingFrameIntervalMs({
-    rateCps: 80,
-    waveWidth: 50,
-    heightVelPtPerSec: 15,
-    heightGapPt: 1.5,
-  });
-  assert.equal(tailGlideMs, INK_FAST_FRAME_INTERVAL_MS);
 
   // Combined cadence + phase-anchor gate verification: zero 3:2 pulldown alternation
   // on 60Hz (with ±0.8ms jitter) and 120Hz ProMotion displays across 60/30/20Hz tiers.
@@ -962,6 +917,20 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
     const prevPerfNow = performance.now;
     let fakeNow = 5000;
     performance.now = () => fakeNow;
+    const stepRaf = (dtMs = 0) => {
+      fakeNow += dtMs;
+      const [[id, cb]] = [...activeRafs.entries()];
+      activeRafs.delete(id);
+      cb(fakeNow);
+    };
+    const drainRaf = (dtMs, maxSteps, onStep) => {
+      for (let step = 0; step < maxSteps && activeRafs.size > 0; step += 1) {
+        stepRaf(dtMs);
+        if (onStep && onStep(step) === false) break;
+      }
+    };
+    const renderStream = (agentId, text, phase = "streaming", messageId) =>
+      renderMsg({ ...baseProps, agentId, item: { data: { text, phase, ...(messageId ? { messageId } : {}) } } });
     try {
       const decTree0 = renderMsg({
         ...baseProps,
@@ -1318,35 +1287,15 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       // 3e. Plain link deferred handoff: streams on ink wave (including while completing tail fade),
       //     then cleanly hands off to host RichMarkdownBlock once ink settles with animate=false and 0 new rAFs.
       const linkText = "- 正文入口：[assistant-stream.tsx](file:///workspace/demo/a.tsx) 后续正文";
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-link-handoff",
-        item: { data: { text: "- 正文入口：[assistant-stream.tsx](file:///workspace/demo", phase: "streaming", messageId: "msg-lh" } },
-      });
-      fakeNow += 1000 / 30;
-      const [[lhId1, lhCb1]] = [...activeRafs.entries()];
-      activeRafs.delete(lhId1);
-      lhCb1(fakeNow);
-      const lhMid = renderMsg({
-        ...baseProps,
-        agentId: "ag-link-handoff",
-        item: { data: { text: linkText, phase: "complete", messageId: "msg-lh" } },
-      });
+      renderStream("ag-link-handoff", "- 正文入口：[assistant-stream.tsx](file:///workspace/demo", "streaming", "msg-lh");
+      stepRaf(1000 / 30);
+      const lhMid = renderStream("ag-link-handoff", linkText, "complete", "msg-lh");
       const lhMidProse = lhMid?.props?.children?.props?.children?.props;
       assert.ok(lhMidProse.fullBlocks[0].ink !== null, "link block stays on ink wave while completion tail is still fading");
       assert.ok(activeRafs.size === 1, "completion tail keeps rAF running until ink finishes");
-      for (let step = 0; step < 60 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 30;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-      }
+      drainRaf(1000 / 30, 60);
       assert.equal(activeRafs.size, 0, "rAF stops cleanly once completion ink finishes");
-      const lhFinal = renderMsg({
-        ...baseProps,
-        agentId: "ag-link-handoff",
-        item: { data: { text: linkText, phase: "complete", messageId: "msg-lh" } },
-      });
+      const lhFinal = renderStream("ag-link-handoff", linkText, "complete", "msg-lh");
       const lhFinalProse = lhFinal?.props?.children?.props?.children;
       assert.equal(lhFinalProse.props.fullBlocks[0].ink, null, "settled completed link block hands off to host Markdown");
       const lhFinalChildren = lhFinalProse.type(lhFinalProse.props).props.children;
@@ -1354,99 +1303,35 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       assert.equal(activeRafs.size, 0, "completed link handoff must NOT restart rAF loop");
 
       // P1-01: link + trailing paragraph already settled BEFORE `phase: "complete"` arrives unchanged
-      // must hand off directly to host Markdown WITHOUT rolling cursor back or restarting rAF.
       const preSettledLink = "请看 [说明文档](https://example.com/very/long/url/path)\n\n第二段正文内容";
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-p1-01",
-        item: { data: { text: preSettledLink, phase: "streaming", messageId: "msg-p101" } },
-      });
-      for (let step = 0; step < 80 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 30;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-      }
+      renderStream("ag-p1-01", preSettledLink, "streaming", "msg-p101");
+      drainRaf(1000 / 30, 80);
       assert.equal(activeRafs.size, 0, "P1-01 setup: streaming link + trailing paragraph settled completely");
-      const p101Complete = renderMsg({
-        ...baseProps,
-        agentId: "ag-p1-01",
-        item: { data: { text: preSettledLink, phase: "complete", messageId: "msg-p101" } },
-      });
-      const p101Prose = p101Complete?.props?.children?.props?.children?.props;
+      const p101Prose = renderStream("ag-p1-01", preSettledLink, "complete", "msg-p101")?.props?.children?.props?.children?.props;
       assert.equal(p101Prose.fullBlocks[0].ink, null, "P1-01: settled link hands off to host Markdown on complete");
       assert.equal(p101Prose.visibleCount, 2, "P1-01: trailing paragraph stays visible without disappearing");
       assert.equal(p101Prose.effectiveCursor, Number.POSITIVE_INFINITY, "P1-01: cursor stays settled (no replay)");
       assert.equal(activeRafs.size, 0, "P1-01: complete handoff must NOT restart rAF");
 
-      // P1-02: cross-packet link formation where total display length stays equal (`A[文档]` -> `A[文档](u)后续`, 5 -> 5)
-      // or shrinks with new trailing chars (`A[文档]` -> `A[文档](u)新`, 5 -> 4) must fade new chars from 0.
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-p1-02-eq",
-        item: { data: { text: "A[文档]", phase: "streaming", messageId: "msg-p102a" } },
-      });
-      for (let step = 0; step < 60 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 30;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
+      // P1-02: cross-packet link formation with equal or shorter display length fades new chars from 0.
+      for (const [agId, msgId, nextText, expectedText] of [
+        ["ag-p1-02-eq", "msg-p102a", "A[文档](https://a.b)后续", "A文档后续"],
+        ["ag-p1-02-sh", "msg-p102b", "A[文档](https://a.b)新", "A文档新"],
+      ]) {
+        renderStream(agId, "A[文档]", "streaming", msgId);
+        drainRaf(1000 / 30, 60);
+        assert.equal(activeRafs.size, 0, `${agId} setup settled`);
+        const p = renderStream(agId, nextText, "streaming", msgId)?.props?.children?.props?.children?.props;
+        assert.equal(p.fullBlocks[0].ink?.text, expectedText);
+        assert.equal(p.effectiveCursor, 3, `${agId}: cursor maps to retained prefix 'A文档' (3)`);
+        assert.ok(p.effectiveSettled <= 3, `${agId}: settledFloor must not cover new suffix`);
+        assert.equal(activeRafs.size, 1, `${agId}: schedules rAF to fade new suffix`);
       }
-      assert.equal(activeRafs.size, 0, "P1-02 setup: A[文档] settled at display len 5");
-      const p102Eq = renderMsg({
-        ...baseProps,
-        agentId: "ag-p1-02-eq",
-        item: { data: { text: "A[文档](https://a.b)后续", phase: "streaming", messageId: "msg-p102a" } },
-      });
-      const p102EqProse = p102Eq?.props?.children?.props?.children?.props;
-      assert.equal(p102EqProse.fullBlocks[0].ink?.text, "A文档后续");
-      assert.equal(p102EqProse.effectiveCursor, 3, "P1-02 equal-len: cursor maps to retained prefix 'A文档' (3)");
-      assert.ok(p102EqProse.effectiveSettled <= 3, `P1-02 equal-len: settledFloor must not cover new '后续', got ${p102EqProse.effectiveSettled}`);
-      assert.equal(activeRafs.size, 1, "P1-02 equal-len: schedules rAF to fade new '后续'");
 
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-p1-02-sh",
-        item: { data: { text: "A[文档]", phase: "streaming", messageId: "msg-p102b" } },
-      });
-      for (let step = 0; step < 60 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 30;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-      }
-      const p102Sh = renderMsg({
-        ...baseProps,
-        agentId: "ag-p1-02-sh",
-        item: { data: { text: "A[文档](https://a.b)新", phase: "streaming", messageId: "msg-p102b" } },
-      });
-      const p102ShProse = p102Sh?.props?.children?.props?.children?.props;
-      assert.equal(p102ShProse.fullBlocks[0].ink?.text, "A文档新");
-      assert.equal(p102ShProse.effectiveCursor, 3, "P1-02 shorter-len: cursor maps to retained prefix 'A文档' (3)");
-      assert.ok(p102ShProse.effectiveSettled <= 3, "P1-02 shorter-len: settledFloor must not cover new '新'");
-      assert.equal(activeRafs.size, 1, "P1-02 shorter-len: schedules rAF to fade new '新'");
-
-      // Unclosed `*` after a Latin char (`Markdown*斜体`, `- Markdown*斜体`, or mixed
-      // `[文档](url) ... Markdown*斜体`) MUST stay on the Ink path from frame 1 (keeping
-      // literal `*` until closing `*` arrives) instead of transiently flipping to Rich
-      // and interrupting mount fade-ins. Already-shown prefix stays solid while new `后续` fades.
+      // Unclosed `*` after a Latin char stays on Ink from frame 1 while new suffix fades from 0.
       for (const [agKey, msgKey, part1, part2, expectedInkText, expectedRetained] of [
-        [
-          "ag-ink-italic-para",
-          "msg-i2i-p",
-          "这是正文 Markdown*斜体",
-          "这是正文 Markdown*斜体*后续",
-          "这是正文 Markdown斜体后续",
-          15,
-        ],
-        [
-          "ag-ink-italic-bullet",
-          "msg-i2i-b",
-          "- Markdown*斜体",
-          "- Markdown*斜体*后续",
-          "Markdown斜体后续",
-          10,
-        ],
+        ["ag-ink-italic-para", "msg-i2i-p", "这是正文 Markdown*斜体", "这是正文 Markdown*斜体*后续", "这是正文 Markdown斜体后续", 15],
+        ["ag-ink-italic-bullet", "msg-i2i-b", "- Markdown*斜体", "- Markdown*斜体*后续", "Markdown斜体后续", 10],
         [
           "ag-ink-italic-mixed-link",
           "msg-i2i-ml",
@@ -1456,190 +1341,73 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
           "文档 这是已经显示的长段正文 Markdown斜体".length,
         ],
       ]) {
-        const initTree = renderMsg({
-          ...baseProps,
-          agentId: agKey,
-          item: { data: { text: part1, phase: "streaming", messageId: msgKey } },
-        });
-        assert.ok(
-          initTree?.props?.children?.props?.children?.props?.fullBlocks[0].ink !== null,
-          `${agKey}: unclosed '*' after Latin char must stay on Ink path (no transient Rich flip)`,
-        );
-        for (let step = 0; step < 60 && activeRafs.size > 0; step += 1) {
-          fakeNow += 1000 / 30;
-          const [[id, cb]] = [...activeRafs.entries()];
-          activeRafs.delete(id);
-          cb(fakeNow);
-        }
-        const flipped = renderMsg({
-          ...baseProps,
-          agentId: agKey,
-          item: { data: { text: part2, phase: "streaming", messageId: msgKey } },
-        });
-        const flippedProse = flipped?.props?.children?.props?.children?.props;
+        const initTree = renderStream(agKey, part1, "streaming", msgKey);
+        assert.ok(initTree?.props?.children?.props?.children?.props?.fullBlocks[0].ink !== null, `${agKey}: stays on Ink`);
+        drainRaf(1000 / 30, 60);
+        const flippedProse = renderStream(agKey, part2, "streaming", msgKey)?.props?.children?.props?.children?.props;
         assert.equal(flippedProse.fullBlocks[0].ink?.text, expectedInkText);
         assert.equal(flippedProse.visibleCount, 1, `${agKey}: closing italic keeps block visible`);
-        assert.equal(
-          flippedProse.effectiveCursor,
-          expectedRetained,
-          `${agKey}: retains visible prefix (${expectedRetained}) without replaying from 0`,
-        );
-        assert.ok(
-          flippedProse.effectiveSettled <= expectedRetained,
-          `${agKey}: settledFloor does not leak into newly appended suffix`,
-        );
+        assert.equal(flippedProse.effectiveCursor, expectedRetained, `${agKey}: retains visible prefix (${expectedRetained})`);
+        assert.ok(flippedProse.effectiveSettled <= expectedRetained, `${agKey}: settledFloor does not leak into suffix`);
         assert.equal(activeRafs.size, 1, `${agKey}: schedules rAF for newly appended suffix`);
       }
 
-      // Continuous 3-packet streaming (`prose` -> `+ Markdown*斜体` -> `+ *后续`, ~100ms apart):
-      // stays on Ink throughout with ZERO transient RichMarkdownBlock flip, never replays shown prose,
-      // and fades only trailing `后续` smoothly from 0.
+      // Continuous 3-packet streaming (`prose` -> `+ Markdown*斜体` -> `+ *后续`, ~100ms apart).
       const tri1 = "这是一段已经完全显示的长正文内容，用于验证三连包连续切换，";
       const tri2 = tri1 + "Markdown*斜体";
       const tri3 = tri2 + "*后续";
       const triExpectedRetained = (tri1 + "Markdown斜体").length;
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-tri-ink",
-        item: { data: { text: tri1, phase: "streaming", messageId: "msg-tri" } },
-      });
-      for (let step = 0; step < 80 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 30;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-      }
-      const triMidTree = renderMsg({
-        ...baseProps,
-        agentId: "ag-tri-ink",
-        item: { data: { text: tri2, phase: "streaming", messageId: "msg-tri" } },
-      });
-      assert.ok(
-        triMidTree?.props?.children?.props?.children?.props?.fullBlocks[0].ink !== null,
-        "3-packet stream stays on Ink (never flips transiently to Rich on unclosed '*')",
-      );
-      for (let step = 0; step < 3 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 30;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-      }
-      const triBackTree = renderMsg({
-        ...baseProps,
-        agentId: "ag-tri-ink",
-        item: { data: { text: tri3, phase: "streaming", messageId: "msg-tri" } },
-      });
-      const triBackProse = triBackTree?.props?.children?.props?.children?.props;
+      renderStream("ag-tri-ink", tri1, "streaming", "msg-tri");
+      drainRaf(1000 / 30, 80);
+      assert.ok(renderStream("ag-tri-ink", tri2, "streaming", "msg-tri")?.props?.children?.props?.children?.props?.fullBlocks[0].ink !== null);
+      drainRaf(1000 / 30, 3);
+      const triBackProse = renderStream("ag-tri-ink", tri3, "streaming", "msg-tri")?.props?.children?.props?.children?.props;
       assert.equal(triBackProse.fullBlocks[0].ink?.text, tri1 + "Markdown斜体后续");
-      assert.ok(
-        triBackProse.effectiveCursor >= tri1.length && triBackProse.effectiveCursor <= triExpectedRetained,
-        `3-packet stream keeps earlier prose visible without replaying (cursor=${triBackProse.effectiveCursor})`,
-      );
-      assert.ok(
-        triBackProse.effectiveSettled >= tri1.length - 1 && triBackProse.effectiveSettled <= triExpectedRetained,
-        `3-packet stream keeps tri1 settled while new suffix fades (settled=${triBackProse.effectiveSettled})`,
-      );
+      assert.ok(triBackProse.effectiveCursor >= tri1.length && triBackProse.effectiveCursor <= triExpectedRetained);
+      assert.ok(triBackProse.effectiveSettled >= tri1.length - 1 && triBackProse.effectiveSettled <= triExpectedRetained);
       assert.equal(activeRafs.size, 1, "3-packet stream schedules rAF for trailing '后续'");
 
-      // Multi-paragraph unclosed `*` while paragraph 1 is STILL mid-fade:
-      // paragraph 2 (`Markdown*斜体` -> `Markdown*斜体*后续`) stays on Ink throughout,
-      // never triggers a Rich mount fade-in, never snaps paragraph 1 OR paragraph 2 to alpha=1,
-      // and retires cleanly once complete.
+      // Multi-paragraph unclosed `*` while paragraph 1 is STILL mid-fade.
       const mp1 = "第一段正在渐显尚未完全落定的中文正文内容用于测试跨段护栏。";
       const mpPart1 = `${mp1}\n\nMarkdown*斜体`;
       const mpPart2 = `${mp1}\n\nMarkdown*斜体*后续`;
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-mp-ink",
-        item: { data: { text: mpPart1, phase: "streaming", messageId: "msg-mp-ink" } },
-      });
+      renderStream("ag-mp-ink", mpPart1, "streaming", "msg-mp-ink");
       let mpMidProse = null;
-      for (let step = 0; step < 30 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 30;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-        const t = renderMsg({
-          ...baseProps,
-          agentId: "ag-mp-ink",
-          item: { data: { text: mpPart1, phase: "streaming", messageId: "msg-mp-ink" } },
-        });
-        mpMidProse = t?.props?.children?.props?.children?.props;
-        if (mpMidProse && mpMidProse.effectiveCursor > mp1.length + 2) break;
-      }
+      drainRaf(1000 / 30, 30, () => {
+        mpMidProse = renderStream("ag-mp-ink", mpPart1, "streaming", "msg-mp-ink")?.props?.children?.props?.children?.props;
+        return !(mpMidProse && mpMidProse.effectiveCursor > mp1.length + 2);
+      });
       assert.ok(mpMidProse && mpMidProse.fullBlocks[1].ink !== null, "paragraph 2 stays on Ink from frame 1");
       assert.ok(mpMidProse.effectiveSettled < mp1.length, "setup: paragraph 1 still mid-fade");
       const settledBeforeFlip = mpMidProse.effectiveSettled;
-      const mpFlipped = renderMsg({
-        ...baseProps,
-        agentId: "ag-mp-ink",
-        item: { data: { text: mpPart2, phase: "streaming", messageId: "msg-mp-ink" } },
-      });
-      const mpFlipProse = mpFlipped?.props?.children?.props?.children?.props;
+      const mpFlipProse = renderStream("ag-mp-ink", mpPart2, "streaming", "msg-mp-ink")?.props?.children?.props?.children?.props;
       assert.equal(mpFlipProse.effectiveSettled, settledBeforeFlip, "paragraph 1 settledFloor untouched");
-      const p1Runs = buildWaveInkRuns(
-        mpFlipProse.fullBlocks[0].ink.text,
-        mpFlipProse.fullBlocks[0].displayStart,
-        mpFlipProse.effectiveCursor,
-        mpFlipProse.effectiveSettled,
-        mpFlipProse.activeWaveWidth,
-        mpFlipProse.activeLookahead,
-        mpFlipProse.activeTailWaves,
-      );
-      assert.ok(p1Runs.some((r) => r.alpha > 0 && r.alpha < 0.995), "paragraph 1 remains mid-fade");
-      const p2Runs = buildWaveInkRuns(
-        mpFlipProse.fullBlocks[1].ink.text,
-        mpFlipProse.fullBlocks[1].displayStart,
-        mpFlipProse.effectiveCursor,
-        mpFlipProse.effectiveSettled,
-        mpFlipProse.activeWaveWidth,
-        mpFlipProse.activeLookahead,
-        mpFlipProse.activeTailWaves,
-      );
-      assert.ok(
-        p2Runs.some((r) => r.alpha > 0 && r.alpha < 0.995),
-        `paragraph 2 itself continues fading smoothly instead of snapping to alpha=1, got ${JSON.stringify(p2Runs)}`,
-      );
-      for (let step = 0; step < 80 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 30;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
+      for (const bi of [0, 1]) {
+        const b = mpFlipProse.fullBlocks[bi];
+        const bRuns = buildWaveInkRuns(
+          b.ink.text,
+          b.displayStart,
+          mpFlipProse.effectiveCursor,
+          mpFlipProse.effectiveSettled,
+          mpFlipProse.activeWaveWidth,
+          mpFlipProse.activeLookahead,
+          mpFlipProse.activeTailWaves,
+        );
+        assert.ok(bRuns.some((r) => r.alpha > 0 && r.alpha < 0.995), `paragraph ${bi + 1} stays mid-fade`);
       }
+      drainRaf(1000 / 30, 80);
       assert.equal(activeRafs.size, 0, "multi-paragraph ink stream retires cleanly to idle");
 
-      // P1-02 component regression: after prose fully settles (`rate = 0`), resuming with a
-      // sudden +240-char burst must ramp smoothly from ~42 cps instead of jumping ~13+ chars on frame 1.
+      // P1-02 component regression: resuming +240 chars after `rate = 0` ramps gently from ~42 cps.
       const baseResume = "静止前的已收敛短句。";
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-zero-resume",
-        item: { data: { text: baseResume, phase: "streaming", messageId: "msg-zr" } },
-      });
-      for (let step = 0; step < 60 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 30;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-      }
+      renderStream("ag-zero-resume", baseResume, "streaming", "msg-zr");
+      drainRaf(1000 / 30, 60);
       assert.equal(activeRafs.size, 0, "P1-02 setup: short prose settled with rate=0");
-      const hugeResume = baseResume + "突发大包续写测试正文内容".repeat(20); // +240 chars
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-zero-resume",
-        item: { data: { text: hugeResume, phase: "streaming", messageId: "msg-zr" } },
-      });
+      const hugeResume = baseResume + "突发大包续写测试正文内容".repeat(20);
+      renderStream("ag-zero-resume", hugeResume, "streaming", "msg-zr");
       assert.equal(activeRafs.size, 1, "P1-02: resuming +240 chars restarts rAF");
-      fakeNow += 1000 / 30;
-      const [[zrId, zrCb]] = [...activeRafs.entries()];
-      activeRafs.delete(zrId);
-      zrCb(fakeNow);
-      const zrAfter1 = renderMsg({
-        ...baseProps,
-        agentId: "ag-zero-resume",
-        item: { data: { text: hugeResume, phase: "streaming", messageId: "msg-zr" } },
-      });
-      const zrCursor1 = zrAfter1?.props?.children?.props?.children?.props?.effectiveCursor;
+      stepRaf(1000 / 30);
+      const zrCursor1 = renderStream("ag-zero-resume", hugeResume, "streaming", "msg-zr")?.props?.children?.props?.children?.props?.effectiveCursor;
       assert.ok(
         zrCursor1 - baseResume.length > 0 && zrCursor1 - baseResume.length <= 4,
         `P1-02: frame 1 after rate=0 +240-char burst must advance gently (<= 4 chars), got +${(zrCursor1 - baseResume.length).toFixed(2)}`,
@@ -1679,250 +1447,100 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       // Run rAF until prose + sub-line height (61pt) settle while still streaming (simulating a pause).
       let prevSubH = 45;
       let maxDownwardBounce = 0;
-      for (let step = 0; step < 120 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 60;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-        const curTree = renderMsg({
-          ...baseProps,
-          agentId: "ag-subline-lifecycle",
-          item: { data: { text: subText1, phase: "streaming", messageId: "msg-sub-1" } },
-        });
-        const curH = curTree?.props?.style?.height;
+      drainRaf(1000 / 60, 120, () => {
+        const curH = renderStream("ag-subline-lifecycle", subText1, "streaming", "msg-sub-1")?.props?.style?.height;
         if (typeof curH === "number") {
           if (curH < prevSubH) maxDownwardBounce = Math.max(maxDownwardBounce, prevSubH - curH);
           prevSubH = curH;
         }
-      }
+      });
       assert.equal(activeRafs.size, 0, "sub-line streaming pause retires rAF cleanly once prose + 61pt target settle");
       assert.equal(maxDownwardBounce, 0, "streaming sub-line glide must be strictly monotonic upward (0pt bounce)");
-      assert.ok(
-        prevSubH >= 60 && prevSubH <= 62,
-        `streaming pause stays at active sub-line target (~61pt) without prematurely jumping to 66pt, got ${prevSubH}`,
-      );
+      assert.ok(prevSubH >= 60 && prevSubH <= 62, `streaming pause stays at ~61pt, got ${prevSubH}`);
 
-      // Now receive `phase: "complete"` with final line still unfinished (~61pt < 66pt natural height):
-      // height MUST wake rAF, glide monotonically UPWARD to 66pt (0pt downward rebound), then release clip.
-      const subComplete0 = renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-lifecycle",
-        item: { data: { text: subText1, phase: "complete", messageId: "msg-sub-1" } },
-      });
-      assert.equal(
-        subComplete0?.props?.children?.props?.children?.props?.allowSublineTarget,
-        false,
-        "phase=complete disables sub-line cap so target returns monotonically upward to natural measuredHeight",
-      );
-      assert.equal(activeRafs.size, 1, "complete at 61pt < 66pt wakes rAF to finish the remaining +5pt upward glide");
+      const subComplete0 = renderStream("ag-subline-lifecycle", subText1, "complete", "msg-sub-1");
+      assert.equal(subComplete0?.props?.children?.props?.children?.props?.allowSublineTarget, false);
+      assert.equal(activeRafs.size, 1, "complete at 61pt < 66pt wakes rAF for remaining +5pt upward glide");
       let completeRebound = 0;
       let lastCompleteH = prevSubH;
       let finalCompleteTree = subComplete0;
-      for (let step = 0; step < 90 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 60;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-        finalCompleteTree = renderMsg({
-          ...baseProps,
-          agentId: "ag-subline-lifecycle",
-          item: { data: { text: subText1, phase: "complete", messageId: "msg-sub-1" } },
-        });
+      drainRaf(1000 / 60, 90, () => {
+        finalCompleteTree = renderStream("ag-subline-lifecycle", subText1, "complete", "msg-sub-1");
         const hNow = finalCompleteTree?.props?.style?.height;
         if (typeof hNow === "number") {
           if (hNow < lastCompleteH) completeRebound = Math.max(completeRebound, lastCompleteH - hNow);
           lastCompleteH = hNow;
         }
-      }
+      });
       assert.equal(completeRebound, 0, "completion must have ZERO downward rebound (0pt)");
       assert.equal(activeRafs.size, 0, "completion glides to natural height and leaves 0 active rAFs");
-      assert.equal(
-        finalCompleteTree?.props?.style,
-        undefined,
-        "settled completion releases height clip to exact unconstrained natural height",
-      );
+      assert.equal(finalCompleteTree?.props?.style, undefined, "settled completion releases height clip");
 
       // Trailing RichMarkdownBlock & orientation width-change boundary:
       const subRichText1 = "普通段落第一行文字内容";
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-rich-release",
-        item: { data: { text: subRichText1, phase: "streaming", messageId: "msg-sub-rich" } },
-      });
-      fakeNow += 1000 / 30;
-      const [[subRichInitId, subRichInitCb]] = [...activeRafs.entries()];
-      activeRafs.delete(subRichInitId);
-      subRichInitCb(fakeNow);
-      const subRichTree0 = renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-rich-release",
-        item: { data: { text: subRichText1, phase: "streaming", messageId: "msg-sub-rich" } },
-      });
-      const subRichInner0 = subRichTree0?.props?.children;
+      renderStream("ag-subline-rich-release", subRichText1, "streaming", "msg-sub-rich");
+      stepRaf(1000 / 30);
+      const subRichInner0 = renderStream("ag-subline-rich-release", subRichText1, "streaming", "msg-sub-rich")?.props?.children;
       subRichInner0.props.onLayout({ nativeEvent: { layout: { height: 45, width: 340 } } });
       subRichInner0.props.onLayout({ nativeEvent: { layout: { height: 140, width: 340 } } });
       subRichInner0.props.children.props.onNativeVisibleBottom(0, 37, 58, 52);
-      // Append a trailing RichMarkdownBlock (`[**复杂链接**](https://example.com)`):
-      // while cursor is still in paragraph 0 (`visibleCount === 1`), Rich block is not mounted yet;
-      // the instant cursor reaches block 1 (`visibleCount === 2`), `allowSublineTarget` flips false
-      // and height chases all the way to measuredHeight (140pt) without clipping at 52pt.
       const subRichFull = `${subRichText1}\n\n[**复杂链接**](https://example.com)`;
-      const subRichTree1 = renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-rich-release",
-        item: { data: { text: subRichFull, phase: "streaming", messageId: "msg-sub-rich" } },
-      });
       assert.equal(
-        subRichTree1?.props?.children?.props?.children?.props?.visibleCount,
+        renderStream("ag-subline-rich-release", subRichFull, "streaming", "msg-sub-rich")?.props?.children?.props?.children?.props?.visibleCount,
         1,
-        "RichMarkdownBlock waits until cursor reaches it (never pre-mounted in lookahead)",
+        "RichMarkdownBlock waits until cursor reaches it",
       );
       let sawRichRelease = false;
       let reachedRichH = 0;
-      for (let step = 0; step < 160 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 60;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-        const t = renderMsg({
-          ...baseProps,
-          agentId: "ag-subline-rich-release",
-          item: { data: { text: subRichFull, phase: "streaming", messageId: "msg-sub-rich" } },
-        });
-        const proseProps = t?.props?.children?.props?.children?.props;
-        if (proseProps && proseProps.visibleCount >= 2) {
-          assert.equal(
-            proseProps.allowSublineTarget,
-            false,
-            "trailing RichMarkdownBlock immediately disables sub-line cap once mounted",
-          );
+      drainRaf(1000 / 60, 160, () => {
+        const t = renderStream("ag-subline-rich-release", subRichFull, "streaming", "msg-sub-rich");
+        const p = t?.props?.children?.props?.children?.props;
+        if (p && p.visibleCount >= 2) {
+          assert.equal(p.allowSublineTarget, false, "trailing RichMarkdownBlock disables sub-line cap once mounted");
           sawRichRelease = true;
         }
         if (typeof t?.props?.style?.height === "number") reachedRichH = t.props.style.height;
-      }
-      assert.equal(sawRichRelease, true, "cursor reached trailing RichMarkdownBlock and released sub-line cap");
-      assert.ok(
-        reachedRichH >= 139,
-        `trailing RichMarkdownBlock must chase all the way to measuredHeight (140pt), got ${reachedRichH}`,
-      );
+      });
+      assert.equal(sawRichRelease, true, "cursor reached trailing RichMarkdownBlock");
+      assert.ok(reachedRichH >= 139, `trailing RichMarkdownBlock chases to 140pt, got ${reachedRichH}`);
 
       // Width/orientation change resets monotonic sublineTargetFloor cleanly:
       const subRotText = "用于验证横竖屏宽度变化重置行内占位单调下界的普通段落内容测试文本。";
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-rotate",
-        item: { data: { text: subRotText, phase: "streaming", messageId: "msg-sub-rot" } },
-      });
-      fakeNow += 1000 / 30;
-      const [[subRotInitId, subRotInitCb]] = [...activeRafs.entries()];
-      activeRafs.delete(subRotInitId);
-      subRotInitCb(fakeNow);
-      const subRotTree0 = renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-rotate",
-        item: { data: { text: subRotText, phase: "streaming", messageId: "msg-sub-rot" } },
-      });
-      const subRotInner0 = subRotTree0?.props?.children;
+      renderStream("ag-subline-rotate", subRotText, "streaming", "msg-sub-rot");
+      stepRaf(1000 / 30);
+      const subRotInner0 = renderStream("ag-subline-rotate", subRotText, "streaming", "msg-sub-rot")?.props?.children;
       subRotInner0.props.onLayout({ nativeEvent: { layout: { height: 66, width: 320 } } });
       subRotInner0.props.onLayout({ nativeEvent: { layout: { height: 108, width: 320 } } });
       subRotInner0.props.children.props.onNativeVisibleBottom(0, 79, 100, 96);
-      // Rotate to wider container (640pt): inner height shrinks to 66pt; floor must reset cleanly without clipping or lockup.
       subRotInner0.props.onLayout({ nativeEvent: { layout: { height: 66, width: 640 } } });
-      const subRotAfter = renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-rotate",
-        item: { data: { text: subRotText, phase: "streaming", messageId: "msg-sub-rot" } },
-      });
-      assert.ok(
-        (subRotAfter?.props?.style?.height ?? 66) <= 66,
-        `width rotation to 640pt resets height <= 66pt, got ${subRotAfter?.props?.style?.height}`,
-      );
+      const subRotAfter = renderStream("ag-subline-rotate", subRotText, "streaming", "msg-sub-rot");
+      assert.ok((subRotAfter?.props?.style?.height ?? 66) <= 66, `width rotation resets height <= 66pt, got ${subRotAfter?.props?.style?.height}`);
 
-      // 3h. Adjacent plain paragraph transparent lookahead handoff (P1 regression):
-      //     Short paragraph 0 (40% line width -> 45.4pt sub-line cap) fully pauses ->
-      //     append `\n\n` + paragraph 1 -> while paragraph 1 is STILL transparent in lookahead
-      //     (visibleChars === 0), old paragraph 0's cap MUST release immediately so height
-      //     smoothly pre-absorbs the paragraph gap + first line BEFORE paragraph 1 becomes visible ->
-      //     no single-frame +28.6pt jump when paragraph 1's first glyph hits alpha >= 0.05 ->
-      //     stale callbacks from paragraph 0 (blockOffset=0) are rejected ->
-      //     complete finishes with 0pt downward rebound and 0 active rAFs.
+      // 3h. Adjacent plain paragraph transparent lookahead handoff:
       const adjPara0 = "短段落测试。";
       const adjPara1 = "第二段正文内容，用来验证跨段透明预排版提前吸收段间距与首行高度。";
       const adjFull = `${adjPara0}\n\n${adjPara1}`;
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-adj-para",
-        item: { data: { text: adjPara0, phase: "streaming", messageId: "msg-adj" } },
-      });
-      fakeNow += 1000 / 30;
-      {
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-      }
-      const adjTree0 = renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-adj-para",
-        item: { data: { text: adjPara0, phase: "streaming", messageId: "msg-adj" } },
-      });
-      const adjInner0 = adjTree0?.props?.children;
-      // Paragraph 0 natural height = 45pt (12 top + 21 line + 12 bottom), 40% line width -> sublineTargetPt = 45.4pt.
+      renderStream("ag-subline-adj-para", adjPara0, "streaming", "msg-adj");
+      stepRaf(1000 / 30);
+      const adjInner0 = renderStream("ag-subline-adj-para", adjPara0, "streaming", "msg-adj")?.props?.children;
       adjInner0.props.onLayout({ nativeEvent: { layout: { height: 45, width: 340 } } });
       adjInner0.props.children.props.onNativeVisibleBottom(0, 37, 37, 45.4);
-      // Let paragraph 0 fully settle & pause.
-      for (let step = 0; step < 80 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 60;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-        renderMsg({
-          ...baseProps,
-          agentId: "ag-subline-adj-para",
-          item: { data: { text: adjPara0, phase: "streaming", messageId: "msg-adj" } },
-        });
-      }
+      drainRaf(1000 / 60, 80, () => { renderStream("ag-subline-adj-para", adjPara0, "streaming", "msg-adj"); });
       assert.equal(activeRafs.size, 0, "3h setup: short paragraph 0 settled cleanly at 45pt");
 
-      // Now append `\n\n` + paragraph 1: block 1 pre-mounts in transparent lookahead (`visibleCount === 2`).
-      // Inner layout grows to 103pt (45 + 16 gap + 42 two lines).
-      // Because paragraph 0 already completed its text, the cursor enters paragraph 1 on frame 1 and
-      // paragraph 1 reports its sub-line target (`cursorCharsInBlock > 0`, even while `visibleChars === 0`)
-      // so height glides smoothly across the gap without surging to full lookahead or snapping +28.6pt.
-      const adjTree1 = renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-adj-para",
-        item: { data: { text: adjFull, phase: "streaming", messageId: "msg-adj" } },
-      });
+      const adjTree1 = renderStream("ag-subline-adj-para", adjFull, "streaming", "msg-adj");
       const adjProse1 = adjTree1?.props?.children?.props?.children?.props;
       assert.equal(adjProse1.visibleCount, 2, "3h: paragraph 1 pre-mounts in lookahead immediately");
-      assert.equal(
-        adjProse1.allowSublineTarget,
-        true,
-        "3h: adjacent plain paragraphs keep continuous sub-line handoff active (no premature surge to full lookahead)",
-      );
+      assert.equal(adjProse1.allowSublineTarget, true, "3h: adjacent plain paragraphs keep continuous sub-line handoff");
       adjTree1.props.children.props.onLayout({ nativeEvent: { layout: { height: 103, width: 340 } } });
 
-      // Step frames: on step 0 cursor enters paragraph 1 (`visibleChars === 0`, `cursorCharsInBlock > 0`)
-      // and paragraph 1 immediately reports its sublineTargetPt (`bottomPt = 0, subline = 86`) from cached geometry!
-      // Verify height ALREADY glides smoothly upward during the transparent window, stale blockOffset=0 callbacks
-      // are rejected, and there is ZERO single-frame ~28.6pt jump when paragraph 1 becomes visible.
       let adjPrevH = 45;
       let adjMaxStep = 0;
       let adjMaxBounce = 0;
       let preVisibleH = 45;
-      let reportedPara1Subline = false;
-      let reportedPara1Floor = false;
       const para1Offset = adjProse1.fullBlocks[1].startOffset;
-      for (let step = 0; step < 90 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 60;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-        const curTree = renderMsg({
-          ...baseProps,
-          agentId: "ag-subline-adj-para",
-          item: { data: { text: adjFull, phase: "streaming", messageId: "msg-adj" } },
-        });
+      drainRaf(1000 / 60, 90, (step) => {
+        const curTree = renderStream("ag-subline-adj-para", adjFull, "streaming", "msg-adj");
         const curH = curTree?.props?.style?.height;
         if (typeof curH === "number") {
           adjMaxStep = Math.max(adjMaxStep, curH - adjPrevH);
@@ -1930,100 +1548,46 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
           adjPrevH = curH;
         }
         const curProse = curTree?.props?.children?.props?.children?.props;
-        // Frame 1 into paragraph 1 (still `visibleChars === 0`): report sublineTargetPt with `bottomPt = 0`.
-        if (!reportedPara1Subline && step === 0 && curProse?.onNativeVisibleBottom) {
-          reportedPara1Subline = true;
-          curProse.onNativeVisibleBottom(para1Offset, 0, 0, 86);
-        }
-        if (step === 4) {
-          preVisibleH = adjPrevH;
-        }
-        // Once paragraph 1's first glyph crosses alpha >= 0.05 (~step 5), report visible bottom (74pt)
-        // and verify stale blockOffset=0 callbacks are rejected.
-        if (!reportedPara1Floor && step === 5 && curProse?.onNativeVisibleBottom) {
-          reportedPara1Floor = true;
+        if (step === 0 && curProse?.onNativeVisibleBottom) curProse.onNativeVisibleBottom(para1Offset, 0, 0, 86);
+        if (step === 4) preVisibleH = adjPrevH;
+        if (step === 5 && curProse?.onNativeVisibleBottom) {
           curProse.onNativeVisibleBottom(0, 37, 37, 45.4); // stale block 0
           curProse.onNativeVisibleBottom(para1Offset, 74, 95, 92); // live block 1
         }
-      }
-      assert.ok(
-        preVisibleH > 55,
-        `3h: spring must already pre-absorb gap + first line before paragraph 1 floor arrives (got ${preVisibleH}pt)`,
-      );
-      assert.ok(
-        adjMaxStep <= 14,
-        `3h: cross-paragraph handoff must have ZERO single-frame ~28.6pt jump (maxStep=${adjMaxStep.toFixed(2)}pt)`,
-      );
+      });
+      assert.ok(preVisibleH > 55, `3h: spring pre-absorbs gap before para 1 floor arrives (got ${preVisibleH}pt)`);
+      assert.ok(adjMaxStep <= 14, `3h: cross-paragraph handoff maxStep=${adjMaxStep.toFixed(2)}pt <= 14pt`);
       assert.equal(adjMaxBounce, 0, "3h: cross-paragraph streaming glide has 0pt downward bounce");
 
-      // Complete on paragraph 1 (e.g. stopped at 86pt < 103pt natural height):
-      // glides monotonically upward to 103pt, 0pt rebound, 0 active rAFs.
-      const adjComplete0 = renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-adj-para",
-        item: { data: { text: adjFull, phase: "complete", messageId: "msg-adj" } },
-      });
       let adjCompleteBounce = 0;
       let adjCompleteLastH = adjPrevH;
-      let adjFinalTree = adjComplete0;
-      for (let step = 0; step < 90 && activeRafs.size > 0; step += 1) {
-        fakeNow += 1000 / 60;
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-        adjFinalTree = renderMsg({
-          ...baseProps,
-          agentId: "ag-subline-adj-para",
-          item: { data: { text: adjFull, phase: "complete", messageId: "msg-adj" } },
-        });
+      let adjFinalTree = renderStream("ag-subline-adj-para", adjFull, "complete", "msg-adj");
+      drainRaf(1000 / 60, 90, () => {
+        adjFinalTree = renderStream("ag-subline-adj-para", adjFull, "complete", "msg-adj");
         const hNow = adjFinalTree?.props?.style?.height;
         if (typeof hNow === "number") {
           if (hNow < adjCompleteLastH) adjCompleteBounce = Math.max(adjCompleteBounce, adjCompleteLastH - hNow);
           adjCompleteLastH = hNow;
         }
-      }
+      });
       assert.equal(adjCompleteBounce, 0, "3h: complete after cross-paragraph handoff has 0pt downward rebound");
       assert.equal(activeRafs.size, 0, "3h: complete leaves 0 active rAFs");
       assert.equal(adjFinalTree?.props?.style, undefined, "3h: complete releases height clip cleanly");
 
-      // 3i. Trailing non-paragraph Ink block (dense code block) releases sublineTarget EARLY
-      //     during transparent lookahead (whereas empty code block does not prematurely release).
+      // 3i. Trailing non-paragraph Ink block releases sublineTarget EARLY (empty code block does not).
       const paraCodePrefix = "短段落准备进入代码块。";
       const paraWithEmptyCode = `${paraCodePrefix}\n\n\`\`\`js\n`;
       const paraWithDenseCode = `${paraCodePrefix}\n\n\`\`\`js\n${Array.from({ length: 12 }, (_, i) => `f${i}()`).join("\n")}\n\`\`\``;
-      renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-code-early",
-        item: { data: { text: paraWithEmptyCode, phase: "streaming", messageId: "msg-sc" } },
-      });
-      fakeNow += 1000 / 30;
-      {
-        const [[id, cb]] = [...activeRafs.entries()];
-        activeRafs.delete(id);
-        cb(fakeNow);
-      }
-      const scEmptyTree = renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-code-early",
-        item: { data: { text: paraWithEmptyCode, phase: "streaming", messageId: "msg-sc" } },
-      });
+      renderStream("ag-subline-code-early", paraWithEmptyCode, "streaming", "msg-sc");
+      stepRaf(1000 / 30);
       assert.equal(
-        scEmptyTree?.props?.children?.props?.children?.props?.allowSublineTarget,
+        renderStream("ag-subline-code-early", paraWithEmptyCode, "streaming", "msg-sc")?.props?.children?.props?.children?.props?.allowSublineTarget,
         true,
         "3i: empty trailing code fence does NOT prematurely disable paragraph sub-line target",
       );
-      const scDenseTree = renderMsg({
-        ...baseProps,
-        agentId: "ag-subline-code-early",
-        item: { data: { text: paraWithDenseCode, phase: "streaming", messageId: "msg-sc" } },
-      });
-      const scDenseProse = scDenseTree?.props?.children?.props?.children?.props;
+      const scDenseProse = renderStream("ag-subline-code-early", paraWithDenseCode, "streaming", "msg-sc")?.props?.children?.props?.children?.props;
       assert.equal(scDenseProse.visibleCount, 2, "3i: dense code block pre-mounts in lookahead");
-      assert.equal(
-        scDenseProse.allowSublineTarget,
-        false,
-        "3i: non-empty trailing code block releases paragraph sub-line cap EARLY before cursor crosses in",
-      );
+      assert.equal(scDenseProse.allowSublineTarget, false, "3i: non-empty trailing code block releases sub-line cap early");
 
       // 3j. P1-01 + dense short-paragraph dual-reporter complete-backlog regression:
       //     12 short paragraphs (~8 chars each, total natural height 460pt) mounted inside the
