@@ -15,6 +15,7 @@ const {
   INK_WAVE_MAX_WIDTH,
   INK_WAVE_MIN_WIDTH,
   INK_WAVE_WIDTH,
+  NATIVE_SCROLL_MIN_STEP_PT,
   applyInlineStylesToRuns,
   buildWaveInkRuns,
   commonDisplayPrefixLen,
@@ -27,6 +28,7 @@ const {
   isStandaloneMarkdownImage,
   parseInkBlock,
   parseSimpleInlineSpans,
+  quantizeNativeScrollHeight,
   recordPauseTailWave,
   retainedDisplayPrefixAfterMarkupStrip,
   sanitizeStreamingMarkdownPrefix,
@@ -1119,16 +1121,24 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       });
       assert.equal(p12Reports.length, 0, "pure lookahead emits nothing before becoming active");
       // Now block becomes active with line 1 visible — WITHOUT re-firing onTextLayout!
+      // Cached `(blockTop, lines)` MUST emit line 1 bottom AND predict upcoming line 2 bottom
+      // when `visibleChars + predictedAdvanceChars` crosses into line 2.
       renderInk({
         ...p12Children[1].props,
         runs: [
           { text: "第二段两行内容", alpha: 0.6 },
           { text: "测试长度足够换行", alpha: 0 },
         ],
-        onNativeVisibleBottom: (off, btm) => p12Reports.push([off, btm]),
+        predictedAdvanceChars: 4,
+        onNativeVisibleBottom: (off, btm, pred) => p12Reports.push([off, btm, pred]),
       });
       assert.equal(p12Reports.length, 1, "P1-02: advancing visibleChars emits cached line 1 bottom without new onTextLayout");
       assert.equal(p12Reports[0][1], 40 + 21 + 4, "line 1 bottom = blockTop(40) + line1(21) + safety(4)");
+      assert.equal(
+        p12Reports[0][2],
+        40 + 42 + 4,
+        "cached linesRef predicts upcoming line 2 bottom (~80ms ahead) before wave enters line 2",
+      );
       // Advance into line 2 — still WITHOUT re-firing onTextLayout!
       renderInk({
         ...p12Children[1].props,
@@ -1136,10 +1146,46 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
           { text: "第二段两行内容测试", alpha: 0.6 },
           { text: "长度足够换行", alpha: 0 },
         ],
-        onNativeVisibleBottom: (off, btm) => p12Reports.push([off, btm]),
+        predictedAdvanceChars: 4,
+        onNativeVisibleBottom: (off, btm, pred) => p12Reports.push([off, btm, pred]),
       });
       assert.equal(p12Reports.length, 2, "P1-02: advancing into line 2 recomputes line 2 bottom from cached lines");
       assert.equal(p12Reports[1][1], 40 + 42 + 4, "line 2 bottom = blockTop(40) + line2(42) + safety(4)");
+      assert.equal(p12Reports[1][2], 40 + 42 + 4, "predicted bottom stays >= visible bottom on line 2");
+
+      // Short-line code block cap: even with `predictedAdvanceChars=28` spanning 5 short lines,
+      // prediction MUST advance at most ONE physical line past the visible line (line 1, never line 4).
+      const shortCodeReports = [];
+      const shortCodeEl = renderInk({
+        ...p12Children[1].props,
+        kind: "code",
+        runs: [
+          { text: "a()\n", alpha: 0.6 },
+          { text: "b()\nc()\nd()\ne()", alpha: 0 },
+        ],
+        predictedAdvanceChars: 28,
+        onNativeVisibleBottom: (off, btm, pred) => shortCodeReports.push([off, btm, pred]),
+      });
+      shortCodeEl.props.onLayout({ nativeEvent: { layout: { y: 20 } } });
+      shortCodeEl.props.children.props.onTextLayout({
+        nativeEvent: {
+          lines: [
+            { text: "a()\n", y: 0, height: 19 },
+            { text: "b()\n", y: 19, height: 19 },
+            { text: "c()\n", y: 38, height: 19 },
+            { text: "d()\n", y: 57, height: 19 },
+            { text: "e()", y: 76, height: 19 },
+          ],
+        },
+      });
+      const lastShortCode = shortCodeReports[shortCodeReports.length - 1];
+      assert.ok(lastShortCode, "short-line code block emitted layout prediction");
+      assert.equal(lastShortCode[1], 20 + 12 + 19 + 4, "visible bottom is line 0");
+      assert.equal(
+        lastShortCode[2],
+        20 + 12 + 38 + 4,
+        "prediction MUST cap at +1 physical line (line 1 = 74pt), never leaping to line 4",
+      );
       states.length = 0; states.push(...savedArr.s);
       refs.length = 0; refs.push(...savedArr.r);
       memos.length = 0; memos.push(...savedArr.m);
@@ -1848,6 +1894,7 @@ test("smooth S-curve burst acceleration gate: sudden +240/+400 bursts (cruising,
     let targetH = 42;
     let floorH = 42;
     let trueFloorH = 42;
+    let predFloorH = 42;
     const floorQueue = [];
 
     const rates = [];
@@ -1867,19 +1914,26 @@ test("smooth S-curve burst acceleration gate: sudden +240/+400 bursts (cruising,
         // Realistic discrete wraps (20 chars/line) + paragraph gaps (+16pt every 80 chars).
         const reached = Math.min(target, cur + lookahead);
         targetH = Math.max(targetH, Math.ceil(reached / 20) * 21 + Math.floor(reached / 80) * 16);
-        // Low-alpha visible bottom (`alpha >= 0.05` => `t >= 0.13`) + 4pt descent cushion.
+        // Low-alpha visible bottom (`alpha >= 0.05` => `t >= 0.13`) + 4pt descent cushion,
+        // plus next-physical-line (+1 line capped) predicted bottom.
         const visChar = Math.max(0, cur - wave * 0.13);
-        const rawFloor = Math.ceil(visChar / 20) * 21 + Math.floor(visChar / 80) * 16 + 4;
+        const visLine = Math.ceil(visChar / 20);
+        const rawFloor = visLine * 21 + Math.floor(visChar / 80) * 16 + 4;
+        const predChar = Math.min(reached, visChar + Math.max(4, Math.min(28, Math.round((rate * 0.08) / 4) * 4)));
+        const predLine = Math.min(Math.ceil(reached / 20), visLine + 1, Math.max(visLine, Math.ceil(predChar / 20)));
+        const rawPred = Math.max(rawFloor, predLine * 21 + Math.floor(predChar / 80) * 16 + 4);
         trueFloorH = Math.max(trueFloorH, rawFloor);
-        floorQueue.push({ at: f + floorDelayFrames, val: rawFloor });
+        floorQueue.push({ at: f + floorDelayFrames, val: rawFloor, pred: rawPred });
       }
       while (floorQueue.length > 0 && floorQueue[0].at <= f) {
-        floorH = Math.max(floorH, floorQueue.shift().val);
+        const item = floorQueue.shift();
+        floorH = Math.max(floorH, item.val);
+        predFloorH = Math.max(predFloorH, item.pred);
       }
       const safeFloor = Math.min(targetH, floorH);
       const trueSafeFloor = Math.min(targetH, trueFloorH);
       const springOnly = stepSmoothHeight(h, v, targetH, dt60).height;
-      const hs = stepHeightWithFloor(h, v, targetH, floorH, dt60);
+      const hs = stepHeightWithFloor(h, v, targetH, floorH, dt60, predFloorH);
       if (hs.height === safeFloor && springOnly < safeFloor) {
         hardFloorHits += 1;
         maxHardFloorShiftPt = Math.max(maxHardFloorShiftPt, safeFloor - springOnly);
@@ -1934,5 +1988,55 @@ test("smooth S-curve burst acceleration gate: sudden +240/+400 bursts (cruising,
   assert.ok(
     Math.abs(one.cursorUtf16 - h2.cursorUtf16) < 0.1,
     `trapezoidal burst cursor must be frame-rate invariant (${one.cursorUtf16.toFixed(3)} vs ${h2.cursorUtf16.toFixed(3)})`,
+  );
+});
+
+test("native scroll quantization (>0.5pt threshold) and predicted next-line floor keep iOS scroll commits clean", () => {
+  assert.ok(NATIVE_SCROLL_MIN_STEP_PT > 0.5, "min native scroll commit must strictly exceed RN 0.5pt threshold");
+  const round3x = (pt) => Math.round(pt * 3) / 3;
+  const round2x = (pt) => Math.round(pt * 2) / 2;
+
+  // @3x iPhone: a +0.333pt mid-motion step is held back instead of being silently discarded
+  // by iOS RCTScrollViewComponentView (`ABS(deltaY) > 0.5`), then commits cleanly at +0.667pt.
+  let committed3x = 100;
+  committed3x = quantizeNativeScrollHeight(100.33, committed3x, 120, false, true, round3x);
+  assert.equal(committed3x, 100, "@3x holds back +0.333pt sub-threshold delta mid-motion");
+  committed3x = quantizeNativeScrollHeight(100.67, committed3x, 120, false, true, round3x);
+  assert.ok(committed3x - 100 > 0.5, `@3x commits once accumulated >0.5pt, got ${committed3x}`);
+  // Final settled frame always commits exact target even if remainder < 0.6pt.
+  const settled3x = quantizeNativeScrollHeight(120, 119.67, 120, true, true, round3x);
+  assert.equal(settled3x, 120, "settled frame commits exact final target height");
+
+  // @2x iPhone/iPad: +0.5pt mid-motion delta is held back (RN uses strict `> 0.5`), commits at +1.0pt.
+  let committed2x = 100;
+  committed2x = quantizeNativeScrollHeight(100.5, committed2x, 120, false, true, round2x);
+  assert.equal(committed2x, 100, "@2x holds back exact +0.5pt delta (strict > 0.5 in RN)");
+  committed2x = quantizeNativeScrollHeight(101.0, committed2x, 120, false, true, round2x);
+  assert.equal(committed2x, 101, "@2x commits once accumulated to +1.0pt > 0.5pt");
+
+  // Web commits every physical-pixel step immediately (no RN >0.5pt anchor filter).
+  const webStep = quantizeNativeScrollHeight(100.33, 100, 120, false, false, round3x);
+  assert.ok(webStep > 100, "Web commits sub-0.5pt pixel steps immediately");
+
+  // Predicted next-line floor softly lifts the spring ahead of the wrap WITHOUT hard-snapping
+  // to the predicted line (hard safety floor still applies only to actually-visible `visibleFloor`),
+  // AND even a tall predicted floor (`h=69, measured=145, visible=48, predicted=124`) stays
+  // strictly bounded per frame instead of jumping +29pt on frame 1.
+  const dt60 = 1000 / 60;
+  const withoutPred = stepHeightWithFloor(65, 0, 120, 65, dt60, 0);
+  const withPred = stepHeightWithFloor(65, 0, 120, 65, dt60, 86);
+  assert.ok(
+    withPred.height > withoutPred.height,
+    `predicted next-line floor (86pt) must softly lift spring ahead of wrap (${withoutPred.height.toFixed(2)} -> ${withPred.height.toFixed(2)})`,
+  );
+  assert.ok(
+    withPred.height < 86,
+    `predicted floor must NEVER hard-snap height to 86pt (got ${withPred.height.toFixed(2)})`,
+  );
+  const tallPredStep = stepHeightWithFloor(69, 0, 145, 48, dt60, 124);
+  const tallPredDelta = tallPredStep.height - 69;
+  assert.ok(
+    tallPredDelta <= 12,
+    `tall predicted floor must stay smoothly capped per 60Hz frame (<= 12pt), got +${tallPredDelta.toFixed(2)}pt`,
   );
 });

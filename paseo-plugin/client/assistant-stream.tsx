@@ -29,6 +29,7 @@ import {
   countVisibleWaveBlocks,
   dynamicLookaheadForWave,
   inkChromeAlpha,
+  quantizeNativeScrollHeight,
   recordPauseTailWave,
   retainedDisplayPrefixAfterMarkupStrip,
   sanitizeStreamingMarkdownPrefix,
@@ -321,8 +322,10 @@ interface InkBlockViewProps {
   blockOffset?: number;
   /** Attach lightweight native layout/line caching on the 1-2 trailing active/lookahead blocks. */
   trackNativeGeometry?: boolean;
-  /** Native-only visible-bottom reporter attached ONLY to the single trailing active block. */
-  onNativeVisibleBottom?: (blockOffset: number, bottomPt: number) => void;
+  /** Native-only visible-bottom + ~80ms predicted-next-line reporter attached ONLY to the trailing active block. */
+  onNativeVisibleBottom?: (blockOffset: number, bottomPt: number, predictedBottomPt?: number) => void;
+  /** Quantized (~80ms ahead) character advance used with cached `linesRef` to predict the next wrapped line. */
+  predictedAdvanceChars?: number;
 }
 
 const InkBlockView = memo(function InkBlockView({
@@ -344,20 +347,29 @@ const InkBlockView = memo(function InkBlockView({
   blockOffset = 0,
   trackNativeGeometry = false,
   onNativeVisibleBottom,
+  predictedAdvanceChars = 0,
 }: InkBlockViewProps): ReactElement {
   const blockTopRef = useRef<number | null>(null);
   const linesRef = useRef<ReadonlyArray<{ text?: string; y: number; height: number }>>([]);
   const lastReportedRef = useRef<number>(-1);
+  const lastPredictedRef = useRef<number>(-1);
   const shouldMeasureNative =
     Platform?.OS !== "web" && runs !== null && (trackNativeGeometry || onNativeVisibleBottom !== undefined);
   let visibleChars = 0;
+  let laidOutChars = 0;
   if (shouldMeasureNative && runs !== null) {
     for (let i = 0; i < runs.length; i += 1) {
-      if (runs[i]!.alpha >= VISIBLE_FLOOR_ALPHA_MIN) visibleChars += runs[i]!.text.length;
+      const rLen = runs[i]!.text.length;
+      laidOutChars += rLen;
+      if (runs[i]!.alpha >= VISIBLE_FLOOR_ALPHA_MIN) visibleChars += rLen;
     }
   }
+  const predictedChars =
+    visibleChars > 0 ? Math.min(laidOutChars, visibleChars + Math.max(0, predictedAdvanceChars)) : 0;
   const visibleCharsRef = useRef<number>(visibleChars);
   visibleCharsRef.current = visibleChars;
+  const predictedCharsRef = useRef<number>(predictedChars);
+  predictedCharsRef.current = predictedChars;
   const reporterRef = useRef<typeof onNativeVisibleBottom>(onNativeVisibleBottom);
   reporterRef.current = onNativeVisibleBottom;
   const blockOffsetRef = useRef<number>(blockOffset);
@@ -368,34 +380,57 @@ const InkBlockView = memo(function InkBlockView({
     const blockTop = blockTopRef.current;
     const lines = linesRef.current;
     const visChars = visibleCharsRef.current;
+    const predChars = predictedCharsRef.current;
     if (!report || blockTop === null || lines.length === 0 || visChars <= 0) return;
     let acc = 0;
-    let targetLine = lines[lines.length - 1]!;
+    let targetLineIdx = lines.length - 1;
+    let predictedLineIdx = lines.length - 1;
+    let foundVis = false;
     for (let i = 0; i < lines.length; i += 1) {
       const ln = lines[i]!;
       acc += typeof ln.text === "string" ? ln.text.length : 0;
-      targetLine = ln;
-      if (acc >= visChars) break;
+      if (!foundVis && acc >= visChars) {
+        targetLineIdx = i;
+        foundVis = true;
+      }
+      if (acc >= predChars) {
+        predictedLineIdx = i;
+        break;
+      }
     }
+    // Cap lookahead prediction to at most ONE physical line past the current
+    // visible line so short-line code blocks or multi-line quotes never jump
+    // several lines ahead on a single frame.
+    const clampedPredictedIdx = Math.min(lines.length - 1, targetLineIdx + 1, Math.max(targetLineIdx, predictedLineIdx));
+    const targetLine = lines[targetLineIdx]!;
+    const predictedLine = lines[clampedPredictedIdx]!;
     if (Number.isFinite(targetLine.y) && Number.isFinite(targetLine.height)) {
       const padExtra = kind === "code" || kind === "blockquote" ? 12 : 0;
       const nextBottom =
         Math.ceil(blockTop + padExtra + targetLine.y + targetLine.height) + VISIBLE_BOTTOM_SAFETY_PX;
-      if (nextBottom !== lastReportedRef.current) {
+      const nextPredicted =
+        Number.isFinite(predictedLine.y) && Number.isFinite(predictedLine.height)
+          ? Math.max(
+              nextBottom,
+              Math.ceil(blockTop + padExtra + predictedLine.y + predictedLine.height) + VISIBLE_BOTTOM_SAFETY_PX,
+            )
+          : nextBottom;
+      if (nextBottom !== lastReportedRef.current || nextPredicted !== lastPredictedRef.current) {
         lastReportedRef.current = nextBottom;
-        report(blockOffsetRef.current, nextBottom);
+        lastPredictedRef.current = nextPredicted;
+        report(blockOffsetRef.current, nextBottom, nextPredicted);
       }
     }
   };
 
   // RN 0.86 ParagraphEventEmitter skips emitting `onTextLayout` when line metrics
   // are unchanged (e.g. alpha advancing over already pre-laid-out transparent text).
-  // Recompute from cached `(blockTop, lines)` whenever `visibleChars` advances.
+  // Recompute both visible & ~80ms predicted line bottoms from cached `(blockTop, lines)`.
   useEffect(() => {
     if (shouldMeasureNative && onNativeVisibleBottom !== undefined && visibleChars > 0) {
       emitNativeVisibleBottom();
     }
-  }, [shouldMeasureNative, onNativeVisibleBottom, visibleChars]);
+  }, [shouldMeasureNative, onNativeVisibleBottom, visibleChars, predictedChars]);
 
   const handleBlockLayout = shouldMeasureNative
     ? (e: LayoutChangeEvent) => {
@@ -608,7 +643,8 @@ interface ProseBlocksContentProps {
   surface2Color: string;
   borderColor: string;
   paragraphGap: number;
-  onNativeVisibleBottom?: (blockOffset: number, bottomPt: number) => void;
+  onNativeVisibleBottom?: (blockOffset: number, bottomPt: number, predictedBottomPt?: number) => void;
+  predictedAdvanceChars?: number;
 }
 
 interface SettledBlockCache {
@@ -651,6 +687,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
   borderColor,
   paragraphGap,
   onNativeVisibleBottom,
+  predictedAdvanceChars = 0,
 }: ProseBlocksContentProps): ReactElement {
   const settledCacheRef = useRef<SettledBlockCache | null>(null);
   if (settledCacheRef.current === null) {
@@ -819,6 +856,7 @@ const ProseBlocksContent = memo(function ProseBlocksContent({
               (Number.isFinite(effectiveCursor) && block.displayStart >= effectiveCursor))
           }
           onNativeVisibleBottom={i === lastCursorBlockIdx ? onNativeVisibleBottom : undefined}
+          predictedAdvanceChars={i === lastCursorBlockIdx ? predictedAdvanceChars : 0}
         />,
       );
       continue;
@@ -907,6 +945,7 @@ export function StreamingAssistantMessage({
     heightSettledAfterComplete: boolean;
     measuredHeight: number;
     visibleBottomHeight: number;
+    predictedBottomHeight: number;
     visibleBottomBlockOffset: number;
     displayHeight: number;
     heightVel: number;
@@ -1057,6 +1096,7 @@ export function StreamingAssistantMessage({
         heightSettledAfterComplete: isComplete,
         measuredHeight: 0,
         visibleBottomHeight: 0,
+        predictedBottomHeight: 0,
         visibleBottomBlockOffset: -1,
         displayHeight: 0,
         heightVel: 0,
@@ -1228,6 +1268,7 @@ export function StreamingAssistantMessage({
       }
       s.richScanIdx = 0;
       s.visibleBottomHeight = 0;
+      s.predictedBottomHeight = 0;
       s.visibleBottomBlockOffset = -1;
     } else if (targetLen > prev && s.cursorFloat > prev) {
       const paused = recordPauseTailWave(s.tailWaves, s.settledFloor, prev, s.cursorFloat, s.waveWidth);
@@ -1276,6 +1317,7 @@ export function StreamingAssistantMessage({
       ) {
         s.measuredHeight = nextH;
         s.displayHeight = nextH;
+        s.lastRenderedHeight = roundToPhysicalPixel(nextH);
         s.heightVel = 0;
         return;
       }
@@ -1283,6 +1325,7 @@ export function StreamingAssistantMessage({
         s.measuredHeight = nextH;
         if (s.displayHeight > nextH) {
           s.displayHeight = nextH;
+          s.lastRenderedHeight = roundToPhysicalPixel(nextH);
           s.heightVel = 0;
           setLayoutWake((v) => (v + 1) & 0x7fffffff);
         }
@@ -1299,22 +1342,27 @@ export function StreamingAssistantMessage({
   );
 
   const handleNativeVisibleBottom = useCallback(
-    (blockOffset: number, bottomPt: number) => {
+    (blockOffset: number, bottomPt: number, predictedBottomPt?: number) => {
       if (!Number.isFinite(bottomPt) || bottomPt <= 0) return;
       // Ignore stale late layout callbacks from an earlier block once a newer block is active.
       if (blockOffset < s.visibleBottomBlockOffset) return;
       s.visibleBottomBlockOffset = blockOffset;
       s.visibleBottomHeight = bottomPt;
+      const safePredicted =
+        typeof predictedBottomPt === "number" && Number.isFinite(predictedBottomPt) && predictedBottomPt > bottomPt
+          ? predictedBottomPt
+          : bottomPt;
+      s.predictedBottomHeight = safePredicted;
       // Never mutate `s.displayHeight` directly from an async layout callback
       // (that caused +21pt sawtooth snaps during bursts); let the 60Hz VSync
-      // spring glide smoothly up to `visibleBottomHeight` instead.
+      // spring glide smoothly up to `visibleBottomHeight` / `predictedBottomHeight`.
       if (
         s.everStreamed &&
         !s.heightSettledAfterComplete &&
         s.measuredHeight > 0 &&
         s.rafId === null &&
         s.delayTimer === null &&
-        s.displayHeight < Math.min(s.measuredHeight, bottomPt) - SMOOTH_HEIGHT_EPSILON_PT
+        s.displayHeight < Math.min(s.measuredHeight, safePredicted) - SMOOTH_HEIGHT_EPSILON_PT
       ) {
         setLayoutWake((v) => (v + 1) & 0x7fffffff);
       }
@@ -1347,7 +1395,9 @@ export function StreamingAssistantMessage({
           s.heightSettledAfterComplete = true;
         }
         s.displayHeight = s.measuredHeight;
+        s.lastRenderedHeight = s.measuredHeight > 0 ? roundToPhysicalPixel(s.measuredHeight) : 0;
         s.visibleBottomHeight = 0;
+        s.predictedBottomHeight = 0;
         s.heightVel = 0;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
       } else if (isComplete && !textNeedsLoop && parseStreaming) {
@@ -1432,10 +1482,12 @@ export function StreamingAssistantMessage({
           s.heightSettledAfterComplete = true;
         }
         s.displayHeight = s.measuredHeight;
+        s.lastRenderedHeight = s.measuredHeight > 0 ? roundToPhysicalPixel(s.measuredHeight) : 0;
         s.heightVel = 0;
         s.lastFrame = null;
         s.lastInkStepMs = null;
         s.visibleBottomHeight = 0;
+        s.predictedBottomHeight = 0;
         s.visibleBottomBlockOffset = -1;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
@@ -1542,17 +1594,26 @@ export function StreamingAssistantMessage({
           s.measuredHeight,
           s.visibleBottomHeight,
           hDt,
+          s.predictedBottomHeight,
         );
         s.displayHeight = hStep.height;
         s.heightVel = hStep.velocity;
         heightDone = hStep.settled;
-        const nextRenderedHeight = roundToPhysicalPixel(s.displayHeight);
+        const nextRenderedHeight = quantizeNativeScrollHeight(
+          s.displayHeight,
+          s.lastRenderedHeight,
+          s.measuredHeight,
+          heightDone,
+          Platform?.OS !== "web",
+          roundToPhysicalPixel,
+        );
         if (nextRenderedHeight !== s.lastRenderedHeight) {
           s.lastRenderedHeight = nextRenderedHeight;
           heightVisiblyChanged = true;
         }
       } else if (!heightActive) {
         s.displayHeight = s.measuredHeight;
+        if (s.measuredHeight > 0) s.lastRenderedHeight = roundToPhysicalPixel(s.measuredHeight);
         s.heightVel = 0;
       }
 
@@ -1564,6 +1625,7 @@ export function StreamingAssistantMessage({
         s.lastFrame = null;
         s.lastInkStepMs = null;
         s.visibleBottomHeight = 0;
+        s.predictedBottomHeight = 0;
         s.visibleBottomBlockOffset = -1;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
@@ -1620,10 +1682,20 @@ export function StreamingAssistantMessage({
     hasRaf &&
     (!isComplete || textNeedsLoop || heightNeedsLoop);
   const keepHeightClip = trackNativeFloor && s.measuredHeight > 0;
-  const clippedHeight = keepHeightClip ? roundToPhysicalPixel(s.displayHeight) : undefined;
-  if (clippedHeight !== undefined) {
+  // Use the quantized `lastRenderedHeight` so 30Hz prose re-renders never leak a
+  // sub-0.5pt height delta to iOS `RCTScrollViewComponentView` between 60Hz commits.
+  const clippedHeight = keepHeightClip
+    ? s.lastRenderedHeight > 0
+      ? s.lastRenderedHeight
+      : roundToPhysicalPixel(s.displayHeight)
+    : undefined;
+  if (clippedHeight !== undefined && s.lastRenderedHeight === 0) {
     s.lastRenderedHeight = clippedHeight;
   }
+  // Quantized (~80ms ahead) character stride for cached `linesRef` next-line prediction.
+  const predictedAdvanceChars = trackNativeFloor
+    ? Math.max(4, Math.min(28, Math.round(((s.rate > 0 ? s.rate : 42) * 0.08) / 4) * 4))
+    : 0;
 
   return (
     <View
@@ -1667,6 +1739,7 @@ export function StreamingAssistantMessage({
           borderColor={borderColor}
           paragraphGap={paragraphGap}
           onNativeVisibleBottom={trackNativeFloor ? handleNativeVisibleBottom : undefined}
+          predictedAdvanceChars={predictedAdvanceChars}
         />
       </View>
     </View>

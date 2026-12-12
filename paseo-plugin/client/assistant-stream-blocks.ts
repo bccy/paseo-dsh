@@ -141,6 +141,15 @@ const PACER_ACCEL_EXP_RATE = 5.3;
 const PACER_ACCEL_BASE_CPS_PER_SEC = 500;
 const VISIBLE_FLOOR_CUSHION_BAND_PT = 16;
 const VISIBLE_FLOOR_PULL_TAU_MS = 36;
+const PREDICTED_FLOOR_MAX_OMEGA_BOOST = 3.5;
+/**
+ * Minimum native height commit step (> 0.5pt) so every committed height change
+ * crosses BOTH RN iOS `RCTScrollViewComponentView.mm:1111` (`ABS(deltaY) > 0.5`,
+ * which discards smaller deltas without accumulating remainder) AND LegendList's
+ * `isNativeLayoutNoise` (~0.468pt at @3x). Sub-threshold deltas stay intact inside
+ * `displayHeight` and commit cleanly once accumulated past this threshold.
+ */
+export const NATIVE_SCROLL_MIN_STEP_PT = 0.6;
 export const INK_TAIL_SETTLE_MS = INK_GLYPH_FADE_MS;
 export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
@@ -284,9 +293,10 @@ export function stepSmoothHeight(
 
 /**
  * Unified 60Hz height step combining the adaptive critically-damped spring,
- * an early soft pre-chase cushion (16pt ahead of `visibleFloorHeight`), and a
- * final hard safety floor so visible glyphs (`alpha >= 0.05`) are never clipped
- * while normal playback glides cleanly past wraps without sawtooth snaps.
+ * an early soft pre-chase cushion (16pt ahead of `Math.max(visibleFloorHeight,
+ * predictedFloorHeight)`), and a final hard safety floor on `visibleFloorHeight`
+ * so visible glyphs (`alpha >= 0.05`) are never clipped while cached line
+ * prediction absorbs upcoming wraps ~80ms BEFORE the wave crosses into them.
  */
 export function stepHeightWithFloor(
   currentHeight: number,
@@ -294,6 +304,7 @@ export function stepHeightWithFloor(
   measuredHeight: number,
   visibleFloorHeight: number,
   dtMs: number,
+  predictedFloorHeight = 0,
 ): SmoothHeightStep {
   if (!Number.isFinite(measuredHeight) || measuredHeight <= 0) {
     return { height: 0, velocity: 0, settled: true };
@@ -302,7 +313,29 @@ export function stepHeightWithFloor(
     Number.isFinite(visibleFloorHeight) && visibleFloorHeight > 0
       ? Math.min(measuredHeight, visibleFloorHeight)
       : 0;
-  const hStep = stepSmoothHeight(currentHeight, currentVelocity, measuredHeight, dtMs);
+  const safePredicted =
+    Number.isFinite(predictedFloorHeight) && predictedFloorHeight > 0
+      ? Math.min(measuredHeight, predictedFloorHeight)
+      : 0;
+
+  // Gently pre-tighten spring angular frequency (bounded within SMOOTH_HEIGHT_MAX_OMEGA)
+  // when the cached next physical line (`safePredicted`) sits ahead of `currentHeight`,
+  // preserving pure C1 second-order spring dynamics with zero position-step jerk.
+  let omegaOverride: number | undefined;
+  if (safePredicted > currentHeight && measuredHeight > currentHeight) {
+    const gap = measuredHeight - currentHeight;
+    let baseOmega = SMOOTH_HEIGHT_OMEGA;
+    if (gap > SMOOTH_HEIGHT_LINE_PX) {
+      const u = Math.max(0, Math.min(1, (gap - SMOOTH_HEIGHT_LINE_PX) / SMOOTH_HEIGHT_RAMP_SPAN_PT));
+      baseOmega = SMOOTH_HEIGHT_OMEGA + (SMOOTH_HEIGHT_MAX_OMEGA - SMOOTH_HEIGHT_OMEGA) * (u * u * (3 - 2 * u));
+    }
+    const predGap = safePredicted - currentHeight;
+    const pu = Math.max(0, Math.min(1, predGap / SMOOTH_HEIGHT_LINE_PX));
+    const predBoost = PREDICTED_FLOOR_MAX_OMEGA_BOOST * (pu * pu * (3 - 2 * pu));
+    omegaOverride = Math.min(SMOOTH_HEIGHT_MAX_OMEGA, baseOmega + predBoost);
+  }
+
+  const hStep = stepSmoothHeight(currentHeight, currentVelocity, measuredHeight, dtMs, omegaOverride);
   let nextHeight = hStep.height;
   let nextVel = hStep.velocity;
   let hitHardFloor = false;
@@ -310,10 +343,10 @@ export function stepHeightWithFloor(
   const clampedDt = Number.isFinite(dtMs) && dtMs > 0 ? Math.min(dtMs, 80) : 0;
   const dtSec = Math.max(0.001, clampedDt / 1000);
 
-  // Early soft pre-chase cushion across the full 16pt band: gently lifts toward
-  // `min(measuredHeight, safeFloor + 16pt)` as soon as `nextHeight` enters the
-  // 16pt warning band, absorbing wrap gaps smoothly BEFORE hitting the hard floor.
-  const cushionTarget = safeFloor > 0 ? Math.min(measuredHeight, safeFloor + VISIBLE_FLOOR_CUSHION_BAND_PT) : 0;
+  // Early soft pre-chase cushion across the full 16pt band above actual `safeFloor`
+  // so imminent wraps are absorbed smoothly BEFORE hitting the hard safety floor.
+  const cushionTarget =
+    safeFloor > 0 ? Math.min(measuredHeight, safeFloor + VISIBLE_FLOOR_CUSHION_BAND_PT) : 0;
   if (clampedDt > 0 && cushionTarget > nextHeight) {
     const prox = Math.max(0, Math.min(1, (cushionTarget - nextHeight) / VISIBLE_FLOOR_CUSHION_BAND_PT));
     const smoothProx = prox * prox * (3 - 2 * prox);
@@ -327,7 +360,7 @@ export function stepHeightWithFloor(
     }
   }
 
-  // Final hard safety floor: strictly protects visible glyphs from ever clipping.
+  // Final hard safety floor: strictly protects actually-visible glyphs (`safeFloor`).
   if (safeFloor > nextHeight) {
     nextHeight = safeFloor;
     hitHardFloor = true;
@@ -344,6 +377,31 @@ export function stepHeightWithFloor(
     return { height: measuredHeight, velocity: 0, settled: true };
   }
   return { height: nextHeight, velocity: nextHeight >= measuredHeight ? 0 : Math.max(0, nextVel), settled: false };
+}
+
+/**
+ * Quantize a continuous height update before committing it to React Native layout.
+ * On Web, commits every physical-pixel change immediately. On Native, holds back
+ * mid-motion increments `< NATIVE_SCROLL_MIN_STEP_PT` (0.6pt) so sub-0.5pt steps
+ * are never silently discarded without remainder by iOS `RCTScrollViewComponentView`
+ * (`ABS(deltaY) > 0.5`), releasing the exact target height once settled.
+ */
+export function quantizeNativeScrollHeight(
+  nextHeightPt: number,
+  lastCommittedPt: number,
+  targetHeightPt: number,
+  isSettled: boolean,
+  isNative: boolean,
+  roundPixel: (pt: number) => number,
+): number {
+  const snappedNext = roundPixel(nextHeightPt);
+  if (!isNative || lastCommittedPt <= 0) return snappedNext;
+  const snappedTarget = roundPixel(targetHeightPt);
+  if (isSettled || snappedNext >= snappedTarget) return snappedTarget;
+  const delta = snappedNext - lastCommittedPt;
+  if (delta >= NATIVE_SCROLL_MIN_STEP_PT) return snappedNext;
+  if (delta <= -NATIVE_SCROLL_MIN_STEP_PT) return snappedNext;
+  return lastCommittedPt;
 }
 
 /** Smoothstep opacity (`0 -> 1`) for code/blockquote/list chrome alongside first chars. */
