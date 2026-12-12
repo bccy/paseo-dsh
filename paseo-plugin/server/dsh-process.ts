@@ -288,6 +288,13 @@ export type DshSettingsSetResult =
   | { ok: true; ns: string; field: { path: string[]; value: boolean; revision: number } }
   | { ok: false; error: { code: string; message: string } };
 
+export interface AppliedDshSetting {
+  ns: string;
+  key: string;
+  previous: boolean;
+  value: boolean;
+}
+
 /**
  * The outcome of a rewind's file rollback, as reported by the bridge.
  *
@@ -994,6 +1001,7 @@ export interface DshSessionOptions {
 export interface DshProcessOptions extends DshProcessHandlers {
   cwd: string;
   route: DshRoute;
+  onSettingApplied?: (change: AppliedDshSetting) => void;
   /**
    * The id this process is constructed under.
    *
@@ -3663,6 +3671,14 @@ export class DshProcess {
     if (result.ok === true) {
       if (result.field === undefined || typeof result.field.value !== "boolean") {
         throw new Error("the bridge answered a successful paseo/settings/set without a field value");
+      }
+      if (
+        expectedValue !== undefined && expectedValue !== value && result.ns === ns &&
+        path.length === 1 && Array.isArray(result.field.path) && result.field.path.length === 1 &&
+        result.field.path[0] === path[0] && result.field.value === value &&
+        Number.isInteger(result.field.revision) && result.field.revision >= 0
+      ) {
+        this.#options.onSettingApplied?.({ ns, key: path[0], previous: expectedValue, value });
       }
       return { ok: true, ns: result.ns ?? ns, field: result.field };
     }

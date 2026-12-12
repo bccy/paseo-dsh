@@ -529,6 +529,12 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   中文原文不送、失败/漏答不缓存且本进程不重试、英文环境不翻、坏用户文件记日志后忽略、40 条一批、
   并发打开不重复翻译、新实例读到磁盘缓存。**动了菜单翻译、`DshSession.loadCommands` 或
   `paseo/translate` 必跑**；真机效果（真实模型答复质量）不在它的范围里。
+- `node --test paseo-plugin/test/catalog-cache.test.cjs` — 修改 catalog 指纹、共享进程回收或
+  `settingsSet()` 成功回执时必跑。假 DSH 将开关写入临时 profile，检查会话中切换和创建面板
+  首次提问写入两个方向。释放最后一个会话后，查询目录和重新打开会话都要复用同一 PID，
+  目录按新指纹缓存。并发修改路由或凭据、写入冲突、回执字段不符、重复条目、损坏 YAML
+  和外部直接写入都要保留旧进程的失效判定，有活跃会话时不得重启或写入错误缓存。
+  `offline-checks.cjs` 自动发现此文件。原理和真机复测见 FIELD-NOTES 第 119 条。
 - `harness/catalog-cache-check.mjs` — catalog 缓存的**两层**（假 `dsh` + 一次性 `DSH_HOME`，
   **13/13**）：① 内存层是按 cwd 的小 LRU（不是单槽），多工作区 A→B→A 只向运行时发 **2 次**
   `paseo/catalog` 读（旧单槽实现 3 次），每个 cwd 命中各自条目；这些读现在由**同一个常驻

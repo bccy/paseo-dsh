@@ -40,7 +40,9 @@ import { accessSync, constants, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { realpathSync } from "node:fs";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
 import { BRIDGE_PACKAGE_NAME } from "./bridge-assets";
+import { loadYaml } from "./doctor-core.mjs";
 import { resolveDshCommand } from "./dsh-command.mjs";
+import type { AppliedDshSetting } from "./dsh-process";
 import { resolveLocale } from "./locale";
 
 /** Format version of the on-disk entry; another version is read as "no cache". */
@@ -135,12 +137,14 @@ function fileStamp(path: string): string {
  * cheap (a few tens of KB) and exact.
  */
 function contentStamp(path: string): string {
-  let data: Buffer;
   try {
-    data = readFileSync(path);
+    return bufferStamp(readFileSync(path));
   } catch {
     return "absent";
   }
+}
+
+function bufferStamp(data: Buffer): string {
   return `sha256:${createHash("sha256").update(data).digest("hex").slice(0, 32)}:${String(data.length)}`;
 }
 
@@ -321,6 +325,41 @@ function realpathOrRaw(target: string): string {
   }
 }
 
+interface CatalogFingerprintOptions {
+  home: string;
+  profile: string;
+  binary: string;
+  env?: Readonly<Record<string, string | undefined>>;
+  cwd?: string;
+}
+
+function previousPatchStamp(
+  patch: Buffer,
+  change: AppliedDshSetting,
+  parser: ReturnType<typeof loadYaml>,
+): string | undefined {
+  if (parser?.name !== "yaml") return undefined;
+  const yaml = parser.module as typeof import("yaml");
+  if (typeof yaml.parseDocument !== "function") return undefined;
+  const text = patch.toString("utf8");
+  if (!Buffer.from(text).equals(patch)) return undefined;
+  const document = yaml.parseDocument(text, { logLevel: "silent" });
+  if (document.errors.length || !yaml.isSeq(document.contents)) return undefined;
+  const entries = document.contents.items.filter(
+    (entry) => yaml.isMap(entry) && entry.getIn(["id"]) === change.ns,
+  );
+  if (entries.length !== 1) return undefined;
+  const entry = entries[0];
+  if (!yaml.isMap(entry) || entry.anchor || entry.tag) return undefined;
+  const config = entry.getIn(["config"], true);
+  if (!yaml.isMap(config) || config.anchor || config.tag) return undefined;
+  const field = config.getIn([change.key], true);
+  if (!yaml.isScalar(field) || field.anchor || field.tag || !field.range || field.value !== change.value) return undefined;
+  const [start, end] = field.range;
+  if (text.slice(start, end) !== String(change.value)) return undefined;
+  return bufferStamp(Buffer.from(text.slice(0, start) + String(change.previous) + text.slice(end)));
+}
+
 /**
  * Identify everything the catalog is a function of as a single SHA-256 digest.
  *
@@ -343,13 +382,14 @@ function realpathOrRaw(target: string): string {
  * @param options.cwd - base directory for resolving relative DSH launch paths.
  * @returns a stable opaque digest; equality means "same inputs, entry is usable".
  */
-export function catalogFingerprint(options: {
-  home: string;
-  profile: string;
-  binary: string;
-  env?: Readonly<Record<string, string | undefined>>;
-  cwd?: string;
-}): string {
+export function catalogFingerprint(options: CatalogFingerprintOptions): string {
+  return catalogFingerprints(options).fingerprint;
+}
+
+export function catalogFingerprints(
+  options: CatalogFingerprintOptions,
+  change?: AppliedDshSetting,
+): { fingerprint: string; previousFingerprint?: string } {
   const env = options.env ?? process.env;
   const baseDir = options.cwd ?? process.cwd();
   const launch = resolveDshCommand(options.binary, env, baseDir);
@@ -365,8 +405,13 @@ export function catalogFingerprint(options: {
   const legacyBridgeDir = join(profileDir, "node_modules", BRIDGE_PACKAGE_NAME);
 
   const hash = createHash("sha256");
-  const feed = (tag: string, value: string): void => {
-    hash.update(`${tag}\u0000${String(Buffer.byteLength(value, "utf8"))}\u0000${value}\u0000`);
+  let previousHash: typeof hash | undefined;
+  const frame = (tag: string, input: string) => `${tag}\u0000${Buffer.byteLength(input, "utf8")}\u0000${input}\u0000`;
+  const feed = (tag: string, value: string, previous?: string): void => {
+    const current = frame(tag, value);
+    if (previous !== undefined) previousHash = hash.copy();
+    previousHash?.update(previous === undefined ? current : frame(tag, previous));
+    hash.update(current);
   };
 
   feed("schema", FINGERPRINT_SCHEMA);
@@ -399,6 +444,12 @@ export function catalogFingerprint(options: {
   // like a credential file is still stat-only so secret bytes are never read.
   const credentialNames = new Set(CREDENTIAL_FILES);
   for (const file of filesIn(profileDir, false)) {
+    if (change && file === join(profileDir, "cordis.patch.yml")) {
+      const patch = readFileSync(file);
+      const previous = previousPatchStamp(patch, change, loadYaml(launch, env, process.platform, baseDir));
+      feed(`profile-file:${file}`, bufferStamp(patch), previous);
+      continue;
+    }
     const stamp = credentialNames.has(basename(file)) ? fileStamp(file) : contentStamp(file);
     feed(`profile-file:${file}`, stamp);
   }
@@ -411,7 +462,10 @@ export function catalogFingerprint(options: {
     feed(`legacy-bridge:${file}`, contentStamp(file));
   }
 
-  return `sha256:${hash.digest("hex")}`;
+  return {
+    fingerprint: `sha256:${hash.digest("hex")}`,
+    ...(previousHash ? { previousFingerprint: `sha256:${previousHash.digest("hex")}` } : {}),
+  };
 }
 
 /**

@@ -40,7 +40,9 @@ const send = (f) => process.stdout.write(JSON.stringify(f) + "\\n");
 const profile = process.argv[process.argv.indexOf("--profile") + 1] || "paseo";
 const patchPath = path.join(process.env.DSH_HOME, "profiles", profile, "cordis.patch.yml");
 const bootSpec = fs.existsSync(patchPath) ? fs.readFileSync(patchPath, "utf8").trim() : "Alpha|low,medium";
-const [bootLabel, bootEffortsRaw] = bootSpec.split("|");
+const hasSwitch = bootSpec.startsWith("- id: demo");
+let enabled = bootSpec.includes("active: true");
+const [bootLabel, bootEffortsRaw] = (hasSwitch ? "Alpha|low" : bootSpec).split("|");
 const bootEfforts = (bootEffortsRaw || "low").split(",").filter(Boolean);
 
 fs.appendFileSync(${JSON.stringify(activeLog)}, JSON.stringify({ event: "start", pid: process.pid }) + "\\n");
@@ -92,6 +94,20 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   if (r.method === "paseo/commands") return answer({ available: true, commands: [] });
   if (r.method === "paseo/permission/get") return answer({ available: false });
   if (r.method === "paseo/presets") return answer({ available: false });
+  if (r.method === "paseo/settings/list" && hasSwitch) {
+    return answer({ available: true, items: [
+      { ns: "demo", moduleName: "fixture-switch", field: { path: ["active"], value: enabled, revision: 1 } },
+    ] });
+  }
+  if (r.method === "paseo/settings/set" && hasSwitch) {
+    const text = fs.readFileSync(patchPath, "utf8");
+    enabled = r.params.value;
+    fs.writeFileSync(patchPath, text.replace(/active: (true|false)/, "active: " + enabled));
+    if (text.includes("# conflict")) return answer({ ok: false, error: { code: "conflict", message: "stale" } });
+    const field = { path: ["active"], value: enabled, revision: 2 };
+    if (text.includes("# mismatch")) field.path = ["other"];
+    return answer({ ok: true, ns: "demo", field });
+  }
   if (r.method === "paseo/settings/list") return answer({ available: false });
   answer({});
   if (r.method === "shutdown") {
@@ -340,6 +356,90 @@ test("cached reads across connections and session open do not re-probe", async (
   assert(second.events.some((e) => e.type === "session.ready" && e.sessionId === "root"));
   assert.equal(f.catalogCalls().length, 1);
 });
+
+const switchKey = "dsh:demo:active";
+const switchPatch = "- id: demo\n  name: fixture-switch\n  config:\n    active: false # preserve me\n";
+
+async function openWithSwitch(client, cwd, sessionId, providerOptions = {}) {
+  await client.connection.send({
+    type: "session.open", requestId: `open-${sessionId}`, sessionId, history: "skip",
+    config: { cwd, env: {}, persist: true, providerOptions },
+  });
+  assert(client.events.some((event) => event.type === "session.ready" && event.sessionId === sessionId));
+  return client.events.findLast((event) => event.type === "session.config" && event.sessionId === sessionId)
+    .config.providerOptions[switchKey];
+}
+
+async function closeWithSwitch(client, sessionId) {
+  await client.connection.send({ type: "session.close", requestId: `close-${sessionId}`, sessionId });
+  assert(client.events.some((event) => event.type === "session.closed" && event.sessionId === sessionId));
+}
+
+test("a committed switch keeps the idle child across catalog refresh, reopen and the first prompt", async (t) => {
+  const fixtureState = fixture(t);
+  const cwd = fixtureState.workspace("switch");
+  fs.writeFileSync(fixtureState.patch, switchPatch);
+  const client = await fixtureState.connect();
+  assert.equal(await openWithSwitch(client, cwd, "first"), "off");
+  const pid = fixtureState.catalogCalls()[0].pid;
+  await client.connection.send({
+    type: "session.configure", requestId: "enable", sessionId: "first",
+    changes: { providerOptions: { [switchKey]: "on" } },
+  });
+  const enabledPatch = switchPatch.replace("false", "true");
+  assert.equal(fs.readFileSync(fixtureState.patch, "utf8"), enabledPatch);
+  await closeWithSwitch(client, "first");
+  await readCatalog(client, "refresh", cwd);
+  assert.deepEqual(fixtureState.catalogCalls().map((call) => call.pid), [pid, pid]);
+  const fingerprint = catalogFingerprint({ home: fixtureState.home, profile: "paseo", binary: fixtureState.cli });
+  const cachePath = catalogCachePath({ home: fixtureState.home, profile: "paseo", cwd });
+  assert(readCatalogCache({ path: cachePath, fingerprint }));
+
+  await openWithSwitch(client, cwd, "second", { [switchKey]: "off" });
+  assert.equal(fs.readFileSync(fixtureState.patch, "utf8"), enabledPatch);
+  await client.connection.send({
+    type: "session.prompt", requestId: "prompt", sessionId: "second",
+    prompt: { clientMessageId: "switch", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "hello" }] } },
+  });
+  assert.equal(fs.readFileSync(fixtureState.patch, "utf8"), switchPatch);
+  await closeWithSwitch(client, "second");
+  assert.equal(await openWithSwitch(client, cwd, "third"), "off");
+  assert.deepEqual(fixtureState.lifecycle().filter((entry) => entry.event === "start").map((entry) => entry.pid), [pid]);
+});
+
+for (const scenario of ["credentials", "route", "conflict", "mismatch", "ambiguous", "malformed", "external"]) {
+  test(`a switch cannot hide another change or unverified write: ${scenario}`, async (t) => {
+    const state = fixture(t);
+    const cwd = state.workspace("changes");
+    const extra = {
+      ambiguous: "- id: demo\n  config: { active: false }\n",
+      malformed: "- id: [\n",
+    }[scenario] ?? `# ${scenario}\n`;
+    fs.writeFileSync(state.patch, switchPatch + extra);
+    const client = await state.connect();
+    await openWithSwitch(client, cwd, "live");
+    const pid = state.catalogCalls()[0].pid;
+    if (scenario === "credentials") fs.appendFileSync(state.credentials, "\n# changed\n");
+    if (scenario === "route") fs.appendFileSync(state.patch, "- id: route\n  config: { model: other }\n");
+    if (scenario === "external") {
+      fs.writeFileSync(state.patch, switchPatch.replace("false", "true") + extra);
+    } else {
+      await client.connection.send({
+        type: "session.configure", requestId: "enable", sessionId: "live",
+        changes: { providerOptions: { [switchKey]: "on" } },
+      });
+    }
+    assert.match(fs.readFileSync(state.patch, "utf8"), /active: true/);
+    await readCatalog(client, "active", cwd);
+    assert(state.isPidAlive(pid));
+    const fingerprint = catalogFingerprint({ home: state.home, profile: "paseo", binary: state.cli });
+    assert.equal(readCatalogCache({ path: catalogCachePath({ home: state.home, profile: "paseo", cwd }), fingerprint }), undefined);
+    await closeWithSwitch(client, "live");
+    await readCatalog(client, "idle", cwd);
+    assert.notEqual(state.catalogCalls().at(-1).pid, pid);
+    assert(!state.isPidAlive(pid));
+  });
+}
 
 test("profile edit retires idle shared child, reaches next catalog and session open, and protects active sessions", async (t) => {
   const f = fixture(t);

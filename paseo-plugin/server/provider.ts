@@ -30,6 +30,7 @@ import {
   resolveDshBinary,
   stableProcessCwd,
   validateMcpServers,
+  type AppliedDshSetting,
   type DshCatalog,
   type DshGoalView,
   type DshJob,
@@ -50,7 +51,7 @@ import {
 import { dshHome, profileName } from "./bootstrap";
 import {
   catalogCachePath,
-  catalogFingerprint,
+  catalogFingerprints,
   readAnyCatalogCache,
   readCatalogCache,
   writeCatalogCache,
@@ -386,17 +387,17 @@ function cacheCatalog(cwd: string, fingerprint: string, value: DisplayCatalog): 
  * `#prewarmRoute`, `#ensurePoolProcess`, and `#retireIdleStalePool` share one
  * consistent baseline across workspaces.
  */
-function currentCatalogFingerprint(): { home: string; profile: string; fingerprint: string } {
+function currentCatalogFingerprint(change?: AppliedDshSetting) {
   const home = dshHome(process.env);
   const profile = profileName(process.env);
-  const fingerprint = catalogFingerprint({
+  const fingerprints = catalogFingerprints({
     home,
     profile,
     binary: resolveDshBinary(),
     env: process.env,
     cwd: process.cwd(),
-  });
-  return { home, profile, fingerprint };
+  }, change);
+  return { home, profile, ...fingerprints };
 }
 
 interface DisplayCatalog {
@@ -569,7 +570,7 @@ async function awaitPreviousSharedDshRecord(options: {
 interface ProfileProbeAccess {
   awaitResident?: () => Promise<void>;
   resident?: () => DshProcess | undefined;
-  /** Startup catalog fingerprint of the live shared child, if known. */
+  /** Verified catalog fingerprint of the live shared child, if known. */
   residentFingerprint?: () => string | undefined;
   /** Number of active sessions claiming the live shared child. */
   residentClaims?: () => number;
@@ -1065,7 +1066,7 @@ class DshConnection implements ProviderConnection {
    * three are removed before `spawn` (`dsh-process.ts`).
    */
   #poolEnv: Record<string, string> | undefined;
-  /** Catalog input fingerprint captured when `#pooled` was spawned. */
+  /** Catalog inputs at spawn or after a verified live settings write. */
   #poolFingerprint: string | undefined;
   /**
    * The cross-process record of the shared child this connection spawned.
@@ -1418,6 +1419,9 @@ class DshConnection implements ProviderConnection {
       retireIdleResident: async () => {
         const pooled = this.#livePoolProcess();
         if (pooled === undefined || this.#claimsOf(pooled) > 0) return;
+        process.stderr.write(
+          `[${PROVIDER_ID}] catalog configuration fingerprint changed; retiring idle shared dsh (pid ${String(pooled.pid)}) before probing\n`,
+        );
         await this.#shutdownPool();
       },
       ensureResident: async () => (await this.#spawnPrewarmPoolProcess()).process,
@@ -1568,6 +1572,7 @@ class DshConnection implements ProviderConnection {
         onSettingsChanged: (ns) => {
           this.#onSettingsChanged(ns);
         },
+        onSettingApplied: (change) => this.#acceptLiveSetting(child, change),
         onLog: (line) => process.stderr.write(`[${PROVIDER_ID}] ${line}\n`),
         onExit: (code, signal) => this.#onPoolExit(child, code, signal),
         onProtocolError: (message) => {
@@ -1738,8 +1743,26 @@ class DshConnection implements ProviderConnection {
     await this.#shutdownPool();
   }
 
+  #acceptLiveSetting(child: DshProcess, change: AppliedDshSetting): void {
+    if (this.#closed || child !== this.#pooled || !child.running || this.#poolFingerprint === undefined) return;
+    try {
+      const identity = sharedDshIdentity(this.#poolEnv ?? {});
+      const { home, profile, fingerprint, previousFingerprint } = currentCatalogFingerprint(change);
+      if (home !== identity.home || profile !== identity.profile) return;
+      if (fingerprint === this.#poolFingerprint) return;
+      if (previousFingerprint === this.#poolFingerprint) {
+        this.#poolFingerprint = fingerprint;
+        return;
+      }
+    } catch {
+      process.stderr.write(`[${PROVIDER_ID}] could not verify catalog inputs after a live setting change; keeping the previous fingerprint\n`);
+      return;
+    }
+    process.stderr.write(`[${PROVIDER_ID}] live setting does not account for the entire configuration change; keeping the previous fingerprint\n`);
+  }
+
   /**
-   * Retire an idle shared child (zero active sessions) whose startup catalog
+   * Retire an idle shared child (zero active sessions) whose current catalog
    * fingerprint no longer matches the current configuration.
    *
    * Never touches a child that still serves active sessions (`#claimsOf > 0`):
