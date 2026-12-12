@@ -22,7 +22,7 @@
  * @module dsh-paseo/client/inline-thinking
  */
 import { useSettings, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import {
   Animated,
   Easing,
@@ -72,7 +72,10 @@ import {
   buildExpandedBloomSegments,
   buildHermiteEdgeFadeAlphas,
   buildSmoothMarqueeMask,
-  computeSmoothMarqueeDurationMs,
+  commonChunkPrefixCount,
+  computeAdaptiveNativeWindowSize,
+  computeBucketedTrackWidth,
+  computePacedMarqueeStep,
   countCodePoints,
   findSettledBodySplit,
   formatThinkingDuration,
@@ -713,35 +716,50 @@ function SmoothMarqueeLine({
 }
 
 const NATIVE_MARQUEE_CHUNK_CHARS = 24;
-/** 4 chunks (~96 chars ≈ 1248pt = ~3.7s runway at 340pt/s) keeps full-row SweepNative overlays light and sync-locked. */
-const NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS = 4;
+/** Base 4 chunks (~96 chars ≈ 1248pt for CJK); expands adaptively when narrow Latin chunks cannot clear the retirement threshold. */
+const NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS = 4;
+const NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS = 8;
 const NATIVE_MARQUEE_RETIRE_MARGIN_PX = 48;
+/** Wake up before the active native timing ends so deferred targets hand off seamlessly without stalling. */
+const NATIVE_MARQUEE_HANDOFF_LEAD_MS = 140;
+const NATIVE_MARQUEE_KEEP_RUNNING_MIN_MS = 160;
+
+function nowMonotonicMs(): number {
+  return typeof globalThis.performance?.now === "function"
+    ? globalThis.performance.now()
+    : Date.now();
+}
 
 interface NativeMarqueeController {
   readonly active: boolean;
+  readonly resetKey: string | number;
   readonly lineWidth: number;
   readonly rowLineHeight: number;
   readonly retiredCount: number;
   readonly retiredWidth: number;
   readonly mountedChunks: readonly string[];
+  readonly mountedChunkKeys: readonly string[];
+  readonly mountedChunkRevisions: readonly number[];
   readonly hasTailPad: boolean;
   readonly trackWidth: number;
   readonly clipX: Animated.AnimatedInterpolation<number> | null;
   readonly innerX: Animated.AnimatedInterpolation<number> | null;
   readonly leftFadeOpacity: Animated.AnimatedInterpolation<number> | null;
   readonly rightFadeOpacity: Animated.AnimatedInterpolation<number> | null;
-  readonly onChunkLayout: (chunkIndex: number, width: number) => void;
+  readonly onChunkLayout: (chunkIndex: number, width: number, expectedRevision?: number) => void;
 }
 
 /**
- * Drives 60/120fps CoreAnimation/GPU leftward marquee scrolling on native
- * iOS/Android via a single shared `Animated.Value` with `useNativeDriver: true`.
+ * Drives 60/120fps native-driver leftward marquee scrolling on iOS/Android via
+ * a single shared `Animated.Value` with `useNativeDriver: true`.
  *
  * Uses the same double-counter-translate clip trick as `SweepNative` so both
  * the initial left-to-right reveal (`0..lineWidth`) and the continuous leftward
- * glide (`> lineWidth`) run purely on GPU transforms with ZERO per-frame JS
- * thread callbacks, ZERO React re-renders during motion, and bounded small
- * `<Text>` chunks so iOS `UILabel` backing textures never overflow.
+ * glide (`> lineWidth`) run on native transforms with ZERO per-frame JS thread
+ * callbacks, frozen mounted-window/chunk references during off-screen appends,
+ * coalesced layout kicks, adaptive pixel-based window expansion (preventing
+ * narrow-Latin retirement deadlocks), and velocity-continuous handoffs so
+ * deferred targets never stall or stutter.
  */
 function useNativeSmoothMarquee(
   source: string,
@@ -809,21 +827,44 @@ function useNativeSmoothMarquee(
 
   const chunkWidthsRef = useRef<number[]>([]);
   const maxTargetWRef = useRef<number>(0);
+  const allowTargetShrinkRef = useRef<boolean>(false);
   const prevNormalizedRef = useRef<string>("");
+  const prevChunksRef = useRef<readonly string[]>([]);
+  const runIdRef = useRef<number>(0);
   const animStateRef = useRef({
+    runId: 0,
     fromPx: 0,
     toPx: 0,
     startedAt: 0,
     durationMs: 0,
+    velocityPxPerSec: 0,
+    lastVelocityAt: 0,
     running: false,
   });
   const [retireState, setRetireState] = useState<{
     epoch: string | number;
     retiredCount: number;
     retiredWidth: number;
-  }>({ epoch: resetKey, retiredCount: 0, retiredWidth: 0 });
-  const retireStateRef = useRef({ retiredCount: 0, retiredWidth: 0 });
+    windowSize: number;
+  }>({
+    epoch: resetKey,
+    retiredCount: 0,
+    retiredWidth: 0,
+    windowSize: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
+  });
+  const retireStateRef = useRef({
+    retiredCount: 0,
+    retiredWidth: 0,
+    windowSize: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
+  });
   const retireTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const kickScheduledRef = useRef<boolean>(false);
+  const kickTokenRef = useRef<number>(0);
+  const retireNeedsRebaseRef = useRef<boolean>(false);
+  const revisionCountRef = useRef<number>(0);
+  const pendingRevisedChunksRef = useRef<Set<number>>(new Set());
+  const chunkRevMapRef = useRef<Map<number, number>>(new Map());
   const prevResetKeyRef = useRef<string | number>(resetKey);
   const prevKeepAliveRef = useRef<boolean>(keepAlive);
 
@@ -843,31 +884,115 @@ function useNativeSmoothMarquee(
     prevKeepAliveRef.current = keepAlive;
     chunkWidthsRef.current = [];
     maxTargetWRef.current = 0;
+    allowTargetShrinkRef.current = false;
     prevNormalizedRef.current = normalized;
-    retireStateRef.current = { retiredCount: 0, retiredWidth: 0 };
-    animStateRef.current = { fromPx: 0, toPx: 0, startedAt: 0, durationMs: 0, running: false };
+    prevChunksRef.current = allChunks;
+    retireNeedsRebaseRef.current = false;
+    pendingRevisedChunksRef.current.clear();
+    chunkRevMapRef.current.clear();
+    retireStateRef.current = {
+      retiredCount: 0,
+      retiredWidth: 0,
+      windowSize: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
+    };
+    runIdRef.current += 1;
+    animStateRef.current = {
+      runId: runIdRef.current,
+      fromPx: 0,
+      toPx: 0,
+      startedAt: 0,
+      durationMs: 0,
+      velocityPxPerSec: 0,
+      lastVelocityAt: 0,
+      running: false,
+    };
   } else {
     prevKeepAliveRef.current = keepAlive;
     if (prevNormalizedRef.current !== "" && !normalized.startsWith(prevNormalizedRef.current)) {
-      maxTargetWRef.current = 0;
+      // Non-append revision within the same thought (e.g. trailing `*` closing into `**`
+      // or deleting trailing blocks while shortening a surviving tail block): bump a local
+      // revision key ONLY on surviving chunks whose content actually changed so Fabric
+      // remounts & re-measures them, while holding `allowTargetShrinkRef` open until every
+      // revised chunk in the mounted window reports its fresh width.
+      const commonPrefix = commonChunkPrefixCount(prevChunksRef.current, allChunks);
+      if (chunkWidthsRef.current.length > allChunks.length) {
+        chunkWidthsRef.current.length = allChunks.length;
+      }
+      for (const idx of [...pendingRevisedChunksRef.current]) {
+        if (idx >= allChunks.length) pendingRevisedChunksRef.current.delete(idx);
+      }
+      // Tombstone deleted chunk indices with a bumped revision (never delete from
+      // `chunkRevMapRef` within the same `resetKey`) so re-appending at the same
+      // index never reuses an old revision (e.g. rev 0) and rejects late layouts.
+      for (let i = allChunks.length; i < prevChunksRef.current.length; i += 1) {
+        chunkRevMapRef.current.set(i, (chunkRevMapRef.current.get(i) ?? 0) + 1);
+      }
+      for (let i = commonPrefix; i < allChunks.length; i += 1) {
+        if (i < prevChunksRef.current.length && prevChunksRef.current[i] !== allChunks[i]) {
+          pendingRevisedChunksRef.current.add(i);
+          chunkRevMapRef.current.set(i, (chunkRevMapRef.current.get(i) ?? 0) + 1);
+        }
+      }
+      allowTargetShrinkRef.current = true;
+      revisionCountRef.current += 1;
+      if (
+        retireStateRef.current.retiredCount > commonPrefix ||
+        retireStateRef.current.retiredCount >= allChunks.length
+      ) {
+        retireNeedsRebaseRef.current = true;
+      }
+    } else {
+      if (chunkWidthsRef.current.length > allChunks.length) {
+        chunkWidthsRef.current.length = allChunks.length;
+        for (const idx of [...pendingRevisedChunksRef.current]) {
+          if (idx >= allChunks.length) pendingRevisedChunksRef.current.delete(idx);
+        }
+        for (let i = allChunks.length; i < prevChunksRef.current.length; i += 1) {
+          chunkRevMapRef.current.set(i, (chunkRevMapRef.current.get(i) ?? 0) + 1);
+        }
+        allowTargetShrinkRef.current = true;
+        revisionCountRef.current += 1;
+        if (retireStateRef.current.retiredCount >= allChunks.length) {
+          retireNeedsRebaseRef.current = true;
+        }
+      }
     }
     prevNormalizedRef.current = normalized;
-    if (chunkWidthsRef.current.length > allChunks.length) {
-      chunkWidthsRef.current.length = allChunks.length;
-    }
+    prevChunksRef.current = allChunks;
   }
 
+  const revisionVersion = revisionCountRef.current;
+  const retireOutOfRange =
+    retireState.epoch === resetKey &&
+    retireState.retiredCount > 0 &&
+    retireState.retiredCount >= allChunks.length;
+  const rebased = retireNeedsRebaseRef.current || retireOutOfRange;
   const effectiveRetiredCount =
-    !needsReset && keepAlive && retireState.epoch === resetKey
-      ? Math.min(retireState.retiredCount, Math.max(0, allChunks.length - 1))
+    !needsReset && !rebased && keepAlive && retireState.epoch === resetKey
+      ? retireState.retiredCount
       : 0;
   const effectiveRetiredWidth =
-    !needsReset && keepAlive && retireState.epoch === resetKey && effectiveRetiredCount > 0
+    !needsReset && !rebased && keepAlive && retireState.epoch === resetKey && effectiveRetiredCount > 0
       ? retireState.retiredWidth
       : 0;
+  const baseWindowSize =
+    !needsReset && !rebased && keepAlive && retireState.epoch === resetKey
+      ? Math.max(NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS, retireState.windowSize)
+      : NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS;
+  const adaptiveWindowSize = computeAdaptiveNativeWindowSize({
+    retiredCount: effectiveRetiredCount,
+    totalChunks: allChunks.length,
+    chunkWidths: chunkWidthsRef.current,
+    lineWidth,
+    retireMarginPx: NATIVE_MARQUEE_RETIRE_MARGIN_PX,
+    minWindow: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
+    maxWindow: NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS,
+  });
+  const effectiveWindowSize = Math.max(baseWindowSize, adaptiveWindowSize);
   retireStateRef.current = {
     retiredCount: effectiveRetiredCount,
     retiredWidth: effectiveRetiredWidth,
+    windowSize: effectiveWindowSize,
   };
 
   const clearRetireTimer = () => {
@@ -877,37 +1002,104 @@ function useNativeSmoothMarquee(
     }
   };
 
+  const clearHandoffTimer = () => {
+    if (handoffTimerRef.current !== null) {
+      clearTimeout(handoffTimerRef.current);
+      handoffTimerRef.current = null;
+    }
+  };
+
+  const clearAllTimers = () => {
+    clearRetireTimer();
+    clearHandoffTimer();
+    kickScheduledRef.current = false;
+    kickTokenRef.current += 1;
+  };
+
   const estimateRevealedPx = (): number => {
     const st = animStateRef.current;
     if (!st.running) return st.toPx;
-    const elapsed = Math.max(0, Date.now() - st.startedAt);
+    const elapsed = Math.max(0, nowMonotonicMs() - st.startedAt);
     const frac = st.durationMs > 0 ? Math.min(1, elapsed / st.durationMs) : 1;
     return st.fromPx + (st.toPx - st.fromPx) * frac;
   };
 
   const computeMeasuredTotalWidth = (): number => {
-    const { retiredCount: rCount, retiredWidth: rWidth } = retireStateRef.current;
-    const endIdx = Math.min(allChunksLenRef.current, rCount + NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS);
-    let sum = rWidth;
+    const {
+      retiredCount: rCount,
+      retiredWidth: rWidth,
+      windowSize: winSize,
+    } = retireStateRef.current;
+    const endIdx = Math.min(allChunksLenRef.current, rCount + winSize);
+    const expectedCount = Math.max(0, endIdx - rCount);
+    let contentSum = rWidth;
     let measuredCount = 0;
     for (let i = rCount; i < endIdx; i += 1) {
       const w = chunkWidthsRef.current[i];
-      if (typeof w === "number" && w > 0) {
-        sum += w;
+      if (typeof w === "number" && Number.isFinite(w) && w >= 0) {
+        contentSum += w;
         measuredCount += 1;
       }
     }
-    if (measuredCount > 0 && endIdx >= allChunksLenRef.current) {
+    let sum = contentSum;
+    if (contentSum > 0 && measuredCount > 0 && endIdx >= allChunksLenRef.current) {
       sum += MARQUEE_RIGHT_FADE_PX;
     }
-    if (sum > maxTargetWRef.current) {
+    if (allowTargetShrinkRef.current) {
+      if (expectedCount > 0 && measuredCount === expectedCount) {
+        const shrank = sum < maxTargetWRef.current;
+        maxTargetWRef.current = sum;
+        // Never consume shrink permission while ANY surviving revised chunk
+        // (including off-window tails awaiting retirement/remount) still needs fresh layout.
+        if (shrank && pendingRevisedChunksRef.current.size === 0) {
+          allowTargetShrinkRef.current = false;
+        }
+      }
+    } else if (sum > maxTargetWRef.current) {
       maxTargetWRef.current = sum;
     }
     return maxTargetWRef.current;
   };
 
+  const ensureAdaptiveWindowRef = useRef<() => boolean>(() => false);
   const tryRetireRef = useRef<() => void>(() => undefined);
   const scheduleRetireRef = useRef<() => void>(() => undefined);
+  const scheduleHandoffRef = useRef<(remainingMs: number) => void>(() => undefined);
+  const kickAnimationRef = useRef<() => void>(() => undefined);
+  const scheduleCoalescedKickRef = useRef<() => void>(() => undefined);
+
+  ensureAdaptiveWindowRef.current = (): boolean => {
+    if (!effectiveActiveRef.current) return false;
+    const {
+      retiredCount: rCount,
+      retiredWidth: rWidth,
+      windowSize: curWin,
+    } = retireStateRef.current;
+    const neededWin = computeAdaptiveNativeWindowSize({
+      retiredCount: rCount,
+      totalChunks: allChunksLenRef.current,
+      chunkWidths: chunkWidthsRef.current,
+      lineWidth: lineWidthRef.current,
+      retireMarginPx: NATIVE_MARQUEE_RETIRE_MARGIN_PX,
+      minWindow: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
+      maxWindow: NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS,
+    });
+    if (neededWin > curWin) {
+      retireStateRef.current = {
+        retiredCount: rCount,
+        retiredWidth: rWidth,
+        windowSize: neededWin,
+      };
+      setRetireState({
+        epoch: resetKeyRef.current,
+        retiredCount: rCount,
+        retiredWidth: rWidth,
+        windowSize: neededWin,
+      });
+      return true;
+    }
+    return false;
+  };
 
   tryRetireRef.current = () => {
     if (!effectiveActiveRef.current) return;
@@ -921,7 +1113,7 @@ function useNativeSmoothMarquee(
     let nextWidth = rWidth;
     while (nextCount < maxRetirable) {
       const w = chunkWidthsRef.current[nextCount];
-      if (!(typeof w === "number" && w > 0)) break;
+      if (!(typeof w === "number" && Number.isFinite(w) && w >= 0)) break;
       if (nextWidth + w <= viewportLeftWorldPx) {
         nextWidth += w;
         nextCount += 1;
@@ -930,13 +1122,30 @@ function useNativeSmoothMarquee(
       }
     }
     if (nextCount > rCount) {
-      retireStateRef.current = { retiredCount: nextCount, retiredWidth: nextWidth };
+      const nextWin = computeAdaptiveNativeWindowSize({
+        retiredCount: nextCount,
+        totalChunks: allChunksLenRef.current,
+        chunkWidths: chunkWidthsRef.current,
+        lineWidth: lineWidthRef.current,
+        retireMarginPx: NATIVE_MARQUEE_RETIRE_MARGIN_PX,
+        minWindow: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
+        maxWindow: NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS,
+      });
+      const resolvedWin = Math.max(NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS, nextWin);
+      retireStateRef.current = {
+        retiredCount: nextCount,
+        retiredWidth: nextWidth,
+        windowSize: resolvedWin,
+      };
       setRetireState({
         epoch: resetKeyRef.current,
         retiredCount: nextCount,
         retiredWidth: nextWidth,
+        windowSize: resolvedWin,
       });
+      scheduleCoalescedKickRef.current();
     } else {
+      ensureAdaptiveWindowRef.current();
       scheduleRetireRef.current();
     }
   };
@@ -944,14 +1153,18 @@ function useNativeSmoothMarquee(
   scheduleRetireRef.current = () => {
     clearRetireTimer();
     if (!effectiveActiveRef.current) return;
-    const { retiredCount: rCount, retiredWidth: rWidth } = retireStateRef.current;
+    const {
+      retiredCount: rCount,
+      retiredWidth: rWidth,
+      windowSize: curWin,
+    } = retireStateRef.current;
     const totalChunks = allChunksLenRef.current;
-    // Only schedule periodic retirement when mounted window is filling up or has queued tail chunks.
-    if (totalChunks - rCount <= NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS) return;
+    // Only schedule periodic retirement when queued tail chunks exist past the mounted window.
+    if (totalChunks - rCount <= curWin) return;
     const maxRetirable = Math.max(0, totalChunks - 2);
     if (rCount >= maxRetirable) return;
     const oldestW = chunkWidthsRef.current[rCount];
-    if (!(typeof oldestW === "number" && oldestW > 0)) return;
+    if (!(typeof oldestW === "number" && Number.isFinite(oldestW) && oldestW >= 0)) return;
 
     const thresholdPx = rWidth + oldestW + lineWidthRef.current + NATIVE_MARQUEE_RETIRE_MARGIN_PX;
     const currentPx = estimateRevealedPx();
@@ -960,70 +1173,172 @@ function useNativeSmoothMarquee(
       return;
     }
     const st = animStateRef.current;
-    if (!st.running || st.toPx < thresholdPx) return;
+    if (!st.running || st.toPx < thresholdPx) {
+      // If queued chunks exist but the current mounted window cannot clear the
+      // retirement threshold (e.g. narrow Latin chunks), expand the window instead of deadlocking.
+      ensureAdaptiveWindowRef.current();
+      return;
+    }
     const speedPxPerMs =
       st.durationMs > 0 ? Math.max(0.05, (st.toPx - st.fromPx) / st.durationMs) : 0.3;
     const etaMs = Math.min(2000, Math.max(32, Math.ceil((thresholdPx - currentPx) / speedPxPerMs)));
+    const capturedResetKey = resetKeyRef.current;
     retireTimerRef.current = setTimeout(() => {
       retireTimerRef.current = null;
+      if (!effectiveActiveRef.current || resetKeyRef.current !== capturedResetKey) return;
       tryRetireRef.current();
     }, etaMs);
   };
 
-  const kickAnimationRef = useRef<() => void>(() => undefined);
+  scheduleHandoffRef.current = (remainingMs: number) => {
+    clearHandoffTimer();
+    if (!effectiveActiveRef.current) return;
+    const delayMs = Math.min(
+      2000,
+      Math.max(16, Math.ceil(remainingMs - NATIVE_MARQUEE_HANDOFF_LEAD_MS)),
+    );
+    const capturedResetKey = resetKeyRef.current;
+    const capturedRunId = animStateRef.current.runId;
+    handoffTimerRef.current = setTimeout(() => {
+      handoffTimerRef.current = null;
+      if (
+        !effectiveActiveRef.current ||
+        resetKeyRef.current !== capturedResetKey ||
+        animStateRef.current.runId !== capturedRunId
+      ) {
+        return;
+      }
+      kickAnimationRef.current();
+    }, delayMs);
+  };
+
+  scheduleCoalescedKickRef.current = () => {
+    if (!effectiveActiveRef.current || kickScheduledRef.current) return;
+    kickScheduledRef.current = true;
+    const capturedToken = kickTokenRef.current;
+    const capturedResetKey = resetKeyRef.current;
+    void Promise.resolve().then(() => {
+      if (
+        kickTokenRef.current !== capturedToken ||
+        resetKeyRef.current !== capturedResetKey
+      ) {
+        return;
+      }
+      kickScheduledRef.current = false;
+      if (!effectiveActiveRef.current) return;
+      kickAnimationRef.current();
+    });
+  };
+
   kickAnimationRef.current = () => {
     const revealed = revealedRef.current;
     if (!revealed || !effectiveActiveRef.current) return;
+    ensureAdaptiveWindowRef.current();
     const targetW = computeMeasuredTotalWidth();
     if (targetW <= 0) return;
 
+    const now = nowMonotonicMs();
     const currentPx = estimateRevealedPx();
+    const prevState = animStateRef.current;
     if (targetW < currentPx - 0.5) {
-      revealed.stopAnimation();
-      revealed.setValue(targetW);
+      clearHandoffTimer();
+      runIdRef.current += 1;
       animStateRef.current = {
+        runId: runIdRef.current,
         fromPx: targetW,
         toPx: targetW,
-        startedAt: Date.now(),
+        startedAt: now,
         durationMs: 0,
+        velocityPxPerSec: 0,
+        lastVelocityAt: now,
         running: false,
       };
+      revealed.stopAnimation();
+      revealed.setValue(targetW);
+      // If queued chunks still sit past the mounted window (e.g. after a rebase
+      // from 10 chunks down to 6), re-check retirement so remaining chunks drain.
+      scheduleRetireRef.current();
       return;
     }
 
     const remainingPx = targetW - currentPx;
-    if (remainingPx < 0.5) return;
-    if (animStateRef.current.running) {
-      if (Math.abs(animStateRef.current.toPx - targetW) < 0.5) {
+    if (remainingPx < 0.5) {
+      clearHandoffTimer();
+      // If a running animation is heading toward a stale further-away endpoint
+      // while the revised target now lands right at `currentPx`, stop it
+      // immediately so it cannot overshoot past `targetW`.
+      if (prevState.running && Math.abs(prevState.toPx - targetW) >= 0.5) {
+        runIdRef.current += 1;
+        animStateRef.current = {
+          runId: runIdRef.current,
+          fromPx: targetW,
+          toPx: targetW,
+          startedAt: now,
+          durationMs: 0,
+          velocityPxPerSec: 0,
+          lastVelocityAt: now,
+          running: false,
+        };
+        revealed.stopAnimation();
+        revealed.setValue(targetW);
+      }
+      scheduleRetireRef.current();
+      return;
+    }
+    const dtSinceVel =
+      prevState.lastVelocityAt > 0 ? Math.max(0, now - prevState.lastVelocityAt) : 0;
+    const pacedStep = computePacedMarqueeStep(
+      remainingPx,
+      dtSinceVel,
+      prevState.velocityPxPerSec,
+    );
+
+    if (prevState.running) {
+      if (Math.abs(prevState.toPx - targetW) < 0.5) {
+        clearHandoffTimer();
         scheduleRetireRef.current();
         return;
       }
-      // Keep an active CoreAnimation CABasicAnimation running uninterrupted when
-      // ample measured runway remains at nearly the same speed, avoiding mid-frame
-      // native-driver restart jitter on 80/120Hz mobile ProMotion displays.
-      const prevRunwayPx = animStateRef.current.toPx - currentPx;
-      if (prevRunwayPx > Math.max(96, lineWidthRef.current * 0.55)) {
-        const curSpeed =
-          animStateRef.current.durationMs > 0
-            ? (animStateRef.current.toPx - animStateRef.current.fromPx) /
-              animStateRef.current.durationMs
-            : 0;
-        const nextDur = computeSmoothMarqueeDurationMs(remainingPx);
-        const nextSpeed = nextDur > 0 ? remainingPx / nextDur : 0;
-        if (curSpeed > 0 && Math.abs(nextSpeed - curSpeed) / curSpeed < 0.16) {
+      // Keep the active native timing running uninterrupted ONLY when the new
+      // target is strictly further ahead (`targetW > prevState.toPx + 0.5`) and
+      // ample runway remains at nearly the same speed — avoiding RCTFrameAnimation's
+      // zero-delta restart frame while guaranteeing a shrunk target retargets
+      // immediately without overshooting into blank space.
+      if (targetW > prevState.toPx + 0.5) {
+        const prevRunwayPx = Math.max(0, prevState.toPx - currentPx);
+        const curSpeedPxPerSec =
+          prevState.velocityPxPerSec > 0
+            ? prevState.velocityPxPerSec
+            : prevState.durationMs > 0
+              ? ((prevState.toPx - prevState.fromPx) / prevState.durationMs) * 1000
+              : 0;
+        const prevRemainingMs =
+          curSpeedPxPerSec > 0 ? (prevRunwayPx / curSpeedPxPerSec) * 1000 : 0;
+        if (
+          prevRemainingMs > NATIVE_MARQUEE_KEEP_RUNNING_MIN_MS &&
+          curSpeedPxPerSec > 0 &&
+          Math.abs(pacedStep.velocityPxPerSec - curSpeedPxPerSec) / curSpeedPxPerSec < 0.16
+        ) {
+          scheduleHandoffRef.current(prevRemainingMs);
           scheduleRetireRef.current();
           return;
         }
       }
     }
 
-    const durationMs = computeSmoothMarqueeDurationMs(remainingPx);
-    const startedAt = Date.now();
+    clearHandoffTimer();
+    const durationMs = pacedStep.durationMs;
+    const nextRunId = runIdRef.current + 1;
+    runIdRef.current = nextRunId;
+    const capturedResetKey = resetKeyRef.current;
     animStateRef.current = {
+      runId: nextRunId,
       fromPx: currentPx,
       toPx: targetW,
-      startedAt,
+      startedAt: now,
       durationMs,
+      velocityPxPerSec: pacedStep.velocityPxPerSec,
+      lastVelocityAt: now,
       running: true,
     };
     Animated.timing(revealed, {
@@ -1032,77 +1347,192 @@ function useNativeSmoothMarquee(
       easing: Easing.linear,
       useNativeDriver: true,
     }).start(({ finished }) => {
-      if (finished && animStateRef.current.startedAt === startedAt) {
+      if (
+        runIdRef.current !== nextRunId ||
+        animStateRef.current.runId !== nextRunId ||
+        resetKeyRef.current !== capturedResetKey
+      ) {
+        return;
+      }
+      if (!finished) {
+        // Passive native cancellation (e.g. `AnimatedValue.__detach()` on view
+        // unmount before React's pause effect runs): preserve the in-flight
+        // estimated position instead of treating the unreached `toPx` as current.
+        const cancelledPx = estimateRevealedPx();
+        const cancelledAt = nowMonotonicMs();
+        clearHandoffTimer();
+        clearRetireTimer();
         animStateRef.current = {
-          fromPx: targetW,
-          toPx: targetW,
-          startedAt: Date.now(),
+          runId: nextRunId,
+          fromPx: cancelledPx,
+          toPx: cancelledPx,
+          startedAt: cancelledAt,
           durationMs: 0,
+          velocityPxPerSec: 0,
+          lastVelocityAt: cancelledAt,
           running: false,
         };
-        tryRetireRef.current();
+        if (effectiveActiveRef.current) {
+          scheduleCoalescedKickRef.current();
+        }
+        return;
+      }
+      const doneAt = nowMonotonicMs();
+      const carryVelocity = animStateRef.current.velocityPxPerSec;
+      animStateRef.current = {
+        runId: nextRunId,
+        fromPx: targetW,
+        toPx: targetW,
+        startedAt: doneAt,
+        durationMs: 0,
+        velocityPxPerSec: carryVelocity,
+        lastVelocityAt: doneAt,
+        running: false,
+      };
+      if (!effectiveActiveRef.current) return;
+      tryRetireRef.current();
+      const latestW = computeMeasuredTotalWidth();
+      if (Math.abs(latestW - targetW) > 0.5) {
+        kickAnimationRef.current();
+      } else {
+        animStateRef.current = {
+          ...animStateRef.current,
+          velocityPxPerSec: 0,
+        };
       }
     });
     scheduleRetireRef.current();
   };
 
-  // Stop native animation and clear timer on unmount or row switch.
+  // Stop native animation, reset native offset, and clear timers on unmount or row/source switch.
   useEffect(() => {
     return () => {
-      clearRetireTimer();
+      effectiveActiveRef.current = false;
+      clearAllTimers();
+      runIdRef.current += 1;
+      animStateRef.current = {
+        runId: runIdRef.current,
+        fromPx: 0,
+        toPx: 0,
+        startedAt: 0,
+        durationMs: 0,
+        velocityPxPerSec: 0,
+        lastVelocityAt: 0,
+        running: false,
+      };
       revealedRef.current?.stopAnimation();
-      animStateRef.current = { fromPx: 0, toPx: 0, startedAt: 0, durationMs: 0, running: false };
+      revealedRef.current?.setValue(0);
     };
   }, [resetKey]);
 
-  // Sync activation / settle / reset transitions.
+  // Sync activation / settle / reset / rebase transitions.
   useEffect(() => {
     if (!canUseNative) return;
+    effectiveActiveRef.current = effectiveActive && appActive;
     const revealed = revealedRef.current;
     if (!keepAlive) {
-      clearRetireTimer();
-      revealed?.stopAnimation();
-      revealed?.setValue(0);
+      clearAllTimers();
+      runIdRef.current += 1;
       chunkWidthsRef.current = [];
       maxTargetWRef.current = 0;
-      animStateRef.current = { fromPx: 0, toPx: 0, startedAt: 0, durationMs: 0, running: false };
+      allowTargetShrinkRef.current = false;
+      retireNeedsRebaseRef.current = false;
+      pendingRevisedChunksRef.current.clear();
+      chunkRevMapRef.current.clear();
+      animStateRef.current = {
+        runId: runIdRef.current,
+        fromPx: 0,
+        toPx: 0,
+        startedAt: 0,
+        durationMs: 0,
+        velocityPxPerSec: 0,
+        lastVelocityAt: 0,
+        running: false,
+      };
+      revealed?.stopAnimation();
+      revealed?.setValue(0);
       setRetireState((prev) =>
-        prev.epoch === resetKey && prev.retiredCount === 0 && prev.retiredWidth === 0
+        prev.epoch === resetKey &&
+        prev.retiredCount === 0 &&
+        prev.retiredWidth === 0 &&
+        prev.windowSize === NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS
           ? prev
-          : { epoch: resetKey, retiredCount: 0, retiredWidth: 0 },
+          : {
+              epoch: resetKey,
+              retiredCount: 0,
+              retiredWidth: 0,
+              windowSize: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
+            },
       );
       return;
     }
     if (!effectiveActive || !appActive) {
-      clearRetireTimer();
+      clearAllTimers();
       if (animStateRef.current.running) {
         const pausedPx = estimateRevealedPx();
-        revealed?.stopAnimation();
+        const pausedAt = nowMonotonicMs();
+        runIdRef.current += 1;
         animStateRef.current = {
+          runId: runIdRef.current,
           fromPx: pausedPx,
           toPx: pausedPx,
-          startedAt: Date.now(),
+          startedAt: pausedAt,
           durationMs: 0,
+          velocityPxPerSec: 0,
+          lastVelocityAt: pausedAt,
           running: false,
         };
+        revealed?.stopAnimation();
       }
       return;
     }
-    if (retireState.epoch !== resetKey) {
-      setRetireState({ epoch: resetKey, retiredCount: 0, retiredWidth: 0 });
+    if (rebased || retireState.epoch !== resetKey) {
+      retireNeedsRebaseRef.current = false;
+      setRetireState((prev) =>
+        prev.epoch === resetKey &&
+        prev.retiredCount === 0 &&
+        prev.retiredWidth === 0 &&
+        prev.windowSize === NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS
+          ? prev
+          : {
+              epoch: resetKey,
+              retiredCount: 0,
+              retiredWidth: 0,
+              windowSize: NATIVE_MARQUEE_MIN_MOUNTED_CHUNKS,
+            },
+      );
     }
     kickAnimationRef.current();
-  }, [canUseNative, effectiveActive, appActive, keepAlive, allChunks.length, lineWidth, resetKey]);
+  }, [
+    canUseNative,
+    effectiveActive,
+    appActive,
+    keepAlive,
+    allChunks.length,
+    lineWidth,
+    resetKey,
+    rebased,
+    revisionVersion,
+  ]);
 
   const onChunkLayout = useMemo(
-    () => (chunkIndex: number, width: number) => {
-      if (!Number.isFinite(width) || width <= 0) return;
+    () => (chunkIndex: number, width: number, expectedRevision?: number) => {
+      if (resetKeyRef.current !== resetKey) return;
+      if (chunkIndex < 0 || chunkIndex >= allChunksLenRef.current) return;
+      if (!Number.isFinite(width) || width < 0) return;
+      const currentRev = chunkRevMapRef.current.get(chunkIndex) ?? 0;
+      if (expectedRevision !== undefined && expectedRevision !== currentRev) return;
+      const wasPendingRevised = pendingRevisedChunksRef.current.delete(chunkIndex);
+      if (wasPendingRevised) {
+        allowTargetShrinkRef.current = true;
+      }
       const prev = chunkWidthsRef.current[chunkIndex];
-      if (typeof prev === "number" && Math.abs(prev - width) < 0.25) return;
+      if (!wasPendingRevised && typeof prev === "number" && Math.abs(prev - width) < 0.25) return;
       chunkWidthsRef.current[chunkIndex] = width;
-      kickAnimationRef.current();
+      ensureAdaptiveWindowRef.current();
+      scheduleCoalescedKickRef.current();
     },
-    [],
+    [resetKey],
   );
 
   const interpolations = useMemo(() => {
@@ -1144,37 +1574,115 @@ function useNativeSmoothMarquee(
     return { clipX, innerX, leftFadeOpacity, rightFadeOpacity };
   }, [canUseNative, lineWidth]);
 
+  // Stabilize the mounted window array reference so off-screen tail appends
+  // never trigger reconciliation across the 25 mounted SweepNative marquee trees.
+  const mountedChunksCacheRef = useRef<readonly string[]>([]);
   const mountedChunks = useMemo(() => {
-    if (!effectiveActive) return [];
-    return allChunks.slice(
+    if (!effectiveActive) {
+      if (mountedChunksCacheRef.current.length !== 0) {
+        mountedChunksCacheRef.current = [];
+      }
+      return mountedChunksCacheRef.current;
+    }
+    const next = allChunks.slice(
       effectiveRetiredCount,
-      effectiveRetiredCount + NATIVE_MARQUEE_MAX_MOUNTED_CHUNKS,
+      effectiveRetiredCount + effectiveWindowSize,
     );
-  }, [effectiveActive, allChunks, effectiveRetiredCount]);
+    const prev = mountedChunksCacheRef.current;
+    if (prev.length === next.length) {
+      let same = true;
+      for (let i = 0; i < next.length; i += 1) {
+        if (prev[i] !== next[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prev;
+    }
+    mountedChunksCacheRef.current = next;
+    return next;
+  }, [effectiveActive, allChunks, effectiveRetiredCount, effectiveWindowSize]);
+
+  const mountedChunkKeysCacheRef = useRef<readonly string[]>([]);
+  const mountedChunkRevisionsCacheRef = useRef<readonly number[]>([]);
+  const { mountedChunkKeys, mountedChunkRevisions } = useMemo(() => {
+    if (!effectiveActive || mountedChunks.length === 0) {
+      if (mountedChunkKeysCacheRef.current.length !== 0) {
+        mountedChunkKeysCacheRef.current = [];
+      }
+      if (mountedChunkRevisionsCacheRef.current.length !== 0) {
+        mountedChunkRevisionsCacheRef.current = [];
+      }
+      return {
+        mountedChunkKeys: mountedChunkKeysCacheRef.current,
+        mountedChunkRevisions: mountedChunkRevisionsCacheRef.current,
+      };
+    }
+    const nextKeys: string[] = [];
+    const nextRevs: number[] = [];
+    for (let localIdx = 0; localIdx < mountedChunks.length; localIdx += 1) {
+      const chunkIndex = effectiveRetiredCount + localIdx;
+      const rev = chunkRevMapRef.current.get(chunkIndex) ?? 0;
+      nextRevs.push(rev);
+      nextKeys.push(rev > 0 ? `${resetKey}:${chunkIndex}:r${rev}` : `${resetKey}:${chunkIndex}`);
+    }
+    const prevKeys = mountedChunkKeysCacheRef.current;
+    let keysSame = prevKeys.length === nextKeys.length;
+    if (keysSame) {
+      for (let i = 0; i < nextKeys.length; i += 1) {
+        if (prevKeys[i] !== nextKeys[i]) {
+          keysSame = false;
+          break;
+        }
+      }
+    }
+    if (!keysSame) {
+      mountedChunkKeysCacheRef.current = nextKeys;
+    }
+    const prevRevs = mountedChunkRevisionsCacheRef.current;
+    let revsSame = prevRevs.length === nextRevs.length;
+    if (revsSame) {
+      for (let i = 0; i < nextRevs.length; i += 1) {
+        if (prevRevs[i] !== nextRevs[i]) {
+          revsSame = false;
+          break;
+        }
+      }
+    }
+    if (!revsSame) {
+      mountedChunkRevisionsCacheRef.current = nextRevs;
+    }
+    return {
+      mountedChunkKeys: mountedChunkKeysCacheRef.current,
+      mountedChunkRevisions: mountedChunkRevisionsCacheRef.current,
+    };
+  }, [effectiveActive, mountedChunks, effectiveRetiredCount, resetKey, revisionVersion]);
 
   const hasTailPad =
     effectiveActive &&
     mountedChunks.length > 0 &&
     effectiveRetiredCount + mountedChunks.length >= allChunks.length;
 
-  let activeCharCount = 0;
-  for (const chunk of mountedChunks) activeCharCount += chunk.length;
-  const trackWidth = Math.ceil(
-    effectiveRetiredWidth +
-      activeCharCount * ROW_FONT_SIZE * 1.6 +
-      lineWidth +
-      MARQUEE_RIGHT_FADE_PX +
-      200,
+  const trackWidth = computeBucketedTrackWidth(
+    effectiveRetiredWidth,
+    effectiveWindowSize,
+    NATIVE_MARQUEE_CHUNK_CHARS,
+    ROW_FONT_SIZE,
+    lineWidth,
+    MARQUEE_RIGHT_FADE_PX,
   );
 
   return useMemo(
     () => ({
       active: effectiveActive && interpolations.clipX !== null && interpolations.innerX !== null,
+      resetKey,
       lineWidth,
       rowLineHeight,
       retiredCount: effectiveRetiredCount,
       retiredWidth: effectiveRetiredWidth,
       mountedChunks,
+      mountedChunkKeys,
+      mountedChunkRevisions,
       hasTailPad,
       trackWidth,
       clipX: interpolations.clipX,
@@ -1185,12 +1693,15 @@ function useNativeSmoothMarquee(
     }),
     [
       effectiveActive,
+      resetKey,
       interpolations,
       lineWidth,
       rowLineHeight,
       effectiveRetiredCount,
       effectiveRetiredWidth,
       mountedChunks,
+      mountedChunkKeys,
+      mountedChunkRevisions,
       hasTailPad,
       trackWidth,
       onChunkLayout,
@@ -2566,18 +3077,20 @@ export function InlineThinking({
         ? "推理中…"
         : "正在加载译文…"
       : pendingPlaceholder;
+  const scrollSourceKind = !showOriginal && marqueeTranslated !== "" ? "zh" : "raw";
   const scrollSource =
-    !showOriginal && marqueeTranslated !== ""
+    scrollSourceKind === "zh"
       ? marqueeTranslated
       : collapsedPlaceholder !== ""
         ? ""
         : text;
+  const marqueeResetKey = `${translateRowEpoch}:${scrollSourceKind}`;
   const webMarquee = useSmoothWebMarquee(
     scrollSource,
     isLiveCollapsedStream && scrollSource !== "",
     growing,
     lineWidth,
-    translateRowEpoch,
+    marqueeResetKey,
   );
   const nativeMarquee = useNativeSmoothMarquee(
     scrollSource,
@@ -2585,14 +3098,14 @@ export function InlineThinking({
     growing,
     lineWidth,
     rowLineHeight,
-    translateRowEpoch,
+    marqueeResetKey,
   );
   const useFallbackLeftScroll = !isWebSmoothMarquee && !isNativeSmoothMarquee;
   const pacedStream = useLeftScrollText(
     scrollSource,
     useFallbackLeftScroll && isLiveCollapsedStream && scrollSource !== "",
     useFallbackLeftScroll && growing,
-    translateRowEpoch,
+    marqueeResetKey,
   );
   const rawLine = useMemo(
     () =>
@@ -2646,6 +3159,8 @@ export function InlineThinking({
     return shownCount < labelChars.length ? labelChars.slice(shownCount).join("") : "";
   }, [copy.thinking, stream.labelProgress]);
 
+  const mutedColor = theme.colors.foregroundMuted;
+  const { rowMarginY, toolRowPaddingY, toolRowGap, toolRowMinHeight } = style;
   const styles = useMemo(() => {
     return {
       // DSH renders a thought and a tool call through the same DisclosureRow, so
@@ -2653,14 +3168,14 @@ export function InlineThinking({
       // head gap, no vertical padding of their own (overridable via settings).
       root: {
         gap: ROW_GAP,
-        marginVertical: style.rowMarginY,
-        paddingVertical: style.toolRowPaddingY,
+        marginVertical: rowMarginY,
+        paddingVertical: toolRowPaddingY,
       },
       row: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
-        gap: style.toolRowGap,
-        minHeight: style.toolRowMinHeight,
+        gap: toolRowGap,
+        minHeight: toolRowMinHeight,
       },
       main: {
         position: "relative" as const,
@@ -2674,11 +3189,11 @@ export function InlineThinking({
         minWidth: 0,
         flexDirection: "row" as const,
         alignItems: "center" as const,
-        gap: style.toolRowGap,
+        gap: toolRowGap,
       },
       label: {
         flexShrink: 0,
-        color: theme.colors.foregroundMuted,
+        color: mutedColor,
         fontSize: ROW_FONT_SIZE,
         lineHeight: rowLineHeight,
         opacity: growing ? 0.9 : 0.6,
@@ -2686,7 +3201,7 @@ export function InlineThinking({
       line: {
         flex: 1,
         minWidth: 0,
-        color: theme.colors.foregroundMuted,
+        color: mutedColor,
         fontSize: ROW_FONT_SIZE,
         lineHeight: rowLineHeight,
         opacity: growing ? 0.95 : 0.7,
@@ -2695,7 +3210,7 @@ export function InlineThinking({
         flexShrink: 0,
       },
       duration: {
-        color: theme.colors.foregroundMuted,
+        color: mutedColor,
         fontSize: ROW_FONT_SIZE - 1,
         lineHeight: rowLineHeight,
         opacity: growing ? 0.85 : 0.55,
@@ -2706,13 +3221,23 @@ export function InlineThinking({
       },
       full: {
         marginLeft: BODY_INDENT,
-        color: theme.colors.foregroundMuted,
+        color: mutedColor,
         fontSize: layout.compact ? 13 : 14,
         lineHeight: layout.compact ? 19 : 21,
         opacity: 0.8,
       },
     };
-  }, [theme, layout.compact, growing, style, expandedMaxHeight]);
+  }, [
+    mutedColor,
+    layout.compact,
+    growing,
+    rowLineHeight,
+    rowMarginY,
+    toolRowPaddingY,
+    toolRowGap,
+    toolRowMinHeight,
+    expandedMaxHeight,
+  ]);
 
   const bodyLineHeight = layout.compact ? 19 : 21;
   const frozenBodyElement = useMemo(
@@ -2730,9 +3255,18 @@ export function InlineThinking({
   const thinkingStatusLabel =
     thinkingIconStatus === "idle" ? "" : copy.rowStatus[thinkingIconStatus];
 
+  const marqueeHighlightLineStyle = useMemo(
+    () => [styles.line, { color: theme.colors.foreground }],
+    [styles.line, theme.colors.foreground],
+  );
+  // While the marquee is active, `renderThinkingShimmerMain` never renders the
+  // fallback `line` text; keeping it constant avoids busting `shimmerMainNode`
+  // and re-reconciling SweepNative's 24 highlight slices on every incoming token.
+  const shimmerFallbackLine = webMarquee.active || nativeMarquee.active ? "" : line;
+
   // Memoize the shimmer + marquee main slot so 10Hz thinking-duration ticks
-  // only update the right-aligned timer badge instead of reconciling TextShimmer
-  // and SweepNative's 24 highlight slices 10 times per second.
+  // and off-window marquee token arrivals only update affected leaves instead
+  // of reconciling TextShimmer and SweepNative's 24 highlight slices.
   const shimmerMainNode = useMemo(
     () =>
       renderThinkingShimmerMain({
@@ -2740,6 +3274,7 @@ export function InlineThinking({
         textRowStyle: styles.textRow,
         label: styles.label,
         lineStyle: styles.line,
+        highlightLineStyle: marqueeHighlightLineStyle,
         growing,
         open,
         thinkingPulseOwner,
@@ -2752,7 +3287,7 @@ export function InlineThinking({
         unrevealedLabelTail,
         webMarquee,
         nativeMarquee,
-        line,
+        line: shimmerFallbackLine,
         labelWidth,
         toolRowGap: style.toolRowGap,
         setLabelWidth,
@@ -2762,6 +3297,7 @@ export function InlineThinking({
       styles.textRow,
       styles.label,
       styles.line,
+      marqueeHighlightLineStyle,
       growing,
       open,
       thinkingPulseOwner,
@@ -2774,7 +3310,7 @@ export function InlineThinking({
       unrevealedLabelTail,
       webMarquee,
       nativeMarquee,
-      line,
+      shimmerFallbackLine,
       labelWidth,
       style.toolRowGap,
     ],
@@ -2812,7 +3348,7 @@ export function InlineThinking({
           style={styles.row}
           onLayout={(event) => {
             const w = event.nativeEvent.layout.width;
-            setRowWidth((prev) => (prev === w ? prev : w));
+            setRowWidth((prev) => (Math.abs(prev - w) < 0.25 ? prev : w));
           }}
         >
           <RowStatusIcon
@@ -2852,7 +3388,9 @@ export function InlineThinking({
             lastActivityAt={lastActivityAt}
             continuedKeyShift={continuedKeyShift}
             onPresence={setHasDuration}
-            onWidth={(width) => setDurationWidth((prev) => (prev === width ? prev : width))}
+            onWidth={(width) =>
+              setDurationWidth((prev) => (Math.abs(prev - width) < 0.25 ? prev : width))
+            }
             boxStyle={styles.durationBox}
             textStyle={styles.duration}
           />
@@ -2983,6 +3521,7 @@ function renderThinkingShimmerMain({
   textRowStyle,
   label,
   lineStyle,
+  highlightLineStyle,
   growing,
   open,
   thinkingPulseOwner,
@@ -3016,6 +3555,7 @@ function renderThinkingShimmerMain({
   };
   label: StyleProp<TextStyle>;
   lineStyle: StyleProp<TextStyle>;
+  highlightLineStyle: StyleProp<TextStyle>;
   growing: boolean;
   open: boolean;
   thinkingPulseOwner: boolean;
@@ -3053,7 +3593,7 @@ function renderThinkingShimmerMain({
                 color === null
                   ? (event) => {
                       const w = event.nativeEvent.layout.width;
-                      setLabelWidth((prev) => (prev === w ? prev : w));
+                      setLabelWidth((prev) => (Math.abs(prev - w) < 0.25 ? prev : w));
                     }
                   : undefined
               }
@@ -3074,12 +3614,12 @@ function renderThinkingShimmerMain({
               webMarquee.active ? (
                 <SmoothMarqueeLine
                   controller={webMarquee}
-                  style={[lineStyle, color === null ? null : { color }]}
+                  style={color === null ? lineStyle : highlightLineStyle}
                 />
               ) : nativeMarquee.active ? (
                 <NativeSmoothMarqueeLine
                   controller={nativeMarquee}
-                  style={[lineStyle, color === null ? null : { color }]}
+                  style={color === null ? lineStyle : highlightLineStyle}
                   measure={color === null}
                 />
               ) : (
@@ -3103,7 +3643,10 @@ function renderThinkingShimmerMain({
       </TextShimmer>
       {!open && nativeMarquee.active ? (
         <NativeMarqueeEdgeVeil
-          controller={nativeMarquee}
+          lineWidth={nativeMarquee.lineWidth}
+          clipX={nativeMarquee.clipX}
+          leftFadeOpacity={nativeMarquee.leftFadeOpacity}
+          rightFadeOpacity={nativeMarquee.rightFadeOpacity}
           surfaceColor={surfaceColor}
           offsetLeft={labelWidth + toolRowGap}
         />
@@ -3112,7 +3655,57 @@ function renderThinkingShimmerMain({
   );
 }
 
-function NativeSmoothMarqueeLine({
+const NATIVE_MARQUEE_CHUNK_FLEX_STYLE: TextStyle = {
+  flex: 0,
+  flexGrow: 0,
+  flexShrink: 0,
+};
+
+const NATIVE_MARQUEE_TAIL_PAD_STYLE: ViewStyle = {
+  width: MARQUEE_RIGHT_FADE_PX,
+  height: 1,
+  flexShrink: 0,
+};
+
+// Minimal headless harness stubs (e.g. `harness/thinking-check.cjs`) omit `React.memo`.
+const safeMemo: <P extends object>(
+  component: (props: P) => ReactElement | null,
+) => (props: P) => ReactElement | null =
+  typeof memo === "function"
+    ? (component) => memo(component) as unknown as (props: Parameters<typeof component>[0]) => ReactElement | null
+    : (component) => component;
+
+const NativeMarqueeChunk = safeMemo(function NativeMarqueeChunk({
+  chunkIndex,
+  chunkRevision,
+  text,
+  style,
+  measure,
+  onChunkLayout,
+}: {
+  chunkIndex: number;
+  chunkRevision: number;
+  text: string;
+  style: StyleProp<TextStyle>;
+  measure: boolean;
+  onChunkLayout: (chunkIndex: number, width: number, expectedRevision?: number) => void;
+}) {
+  const handleLayout = useMemo(
+    () =>
+      measure
+        ? (event: { nativeEvent: { layout: { width: number } } }) =>
+            onChunkLayout(chunkIndex, event.nativeEvent.layout.width, chunkRevision)
+        : undefined,
+    [measure, chunkIndex, chunkRevision, onChunkLayout],
+  );
+  return (
+    <Text style={style} onLayout={handleLayout}>
+      {text}
+    </Text>
+  );
+});
+
+const NativeSmoothMarqueeLine = safeMemo(function NativeSmoothMarqueeLine({
   controller,
   style,
   measure,
@@ -3121,104 +3714,119 @@ function NativeSmoothMarqueeLine({
   style: StyleProp<TextStyle>;
   measure: boolean;
 }) {
-  if (!controller.clipX || !controller.innerX) return null;
-  return (
-    <View
-      style={{
-        flex: 1,
-        minWidth: 0,
-        height: controller.rowLineHeight,
-        overflow: "hidden",
-      }}
-    >
-      <Animated.View
-        style={{
-          position: "absolute",
-          left: 0,
-          top: 0,
-          bottom: 0,
-          width: controller.lineWidth,
-          overflow: "hidden",
-          transform: [{ translateX: controller.clipX }],
-        }}
-      >
-        <Animated.View
-          style={{
-            position: "absolute",
+  const outerStyle = useMemo<ViewStyle>(
+    () => ({
+      flex: 1,
+      minWidth: 0,
+      height: controller.rowLineHeight,
+      overflow: "hidden",
+    }),
+    [controller.rowLineHeight],
+  );
+  const clipStyle = useMemo(
+    () =>
+      controller.clipX
+        ? {
+            position: "absolute" as const,
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: controller.lineWidth,
+            overflow: "hidden" as const,
+            transform: [{ translateX: controller.clipX }],
+          }
+        : null,
+    [controller.lineWidth, controller.clipX],
+  );
+  const innerStyle = useMemo(
+    () =>
+      controller.innerX
+        ? {
+            position: "absolute" as const,
             left: 0,
             top: 0,
             bottom: 0,
             width: controller.trackWidth,
-            flexDirection: "row",
-            alignItems: "center",
+            flexDirection: "row" as const,
+            alignItems: "center" as const,
             transform: [{ translateX: controller.innerX }],
-          }}
-        >
-          {controller.retiredWidth > 0 ? (
-            <View
-              style={{
-                width: controller.retiredWidth,
-                height: 1,
-                flexShrink: 0,
-              }}
-            />
-          ) : null}
+          }
+        : null,
+    [controller.trackWidth, controller.innerX],
+  );
+  const chunkTextStyle = useMemo<StyleProp<TextStyle>>(
+    () => [style, NATIVE_MARQUEE_CHUNK_FLEX_STYLE],
+    [style],
+  );
+  const retiredSpacerStyle = useMemo<ViewStyle | null>(
+    () =>
+      controller.retiredWidth > 0
+        ? {
+            width: controller.retiredWidth,
+            height: 1,
+            flexShrink: 0,
+          }
+        : null,
+    [controller.retiredWidth],
+  );
+
+  if (!clipStyle || !innerStyle) return null;
+  return (
+    <View style={outerStyle}>
+      <Animated.View style={clipStyle}>
+        <Animated.View style={innerStyle}>
+          {retiredSpacerStyle !== null ? <View style={retiredSpacerStyle} /> : null}
           {controller.mountedChunks.map((chunk, localIdx) => {
             const chunkIndex = controller.retiredCount + localIdx;
+            const chunkKey =
+              controller.mountedChunkKeys[localIdx] ?? `${controller.resetKey}:${chunkIndex}`;
+            const chunkRevision = controller.mountedChunkRevisions[localIdx] ?? 0;
             return (
-              <Text
-                key={chunkIndex}
-                style={[style, { flex: 0, flexGrow: 0, flexShrink: 0 }]}
-                onLayout={
-                  measure
-                    ? (event) =>
-                        controller.onChunkLayout(
-                          chunkIndex,
-                          event.nativeEvent.layout.width,
-                        )
-                    : undefined
-                }
-              >
-                {chunk}
-              </Text>
+              <NativeMarqueeChunk
+                key={chunkKey}
+                chunkIndex={chunkIndex}
+                chunkRevision={chunkRevision}
+                text={chunk}
+                style={chunkTextStyle}
+                measure={measure}
+                onChunkLayout={controller.onChunkLayout}
+              />
             );
           })}
-          {controller.hasTailPad ? (
-            <View
-              style={{
-                width: MARQUEE_RIGHT_FADE_PX,
-                height: 1,
-                flexShrink: 0,
-              }}
-            />
-          ) : null}
+          {controller.hasTailPad ? <View style={NATIVE_MARQUEE_TAIL_PAD_STYLE} /> : null}
         </Animated.View>
       </Animated.View>
     </View>
   );
-}
+});
 
 /**
  * GPU-driven (`useNativeDriver: true`) dual-edge Hermite `surface0` curtains
  * mounted above `TextShimmer` on iOS/Android so both base scrolling text and
  * `SweepNative`'s shimmer slices dissolve smoothly with zero cut line.
  */
-function NativeMarqueeEdgeVeil({
-  controller,
+const NativeMarqueeEdgeVeil = safeMemo(function NativeMarqueeEdgeVeil({
+  lineWidth,
+  clipX,
+  leftFadeOpacity,
+  rightFadeOpacity,
   surfaceColor,
   offsetLeft,
 }: {
-  controller: NativeMarqueeController;
+  lineWidth: number;
+  clipX: Animated.AnimatedInterpolation<number> | null;
+  leftFadeOpacity: Animated.AnimatedInterpolation<number> | null;
+  rightFadeOpacity: Animated.AnimatedInterpolation<number> | null;
   surfaceColor: string;
   offsetLeft: number;
 }) {
   const leftWidth = Math.min(
     MARQUEE_LEFT_FADE_PX,
-    Math.max(12, Math.floor(controller.lineWidth * 0.28)),
+    Math.max(12, Math.floor(lineWidth * 0.28)),
   );
   const rightWidth = Math.min(
     MARQUEE_RIGHT_FADE_PX,
-    Math.max(12, Math.floor(controller.lineWidth * 0.24)),
+    Math.max(12, Math.floor(lineWidth * 0.24)),
   );
 
   const leftBands = useMemo(
@@ -3257,65 +3865,75 @@ function NativeMarqueeEdgeVeil({
     [surfaceColor],
   );
 
-  if (
-    !controller.clipX ||
-    !controller.leftFadeOpacity ||
-    !controller.rightFadeOpacity ||
-    controller.lineWidth <= 0
-  ) {
-    return null;
-  }
+  const containerStyle = useMemo<ViewStyle>(
+    () => ({
+      position: "absolute",
+      top: 0,
+      bottom: 0,
+      left: offsetLeft,
+      width: lineWidth,
+      overflow: "hidden",
+    }),
+    [offsetLeft, lineWidth],
+  );
 
-  return (
-    <View
-      pointerEvents="none"
-      aria-hidden
-      style={{
-        position: "absolute",
-        top: 0,
-        bottom: 0,
-        left: offsetLeft,
-        width: controller.lineWidth,
-        overflow: "hidden",
-      }}
-    >
-      <Animated.View
-        style={{
-          position: "absolute",
-          top: 0,
-          bottom: 0,
-          left: 0,
-          width: leftWidth,
-          flexDirection: "row",
-          opacity: controller.leftFadeOpacity,
-        }}
-      >
-        {leftBands}
-      </Animated.View>
-      <Animated.View
-        style={{
-          position: "absolute",
-          top: 0,
-          bottom: 0,
-          left: 0,
-          width: controller.lineWidth,
-          transform: [{ translateX: controller.clipX }],
-        }}
-      >
-        <Animated.View
-          style={{
-            position: "absolute",
+  const leftCurtainStyle = useMemo(
+    () =>
+      leftFadeOpacity
+        ? {
+            position: "absolute" as const,
+            top: 0,
+            bottom: 0,
+            left: 0,
+            width: leftWidth,
+            flexDirection: "row" as const,
+            opacity: leftFadeOpacity,
+          }
+        : null,
+    [leftWidth, leftFadeOpacity],
+  );
+
+  const rightTrackStyle = useMemo(
+    () =>
+      clipX
+        ? {
+            position: "absolute" as const,
+            top: 0,
+            bottom: 0,
+            left: 0,
+            width: lineWidth,
+            transform: [{ translateX: clipX }],
+          }
+        : null,
+    [lineWidth, clipX],
+  );
+
+  const rightCurtainStyle = useMemo(
+    () =>
+      rightFadeOpacity
+        ? {
+            position: "absolute" as const,
             top: 0,
             bottom: 0,
             right: 0,
             width: rightWidth,
-            flexDirection: "row",
-            opacity: controller.rightFadeOpacity,
-          }}
-        >
-          {rightBands}
-        </Animated.View>
+            flexDirection: "row" as const,
+            opacity: rightFadeOpacity,
+          }
+        : null,
+    [rightWidth, rightFadeOpacity],
+  );
+
+  if (!leftCurtainStyle || !rightTrackStyle || !rightCurtainStyle || lineWidth <= 0) {
+    return null;
+  }
+
+  return (
+    <View pointerEvents="none" aria-hidden style={containerStyle}>
+      <Animated.View style={leftCurtainStyle}>{leftBands}</Animated.View>
+      <Animated.View style={rightTrackStyle}>
+        <Animated.View style={rightCurtainStyle}>{rightBands}</Animated.View>
       </Animated.View>
     </View>
   );
-}
+});

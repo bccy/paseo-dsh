@@ -202,6 +202,162 @@ export function computeSmoothMarqueeDurationMs(distancePx: number): number {
   return Math.max(16, Math.round((distancePx / pxPerSec) * 1000));
 }
 
+export interface PacedMarqueeStep {
+  readonly velocityPxPerSec: number;
+  readonly durationMs: number;
+}
+
+/**
+ * Velocity-continuous segment planner for native-driver leftward marquee
+ * handoffs. Shares the `[85, 340] px/s` & `1.35s` horizon with
+ * {@link advanceSmoothPixelOffset} and applies time-independent 90ms EMA
+ * smoothing when continuing from an active velocity so mid-stream restarts
+ * avoid sharp linear speed kinks.
+ */
+export function computePacedMarqueeStep(
+  remainingPx: number,
+  dtSinceLastMs: number,
+  prevVelocityPxPerSec = 0,
+): PacedMarqueeStep {
+  if (!Number.isFinite(remainingPx) || remainingPx <= 0) {
+    return { velocityPxPerSec: 0, durationMs: 0 };
+  }
+  const desired = Math.min(
+    SMOOTH_MARQUEE_MAX_PX_PER_SEC,
+    Math.max(SMOOTH_MARQUEE_MIN_PX_PER_SEC, remainingPx / SMOOTH_MARQUEE_HORIZON_SEC),
+  );
+  let velocity = desired;
+  if (Number.isFinite(prevVelocityPxPerSec) && prevVelocityPxPerSec > 1) {
+    // Native handoffs happen per segment rather than every 16ms frame, so enforce
+    // a 90ms floor (~63% blend) so sudden bursts ramp up cleanly without locking an
+    // entire 1.35s timing segment at low speed.
+    const rawDt = Number.isFinite(dtSinceLastMs) && dtSinceLastMs > 0 ? dtSinceLastMs : 0;
+    const dt = Math.min(Math.max(rawDt, 90), 250);
+    const alpha = 1 - Math.exp(-dt / 90);
+    velocity = prevVelocityPxPerSec + (desired - prevVelocityPxPerSec) * alpha;
+  }
+  const clampedVelocity = Math.min(
+    SMOOTH_MARQUEE_MAX_PX_PER_SEC,
+    Math.max(SMOOTH_MARQUEE_MIN_PX_PER_SEC, velocity),
+  );
+  return {
+    velocityPxPerSec: clampedVelocity,
+    durationMs: Math.max(16, Math.round((remainingPx / clampedVelocity) * 1000)),
+  };
+}
+
+/**
+ * Computes the adaptive number of mounted native marquee chunks so standard
+ * CJK streams stay at `minWindow` (4 chunks) while narrow Latin or zero-width
+ * chunks never deadlock below the first-chunk retirement threshold
+ * (`w0 + lineWidth + margin`).
+ *
+ * Keeps `minWindow` (4) for normal text, expands up to `maxWindow` (8) for
+ * comfortable runway (`+ runwayPadPx`), and continues past `maxWindow` strictly
+ * as needed until the measured mounted width clears the retirement threshold.
+ */
+export function computeAdaptiveNativeWindowSize(params: {
+  readonly retiredCount: number;
+  readonly totalChunks: number;
+  readonly chunkWidths: readonly (number | undefined)[];
+  readonly lineWidth: number;
+  readonly retireMarginPx: number;
+  readonly minWindow?: number;
+  readonly maxWindow?: number;
+  readonly runwayPadPx?: number;
+}): number {
+  const {
+    retiredCount,
+    totalChunks,
+    chunkWidths,
+    lineWidth,
+    retireMarginPx,
+    minWindow = 4,
+    maxWindow = 8,
+    runwayPadPx = 64,
+  } = params;
+  const available = Math.max(0, totalChunks - retiredCount);
+  if (available <= minWindow) return available;
+  if (!(lineWidth > 0)) return Math.min(available, minWindow);
+
+  const firstW = chunkWidths[retiredCount];
+  if (!(typeof firstW === "number" && Number.isFinite(firstW) && firstW >= 0)) {
+    return Math.min(available, minWindow);
+  }
+
+  const retireThresholdFromRetired = firstW + lineWidth + retireMarginPx;
+  const comfortableTarget = retireThresholdFromRetired + runwayPadPx;
+  const softLimit = Math.min(available, maxWindow);
+
+  let win = minWindow;
+  while (win < available) {
+    let sum = 0;
+    let allMeasured = true;
+    for (let i = retiredCount; i < retiredCount + win; i += 1) {
+      const w = chunkWidths[i];
+      if (typeof w === "number" && Number.isFinite(w) && w >= 0) {
+        sum += w;
+      } else {
+        allMeasured = false;
+        break;
+      }
+    }
+    if (!allMeasured) break;
+    if (win < softLimit) {
+      if (sum >= comfortableTarget) break;
+      win += 1;
+    } else {
+      // Past the soft 8-chunk cap, keep expanding one chunk at a time only until
+      // the mounted window can actually clear the first-chunk retirement threshold
+      // (preventing deadlocks on 17+ ultra-narrow or consecutive zero-width chunks
+      // without ever retiring chunks still inside the viewport).
+      if (sum > retireThresholdFromRetired + 16) break;
+      win += 1;
+    }
+  }
+  return win;
+}
+
+/**
+ * Quantizes the native marquee track container width into coarse 1024pt
+ * buckets so per-token character growth does not mutate layout widths on all
+ * 25 mounted SweepNative marquee copies.
+ */
+export function computeBucketedTrackWidth(
+  retiredWidth: number,
+  windowChunkCount: number,
+  chunkChars: number,
+  fontSize: number,
+  lineWidth: number,
+  rightFadePx: number,
+  bucketPx = 1024,
+): number {
+  const safeRetired = Number.isFinite(retiredWidth) && retiredWidth > 0 ? retiredWidth : 0;
+  const safeLine = Number.isFinite(lineWidth) && lineWidth > 0 ? lineWidth : 0;
+  const capacityChars = Math.max(1, windowChunkCount) * Math.max(1, chunkChars);
+  const minNeeded =
+    safeRetired + capacityChars * fontSize * 1.85 + safeLine + rightFadePx + 256;
+  const step = Math.max(256, bucketPx);
+  return Math.ceil(minNeeded / step) * step;
+}
+
+/**
+ * Counts how many leading chunks remain byte-for-byte identical between two
+ * chunk arrays so in-place tail revisions (e.g. `*` closing into `**`) only
+ * invalidate affected tail widths without resetting the whole marquee.
+ */
+export function commonChunkPrefixCount(
+  prevChunks: readonly string[],
+  nextChunks: readonly string[],
+): number {
+  const limit = Math.min(prevChunks.length, nextChunks.length);
+  let i = 0;
+  while (i < limit && prevChunks[i] === nextChunks[i]) {
+    i += 1;
+  }
+  return i;
+}
+
 /**
  * Splits a flattened marquee stream into code-point-safe fixed-size chunks so
  * native iOS `UILabel` backing textures stay tiny (avoiding the `@3x` 5461pt
