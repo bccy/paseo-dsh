@@ -93,7 +93,7 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
       const email = account.kind === "profile" && account.status === "signed-out" ? null : account.email;
       const baseLabel = displayLabel(account.label, t, account.kind);
       const plan = shortPlan(account.plan, baseLabel);
-      const quotaText = compactQuotaSummary(account, draftModel, locale);
+      const quotaText = compactQuotaSummary(account, draftModel, locale, Date.now(), { includeReset: true });
       const unsupported = draftModel ? accountSupportsModel(account, draftModel) === false : false;
       const cooling = Boolean(activeCooldownForModel(account, draftModel));
       const statusText = unsupported

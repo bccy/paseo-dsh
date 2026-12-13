@@ -41,3 +41,48 @@ export const antigravityLogo = antigravityLogoSvg("main");
 
 /** Single-color mark that follows the surface's icon color. */
 export const antigravityMark = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="8.8 10.5 94 94" fill="currentColor"><path d="${ARCH}"/></svg>`;
+
+const GEMINI_SPARK =
+  "M12 1.5C12.2 7.2 16.8 11.8 22.5 12C16.8 12.2 12.2 16.8 12 22.5C11.8 16.8 7.2 12.2 1.5 12C7.2 11.8 11.8 7.2 12 1.5Z";
+
+/**
+ * Official-style 4-color Google Gemini sparkle SVG (blue, red, yellow, green) with
+ * scoped `<defs>` IDs so multiple mounted surfaces never collide on Web/Electron.
+ */
+export function geminiSparkSvg(scope = "badge"): string {
+  const s = scope ? `-${scope}` : "";
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+<defs>
+<radialGradient id="gem-red${s}" cx="16%" cy="18%" r="62%">
+<stop offset="0" stop-color="#EA4335" stop-opacity="1"/>
+<stop offset="1" stop-color="#EA4335" stop-opacity="0"/>
+</radialGradient>
+<radialGradient id="gem-yellow${s}" cx="18%" cy="84%" r="62%">
+<stop offset="0" stop-color="#FBBC05" stop-opacity="1"/>
+<stop offset="1" stop-color="#FBBC05" stop-opacity="0"/>
+</radialGradient>
+<radialGradient id="gem-green${s}" cx="84%" cy="84%" r="60%">
+<stop offset="0" stop-color="#34A853" stop-opacity="1"/>
+<stop offset="1" stop-color="#34A853" stop-opacity="0"/>
+</radialGradient>
+</defs>
+<path d="${GEMINI_SPARK}" fill="#4285F4"/>
+<path d="${GEMINI_SPARK}" fill="url(#gem-green${s})"/>
+<path d="${GEMINI_SPARK}" fill="url(#gem-yellow${s})"/>
+<path d="${GEMINI_SPARK}" fill="url(#gem-red${s})"/>
+</svg>`;
+}
+
+/** Cool cyan-blue Gemini sparkle variant used for Google AI Plus tier badges. */
+export function geminiPlusSparkSvg(scope = "plus"): string {
+  const s = scope ? `-${scope}` : "";
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+<defs>
+<linearGradient id="gem-plus${s}" x1="10%" y1="10%" x2="90%" y2="90%">
+<stop offset="0" stop-color="#38BDF8"/>
+<stop offset="1" stop-color="#3B82F6"/>
+</linearGradient>
+</defs>
+<path d="${GEMINI_SPARK}" fill="url(#gem-plus${s})"/>
+</svg>`;
+}

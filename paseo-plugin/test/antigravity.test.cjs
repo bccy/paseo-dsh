@@ -6816,6 +6816,42 @@ test("v0.4.0 client accountQuota handles expired reset buckets, probe-timeout ex
   assert.equal(picked?.id, "healthy");
   assert.equal(compactQuotaSummary(healthy, "gemini-4-argon-high", "en", now), "5h 90%");
   assert.equal(compactQuotaSummary(healthy, "gemini-4-neon-high", "en", now), "5h 50%");
+
+  const { smartResetLabel } = require("../client/antigravity/accountQuota.ts");
+  const localNow = Date.parse("2026-12-14T03:00:00Z");
+  const in30s = new Date(localNow + 30_000).toISOString();
+  const in45m = new Date(localNow + 45 * 60_000).toISOString();
+  const in3h = new Date(localNow + 3 * 3_600_000).toISOString();
+  const in3h30m = new Date(localNow + (3 * 60 + 30) * 60_000).toISOString();
+  const in3d7h = new Date(localNow + (3 * 24 + 7) * 3_600_000).toISOString();
+  const in4d = new Date(localNow + 4 * 24 * 3_600_000).toISOString();
+  assert.equal(smartResetLabel({ id: "b", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: in30s, disabled: false }, "zh-CN", localNow), "<1分");
+  assert.equal(smartResetLabel({ id: "b", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: in45m, disabled: false }, "zh-CN", localNow), "45分");
+  assert.equal(smartResetLabel({ id: "b", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: in3h, disabled: false }, "zh-CN", localNow), "3小时");
+  assert.equal(smartResetLabel({ id: "b", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: in3h30m, disabled: false }, "zh-CN", localNow), "3时30分");
+  assert.equal(smartResetLabel({ id: "b", name: "7d", window: "weekly", remainingFraction: 0.6, resetTime: in3d7h, disabled: false }, "zh-CN", localNow), "3天7时");
+  assert.equal(smartResetLabel({ id: "b", name: "7d", window: "weekly", remainingFraction: 0.6, resetTime: in4d, disabled: false }, "zh-CN", localNow), "4天");
+  assert.equal(smartResetLabel({ id: "b", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: in3h30m, disabled: false }, "en", localNow), "3h30m");
+  assert.equal(smartResetLabel({ id: "b", name: "7d", window: "weekly", remainingFraction: 0.6, resetTime: in3d7h, disabled: false }, "en", localNow), "3d7h");
+  assert.equal(
+    smartResetLabel({ id: "b", name: "5h", window: "5h", remainingFraction: 0, resetTime: new Date(localNow - 1000).toISOString(), disabled: false }, "zh-CN", localNow),
+    null,
+  );
+  const withWeekly = mkAccount("with-weekly", {
+    quota: [
+      {
+        name: "Gemini Models",
+        buckets: [
+          { id: "g5h", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: in3h30m, disabled: false },
+          { id: "g7d", name: "weekly", window: "weekly", remainingFraction: 0.65, resetTime: in3d7h, disabled: false },
+        ],
+      },
+    ],
+  });
+  assert.equal(
+    compactQuotaSummary(withWeekly, "gemini-4-neon-high", "zh-CN", localNow, { includeReset: true }),
+    "5h 80% (3时30分) · 7d 65% (3天7时)",
+  );
 });
 
 test("agent.open.before appends Chinese ask_question recommended prefix guidance on interactive open only", async () => {

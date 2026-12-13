@@ -10,7 +10,7 @@ import {
   type QuotaBucket,
   type QuotaGroup,
 } from "../../shared/antigravity/contracts";
-import { percent } from "./format";
+import { percent, safeLocale } from "./format";
 
 export { accountSupportsModel, groupForPool };
 
@@ -96,20 +96,62 @@ export function activeCooldownForModel(
   return active.find((entry) => entry.pool === "all" || entry.pool === pool) ?? null;
 }
 
+/**
+ * Compact remaining-time countdown until reset:
+ * - < 1h: "45分" / "45m" (or "<1分" / "<1m")
+ * - 1h..24h: "2时15分" / "3小时" ("2h15m" / "3h")
+ * - >= 24h: "3天12时" / "4天" ("3d12h" / "4d")
+ * Returns `null` when missing, invalid, disabled, or already expired.
+ */
+export function smartResetLabel(
+  bucket: QuotaBucket | null | undefined,
+  locale = "en",
+  now = Date.now(),
+): string | null {
+  if (!bucket || bucket.disabled || !bucket.resetTime) return null;
+  const at = Date.parse(bucket.resetTime);
+  if (!Number.isFinite(at) || at <= now) return null;
+  const diffMs = at - now;
+  const zh = safeLocale(locale).toLowerCase().startsWith("zh");
+  if (diffMs < 60_000) {
+    return zh ? "<1分" : "<1m";
+  }
+  const totalMinutes = Math.round(diffMs / 60_000);
+  if (totalMinutes < 60) {
+    return zh ? `${totalMinutes}分` : `${totalMinutes}m`;
+  }
+  if (totalMinutes < 24 * 60) {
+    const hours = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
+    if (zh) return mins > 0 ? `${hours}时${mins}分` : `${hours}小时`;
+    return mins > 0 ? `${hours}h${mins}m` : `${hours}h`;
+  }
+  const totalHours = Math.round(diffMs / 3_600_000);
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  if (zh) return remHours > 0 ? `${days}天${remHours}时` : `${days}天`;
+  return remHours > 0 ? `${days}d${remHours}h` : `${days}d`;
+}
+
 export function compactQuotaSummary(
   account: AccountSummary,
   model: string | null | undefined,
   locale: string,
   now = Date.now(),
+  options?: { readonly includeReset?: boolean },
 ): string | null {
   const pool = model && model.trim() ? quotaPoolForModel(model) : "gemini";
   const group = groupForPool(account.quota, pool);
   if (!group) return null;
   const fiveHour = bucketForWindow(group, "5h");
   const weekly = bucketForWindow(group, "weekly");
+  const includeReset = options?.includeReset === true;
   const fmt = (bucket: QuotaBucket | null, tag: string) => {
     if (!bucket || bucket.remainingFraction === null || isBucketResetExpired(bucket, now)) return null;
-    return `${tag} ${percent(bucket.remainingFraction, locale)}`;
+    const base = `${tag} ${percent(bucket.remainingFraction, locale)}`;
+    if (!includeReset) return base;
+    const reset = smartResetLabel(bucket, locale, now);
+    return reset ? `${base} (${reset})` : base;
   };
   const parts = [fmt(fiveHour, "5h"), fmt(weekly, "7d")].filter(Boolean);
   return parts.length > 0 ? parts.join(" · ") : null;

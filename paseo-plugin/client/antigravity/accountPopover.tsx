@@ -6,17 +6,20 @@ import type { AccountSummary, QuotaBucket } from "../../shared/antigravity/contr
 import { tabular } from "../console-theme";
 import {
   FACTS_FONT_SIZE,
+  LIGHT_SURFACE_LUMINANCE,
   MARK_BOX,
   ROW_GAP,
   TITLE_FONT_SIZE,
   popoverRootBox,
+  relativeLuminance,
   rowActiveFill,
   rowBox,
 } from "../jobs-popover-layout";
 import { PopoverHairline } from "../popover-ui";
-import { extractGeminiQuota } from "./accountQuota";
+import { extractGeminiQuota, isBucketResetExpired, smartResetLabel } from "./accountQuota";
 import { percent } from "./format";
-import { displayLabel } from "./labels";
+import { displayLabel, shortPlan } from "./labels";
+import { geminiPlusSparkSvg, geminiSparkSvg } from "./logo";
 import { useAntigravityTranslation } from "./messages";
 import { remainingTone, tint, type Colors } from "./theme";
 import { Bar } from "./ui";
@@ -40,56 +43,165 @@ export interface AccountPopoverOptions {
   readonly onManage: () => void;
 }
 
+const GEMINI_SPARK_ICON = { svg: geminiSparkSvg("acct-popover") };
+const GEMINI_PLUS_SPARK_ICON = { svg: geminiPlusSparkSvg("acct-popover") };
+
+type PlanTier = "ultra" | "pro" | "plus" | "other";
+
+function classifyPlanTier(planLabel: string): PlanTier {
+  const lower = planLabel.trim().toLowerCase();
+  if (/\bultra\b/.test(lower)) return "ultra";
+  if (/\bpro\b/.test(lower)) return "pro";
+  if (/\bplus\b/.test(lower)) return "plus";
+  return "other";
+}
+
+function PlanBadge({ colors, label }: { colors: Colors; label: string }) {
+  const tier = classifyPlanTier(label);
+  const lum = relativeLuminance(colors.surface0);
+  const isLight = lum !== undefined && lum > LIGHT_SURFACE_LUMINANCE;
+
+  let textColor: string;
+  let backgroundColor: string;
+  let borderColor: string;
+  let sparkIcon: { svg: string } | null = null;
+  let display = label;
+
+  if (tier === "ultra") {
+    display = "ULTRA";
+    sparkIcon = GEMINI_SPARK_ICON;
+    textColor = isLight ? "#6D28D9" : "#D8B4FE";
+    backgroundColor = tint(isLight ? "#7C3AED" : "#A855F7", isLight ? 0.1 : 0.16);
+    borderColor = tint(isLight ? "#7C3AED" : "#C084FC", isLight ? 0.3 : 0.42);
+  } else if (tier === "pro") {
+    display = "PRO";
+    sparkIcon = GEMINI_SPARK_ICON;
+    textColor = colors.foreground;
+    backgroundColor = tint(colors.foreground, isLight ? 0.05 : 0.08);
+    borderColor = tint(colors.foreground, isLight ? 0.16 : 0.18);
+  } else if (tier === "plus") {
+    display = "PLUS";
+    sparkIcon = GEMINI_PLUS_SPARK_ICON;
+    textColor = isLight ? "#0369A1" : "#7DD3FC";
+    backgroundColor = tint(isLight ? "#0284C7" : "#38BDF8", isLight ? 0.1 : 0.14);
+    borderColor = tint(isLight ? "#0284C7" : "#38BDF8", isLight ? 0.28 : 0.32);
+  } else {
+    textColor = colors.foregroundMuted;
+    backgroundColor = tint(colors.foreground, 0.05);
+    borderColor = colors.border;
+  }
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 3.5,
+        height: 18,
+        paddingLeft: sparkIcon ? 5 : 6,
+        paddingRight: 6.5,
+        borderRadius: 999,
+        borderWidth: 1,
+        backgroundColor,
+        borderColor,
+        flexShrink: 0,
+      }}
+    >
+      {sparkIcon ? <Icon icon={sparkIcon} size={10.5} /> : null}
+      <Text
+        numberOfLines={1}
+        style={{
+          fontSize: 10,
+          lineHeight: 12,
+          fontWeight: "600",
+          letterSpacing: tier === "other" ? 0 : 0.4,
+          color: textColor,
+        }}
+      >
+        {display}
+      </Text>
+    </View>
+  );
+}
+
 function extraMutedColor(colors: Colors): string {
   return (colors as Record<string, string>).foregroundExtraMuted ?? colors.foregroundMuted;
 }
 
 function InlineQuotaMeter({
   colors,
+  mutedColor,
   label,
   bucket,
   locale,
+  isZh,
+  now,
+  resettingLabel,
+  showResetRow,
 }: {
   colors: Colors;
+  mutedColor: string;
   label: string;
   bucket: QuotaBucket;
   locale: string;
+  isZh: boolean;
+  now: number;
+  resettingLabel: string;
+  showResetRow: boolean;
 }) {
-  const fraction = bucket.remainingFraction;
-  const tone = remainingTone(fraction);
-  const valueColor =
-    tone === "danger"
+  const expired = isBucketResetExpired(bucket, now);
+  const fraction = expired ? null : bucket.remainingFraction;
+  const tone = expired ? "neutral" : remainingTone(fraction);
+  const remaining = expired ? null : smartResetLabel(bucket, locale, now);
+  const resetText = expired
+    ? resettingLabel
+    : remaining
+      ? isZh
+        ? `${remaining}后重置`
+        : `Resets in ${remaining}`
+      : null;
+  const warn = !expired && (tone === "warning" || tone === "danger");
+  const valueColor = warn
+    ? tone === "danger"
       ? colors.statusDanger
-      : tone === "warning"
-        ? colors.statusWarning
-        : colors.foregroundMuted;
+      : colors.statusWarning
+    : colors.foregroundMuted;
 
   return (
-    <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
-      <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "500", color: colors.foregroundMuted }}>
-        {label}
-      </Text>
-      <View style={{ flex: 1, minWidth: 20 }}>
-        <Bar
-          colors={colors}
-          fraction={fraction ?? 0}
-          tone={fraction === null ? "neutral" : tone}
-          height={4}
-        />
+    <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+      <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 6 }}>
+        <Text numberOfLines={1} style={{ fontSize: 11, lineHeight: 14, fontWeight: "500", color: colors.foregroundMuted }}>
+          {label}
+        </Text>
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: 11,
+            lineHeight: 14,
+            ...tabular,
+            fontWeight: warn ? "600" : "500",
+            textAlign: "right",
+            color: valueColor,
+          }}
+        >
+          {fraction === null ? "—" : percent(fraction, locale)}
+        </Text>
       </View>
-      <Text
-        numberOfLines={1}
-        style={{
-          fontSize: 11,
-          ...tabular,
-          fontWeight: tone === "warning" || tone === "danger" ? "600" : "500",
-          minWidth: 30,
-          textAlign: "right",
-          color: valueColor,
-        }}
-      >
-        {fraction === null ? "—" : percent(fraction, locale)}
-      </Text>
+      <Bar
+        colors={colors}
+        fraction={fraction ?? 0}
+        tone={fraction === null ? "neutral" : tone}
+        height={4}
+      />
+      {showResetRow ? (
+        <Text
+          numberOfLines={1}
+          style={{ fontSize: 11, lineHeight: 14, ...tabular, color: mutedColor, opacity: 0.68 }}
+        >
+          {resetText ?? "\u00a0"}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -119,6 +231,8 @@ export function makeAccountPopover(
 
     const root = { ...popoverRootBox(), paddingBottom: 6 };
     const muted = extraMutedColor(colors);
+    const now = Date.now();
+    const resettingLabel = t("resetting");
 
     return (
       <View style={root}>
@@ -127,15 +241,19 @@ export function makeAccountPopover(
           const unavailable = !account.usable || account.status === "signed-out";
           const disabled = selected || unavailable;
           const label = displayLabel(account.label, t, account.kind);
-          const titleLine = [
-            label,
-            account.note,
-            account.kind === "profile" && account.status === "signed-out" ? null : account.email,
-            account.plan,
-          ]
-            .filter(Boolean)
-            .join(" · ");
+          const email =
+            account.kind === "profile" && account.status === "signed-out" ? null : account.email;
+          const secondaryText = [account.note, email].filter(Boolean).join(" · ");
+          const planTag = shortPlan(account.plan);
+          const titleLine = [label, secondaryText, account.plan].filter(Boolean).join(" · ");
           const gemini = !unavailable ? extractGeminiQuota(account.quota) : null;
+          const showResetRow = Boolean(
+            gemini &&
+              ((gemini.fiveHour &&
+                (isBucketResetExpired(gemini.fiveHour, now) || Boolean(smartResetLabel(gemini.fiveHour, locale, now)))) ||
+                (gemini.weekly &&
+                  (isBucketResetExpired(gemini.weekly, now) || Boolean(smartResetLabel(gemini.weekly, locale, now))))),
+          );
           const confirming = snapshot.running && pendingId === account.id && !disabled;
           const iconName = selected ? "Check" : unavailable ? "UserX" : "UserRound";
           const iconColor = selected
@@ -167,8 +285,8 @@ export function makeAccountPopover(
                       ...rowBox({ compact }),
                       flexDirection: "column",
                       alignItems: "stretch",
-                      gap: gemini ? 5 : 0,
-                      paddingVertical: compact ? (gemini ? 8 : 9) : gemini ? 6 : 5,
+                      gap: gemini ? 6 : 0,
+                      paddingVertical: compact ? (gemini ? 10 : 10) : gemini ? 8 : 6,
                       opacity: unavailable ? 0.55 : 1,
                     },
                     fill === undefined ? undefined : { backgroundColor: colors[fill] },
@@ -179,43 +297,70 @@ export function makeAccountPopover(
                   <View style={{ width: MARK_BOX, height: MARK_BOX, alignItems: "center", justifyContent: "center" }}>
                     <Icon name={iconName} size={MARK_BOX} color={iconColor} />
                   </View>
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      fontSize: TITLE_FONT_SIZE,
-                      fontWeight: selected ? "600" : "400",
-                      color: unavailable ? muted : colors.foreground,
-                    }}
-                  >
-                    {titleLine}
-                  </Text>
+                  <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "baseline", gap: 6 }}>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: TITLE_FONT_SIZE,
+                        fontWeight: selected ? "600" : "500",
+                        color: unavailable ? muted : colors.foreground,
+                        flexShrink: 0,
+                      }}
+                    >
+                      {label}
+                    </Text>
+                    {secondaryText ? (
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          fontSize: FACTS_FONT_SIZE,
+                          fontWeight: "400",
+                          color: muted,
+                          opacity: 0.78,
+                        }}
+                      >
+                        {secondaryText}
+                      </Text>
+                    ) : null}
+                  </View>
+                  {planTag ? <PlanBadge colors={colors} label={planTag} /> : null}
                 </View>
 
                 {gemini ? (
                   <View
                     style={{
                       flexDirection: "row",
-                      alignItems: "center",
-                      gap: 12,
+                      alignItems: "flex-start",
+                      gap: 16,
                       paddingLeft: MARK_BOX + ROW_GAP,
                     }}
                   >
                     {gemini.fiveHour ? (
                       <InlineQuotaMeter
                         colors={colors}
+                        mutedColor={muted}
                         label={fiveHourLabel}
                         bucket={gemini.fiveHour}
                         locale={locale}
+                        isZh={isZh}
+                        now={now}
+                        resettingLabel={resettingLabel}
+                        showResetRow={showResetRow}
                       />
                     ) : null}
                     {gemini.weekly ? (
                       <InlineQuotaMeter
                         colors={colors}
+                        mutedColor={muted}
                         label={weeklyLabel}
                         bucket={gemini.weekly}
                         locale={locale}
+                        isZh={isZh}
+                        now={now}
+                        resettingLabel={resettingLabel}
+                        showResetRow={showResetRow}
                       />
                     ) : null}
                   </View>

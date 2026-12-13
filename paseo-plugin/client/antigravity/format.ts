@@ -9,6 +9,7 @@ export {
   safeLocale,
   tokens,
   upper,
+  weekdayShort,
 } from "../console-format";
 
 function isChineseLocale(locale: string | undefined): boolean {
