@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { commandEnv } from "./agy";
+import { probeCommandEnv } from "./agy";
 import { profileCliDir, profileHome } from "./paths";
 
 const URL_PATTERN = /https:\/\/accounts\.google\.com\/[^\s"'<>]+/;
@@ -154,14 +154,18 @@ export class SignInManager {
     const waitMs = Math.max(1000, options?.timeoutMs ?? URL_WAIT_MS);
     const logDir = path.join(profileCliDir(accountId), "log");
     await fs.mkdir(logDir, { recursive: true, mode: 0o700 });
-    // Re-check cancellation after async directory setup so we never spawn an orphaned child process.
+    const env = await probeCommandEnv(accountId);
+    // Re-check cancellation and disposal after async directory/shim setup so we never spawn an orphaned child process.
+    if (this.disposed) {
+      throw new Error("Sign-in manager has been disposed.");
+    }
     if (this.cancelledIds.delete(loginId)) {
       throw new Error("Sign-in was cancelled.");
     }
     const logFile = path.join(logDir, `acp-login-${loginId}.log`);
     const child = spawn(agyPath, ["acp", "--disable-telemetry", "--login", "--log-file", logFile], {
       cwd: profileHome(accountId),
-      env: commandEnv(accountId),
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });

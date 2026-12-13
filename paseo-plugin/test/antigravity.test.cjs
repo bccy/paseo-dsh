@@ -8677,3 +8677,99 @@ test("agents.ts drops stale-generation successes and failures without poisoning 
   assert.ok(clientState.countCalls.length >= 4, "the new-generation retry uses the 5s first backoff step");
   assert.equal(harness.subagentPills().length, 1, "the current-generation response renders the subagents pill");
 });
+
+test(
+  "server/antigravity/agy: probeAccountIdentity intercepts open via no-browser-bin, fails closed on symlinked bin, preserves AGY_CLI_DISABLE_AUTO_UPDATE=true, and stops immediately on Waiting for authentication",
+  { skip: process.platform === "win32" },
+  async () => {
+    const agyMod = require("../server/antigravity/agy.ts");
+    const { commandEnv, ensureNoBrowserBin, probeAccountIdentity } = agyMod;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-no-browser-probe-test-"));
+    const decoyBin = path.join(dir, "decoy-bin");
+    const decoyOpen = path.join(decoyBin, "open");
+    const decoyMarker = path.join(dir, "decoy-called.txt");
+    const reportFile = path.join(dir, "probe-report.json");
+    const fakeAgy = path.join(dir, "fake-agy.mjs");
+    const prevPath = process.env.PATH;
+    const prevForceFile = process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+    const prevSsh = process.env.SSH_CONNECTION;
+    try {
+      fs.mkdirSync(decoyBin, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(
+        decoyOpen,
+        `#!/bin/sh\nprintf '%s' "$*" > ${JSON.stringify(decoyMarker)}\nexit 0\n`,
+        { mode: 0o700 },
+      );
+      fs.writeFileSync(
+        fakeAgy,
+        `#!${process.execPath}
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+const which = spawnSync("/bin/sh", ["-c", "command -v open"], { encoding: "utf8" });
+const opened = spawnSync("open", ["https://accounts.google.com/test"], { encoding: "utf8" });
+fs.writeFileSync(
+  ${JSON.stringify(reportFile)},
+  JSON.stringify({
+    resolvedOpen: (which.stdout || "").trim(),
+    openStatus: opened.status,
+    disableAutoUpdate: process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null,
+    forceFileStorage: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE ?? null,
+    sshConnection: process.env.SSH_CONNECTION ?? null,
+  }),
+  "utf8",
+);
+process.stdout.write("Waiting for authentication (timeout 60s)...\\n");
+setTimeout(() => {}, 30_000);
+`,
+        { mode: 0o755 },
+      );
+
+      delete process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+      delete process.env.SSH_CONNECTION;
+      process.env.PATH = prevPath ? `${decoyBin}${path.delimiter}${prevPath}` : decoyBin;
+
+      const customEnv = commandEnv(agContracts.SYSTEM_ACCOUNT_ID, { noBrowserBin: "/tmp/custom-no-browser" });
+      assert.equal(customEnv.PATH?.startsWith(`/tmp/custom-no-browser${path.delimiter}`), true);
+      assert.equal(customEnv.BROWSER, "/usr/bin/false");
+      assert.equal(customEnv.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
+      assert.equal(customEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, undefined);
+      assert.equal(customEnv.SSH_CONNECTION, undefined);
+
+      const binDir = await ensureNoBrowserBin(dir);
+      assert.equal(binDir, path.join(dir, "no-browser-bin"));
+
+      const t0 = Date.now();
+      const probed = await probeAccountIdentity(fakeAgy, agContracts.SYSTEM_ACCOUNT_ID, 5000, dir);
+      const elapsed = Date.now() - t0;
+
+      assert.deepEqual(probed, { status: "signed-out", email: null });
+      assert.ok(elapsed < 2500, `expected early stop well under 5000ms timeout, got ${elapsed}ms`);
+
+      const report = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+      assert.equal(report.resolvedOpen, path.join(dir, "no-browser-bin", "open"));
+      assert.equal(report.openStatus, 1);
+      assert.equal(report.disableAutoUpdate, "true");
+      assert.equal(report.forceFileStorage, null);
+      assert.equal(report.sshConnection, null);
+      assert.equal(fs.existsSync(decoyMarker), false);
+
+      // Fail closed when no-browser-bin is a symlink: must return error without spawning fakeAgy.
+      fs.rmSync(reportFile, { force: true });
+      const symlinkBase = path.join(dir, "symlink-probe-base");
+      fs.mkdirSync(symlinkBase, { recursive: true, mode: 0o700 });
+      fs.symlinkSync(path.join(dir, "no-browser-bin"), path.join(symlinkBase, "no-browser-bin"));
+      const failedClosed = await probeAccountIdentity(fakeAgy, agContracts.SYSTEM_ACCOUNT_ID, 5000, symlinkBase);
+      assert.deepEqual(failedClosed, { status: "error", email: null });
+      assert.equal(fs.existsSync(reportFile), false);
+      assert.equal(fs.existsSync(decoyMarker), false);
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevForceFile === undefined) delete process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+      else process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = prevForceFile;
+      if (prevSsh === undefined) delete process.env.SSH_CONNECTION;
+      else process.env.SSH_CONNECTION = prevSsh;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
