@@ -1,8 +1,16 @@
 import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { Icon, useToast, type ToastApi } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState, type ComponentType } from "react";
-import { Pressable, Text, View, type PressableStateCallbackType } from "react-native";
+import {
+  Pressable,
+  ScrollView as RNScrollView,
+  Text,
+  View,
+  type PressableStateCallbackType,
+  type ScrollView as NativeScrollView,
+} from "react-native";
 import type { AccountSummary, QuotaBucket } from "../../shared/antigravity/contracts";
+import { isAppActiveNow, subscribeAppActive } from "../app-active";
 import { tabular } from "../console-theme";
 import {
   FACTS_FONT_SIZE,
@@ -16,11 +24,18 @@ import {
   rowBox,
 } from "../jobs-popover-layout";
 import { PopoverHairline } from "../popover-ui";
-import { extractGeminiQuota, isBucketResetExpired, smartResetLabel } from "./accountQuota";
+import { extractGeminiQuota, isBucketResetExpired, quotaPace, smartResetLabel } from "./accountQuota";
 import { percent } from "./format";
 import { displayLabel, shortPlan } from "./labels";
 import { geminiPlusSparkSvg, geminiSparkSvg } from "./logo";
-import { useAntigravityTranslation } from "./messages";
+import { errorMessage, useAntigravityTranslation } from "./messages";
+import {
+  SpeedPanel,
+  readCachedTelemetry,
+  writeCachedTelemetry,
+  type SpeedExternalState,
+  type SpeedPopoverOptions,
+} from "./speedPopover";
 import { remainingTone, tint, type Colors } from "./theme";
 import { Bar } from "./ui";
 
@@ -41,6 +56,7 @@ export interface AccountPopoverOptions {
   readonly onSwitch: (account: AccountSummary, when: "now" | "after-turn", toast?: ToastApi, turnId?: string | null) => void;
   readonly onCancelPending?: (toast?: ToastApi) => void;
   readonly onManage: () => void;
+  readonly speed?: SpeedPopoverOptions;
 }
 
 const GEMINI_SPARK_ICON = { svg: geminiSparkSvg("acct-popover") };
@@ -58,7 +74,7 @@ function classifyPlanTier(planLabel: string): PlanTier {
 
 function PlanBadge({ colors, label }: { colors: Colors; label: string }) {
   const tier = classifyPlanTier(label);
-  const lum = relativeLuminance(colors.surface0);
+  const lum = typeof colors.surface0 === "string" ? relativeLuminance(colors.surface0) : undefined;
   const isLight = lum !== undefined && lum > LIGHT_SURFACE_LUMINANCE;
 
   let textColor: string;
@@ -153,6 +169,7 @@ function InlineQuotaMeter({
   const expired = isBucketResetExpired(bucket, now);
   const fraction = expired ? null : bucket.remainingFraction;
   const tone = expired ? "neutral" : remainingTone(fraction);
+  const pace = expired ? null : quotaPace(bucket, now);
   const remaining = expired ? null : smartResetLabel(bucket, locale, now);
   const resetText = expired
     ? resettingLabel
@@ -193,6 +210,7 @@ function InlineQuotaMeter({
         fraction={fraction ?? 0}
         tone={fraction === null ? "neutral" : tone}
         height={4}
+        marker={pace?.timeLeft}
       />
       {showResetRow ? (
         <Text
@@ -218,24 +236,188 @@ export function makeAccountPopover(
     const toast = useToast();
     const [snapshot, setSnapshot] = useState<AccountPopoverSnapshot>(() => options.read());
     const [pendingId, setPendingId] = useState<string | null>(null);
+    const [tab, setTab] = useState<"accounts" | "speed">(() => "accounts");
+    const [pagerWidth, setPagerWidth] = useState<number>(() => 0);
+    const [accountsHeight, setAccountsHeight] = useState<number>(() => 0);
+    const [pagerState] = useState(() => ({
+      ref: null as NativeScrollView | null,
+      scrollingTo: null as "accounts" | "speed" | null,
+    }));
+    const [speedState, setSpeedState] = useState<SpeedExternalState>(() => {
+      const cached = options.speed ? readCachedTelemetry(options.speed.agentId) : null;
+      return {
+        telemetry: cached,
+        loading: Boolean(options.speed && !cached),
+        error: null,
+        now: Date.now(),
+      };
+    });
     const { colors } = theme;
     const compact = layout.compact;
     const isZh = locale.toLowerCase().startsWith("zh");
     const fiveHourLabel = isZh ? "5小时" : "5h";
     const weeklyLabel = isZh ? "每周" : "7d";
+    const lum = typeof colors.surface0 === "string" ? relativeLuminance(colors.surface0) : undefined;
+    const isLight = lum !== undefined && lum > LIGHT_SURFACE_LUMINANCE;
 
     useEffect(() => {
       setSnapshot(options.read());
       return options.subscribe(() => setSnapshot(options.read()));
     }, []);
 
+    // Prefetch telemetry silently the moment the popover opens so switching to the
+    // Speed & cache tab renders immediately with zero loading jump; poll every 5s
+    // only while the Speed tab is active and the app is in foreground.
+    useEffect(() => {
+      const speed = options.speed;
+      if (!speed) return;
+      let alive = true;
+      let timer: ReturnType<typeof setInterval> | null = null;
+
+      const load = async () => {
+        try {
+          const data = await speed.fetchTelemetry();
+          if (!alive) return;
+          if (data) writeCachedTelemetry(speed.agentId, data);
+          setSpeedState({ telemetry: data, loading: false, error: null, now: Date.now() });
+        } catch (err) {
+          if (!alive) return;
+          setSpeedState((prev) => ({
+            telemetry: prev.telemetry,
+            loading: false,
+            error: errorMessage(err),
+            now: Date.now(),
+          }));
+        }
+      };
+
+      const startTimer = () => {
+        if (timer !== null || tab !== "speed") return;
+        timer = setInterval(() => {
+          void load();
+        }, 5_000);
+      };
+      const stopTimer = () => {
+        if (timer !== null) {
+          clearInterval(timer);
+          timer = null;
+        }
+      };
+
+      void load();
+      if (tab === "speed" && isAppActiveNow()) startTimer();
+      const unsub =
+        tab === "speed"
+          ? subscribeAppActive((active) => {
+              if (!alive) return;
+              if (active) {
+                void load();
+                startTimer();
+              } else {
+                stopTimer();
+              }
+            })
+          : null;
+
+      return () => {
+        alive = false;
+        stopTimer();
+        unsub?.();
+      };
+    }, [tab]);
+
     const root = { ...popoverRootBox(), paddingBottom: 6 };
     const muted = extraMutedColor(colors);
     const now = Date.now();
     const resettingLabel = t("resetting");
 
-    return (
-      <View style={root}>
+    const selectTab = (next: "accounts" | "speed") => {
+      setTab(next);
+      if (pagerWidth > 0 && pagerState.ref) {
+        pagerState.scrollingTo = next;
+        pagerState.ref.scrollTo({ x: next === "speed" ? pagerWidth : 0, animated: true });
+      }
+    };
+
+    const tabBar = options.speed ? (
+      <View
+        style={{
+          flexDirection: "row",
+          gap: 3,
+          marginHorizontal: 10,
+          marginTop: 4,
+          marginBottom: 6,
+          padding: 3,
+          borderRadius: 10,
+          backgroundColor: tint(colors.foreground, isLight ? 0.05 : 0.06),
+          borderWidth: 1,
+          borderColor: tint(colors.border, 0.6),
+        }}
+      >
+        {(
+          [
+            { key: "accounts", icon: "UserRound", label: isZh ? "账号" : "Accounts" },
+            { key: "speed", icon: "Gauge", label: isZh ? "速度与缓存" : "Speed & cache" },
+          ] as const
+        ).map((item) => {
+          const active = tab === item.key;
+          return (
+            <Pressable
+              key={item.key}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: active }}
+              onPress={() => selectTab(item.key)}
+              style={({ hovered = false, pressed }: HoverState) => ({
+                flex: 1,
+                height: compact ? 34 : 30,
+                borderRadius: 7,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 5,
+                paddingHorizontal: 8,
+                backgroundColor: active
+                  ? isLight
+                    ? colors.surface0
+                    : tint(colors.foreground, 0.11)
+                  : hovered || pressed
+                    ? tint(colors.foreground, 0.04)
+                    : "transparent",
+                borderWidth: active ? 1 : 0,
+                borderColor: active ? tint(colors.border, isLight ? 0.85 : 0.45) : "transparent",
+              })}
+            >
+              <Icon
+                name={item.icon}
+                size={13}
+                color={active ? colors.foreground : colors.foregroundMuted}
+              />
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 12.5,
+                  lineHeight: 16,
+                  fontWeight: active ? "600" : "500",
+                  color: active ? colors.foreground : colors.foregroundMuted,
+                }}
+              >
+                {item.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    ) : null;
+
+    const accountsBody = (
+      <View
+        onLayout={(event) => {
+          const measured = Math.round(event.nativeEvent.layout.height);
+          if (measured > 0) {
+            setAccountsHeight((prev) => (Math.abs(prev - measured) > 2 ? measured : prev));
+          }
+        }}
+      >
         {snapshot.accounts.map((account) => {
           const selected = account.id === snapshot.currentAccountId;
           const unavailable = !account.usable || account.status === "signed-out";
@@ -500,6 +682,96 @@ export function makeAccountPopover(
             {t("manage")}
           </Text>
         </Pressable>
+      </View>
+    );
+
+    const canSwipe = Boolean(options.speed && typeof RNScrollView !== "undefined" && pagerWidth > 0);
+
+    return (
+      <View
+        style={root}
+        onLayout={(event) => {
+          const measuredW = Math.round(event.nativeEvent.layout.width);
+          if (measuredW > 0) {
+            setPagerWidth((prev) => (Math.abs(prev - measuredW) > 1 ? measuredW : prev));
+          }
+        }}
+      >
+        {tabBar}
+        {canSwipe && options.speed ? (
+          <RNScrollView
+            ref={(node) => {
+              pagerState.ref = node;
+            }}
+            horizontal
+            pagingEnabled
+            directionalLockEnabled
+            nestedScrollEnabled
+            bounces={false}
+            showsHorizontalScrollIndicator={false}
+            scrollEventThrottle={16}
+            onScroll={(event) => {
+              const x = event.nativeEvent.contentOffset.x;
+              if (pagerWidth <= 0) return;
+              if (pagerState.scrollingTo !== null) {
+                const targetX = pagerState.scrollingTo === "speed" ? pagerWidth : 0;
+                if (Math.abs(x - targetX) <= 2) pagerState.scrollingTo = null;
+                return;
+              }
+              const nextTab = x >= pagerWidth * 0.5 ? "speed" : "accounts";
+              setTab((prev) => (prev === nextTab ? prev : nextTab));
+            }}
+            onMomentumScrollEnd={(event) => {
+              pagerState.scrollingTo = null;
+              const x = event.nativeEvent.contentOffset.x;
+              const nextTab = x >= pagerWidth * 0.5 ? "speed" : "accounts";
+              setTab((prev) => (prev === nextTab ? prev : nextTab));
+            }}
+            onScrollEndDrag={(event) => {
+              const vx = event.nativeEvent.velocity?.x ?? 0;
+              if (Math.abs(vx) < 0.05) {
+                pagerState.scrollingTo = null;
+                const x = event.nativeEvent.contentOffset.x;
+                const nextTab = x >= pagerWidth * 0.5 ? "speed" : "accounts";
+                setTab((prev) => (prev === nextTab ? prev : nextTab));
+              }
+            }}
+            style={{ width: pagerWidth }}
+          >
+            <View style={{ width: pagerWidth }}>{accountsBody}</View>
+            <View
+              style={
+                accountsHeight > 0
+                  ? { width: pagerWidth, height: accountsHeight, overflow: "hidden" }
+                  : { width: pagerWidth, height: 1, overflow: "hidden", opacity: 0 }
+              }
+            >
+              {accountsHeight > 0 ? (
+                <SpeedPanel
+                  theme={theme}
+                  layout={layout}
+                  close={close}
+                  {...options.speed}
+                  embedded
+                  fixedHeight={accountsHeight}
+                  externalState={speedState}
+                />
+              ) : null}
+            </View>
+          </RNScrollView>
+        ) : tab === "speed" && options.speed ? (
+          <SpeedPanel
+            theme={theme}
+            layout={layout}
+            close={close}
+            {...options.speed}
+            embedded
+            fixedHeight={accountsHeight > 0 ? accountsHeight : undefined}
+            externalState={speedState}
+          />
+        ) : (
+          accountsBody
+        )}
       </View>
     );
   };

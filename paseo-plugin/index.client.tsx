@@ -33,6 +33,7 @@ import {
   DshConsoleScreen,
   defaultConsoleTab,
   requestConsoleTab,
+  requestUsageConversationFocus,
   type ConsoleTabRenderContext,
 } from "./client/console-screen";
 import { DEEPSEEK_MARK_SVG } from "./client/deepseek-mark-svg";
@@ -207,6 +208,10 @@ function buildContributions(client: PluginClientContext): () => void {
   const antigravity = contributeAntigravityClient(client, {
     consoleScreenId: CONSOLE_SCREEN_ID,
     onOpenAntigravityTab: () => requestConsoleTab("antigravity"),
+    onOpenUsageConversation: (conversationId) => {
+      requestUsageConversationFocus(conversationId);
+      requestConsoleTab("usage");
+    },
     initialVisible: false,
     isVisible: () => capabilities?.antigravityVisible ?? false,
     subscribeVisibility: subscribeCapabilities,

@@ -187,8 +187,11 @@ test("P1-04 account command and ordinary click never request interruption, only 
   context.after(() => observation.stop());
   await new Promise((resolve) => setImmediate(resolve));
   const buttons = (node) => Array.isArray(node) ? node.flatMap(buttons) :
-    node?.type === "button" ? [node.props] : node?.props ? buttons(node.props.children) : [];
+    node?.type === "button" && node.props?.accessibilityRole !== "tab" ? [node.props] : node?.props ? buttons(node.props.children) : [];
+  const tabs = (node) => Array.isArray(node) ? node.flatMap(tabs) :
+    node?.type === "button" && node.props?.accessibilityRole === "tab" ? [node.props] : node?.props ? tabs(node.props.children) : [];
   const render = () => buttons(popover({ theme: { colors: {} }, layout: {}, close: noop }));
+  assert.equal(tabs(popover({ theme: { colors: {} }, layout: {}, close: noop })).length, 2);
   await command({ agent, args: "1" });
   render()[0].onPress();
   agent.activeTurn = { turnId: "active" };
@@ -334,7 +337,7 @@ test("account switch shows chat footer status bar and running pill animation unt
   };
 
   const buttons = (node) => Array.isArray(node) ? node.flatMap(buttons) :
-    node?.type === "button" ? [node.props] : node?.props ? buttons(node.props.children) : [];
+    node?.type === "button" && node.props?.accessibilityRole !== "tab" ? [node.props] : node?.props ? buttons(node.props.children) : [];
   const render = () => buttons(popover({ theme: { colors: {} }, layout: {}, close: noop }));
 
   // At rest: footer renders nothing

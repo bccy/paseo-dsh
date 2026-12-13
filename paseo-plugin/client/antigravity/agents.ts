@@ -13,6 +13,8 @@ import {
   RUNTIME_ACCOUNT_METADATA_KEY,
   SYSTEM_ACCOUNT_ID,
   accountIdFromMetadata,
+  agentSpeedBriefsRpc,
+  agentTelemetryRpc,
   cancelPendingSwitchRpc,
   getOrchestratorRpc,
   isAntigravityProvider,
@@ -25,6 +27,7 @@ import {
   watchAccountsSubscription,
   type AccountsState,
   type AccountSummary,
+  type AgentSpeedBrief,
   type ModelFamily,
   type OrchestratorState,
   type StepEntry,
@@ -84,6 +87,7 @@ function accountUnconfirmed(metadata: AgentRow["metadata"]): boolean {
 export interface ObserveAgentsNavigation {
   readonly consoleScreenId: string;
   readonly onOpenAntigravityTab?: () => void;
+  readonly onOpenUsageConversation?: (conversationId: string) => void;
 }
 
 type OpenSubagents = (agentId: string, workspaceId: string | null | undefined, subagentId?: string) => void;
@@ -102,9 +106,12 @@ export interface ObserveAgentsSteps {
   readonly makePopover: MakeStepsPopover;
 }
 
-type AccountPillIconState = "switching" | "healthy" | "signedOut";
+type AccountPillIconState = "switching" | "healthy" | "signedOut" | "speed";
 type SubagentPillIconState = "running" | "failed" | "idle";
 type SubagentCount = RawSubagentCount;
+
+/** How long the unified account pill flashes the latest generation speed after a turn settles. */
+const SPEED_FLASH_DURATION_MS = 20_000;
 
 interface AccountPillEntry {
   readonly registration: PluginButtonRegistration<PluginText>;
@@ -153,6 +160,7 @@ const ACCOUNT_PILL_ICONS: Record<AccountPillIconState, PluginButton<PluginText>[
   switching: AccountSwitchingIcon,
   healthy: "UserRound",
   signedOut: "UserX",
+  speed: "Gauge",
 };
 
 function SubagentRunningIcon({ size, theme }: PluginButtonIconProps) {
@@ -276,7 +284,30 @@ export function observeAgents(
   const stepsPills = new Map<string, StepsPillEntry>();
   const orchestratorPills = new Map<string, PluginButtonRegistration<PluginText>>();
   const subagentCounts = new Map<string, SubagentCount>();
+  const speedBriefs = new Map<string, AgentSpeedBrief>();
+  const speedFlashUntil = new Map<string, number>();
+  const speedFlashTimers = new Map<string, Timer>();
   const lastPolledAt = new Map<string, number>();
+
+  function clearSpeedFlash(agentId: string) {
+    const prev = speedFlashTimers.get(agentId);
+    if (prev) clearTimeout(prev);
+    speedFlashTimers.delete(agentId);
+    speedFlashUntil.delete(agentId);
+  }
+
+  function armSpeedFlash(agentId: string) {
+    clearSpeedFlash(agentId);
+    speedFlashUntil.set(agentId, Date.now() + SPEED_FLASH_DURATION_MS);
+    const timer = setTimeout(() => {
+      speedFlashTimers.delete(agentId);
+      speedFlashUntil.delete(agentId);
+      if (lifetime.signal.aborted) return;
+      const live = agents.get(agentId);
+      if (live) renderAccountPill(live);
+    }, SPEED_FLASH_DURATION_MS);
+    speedFlashTimers.set(agentId, timer);
+  }
   const archiveStore =
     subagentsArchive ??
     createSubagentsArchiveStore({
@@ -321,6 +352,14 @@ export function observeAgents(
     client.openScreen({
       screenId: navigation?.consoleScreenId ?? "dsh-console",
       params: { tab: "antigravity" },
+    });
+  };
+
+  const openUsageConversation = (conversationId: string) => {
+    navigation?.onOpenUsageConversation?.(conversationId);
+    client.openScreen({
+      screenId: navigation?.consoleScreenId ?? "dsh-console",
+      params: { tab: "usage", conversation: conversationId },
     });
   };
 
@@ -496,21 +535,42 @@ export function observeAgents(
     const switching = switchingTargets.get(agent.id);
     const scheduledTarget = agent.pendingAccount ?? scheduledSwitches.get(agent.id) ?? null;
     const scheduledAccount = scheduledTarget ? list.find((account) => account.id === scheduledTarget) : undefined;
-    const iconState: AccountPillIconState = switching ? "switching" : healthy ? "healthy" : "signedOut";
-    const title = switching
-      ? translateAntigravity("switchingNow", { label: switching.toLabel })
-      : healthy
-        ? translateAntigravity("pill")
-        : translateAntigravity("pillSignedOut");
     const accountLabel = current ? nameOf(current.label, current.kind) : agent.account;
     const baseLabel = agent.accountUnconfirmed ? `${accountLabel} ?` : accountLabel;
+    const speedBrief = speedBriefs.get(agent.id);
+    const showPostTurnSpeed = Boolean(
+      !switching &&
+        healthy &&
+        !agent.accountUnconfirmed &&
+        !(scheduledTarget && scheduledTarget !== agent.account) &&
+        !agent.running &&
+        (speedFlashUntil.get(agent.id) ?? 0) > Date.now() &&
+        speedBrief &&
+        speedBrief.tps !== null,
+    );
+    const iconState: AccountPillIconState = switching
+      ? "switching"
+      : !healthy
+        ? "signedOut"
+        : showPostTurnSpeed
+          ? "speed"
+          : "healthy";
+    const title = switching
+      ? translateAntigravity("switchingNow", { label: switching.toLabel })
+      : !healthy
+        ? translateAntigravity("pillSignedOut")
+        : showPostTurnSpeed
+          ? translateAntigravity("speed.pillTitle")
+          : translateAntigravity("pill");
     const label = switching
       ? switching.fromLabel && switching.fromLabel !== switching.toLabel
         ? `${switching.fromLabel} → ${switching.toLabel}`
         : switching.toLabel
       : scheduledTarget && scheduledTarget !== agent.account
         ? `${baseLabel} → ${scheduledAccount ? nameOf(scheduledAccount.label, scheduledAccount.kind) : scheduledTarget}`
-        : baseLabel;
+        : showPostTurnSpeed && speedBrief && speedBrief.tps !== null
+          ? `${Math.round(speedBrief.tps)} tok/s`
+          : baseLabel;
     const entry = accountPills.get(agent.id);
     if (entry) {
       if (entry.iconState === iconState && entry.title === title && entry.label === label) {
@@ -560,6 +620,12 @@ export function observeAgents(
               void cancelScheduledSwitch(agentId, toast);
             },
             onManage: openAntigravityConsole,
+            speed: {
+              agentId,
+              readBrief: () => speedBriefs.get(agentId) ?? null,
+              fetchTelemetry: () => client.rpc(agentTelemetryRpc, { agentId }),
+              onOpenBill: openUsageConversation,
+            },
           }),
         },
       },
@@ -1009,10 +1075,17 @@ export function observeAgents(
     try {
       for (const batch of chunk(due, POLL_BATCH_SIZE)) {
         if (lifetime.signal.aborted) break;
-        const subagentRes = await client.rpc(subagentCountsRpc, { agentIds: batch });
+        const [subagentRes, briefsRes] = await Promise.all([
+          client.rpc(subagentCountsRpc, { agentIds: batch }),
+          client.rpc(agentSpeedBriefsRpc, { agentIds: batch }).catch(() => null),
+        ]);
         // A response started before the last background/foreground transition
         // is stale: drop it without touching state, backoff, or scheduling.
         if (generation !== visibilityGeneration || lifetime.signal.aborted) return;
+        const briefs =
+          briefsRes && typeof briefsRes === "object" && "briefs" in briefsRes && briefsRes.briefs
+            ? briefsRes.briefs
+            : null;
         for (const id of batch) {
           lastPolledAt.set(id, Date.now());
           const found = subagentRes.counts[id];
@@ -1027,9 +1100,23 @@ export function observeAgents(
           } else {
             subagentCounts.delete(id);
           }
+          if (briefs !== null) {
+            const prevBrief = speedBriefs.get(id);
+            const brief = briefs[id];
+            if (brief) {
+              speedBriefs.set(id, brief);
+              // If a fresh turn sample just landed during the post-turn flash window, reset the 20s timer.
+              if ((speedFlashUntil.get(id) ?? 0) > Date.now() && (!prevBrief || brief.at !== prevBrief.at)) {
+                armSpeedFlash(id);
+              }
+            } else {
+              speedBriefs.delete(id);
+            }
+          }
           const agent = agents.get(id);
           if (agent) {
             renderSubagentPill(agent);
+            if (briefs !== null) renderAccountPill(agent);
           }
         }
       }
@@ -1221,6 +1308,8 @@ export function observeAgents(
     orchestratorPills.get(id)?.remove();
     orchestratorPills.delete(id);
     subagentCounts.delete(id);
+    speedBriefs.delete(id);
+    clearSpeedFlash(id);
     scheduledSwitches.delete(id);
     switchingTargets.delete(id);
     lastPolledAt.delete(id);
@@ -1250,6 +1339,11 @@ export function observeAgents(
     const old = agents.get(row.id);
     // A status change usually means a turn started or ended: subagent counts and task checklists may change then.
     if (!old || old.running !== member.running) {
+      if (old?.running && !member.running) {
+        armSpeedFlash(row.id);
+      } else if (member.running) {
+        clearSpeedFlash(row.id);
+      }
       lastPolledAt.delete(row.id);
       pollSoon();
       void syncStepsFromTimeline(row.id);
@@ -1502,6 +1596,10 @@ export function observeAgents(
       stepsPills.clear();
       orchestratorPills.clear();
       subagentCounts.clear();
+      speedBriefs.clear();
+      speedFlashTimers.forEach((timer) => clearTimeout(timer));
+      speedFlashTimers.clear();
+      speedFlashUntil.clear();
       scheduledSwitches.clear();
       switchingTargets.clear();
       lastPolledAt.clear();

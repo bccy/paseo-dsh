@@ -1,9 +1,12 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
   accountRemovalPreviewRpc,
+  agentSpeedBriefsRpc,
+  agentTelemetryRpc,
   cancelPendingSwitchRpc,
   cancelSignInRpc,
   clearCooldownRpc,
+  conversationUsageDetailRpc,
   createAccountRpc,
   getOrchestratorRpc,
   getSignInStatusRpc,
@@ -11,6 +14,7 @@ import {
   listAgentArtifactsRpc,
   listSubagentsRpc,
   migrateAccountAgentsRpc,
+  modelHealthRpc,
   moveAccountRpc,
   readAgentArtifactRpc,
   recoverSavedFilesRpc,
@@ -63,8 +67,9 @@ import {
   shouldRegisterAntigravityOpenHookSync,
   type AntigravityPresence,
 } from "./paths";
-import { UsageStatsReader } from "./stats";
+import { UsageStatsReader, type AntigravityPricerCallback } from "./stats";
 import { SubagentReader } from "./subagents";
+import { TelemetryReader } from "./telemetry";
 import { createUsageSource } from "./usage";
 import type { PluginNotificationsDispatcher } from "../notifications";
 
@@ -86,6 +91,7 @@ export interface AntigravityServerHandle {
   detectPresence: () => Promise<AntigravityPresence>;
   legacyPricingPath: string;
   openHookRegistered: boolean;
+  setPricer: (pricer: AntigravityPricerCallback | undefined) => void;
 }
 
 export function registerAntigravityServer(
@@ -125,6 +131,8 @@ export function registerAntigravityServer(
   };
   const subagents = new SubagentReader(context);
   const artifacts = new ArtifactReader(context, subagents);
+  const telemetry = new TelemetryReader();
+  let activePricer: AntigravityPricerCallback | undefined;
   const orchestrator = new OrchestratorSettings(service);
   const detectPresence = opts.detectPresence ?? (() => detectAntigravityPresence());
   const registerOpenBefore = opts.registerOpenBefore ?? shouldRegisterAntigravityOpenHookSync();
@@ -467,6 +475,26 @@ export function registerAntigravityServer(
       return { counts: await subagents.counts(ctx.paseo, agentIds) };
     });
 
+    server.handle(agentSpeedBriefsRpc, async ({ agentIds }, ctx) => {
+      onContext?.(ctx);
+      return { briefs: await telemetry.readBriefs(ctx.paseo, context, agentIds) };
+    });
+
+    server.handle(agentTelemetryRpc, async ({ agentId }, ctx) => {
+      onContext?.(ctx);
+      return telemetry.readAgentTelemetry(ctx.paseo, context, stats, agentId, activePricer);
+    });
+
+    server.handle(modelHealthRpc, async (input, ctx) => {
+      onContext?.(ctx);
+      return telemetry.queryModelHealth(stats, input);
+    });
+
+    server.handle(conversationUsageDetailRpc, async ({ conversationId }, ctx) => {
+      onContext?.(ctx);
+      return telemetry.queryConversationDetail(stats, conversationId, activePricer);
+    });
+
     server.handle(subagentDetailRpc, async ({ agentId, subagentId, full }, ctx) => {
       onContext?.(ctx);
       return subagents.detail(ctx.paseo, agentId, subagentId, { full });
@@ -615,6 +643,9 @@ export function registerAntigravityServer(
     detectPresence,
     legacyPricingPath: legacyPricingFile(),
     openHookRegistered: registerOpenBefore,
+    setPricer(pricer) {
+      activePricer = pricer;
+    },
   };
 }
 

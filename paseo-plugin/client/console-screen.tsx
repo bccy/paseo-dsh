@@ -87,6 +87,30 @@ let pendingTabRequest: PendingTabRequest | null = null;
 let tabRequestSeq = 0;
 const tabRequestListeners = new Set<() => void>();
 
+let pendingUsageConversationId: string | null = null;
+const usageConversationListeners = new Set<() => void>();
+
+/** Request that the console Usage tab open the per-request bill for `conversationId`. */
+export function requestUsageConversationFocus(conversationId: string): void {
+  pendingUsageConversationId = conversationId;
+  for (const listener of Array.from(usageConversationListeners)) {
+    listener();
+  }
+}
+
+export function consumeUsageConversationFocus(): string | null {
+  const current = pendingUsageConversationId;
+  pendingUsageConversationId = null;
+  return current;
+}
+
+export function subscribeUsageConversationFocus(listener: () => void): () => void {
+  usageConversationListeners.add(listener);
+  return () => {
+    usageConversationListeners.delete(listener);
+  };
+}
+
 /**
  * Request that the unified console switch to `tab`.
  *

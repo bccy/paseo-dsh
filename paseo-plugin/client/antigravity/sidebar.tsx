@@ -16,7 +16,7 @@ import {
   type QuotaBucket,
   type QuotaGroup,
 } from "../../shared/antigravity/contracts";
-import { bucketForWindow, groupForPool, isBucketResetExpired } from "./accountQuota";
+import { bucketForWindow, groupForPool, isBucketResetExpired, quotaPace } from "./accountQuota";
 import { useAppActive } from "../app-active";
 import { percent, relative } from "./format";
 import { displayLabel, shortPlan } from "./labels";
@@ -94,12 +94,19 @@ function Meter({
   const expired = isBucketResetExpired(bucket, now);
   const fraction = expired ? null : (bucket?.remainingFraction ?? null);
   const tone = expired ? "neutral" : remainingTone(fraction);
+  const pace = expired ? null : quotaPace(bucket, now);
   const warn = !expired && (tone === "warning" || tone === "danger");
   return (
     <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
       <Text style={{ fontSize: FONT_SIZE, fontWeight: "600", color: colors.foregroundMuted }}>{label}</Text>
       <View style={{ flex: 1, minWidth: 16 }}>
-        <Bar colors={colors} fraction={fraction ?? 0} tone={fraction === null ? "neutral" : tone} height={6} />
+        <Bar
+          colors={colors}
+          fraction={fraction ?? 0}
+          tone={fraction === null ? "neutral" : tone}
+          height={6}
+          marker={pace?.timeLeft}
+        />
       </View>
       <Text
         numberOfLines={1}
@@ -134,6 +141,7 @@ function PopoverMeter({
   const expired = isBucketResetExpired(bucket, now);
   const fraction = expired ? null : (bucket?.remainingFraction ?? null);
   const tone = expired ? "neutral" : remainingTone(fraction);
+  const pace = expired ? null : quotaPace(bucket, now);
   const warn = !expired && (tone === "warning" || tone === "danger");
   const resetText =
     bucket?.resetTime && !bucket.disabled
@@ -159,7 +167,13 @@ function PopoverMeter({
           {expired || fraction === null ? "—" : percent(fraction, locale)}
         </Text>
       </View>
-      <Bar colors={colors} fraction={fraction ?? 0} tone={fraction === null ? "neutral" : tone} height={4} />
+      <Bar
+        colors={colors}
+        fraction={fraction ?? 0}
+        tone={fraction === null ? "neutral" : tone}
+        height={4}
+        marker={pace?.timeLeft}
+      />
       {resetText ? (
         <Text numberOfLines={1} style={{ fontSize: 11, lineHeight: 14, color: colors.foregroundMuted }}>
           {resetText}

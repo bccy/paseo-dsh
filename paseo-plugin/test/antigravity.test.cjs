@@ -6852,6 +6852,29 @@ test("v0.4.0 client accountQuota handles expired reset buckets, probe-timeout ex
     compactQuotaSummary(withWeekly, "gemini-4-neon-high", "zh-CN", localNow, { includeReset: true }),
     "5h 80% (3时30分) · 7d 65% (3天7时)",
   );
+
+  const { quotaPace } = require("../client/antigravity/accountQuota.ts");
+  const onPace = quotaPace(
+    { id: "p1", name: "5h", window: "5h", remainingFraction: 0.75, resetTime: new Date(localNow + 3 * 3_600_000).toISOString(), disabled: false },
+    localNow,
+  );
+  assert.equal(onPace?.status, "on-pace");
+  assert.equal(onPace?.tone, "success");
+  assert.ok(Math.abs((onPace?.timeLeft ?? 0) - 0.6) < 1e-6);
+  const aheadWarn = quotaPace(
+    { id: "p2", name: "5h", window: "5h", remainingFraction: 0.5, resetTime: new Date(localNow + 3 * 3_600_000).toISOString(), disabled: false },
+    localNow,
+  );
+  assert.equal(aheadWarn?.status, "ahead");
+  assert.equal(aheadWarn?.tone, "warning");
+  assert.equal(aheadWarn?.aheadPercent, 10);
+  const aheadDanger = quotaPace(
+    { id: "p3", name: "weekly", window: "weekly", remainingFraction: 0.2, resetTime: new Date(localNow + 4 * 86_400_000).toISOString(), disabled: false },
+    localNow,
+  );
+  assert.equal(aheadDanger?.status, "ahead");
+  assert.equal(aheadDanger?.tone, "danger");
+  assert.equal(quotaPace({ id: "p4", name: "5h", window: "5h", remainingFraction: 0.5, resetTime: new Date(localNow - 1000).toISOString(), disabled: false }, localNow), null);
 });
 
 test("agent.open.before appends Chinese ask_question recommended prefix guidance on interactive open only", async () => {

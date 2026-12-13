@@ -1080,6 +1080,31 @@ export class UsageStatsReader {
     );
   }
 
+  /** Resolves the configured CLI root directory (exposed for sibling read-only telemetry readers). */
+  cliDirectory(): string {
+    return this.cliDir;
+  }
+
+  /** Resolves the account identity for one conversation call timestamp. */
+  resolveAccountFor(
+    conversationId: string,
+    at: number,
+    parentById: ReadonlyMap<string, string> = new Map(),
+  ): string | null {
+    return this.accountForConversationCall(conversationId, at, parentById);
+  }
+
+  /** Resolves a UI account filter value into the internal attribution identity. */
+  resolveFilterIdentity(accountId: string | undefined, now = this.now()): string | undefined {
+    return this.filterIdentity(accountId, now);
+  }
+
+  /** Returns the conversation -> parentConversationId lineage map from the latest cached snapshot. */
+  async parentMap(): Promise<ReadonlyMap<string, string>> {
+    const { parentById } = await this.snapshot();
+    return parentById;
+  }
+
   /** Normalized per-call records across all local Antigravity conversation databases. */
   async allRecords(): Promise<AntigravityCallRecord[]> {
     await this.beforeRead?.().catch(() => undefined);

@@ -21,10 +21,15 @@ import {
 } from "react-native";
 import {
   UNATTRIBUTED_ACCOUNT_ID,
+  conversationUsageDetailRpc,
+  modelHealthRpc,
+  type ModelHealthRow,
   type WeeklyPoolEstimate,
   type WeeklyWindow,
 } from "../shared/antigravity/contracts";
+import { ConversationBillModal, ModelHealthCard } from "./antigravity/insights";
 import { useAppActive } from "./app-active";
+import { consumeUsageConversationFocus, subscribeUsageConversationFocus } from "./console-screen";
 import type { CapabilitiesSnapshot } from "../shared/capabilities";
 import {
   deriveUsageMetrics,
@@ -2017,6 +2022,7 @@ function TopConversationsTable({
   locale,
   activeAgentByConversation,
   onOpenAgent,
+  onOpenBill,
 }: {
   colors: Colors;
   conversations: readonly UsageTopConversation[];
@@ -2024,6 +2030,7 @@ function TopConversationsTable({
   locale: string;
   activeAgentByConversation: ReadonlyMap<string, string>;
   onOpenAgent?: (agentId: string) => void;
+  onOpenBill?: (conversationId: string) => void;
 }) {
   const isZh = locale.startsWith("zh");
   const maxTokens = conversations.reduce((best, item) => Math.max(best, item.totalTokens), 0);
@@ -2041,7 +2048,9 @@ function TopConversationsTable({
 
       {conversations.map((conv, index) => {
         const matchedAgentId = activeAgentByConversation.get(conv.id);
-        const clickable = Boolean(matchedAgentId && onOpenAgent);
+        const canOpenAgent = Boolean(matchedAgentId && onOpenAgent);
+        const canOpenBill = conv.source === "antigravity" && Boolean(onOpenBill);
+        const clickable = canOpenAgent || canOpenBill;
         const accountsText =
           conv.accounts && conv.accounts.length > 1
             ? conv.accounts.map((id) => displayAccountName(id, id, isZh)).join(", ")
@@ -2057,7 +2066,11 @@ function TopConversationsTable({
             accessibilityRole={clickable ? "button" : "text"}
             disabled={!clickable}
             onPress={() => {
-              if (matchedAgentId && onOpenAgent) onOpenAgent(matchedAgentId);
+              if (matchedAgentId && onOpenAgent) {
+                onOpenAgent(matchedAgentId);
+              } else if (canOpenBill && onOpenBill) {
+                onOpenBill(conv.id);
+              }
             }}
             style={(state) => ({
               flexDirection: "row",
@@ -2090,7 +2103,10 @@ function TopConversationsTable({
                 >
                   {conv.title}
                 </Text>
-                {clickable ? <Icon name="ArrowUpRight" size={12} color={colors.accent} /> : null}
+                {canOpenAgent ? <Icon name="ArrowUpRight" size={12} color={colors.accent} /> : null}
+                {canOpenBill && !canOpenAgent ? (
+                  <Icon name="ReceiptText" size={12} color={colors.accent} />
+                ) : null}
               </View>
               {subtitleParts.length > 0 ? (
                 <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
@@ -2108,6 +2124,30 @@ function TopConversationsTable({
             <Text style={{ ...font.caption, ...tabular, color: colors.foreground, width: 78, textAlign: "right" }}>
               {conv.pricedRequests > 0 ? money(conv.cost, currency, locale) : "—"}
             </Text>
+            {canOpenBill && canOpenAgent ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={isZh ? "查看会话账单" : "Conversation bill"}
+                hitSlop={6}
+                onPress={(event) => {
+                  (event as { stopPropagation?: () => void }).stopPropagation?.();
+                  onOpenBill?.(conv.id);
+                }}
+                style={(state) => ({
+                  width: 24,
+                  height: 24,
+                  borderRadius: radius.sm,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor:
+                    (state as PressState).hovered || (state as PressState).pressed
+                      ? tint(colors.foreground, 0.08)
+                      : "transparent",
+                })}
+              >
+                <Icon name="ReceiptText" size={13} color={colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
           </Pressable>
         );
       })}
@@ -2165,6 +2205,9 @@ export function ConsoleUsageTab({
 
   const [stats, setStats] = useState<UsageStats | null>(null);
   const [daily, setDaily] = useState<UsageDaily | null>(null);
+  const [modelHealth, setModelHealth] = useState<readonly ModelHealthRow[]>([]);
+  const [modelHealthLoading, setModelHealthLoading] = useState(false);
+  const [billConversationId, setBillConversationId] = useState<string | null>(() => consumeUsageConversationFocus());
   const [statsTransitioning, setStatsTransitioning] = useState(false);
   const [dailyTransitioning, setDailyTransitioning] = useState(false);
   const [manualRefreshing, setManualRefreshing] = useState(false);
@@ -2173,9 +2216,19 @@ export function ConsoleUsageTab({
 
   const statsSeqRef = useRef(0);
   const dailySeqRef = useRef(0);
+  const modelHealthSeqRef = useRef(0);
   const hasStatsRef = useRef(false);
   const hasDailyRef = useRef(false);
   const mountedRef = useRef(true);
+
+  useEffect(() => {
+    const initial = consumeUsageConversationFocus();
+    if (initial) setBillConversationId(initial);
+    return subscribeUsageConversationFocus(() => {
+      const next = consumeUsageConversationFocus();
+      if (next) setBillConversationId(next);
+    });
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -2290,12 +2343,48 @@ export function ConsoleUsageTab({
     [client, scope, effectiveSource, activeProviderFilter, activeAccountFilter, selectedModel, requestedCurrency],
   );
 
+  const showModelHealth = antigravityVisible && effectiveSource !== "dsh";
+
+  const fetchModelHealth = useCallback(
+    async (silent: boolean): Promise<void> => {
+      const seq = ++modelHealthSeqRef.current;
+      if (!showModelHealth) {
+        setModelHealth([]);
+        setModelHealthLoading(false);
+        return;
+      }
+      if (!silent) setModelHealthLoading(true);
+      try {
+        const result = await client.rpc(modelHealthRpc, {
+          range,
+          scope,
+          ...(activeAccountFilter ? { accountId: activeAccountFilter } : {}),
+        });
+        if (!mountedRef.current || seq !== modelHealthSeqRef.current) return;
+        setModelHealth(result.models);
+      } catch {
+        // Keep previous rows on transient background failure; never block primary usage UI.
+      } finally {
+        if (mountedRef.current && seq === modelHealthSeqRef.current) {
+          setModelHealthLoading(false);
+        }
+      }
+    },
+    [client, showModelHealth, range, scope, activeAccountFilter],
+  );
+
+  const fetchConversationDetail = useCallback(
+    (conversationId: string) =>
+      client.rpc(conversationUsageDetailRpc, { conversationId }),
+    [client],
+  );
+
   const handleManualRefresh = useCallback(() => {
     setManualRefreshing(true);
-    void Promise.all([fetchStats(false), fetchDaily(false)]).finally(() => {
+    void Promise.all([fetchStats(false), fetchDaily(false), fetchModelHealth(false)]).finally(() => {
       if (mountedRef.current) setManualRefreshing(false);
     });
-  }, [fetchStats, fetchDaily]);
+  }, [fetchStats, fetchDaily, fetchModelHealth]);
 
   // Trigger stats fetch on filter/range/currency/pricing changes (retains previous data at opacity 0.6).
   useEffect(() => {
@@ -2306,6 +2395,11 @@ export function ConsoleUsageTab({
   useEffect(() => {
     void fetchDaily(false);
   }, [fetchDaily, pricingRevision, refreshNonce]);
+
+  // Trigger Antigravity model health fetch on range/scope/account changes.
+  useEffect(() => {
+    void fetchModelHealth(false);
+  }, [fetchModelHealth, refreshNonce]);
 
   // Smooth non-overlapping polling while cold indexing is active, then gentle 60s refresh.
   const indexing = activeIndexingOf(stats, daily);
@@ -2326,7 +2420,7 @@ export function ConsoleUsageTab({
       if (cancelled) return;
       timer = setTimeout(
         () => {
-          void Promise.all([fetchStats(true), fetchDaily(true)]).then(() => {
+          void Promise.all([fetchStats(true), fetchDaily(true), fetchModelHealth(true)]).then(() => {
             schedule();
           });
         },
@@ -2336,7 +2430,7 @@ export function ConsoleUsageTab({
 
     if (pausedByBackgroundRef.current) {
       pausedByBackgroundRef.current = false;
-      void Promise.all([fetchStats(true), fetchDaily(true)]).then(() => {
+      void Promise.all([fetchStats(true), fetchDaily(true), fetchModelHealth(true)]).then(() => {
         schedule();
       });
     } else {
@@ -2346,7 +2440,7 @@ export function ConsoleUsageTab({
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [appActive, isIndexingActive, fetchStats, fetchDaily]);
+  }, [appActive, isIndexingActive, fetchStats, fetchDaily, fetchModelHealth]);
 
   const handleToggleModel = useCallback((row: UsageModelRow) => {
     setSelectedModel((current) =>
@@ -3299,6 +3393,16 @@ export function ConsoleUsageTab({
               />
             ) : null}
 
+            {showModelHealth && modelHealth.length > 0 ? (
+              <ModelHealthCard
+                colors={colors}
+                models={modelHealth}
+                locale={locale}
+                compact={width < WIDE_TABLE_BREAKPOINT}
+                loading={modelHealthLoading}
+              />
+            ) : null}
+
             {accountRows.length > 0 ? (
               <AccountBreakdownTable
                 colors={colors}
@@ -3330,11 +3434,23 @@ export function ConsoleUsageTab({
                   if (typeof nav.selectAgent === "function") return (agentId: string) => nav.selectAgent!(agentId);
                   return undefined;
                 })()}
+                onOpenBill={antigravityVisible ? (conversationId) => setBillConversationId(conversationId) : undefined}
               />
             ) : null}
           </>
         ) : null}
       </View>
+
+      <ConversationBillModal
+        colors={colors}
+        conversationId={billConversationId}
+        currency={effectiveCurrency}
+        usdToCnyRate={stats?.usdToCnyRate ?? 7.25}
+        locale={locale}
+        compact={isNarrow}
+        fetchDetail={fetchConversationDetail}
+        onClose={() => setBillConversationId(null)}
+      />
     </View>
   );
 }

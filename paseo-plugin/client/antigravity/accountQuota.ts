@@ -19,6 +19,54 @@ export interface GeminiQuotaPair {
   readonly weekly: QuotaBucket | null;
 }
 
+const QUOTA_WINDOW_MS: Readonly<Record<string, number>> = {
+  "5h": 5 * 3_600_000,
+  daily: 86_400_000,
+  weekly: 7 * 86_400_000,
+  monthly: 30 * 86_400_000,
+};
+
+/** Absorbs binary rounding when the remaining fraction lands right on the 2% tolerance. */
+const PACE_TOLERANCE = 1e-9;
+
+export interface QuotaPace {
+  /** Fraction of the window still ahead, clamped to 0..1: the quota a uniform pace would leave. */
+  readonly timeLeft: number;
+  /** remainingFraction - timeLeft; negative means usage is ahead of a uniform pace. */
+  readonly delta: number;
+  /** Rounded percentage points ahead of pace; 0 while on pace. */
+  readonly aheadPercent: number;
+  readonly status: "on-pace" | "ahead";
+  /** Success while on pace, warning under 20% ahead, danger from 20% ahead. */
+  readonly tone: "success" | "warning" | "danger";
+}
+
+/**
+ * Compares a bucket's remaining quota with the quota a uniform pace would leave by `now`.
+ * Returns `null` when unknown window, missing reset/remaining value, disabled, or expired.
+ */
+export function quotaPace(bucket: QuotaBucket | null | undefined, now = Date.now()): QuotaPace | null {
+  if (!bucket || bucket.disabled || bucket.remainingFraction === null || !bucket.resetTime) return null;
+  if (isBucketResetExpired(bucket, now)) return null;
+  const duration = QUOTA_WINDOW_MS[bucket.window.trim().toLowerCase()];
+  if (!duration) return null;
+  const resetAt = Date.parse(bucket.resetTime);
+  if (!Number.isFinite(resetAt)) return null;
+  const timeLeft = Math.max(0, Math.min(1, (resetAt - now) / duration));
+  const delta = bucket.remainingFraction - timeLeft;
+  if (delta >= -0.02 - PACE_TOLERANCE) {
+    return { timeLeft, delta, aheadPercent: 0, status: "on-pace", tone: "success" };
+  }
+  const aheadPercent = Math.round(-delta * 100);
+  return {
+    timeLeft,
+    delta,
+    aheadPercent,
+    status: "ahead",
+    tone: aheadPercent >= 20 ? "danger" : "warning",
+  };
+}
+
 /** True when a bucket's reported reset timestamp has already passed. */
 export function isBucketResetExpired(bucket: QuotaBucket | null | undefined, now = Date.now()): boolean {
   if (!bucket || bucket.disabled || !bucket.resetTime) return false;

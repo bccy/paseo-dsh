@@ -883,6 +883,154 @@ export const usageStatsSchema = z.object({
 
 export type UsageStats = z.infer<typeof usageStatsSchema>;
 
+export const REQUEST_FLAGS = ["compaction", "error", "retried", "cache-drop", "model-changed"] as const;
+export const requestFlagSchema = z.enum(REQUEST_FLAGS);
+export type RequestFlag = z.infer<typeof requestFlagSchema>;
+
+export const MAX_RECENT_CALLS = 20;
+
+export const callSampleSchema = z.object({
+  at: z.number(),
+  model: z.string().nullable(),
+  label: z.string(),
+  input: z.number().nonnegative(),
+  cached: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  thinking: z.number().nonnegative(),
+  firstTokenSeconds: z.number().nonnegative(),
+  generationSeconds: z.number().nonnegative(),
+  /** Speed: output / (firstTokenSeconds + generationSeconds); null when total time is 0. */
+  tps: z.number().nonnegative().nullable(),
+  /** cached / (input + cached), 0..1; null when both are 0. */
+  cacheHit: z.number().min(0).max(1).nullable(),
+  error: z.boolean().optional(),
+  retries: z.number().int().nonnegative().optional(),
+});
+export type CallSample = z.infer<typeof callSampleSchema>;
+
+export const sessionTelemetryUsageSchema = z.object({
+  requests: z.number().int().nonnegative(),
+  input: z.number().nonnegative(),
+  cached: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  thinking: z.number().nonnegative(),
+  cost: z.number().nonnegative(),
+  pricedRequests: z.number().int().nonnegative(),
+  compactions: z.number().int().nonnegative(),
+  errors: z.number().int().nonnegative(),
+  retries: z.number().int().nonnegative(),
+  timedRequests: z.number().int().nonnegative(),
+  firstTokenSeconds: z.number().nonnegative(),
+  generationSeconds: z.number().nonnegative(),
+});
+export type SessionTelemetryUsage = z.infer<typeof sessionTelemetryUsageSchema>;
+
+export const agentSpeedBriefSchema = z.object({
+  conversationId: z.string(),
+  tps: z.number().nonnegative().nullable(),
+  cacheHit: z.number().min(0).max(1).nullable(),
+  at: z.number(),
+  endAt: z.number(),
+  requests: z.number().int().nonnegative(),
+});
+export type AgentSpeedBrief = z.infer<typeof agentSpeedBriefSchema>;
+
+export const agentSpeedBriefsRpc = defineRpc({
+  name: "telemetry.briefs",
+  input: z.object({ agentIds: z.array(z.string().min(1)).max(100) }).strict(),
+  output: z.object({ briefs: z.record(z.string(), agentSpeedBriefSchema) }),
+});
+
+export const agentTelemetrySchema = z.object({
+  conversationId: z.string(),
+  updatedAt: z.string().nullable(),
+  recent: z.array(callSampleSchema).max(MAX_RECENT_CALLS),
+  averages: z.object({
+    tps: z.number().nonnegative().nullable(),
+    recentTps: z.number().nonnegative().nullable(),
+    peakTps: z.number().nonnegative().nullable(),
+    firstTokenSeconds: z.number().nonnegative().nullable(),
+    cacheHit: z.number().min(0).max(1).nullable(),
+  }),
+  session: sessionTelemetryUsageSchema,
+  byModel: z.array(
+    z.object({
+      model: z.string().nullable(),
+      label: z.string(),
+      requests: z.number().int().nonnegative(),
+      tokens: z.number().nonnegative(),
+      cost: z.number().nonnegative(),
+      pricedRequests: z.number().int().nonnegative(),
+    }),
+  ),
+  time: z.object({
+    modelSeconds: z.number().nonnegative(),
+    toolSeconds: z.number().nonnegative().nullable(),
+    toolSteps: z.number().int().nonnegative(),
+  }),
+  compactions: z.object({
+    count: z.number().int().nonnegative(),
+    lastAt: z.number().nonnegative().nullable(),
+    lastAfterRequests: z.number().int().nonnegative().nullable(),
+  }),
+  subagents: z
+    .object({
+      conversations: z.number().int().nonnegative(),
+      requests: z.number().int().nonnegative(),
+      tokens: z.number().nonnegative(),
+      cost: z.number().nonnegative(),
+      pricedRequests: z.number().int().nonnegative(),
+    })
+    .nullable(),
+});
+export type AgentTelemetry = z.infer<typeof agentTelemetrySchema>;
+
+export const agentTelemetryRpc = defineRpc({
+  name: "telemetry.agent",
+  input: z.object({ agentId: z.string().min(1) }).strict(),
+  output: agentTelemetrySchema.nullable(),
+});
+
+export const modelHealthStateSchema = z.enum(["low-sample", "errors", "retries", "healthy"]);
+export type ModelHealthState = z.infer<typeof modelHealthStateSchema>;
+
+export const modelHealthRowSchema = z.object({
+  label: z.string(),
+  pricingKey: z.string(),
+  requests: z.number().int().nonnegative(),
+  errors: z.number().int().nonnegative(),
+  retries: z.number().int().nonnegative(),
+  timedRequests: z.number().int().nonnegative(),
+  firstTokenSeconds: z.number().nonnegative(),
+  generationSeconds: z.number().nonnegative(),
+  input: z.number().nonnegative(),
+  cached: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  compactions: z.number().int().nonnegative(),
+  compactionOutput: z.number().nonnegative(),
+  successRate: z.number().min(0).max(1).nullable(),
+  avgFirstTokenSeconds: z.number().nonnegative().nullable(),
+  tps: z.number().nonnegative().nullable(),
+  cacheHit: z.number().min(0).max(1).nullable(),
+  state: modelHealthStateSchema,
+});
+export type ModelHealthRow = z.infer<typeof modelHealthRowSchema>;
+
+export const modelHealthRpc = defineRpc({
+  name: "stats.model-health",
+  input: z
+    .object({
+      range: z.enum(["today", "24h", "7d", "30d", "weekly"]),
+      scope: statsScopeSchema.optional(),
+      accountId: usageIdentitySchema.optional(),
+    })
+    .strict(),
+  output: z.object({
+    models: z.array(modelHealthRowSchema),
+    generatedAt: z.string(),
+  }),
+});
+
 export const conversationRequestRowSchema = z.object({
   timestamp: z.number(),
   model: z.string(),
@@ -895,6 +1043,15 @@ export const conversationRequestRowSchema = z.object({
   cost: z.number().nonnegative().nullable(),
   priced: z.boolean(),
   longContext: z.boolean(),
+  kind: z.enum(["call", "compaction"]),
+  responseModel: z.string().nullable(),
+  thinking: z.number().nonnegative(),
+  firstTokenSeconds: z.number().nonnegative().nullable(),
+  generationSeconds: z.number().nonnegative().nullable(),
+  retries: z.number().int().nonnegative(),
+  error: z.boolean(),
+  gapSeconds: z.number().nonnegative().nullable(),
+  flags: z.array(requestFlagSchema),
 });
 export type ConversationRequestRow = z.infer<typeof conversationRequestRowSchema>;
 
@@ -903,7 +1060,13 @@ export const conversationUsageDetailSchema = z.object({
   title: z.string().nullable(),
   workspaceName: z.string().nullable(),
   timeZone: z.string(),
-  totals: usageTotalsSchema,
+  totals: usageTotalsSchema.extend({
+    compactions: z.number().int().nonnegative(),
+    errors: z.number().int().nonnegative(),
+    retries: z.number().int().nonnegative(),
+    timedRequests: z.number().int().nonnegative(),
+    compactionOutput: z.number().nonnegative(),
+  }),
   unpricedRequests: z.number().int().nonnegative(),
   requests: z.array(conversationRequestRowSchema),
 });

@@ -255,6 +255,19 @@ export default function contribute(server: PluginServerContext) {
   const pricingStore = new PricingStore({
     legacyAntigravityPricingPath: antigravity.legacyPricingPath,
   });
+  void pricingStore.load().catch(() => undefined);
+  antigravity.setPricer((modelId, input, cached, output, at) => {
+    const resolver = pricingStore.createResolver();
+    const res = resolver.priceCall({
+      provider: "antigravity",
+      model: modelId,
+      tokens: { input, cached, output },
+      at,
+    });
+    if (!res.priced || res.cost === null) return null;
+    const costUsd = res.displayCurrency === "CNY" ? res.cost / Math.max(0.01, resolver.usdToCnyRate) : res.cost;
+    return { cost: costUsd, priced: true };
+  });
   const usageEngine = new UsageStatsEngine({
     pricer: pricingStore,
     antigravityStats: antigravity.stats,

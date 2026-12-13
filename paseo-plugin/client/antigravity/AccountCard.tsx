@@ -5,7 +5,7 @@ import { percent, relative, upper } from "./format";
 import { displayLabel } from "./labels";
 import { antigravityLogoSvg } from "./logo";
 import { useAntigravityTranslation } from "./messages";
-import { isBucketResetExpired } from "./accountQuota";
+import { isBucketResetExpired, quotaPace } from "./accountQuota";
 import { font, radius, remainingTone, space, tabular, tint, toneColor, type Colors, type Tone } from "./theme";
 import { Avatar, Badge, Bar, Button, Callout, Card, Divider, hueFor, IconButton, Muted } from "./ui";
 
@@ -67,6 +67,7 @@ function Meter({
   const expired = isBucketResetExpired(bucket, now);
   const fraction = expired ? null : bucket.remainingFraction;
   const tone = bucket.disabled || expired ? "neutral" : remainingTone(fraction);
+  const pace = bucket.disabled || expired ? null : quotaPace(bucket, now);
   return (
     <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
@@ -89,7 +90,13 @@ function Meter({
           {bucket.disabled ? t("off") : expired ? t("resetting") : fraction === null ? "—" : percent(fraction, locale)}
         </Text>
       </View>
-      <Bar colors={colors} fraction={bucket.disabled || expired ? 0 : (fraction ?? 0)} tone={tone} height={5} />
+      <Bar
+        colors={colors}
+        fraction={bucket.disabled || expired ? 0 : (fraction ?? 0)}
+        tone={tone}
+        height={5}
+        marker={pace?.timeLeft}
+      />
       {/* Always one line tall, so cards with and without reset times line up. */}
       <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
         {bucket.resetTime && !bucket.disabled

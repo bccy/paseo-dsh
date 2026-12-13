@@ -56,6 +56,8 @@ export interface ContributeAntigravityClientOptions {
   readonly consoleScreenId: string;
   /** Called before `openScreen({ screenId, params: { tab: "antigravity" } })` to switch an already-mounted console. */
   readonly onOpenAntigravityTab?: () => void;
+  /** Called before `openScreen({ screenId, params: { tab: "usage", conversation } })` to focus one conversation's bill. */
+  readonly onOpenUsageConversation?: (conversationId: string) => void;
   /** Initial visibility for the sidebar footer quota bar before capabilities resolve (default `false`). */
   readonly initialVisible?: boolean;
   /** Optional external reactive visibility getter (paired with `subscribeVisibility`). */
@@ -162,6 +164,7 @@ export function contributeAntigravityClient(
     {
       consoleScreenId: opts.consoleScreenId,
       onOpenAntigravityTab: onOpenAntigravity,
+      onOpenUsageConversation: opts.onOpenUsageConversation,
     },
     {
       store: stepsStore,
