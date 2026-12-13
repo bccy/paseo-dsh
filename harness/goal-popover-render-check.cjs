@@ -1203,7 +1203,7 @@ function iconChecks() {
       flushSync(() => createRoot(c).render(element));
       return c;
     };
-    for (const name of ["Users", "Target", "SquareTerminal"]) {
+    for (const name of ["Users", "Target", "SquareTerminal", "UserRound"]) {
       const running = mount(React.createElement(CornerRingIcon, { name, size: 14, color: "#71717a", running: true, theme }));
       check(`${name} running: the glyph is still drawn`, running.querySelectorAll(`[data-icon="${name}"]`).length, 1);
       check(`${name} running: one corner ring`, running.querySelectorAll('[data-testid="pill-corner-ring"]').length, 1);

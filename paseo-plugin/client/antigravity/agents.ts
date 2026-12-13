@@ -102,14 +102,22 @@ export interface ObserveAgentsSteps {
   readonly makePopover: MakeStepsPopover;
 }
 
+type AccountPillIconState = "switching" | "healthy" | "signedOut";
 type SubagentPillIconState = "running" | "failed" | "idle";
 type SubagentCount = RawSubagentCount;
 
 interface AccountPillEntry {
   readonly registration: PluginButtonRegistration<PluginText>;
-  icon: "UserRound" | "UserX";
+  iconState: AccountPillIconState;
   label: string;
   title: string;
+}
+
+export interface ActiveAccountSwitch {
+  readonly fromLabel: string;
+  readonly toAccountId: string;
+  readonly toLabel: string;
+  readonly token: number;
 }
 
 interface SubagentPillEntry {
@@ -131,6 +139,22 @@ interface StepsPillEntry {
  * so `pill.update()` swaps a stable component identity and never restarts the
  * corner ring animation unnecessarily.
  */
+function AccountSwitchingIcon({ size, theme }: PluginButtonIconProps) {
+  return createElement(CornerRingIcon, {
+    name: "UserRound",
+    size,
+    color: theme.colors.foregroundMuted,
+    running: true,
+    theme,
+  });
+}
+
+const ACCOUNT_PILL_ICONS: Record<AccountPillIconState, PluginButton<PluginText>["icon"]> = {
+  switching: AccountSwitchingIcon,
+  healthy: "UserRound",
+  signedOut: "UserX",
+};
+
 function SubagentRunningIcon({ size, theme }: PluginButtonIconProps) {
   return createElement(CornerRingIcon, {
     name: "Bot",
@@ -362,12 +386,55 @@ export function observeAgents(
     toast?: ToastApi,
     turnId?: string | null,
   ) {
+    const trackedBefore = agents.get(agentId);
+    const targetLabel = nameOf(account.label, account.kind);
+    const alreadyCurrent = Boolean(
+      trackedBefore && !trackedBefore.accountUnconfirmed && trackedBefore.account === account.id,
+    );
+    const expectImmediateSwitch = !alreadyCurrent && (when === "now" || !(trackedBefore?.running ?? false));
+    let switchToken: number | null = null;
+    if (expectImmediateSwitch) {
+      const existingSwitch = switchingTargets.get(agentId);
+      const currentAccount = trackedBefore
+        ? (accounts?.accounts ?? []).find((entry) => entry.id === trackedBefore.account)
+        : undefined;
+      const fromLabel =
+        existingSwitch?.fromLabel ??
+        (trackedBefore
+          ? currentAccount
+            ? nameOf(currentAccount.label, currentAccount.kind)
+            : trackedBefore.account
+          : "");
+      switchToken = ++switchSeq;
+      switchingTargets.set(agentId, {
+        fromLabel,
+        toAccountId: account.id,
+        toLabel: targetLabel,
+        token: switchToken,
+      });
+      if (trackedBefore) renderAccountPill(trackedBefore);
+      emit();
+      if (typeof client.addChatFooterItem !== "function") {
+        notify(translateAntigravity("switchingNow", { label: targetLabel }), {
+          toast,
+          options: { durationMs: 10_000 },
+        });
+      }
+    }
+    const clearSwitching = () => {
+      if (switchToken !== null && switchingTargets.get(agentId)?.token === switchToken) {
+        switchingTargets.delete(agentId);
+      }
+    };
     try {
       const result = await client.rpc(switchAgentAccountRpc, {
         agentId, accountId: account.id, when,
         ...(when === "now" ? { confirmInterrupt: true, expectedTurnId: turnId ?? null } : {}),
       });
+      clearSwitching();
       if (result.result === "busy") {
+        const tracked = agents.get(agentId);
+        if (tracked) renderAccountPill(tracked);
         notify(translateAntigravity("busy"), { toast, isError: true });
         return;
       }
@@ -380,7 +447,17 @@ export function observeAgents(
         options: { variant: "success" },
       });
     } catch (error) {
+      clearSwitching();
+      const tracked = agents.get(agentId);
+      if (tracked) renderAccountPill(tracked);
       notify(errorMessage(error), { toast, isError: true });
+    } finally {
+      if (switchToken !== null && switchingTargets.get(agentId)?.token === switchToken) {
+        switchingTargets.delete(agentId);
+        const tracked = agents.get(agentId);
+        if (tracked) renderAccountPill(tracked);
+      }
+      if (switchToken !== null) emit();
     }
   }
 
@@ -403,6 +480,8 @@ export function observeAgents(
   }
 
   const scheduledSwitches = new Map<string, string>();
+  const switchingTargets = new Map<string, ActiveAccountSwitch>();
+  let switchSeq = 0;
   const seenRecoveries = new Set<string>();
   const lastRecoveryToastByAccount = new Map<string, number>();
   let seededRecoveries = false;
@@ -414,23 +493,33 @@ export function observeAgents(
     const list = accounts?.accounts ?? [];
     const current = list.find((account) => account.id === agent.account);
     const healthy = !current || (current.usable && current.status !== "signed-out");
+    const switching = switchingTargets.get(agent.id);
     const scheduledTarget = agent.pendingAccount ?? scheduledSwitches.get(agent.id) ?? null;
     const scheduledAccount = scheduledTarget ? list.find((account) => account.id === scheduledTarget) : undefined;
-    const icon: "UserRound" | "UserX" = healthy ? "UserRound" : "UserX";
-    const title = healthy ? translateAntigravity("pill") : translateAntigravity("pillSignedOut");
+    const iconState: AccountPillIconState = switching ? "switching" : healthy ? "healthy" : "signedOut";
+    const title = switching
+      ? translateAntigravity("switchingNow", { label: switching.toLabel })
+      : healthy
+        ? translateAntigravity("pill")
+        : translateAntigravity("pillSignedOut");
     const accountLabel = current ? nameOf(current.label, current.kind) : agent.account;
     const baseLabel = agent.accountUnconfirmed ? `${accountLabel} ?` : accountLabel;
-    const label =
-      scheduledTarget && scheduledTarget !== agent.account
+    const label = switching
+      ? switching.fromLabel && switching.fromLabel !== switching.toLabel
+        ? `${switching.fromLabel} → ${switching.toLabel}`
+        : switching.toLabel
+      : scheduledTarget && scheduledTarget !== agent.account
         ? `${baseLabel} → ${scheduledAccount ? nameOf(scheduledAccount.label, scheduledAccount.kind) : scheduledTarget}`
         : baseLabel;
     const entry = accountPills.get(agent.id);
     if (entry) {
-      if (entry.icon === icon && entry.title === title && entry.label === label) {
+      if (entry.iconState === iconState && entry.title === title && entry.label === label) {
         return;
       }
-      entry.registration.update({ icon, title, label });
-      entry.icon = icon;
+      const patch: Partial<PluginButton<PluginText>> = { title, label };
+      if (entry.iconState !== iconState) patch.icon = ACCOUNT_PILL_ICONS[iconState];
+      entry.registration.update(patch);
+      entry.iconState = iconState;
       entry.title = title;
       entry.label = label;
       return;
@@ -441,7 +530,7 @@ export function observeAgents(
       agentId,
       workspaceId: agent.workspace,
       button: {
-        icon,
+        icon: ACCOUNT_PILL_ICONS[iconState],
         title,
         label,
         behavior: {
@@ -475,7 +564,7 @@ export function observeAgents(
         },
       },
     });
-    accountPills.set(agent.id, { registration, icon, title, label });
+    accountPills.set(agent.id, { registration, iconState, title, label });
   }
 
   // ---- Subagent pill ------------------------------------------------------------------------
@@ -1133,6 +1222,7 @@ export function observeAgents(
     orchestratorPills.delete(id);
     subagentCounts.delete(id);
     scheduledSwitches.delete(id);
+    switchingTargets.delete(id);
     lastPolledAt.delete(id);
     steps?.store.deleteAgent(id);
     archiveStore.deleteAgent(id);
@@ -1378,6 +1468,7 @@ export function observeAgents(
     notify,
     counts: () => counts,
     members: () => memberSnapshot,
+    switchingFor: (agentId: string): ActiveAccountSwitch | null => switchingTargets.get(agentId) ?? null,
     workspaceRunningSubagents: () => workspaceSubagents,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -1411,6 +1502,8 @@ export function observeAgents(
       stepsPills.clear();
       orchestratorPills.clear();
       subagentCounts.clear();
+      scheduledSwitches.clear();
+      switchingTargets.clear();
       lastPolledAt.clear();
       agents.clear();
       listeners.clear();

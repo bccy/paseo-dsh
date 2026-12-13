@@ -1990,7 +1990,7 @@ test("translateAntigravity syncs with setLanguageOverride, pluralizes _zero/_one
   assert.equal(translateAntigravity("subagents.steps", { count: 1 }), "1 步");
   assert.equal(translateAntigravity("subagents.steps", { count: 5 }), "5 步");
   assert.equal(translateAntigravity("switched", { label: "工作" }), "已切换到「工作」");
-  assert.equal(translateAntigravity("switchingNow", { label: "工作" }), "已切换账号为「工作」，正在重载对话…");
+  assert.equal(translateAntigravity("switchingNow", { label: "工作" }), "正在切换账号为「工作」，正在重载对话…");
 
   // en override
   setLanguageOverride("en");
@@ -2005,7 +2005,7 @@ test("translateAntigravity syncs with setLanguageOverride, pluralizes _zero/_one
   assert.equal(translateAntigravity("subagents.steps", { count: 1 }), "1 step");
   assert.equal(translateAntigravity("subagents.steps", { count: 5 }), "5 steps");
   assert.equal(translateAntigravity("switched", { label: "Work" }), "Switched to “Work”");
-  assert.equal(translateAntigravity("switchingNow", { label: "Work" }), "Switched to “Work”, reloading conversation…");
+  assert.equal(translateAntigravity("switchingNow", { label: "Work" }), "Switching to “Work”, reloading conversation…");
 
   // Explicit localeOverride parameter + missing param placeholder preservation + missing key fallback
   assert.equal(translateAntigravity("subagents.pill", undefined, "zh-CN"), "智能体");

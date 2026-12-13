@@ -202,6 +202,216 @@ test("P1-04 account command and ordinary click never request interruption, only 
   ]);
 });
 
+test("account switch shows chat footer status bar and running pill animation until settled (result-only toast)", async (context) => {
+  const Module = require("node:module");
+  const load = Module._load;
+  const noop = () => {};
+  const element = (type, props) => ({ type, props });
+  const translate = (key, params) => (params?.label ? `${key}:${params.label}` : key);
+  const toasts = [];
+  const toastApi = {
+    show(message, options) {
+      toasts.push({ kind: "show", message, options });
+    },
+    error(message) {
+      toasts.push({ kind: "error", message });
+    },
+  };
+  let pendingId = null;
+  const CornerRingIcon = Symbol("CornerRingIcon");
+  const StatusRingMark = Symbol("StatusRingMark");
+  const agentsPath = require.resolve("../client/antigravity/agents.ts");
+  const popoverPath = require.resolve("../client/antigravity/accountPopover.tsx");
+  const footerPath = require.resolve("../client/antigravity/switchingFooter.tsx");
+  delete require.cache[agentsPath];
+  delete require.cache[popoverPath];
+  delete require.cache[footerPath];
+  const mocks = {
+    "react-native": { Pressable: "button", View: "view", Text: "text" },
+    react: {
+      createElement: element,
+      useEffect: noop,
+      useSyncExternalStore: (_sub, getSnapshot) => getSnapshot(),
+      useState: (initial) => typeof initial === "function" ? [initial(), noop] :
+        [pendingId, (next) => { pendingId = typeof next === "function" ? next(pendingId) : next; }],
+    },
+    "react/jsx-runtime": { jsx: element, jsxs: element },
+    "@getpaseo/plugin/client/ui": { useToast: () => toastApi },
+    "../app-active": { isAppActiveNow: () => false, subscribeAppActive: () => noop },
+    "../locale": { subscribeLocale: () => noop },
+    "../corner-ring": { CornerRingIcon },
+    "../status-ring": { StatusRingMark },
+    "../popover-ui": {}, "./ui": {}, "./orchestrator": {},
+    "../console-theme": {},
+    "./theme": {
+      tint: noop,
+      font: { small: {}, caption: {} },
+      radius: { md: 10 },
+      space: { xs: 4, sm: 8, md: 12 },
+    },
+    "./messages": {
+      translateAntigravity: translate,
+      useAntigravityTranslation: () => ({ t: translate, locale: "en" }),
+      errorMessage: (error) => (error instanceof Error ? error.message : String(error)),
+    },
+  };
+  const mock = context.mock.method(Module, "_load", function (id, ...args) {
+    return Object.hasOwn(mocks, id) ? mocks[id] : load.call(this, id, ...args);
+  });
+  const { observeAgents } = require("../client/antigravity/agents.ts");
+  const { makeAccountSwitchingFooter } = require("../client/antigravity/switchingFooter.tsx");
+  mock.mock.restore();
+  context.after(() => {
+    delete require.cache[agentsPath];
+    delete require.cache[popoverPath];
+    delete require.cache[footerPath];
+  });
+
+  const { agent } = runtime(context);
+  agent.workspaceId = "workspace";
+  const first = { id: "first", label: "First", kind: "profile", usable: true };
+  const target = { id: "a12345678", label: "Target", kind: "profile", usable: true };
+  let popover, update;
+  let accountPill = null;
+  let resolveSwitch = null;
+  let rejectSwitch = null;
+  const observation = observeAgents({
+    subscribe: () => ({ ready: Promise.resolve() }),
+    addSlashCommand: () => noop,
+    addChatFooterItem: () => noop,
+    addComposerPill(spec) {
+      if (spec.id === "account") {
+        popover = spec.button.behavior.Content;
+        accountPill = { current: { ...spec.button }, updates: [] };
+        return {
+          update(patch) {
+            accountPill.updates.push(patch);
+            accountPill.current = { ...accountPill.current, ...patch };
+          },
+          remove: noop,
+        };
+      }
+      return { update: noop, remove: noop };
+    },
+    rpc: (contract) => {
+      if (contract.name === "accounts.list") return Promise.resolve({ revision: 1, accounts: [first, target] });
+      if (contract === switchAgentAccountRpc) {
+        return new Promise((resolve, reject) => {
+          resolveSwitch = resolve;
+          rejectSwitch = reject;
+        });
+      }
+      return Promise.resolve({});
+    },
+    paseo: { agents: { list: async () => ({ subscription: { subscribe(handlers) {
+      update = handlers.update;
+      handlers.snapshot({ entries: [{ agent }] });
+    } } }) } },
+  }, noop);
+  context.after(() => observation.stop());
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const Footer = makeAccountSwitchingFooter(observation);
+  const footerTheme = { colors: { surface0: "#111111", surface1: "#18181b", border: "#27272a", foreground: "#ffffff", foregroundMuted: "#a1a1aa" } };
+  const renderFooter = () => Footer({ agentId: agent.id, theme: footerTheme });
+  const collectTexts = (node) => {
+    if (typeof node === "string") return [node];
+    if (Array.isArray(node)) return node.flatMap(collectTexts);
+    if (node && typeof node === "object" && node.props) return collectTexts(node.props.children);
+    return [];
+  };
+  const findType = (node, targetType) => {
+    if (!node || typeof node !== "object") return null;
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const hit = findType(child, targetType);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (node.type === targetType) return node;
+    return node.props ? findType(node.props.children, targetType) : null;
+  };
+
+  const buttons = (node) => Array.isArray(node) ? node.flatMap(buttons) :
+    node?.type === "button" ? [node.props] : node?.props ? buttons(node.props.children) : [];
+  const render = () => buttons(popover({ theme: { colors: {} }, layout: {}, close: noop }));
+
+  // At rest: footer renders nothing
+  assert.equal(renderFooter(), null);
+  assert.equal(observation.switchingFor(agent.id), null);
+
+  // 1. Idle switch -> footer status bar + running CornerRingIcon pill, no premature top toast
+  assert.equal(accountPill.current.icon, "UserRound");
+  render()[1].onPress();
+  assert.equal(toasts.length, 0);
+  const activeFooter = renderFooter();
+  assert.equal(activeFooter?.props?.testID, "antigravity-account-switching-footer");
+  assert.ok(findType(activeFooter, StatusRingMark));
+  assert.deepEqual(collectTexts(activeFooter), ["switchingBannerTitle", "First → Target", "switchingBannerSubtitle"]);
+  assert.equal(typeof accountPill.current.icon, "function");
+  const switchingIcon = accountPill.current.icon;
+  const renderedIcon = switchingIcon({ size: 14, theme: { colors: { foregroundMuted: "#888" } } });
+  assert.equal(renderedIcon.type, CornerRingIcon);
+  assert.equal(renderedIcon.props.name, "UserRound");
+  assert.equal(renderedIcon.props.running, true);
+  assert.equal(accountPill.current.label, "First → Target");
+  assert.equal(accountPill.current.title, "switchingNow:Target");
+
+  // Mid-switch unconfirmed metadata push must not flicker "?" or swap icon identity
+  const updatesBeforeMid = accountPill.updates.length;
+  agent.metadata = {
+    [ACCOUNT_METADATA_KEY]: target.id,
+    [RUNTIME_ACCOUNT_METADATA_KEY]: { writeId: "w1", unconfirmed: true, sourceAccountId: first.id, targetAccountId: target.id },
+  };
+  update({ type: "agent_update", payload: { kind: "update", agent } });
+  assert.equal(accountPill.updates.length, updatesBeforeMid);
+  assert.equal(accountPill.current.icon, switchingIcon);
+  assert.equal(accountPill.current.label, "First → Target");
+
+  // RPC settles as switched -> footer disappears, pill returns to static UserRound on Target + success toast
+  agent.metadata = {
+    [ACCOUNT_METADATA_KEY]: target.id,
+    [RUNTIME_ACCOUNT_METADATA_KEY]: { accountId: target.id, confirmedAt: Date.now() },
+  };
+  update({ type: "agent_update", payload: { kind: "update", agent } });
+  resolveSwitch({ result: "switched", accountLabel: target.label });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(renderFooter(), null);
+  assert.equal(accountPill.current.icon, "UserRound");
+  assert.equal(accountPill.current.label, "Target");
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].message, "switched:Target");
+  assert.equal(toasts[0].options?.variant, "success");
+
+  // 2. Running agent + "after-turn" -> no footer, no running icon, only scheduled result toast
+  agent.activeTurn = { turnId: "t1" };
+  update({ type: "agent_update", payload: { kind: "update", agent } });
+  pendingId = null;
+  render()[0].onPress(); // expand confirm buttons for First
+  render()[2].onPress(); // "after" button
+  assert.equal(renderFooter(), null);
+  assert.equal(accountPill.current.icon, "UserRound");
+  resolveSwitch({ result: "scheduled", accountLabel: first.label });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(accountPill.current.icon, "UserRound");
+  assert.equal(accountPill.current.label, "Target → First");
+  assert.equal(toasts.at(-1).message, "scheduled:First");
+
+  // 3. Running agent + "now" (confirmed interrupt) -> footer + running icon; error clears both and shows error toast
+  pendingId = null;
+  render()[0].onPress(); // expand confirm buttons for First
+  render()[1].onPress(); // "now" button
+  assert.equal(renderFooter()?.props?.testID, "antigravity-account-switching-footer");
+  assert.equal(accountPill.current.icon, switchingIcon);
+  assert.equal(accountPill.current.label, "Target → First");
+  rejectSwitch(new Error("reload failed"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(renderFooter(), null);
+  assert.equal(accountPill.current.icon, "UserRound");
+  assert.equal(toasts.at(-1).kind, "error");
+});
+
 test("P1-04 only a confirmed interruption can force reload on an active turn", async (context) => {
   const { agent, move, reloads } = runtime(context);
   const request = { agentId: agent.id, accountId: "default" };

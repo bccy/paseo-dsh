@@ -31,6 +31,7 @@ import { createStepsViews } from "./steps";
 import { createStepsStore } from "./stepsModel";
 import { SUBAGENT_PANEL_ID, SUBAGENT_SCREEN_ID, createSubagentViews } from "./subagents";
 import { createSubagentsArchiveStore } from "./subagentsArchive";
+import { makeAccountSwitchingFooter } from "./switchingFooter";
 import { FallbackNote } from "./timeline";
 import {
   createAntigravityTimelineTransforms,
@@ -170,6 +171,8 @@ export function contributeAntigravityClient(
   );
   const transforms = createAntigravityTimelineTransforms();
 
+  const AccountSwitchingFooter = makeAccountSwitchingFooter(observation);
+
   function AntigravityTab(props: AntigravityTabProps) {
     observation.useNotifications();
     return createElement(AntigravityTabContent, { ...props, observation });
@@ -246,6 +249,9 @@ export function contributeAntigravityClient(
         }),
     ),
     client.addComposerItem({ id: "account", Component: Composer }),
+    ...(typeof client.addChatFooterItem === "function"
+      ? [client.addChatFooterItem({ id: "account-switching", Component: AccountSwitchingFooter })]
+      : []),
     client.addTimelineRenderer({
       kind: FALLBACK_TIMELINE_KIND,
       version: 1,
