@@ -20,6 +20,9 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+const inlineEntry = import.meta.url.startsWith("data:");
+const scriptFile = inlineEntry ? process.argv[1] : fileURLToPath(import.meta.url);
+
 const PROFILE_HOME_RE =
   /[\\/]plugin-data[\\/][^\\/]+(?:[\\/]antigravity)?[\\/]profiles[\\/]a[0-9a-f]{8}[\\/]home(?:[\\/].*)?$/i;
 
@@ -108,7 +111,7 @@ export function resolveRealHome(opts = {}) {
   const explicit = typeof env.OPENVIKING_REAL_HOME === "string" ? env.OPENVIKING_REAL_HOME.trim() : "";
   if (explicit && !isProfileHomePath(explicit)) return path.resolve(explicit);
 
-  const scriptPath = opts.scriptPath ?? fileURLToPath(import.meta.url);
+  const scriptPath = opts.scriptPath ?? scriptFile;
   const fromScript = realHomeFromScriptPath(scriptPath);
   if (fromScript) return fromScript;
 
@@ -220,11 +223,28 @@ async function ovRequest(baseUrl, apiKey, method, reqPath, body = null, timeoutM
       body: body !== null ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });
-    if (!res.ok) return null;
-    const parsed = await res.json();
-    if (parsed && typeof parsed === "object" && parsed.status === "ok") {
+    const capture = reqPath.startsWith("/api/v1/sessions");
+    if (!res.ok && !capture) return null;
+    if (capture && method === "POST") {
+      if ([400, 413, 415, 422].includes(res.status)) throw new Error("capture_rejected");
+      if (res.status >= 500 || [401, 407, 408, 425, 429].includes(res.status)) {
+        throw new Error("capture_service_unavailable");
+      }
+      if (!res.ok && res.status !== 404) throw new Error("capture_unconfirmed");
+    }
+    let parsed;
+    try {
+      parsed = await res.json();
+    } catch (error) {
+      if (capture && method === "POST" && error instanceof SyntaxError) throw new Error("capture_unconfirmed");
+      throw error;
+    }
+    if (res.ok && parsed?.status === "ok" && parsed.result != null) {
       return parsed.result;
     }
+    if (capture && res.status === 404 && parsed?.error?.code === "NOT_FOUND") return null;
+    if (capture && method === "GET") throw new Error("capture_lookup_failed");
+    if (capture) throw new Error("capture_unconfirmed");
     return null;
   } finally {
     clearTimeout(timer);
@@ -278,17 +298,18 @@ function atomicWriteFile(filePath, content) {
   if (lastErr) throw lastErr;
 }
 
-function readJsonSafe(filePath) {
+function readJsonSafe(filePath, strict) {
   try {
-    if (!fs.existsSync(filePath)) return {};
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-  } catch {
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    throw new Error("invalid_state");
+  } catch (err) {
+    if (strict && err.code !== "ENOENT") throw err;
     return {};
   }
 }
 
-function withLockedJson(filePath, mutator) {
+function withLockedJson(filePath, mutator, strict = false) {
   ensurePrivateDir(path.dirname(filePath));
   const lockPath = `${filePath}.lock`;
   let lockFd = null;
@@ -317,7 +338,7 @@ function withLockedJson(filePath, mutator) {
     throw new Error("lock_timeout");
   }
   try {
-    const current = readJsonSafe(filePath);
+    const current = readJsonSafe(filePath, strict);
     const [nextData, result] = mutator(current);
     if (nextData !== null && nextData !== undefined) {
       atomicWriteFile(filePath, JSON.stringify(nextData));
@@ -558,6 +579,15 @@ function countMarkersInBuffer(buf, minEndExclusive = 0) {
   return added;
 }
 
+function readExactly(fd, buffer, offset, length, position) {
+  let got = 0;
+  while (got < length) {
+    const size = fs.readSync(fd, buffer, offset + got, length - got, position + got);
+    if (!size) throw new Error("transcript_changed");
+    got += size;
+  }
+}
+
 /**
  * Incrementally counts compaction markers using raw byte offsets (safe across multi-byte UTF-8 boundaries).
  */
@@ -571,31 +601,25 @@ export function detectCompactionState(transcriptPath, prevMeta) {
     const prevSize = prevMeta && typeof prevMeta === "object" ? prevMeta.size : null;
     const prevCount = prevMeta && typeof prevMeta === "object" ? prevMeta.count : null;
 
-    let count;
-    if (prevIno === inoKey && typeof prevSize === "number" && typeof prevCount === "number" && st.size >= prevSize) {
-      if (st.size === prevSize) {
-        count = prevCount;
-      } else {
-        const overlap = Math.min(64, prevSize);
-        const startByte = prevSize - overlap;
-        const readLen = st.size - startByte;
-        const buf = Buffer.allocUnsafe(readLen);
-        const fd = fs.openSync(transcriptPath, "r");
-        try {
-          let got = 0;
-          while (got < readLen) {
-            const n = fs.readSync(fd, buf, got, readLen - got, startByte + got);
-            if (n <= 0) break;
-            got += n;
-          }
-          count = prevCount + countMarkersInBuffer(buf.subarray(0, got), overlap);
-        } finally {
-          fs.closeSync(fd);
+    const resume = prevIno === inoKey && Number.isSafeInteger(prevSize) && prevSize >= 0 &&
+      prevSize <= st.size && Number.isSafeInteger(prevCount);
+    let count = resume ? prevCount : 0;
+    let position = resume ? prevSize : 0;
+    if (position < st.size) {
+      const buffer = Buffer.allocUnsafe(Math.min(st.size, 65536));
+      const fd = fs.openSync(transcriptPath, "r");
+      try {
+        while (position < st.size) {
+          const overlap = Math.min(64, position);
+          const start = position - overlap;
+          const length = Math.min(buffer.length, st.size - start);
+          readExactly(fd, buffer, 0, length, start);
+          count += countMarkersInBuffer(buffer.subarray(0, length), overlap);
+          position = start + length;
         }
+      } finally {
+        fs.closeSync(fd);
       }
-    } else {
-      const buf = fs.readFileSync(transcriptPath);
-      count = countMarkersInBuffer(buf, 0);
     }
     const meta = { inoKey, size: st.size, count };
     return { sig: `${inoKey}:${count}`, meta };
@@ -712,28 +736,164 @@ export function buildContextBlock(entries, seenMap, nowSec, ttlSec, policy) {
   return { msg: header + keptBlocks.join("\n") + footer, injectedKeys, stats };
 }
 
-export function extractLastAssistantText(transcriptPath) {
-  if (!transcriptPath) return "";
+const CAPTURE_WINDOW = 1024 * 1024;
+const CAPTURE_CHUNK = 16384;
+const MAX_CAPTURE_ROW = 32 * 1024 * 1024;
+const digest = (value) => crypto.createHash("sha256").update(value).digest("hex");
+const fileIdentity = (stat) => `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+const transcriptDecoder = new TextDecoder("utf-8", { fatal: true });
+
+function finalAnswer(row) {
+  if (row?.type !== "PLANNER_RESPONSE" || row.source !== "MODEL" || row.tool_calls?.length ||
+      (row.status && row.status !== "DONE") || typeof row.content !== "string") return "";
+  return row.content.trim();
+}
+
+function readStopWindow(transcriptPath, expectedUser) {
+  if (!transcriptPath) return null;
+  const fd = fs.openSync(transcriptPath, "r");
   try {
-    if (!fs.existsSync(transcriptPath)) return "";
-    const lines = fs.readFileSync(transcriptPath, "utf8").split(/\r?\n/).slice(-120);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      let obj;
-      try {
-        obj = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (obj?.type === "PLANNER_RESPONSE" && obj?.source === "MODEL" && typeof obj?.content === "string" && obj.content.trim()) {
-        return obj.content.trim().slice(0, 4000);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return null;
+    const buffer = Buffer.allocUnsafe(Math.min(CAPTURE_WINDOW, stat.size));
+    const base = stat.size - buffer.length;
+    let end = buffer.length;
+    let contentEnd = end;
+    let tail;
+    for (let offset = end; offset > 0;) {
+      const length = Math.min(offset, CAPTURE_CHUNK);
+      let cursor = Math.min(offset, end);
+      offset -= length;
+      readExactly(fd, buffer, offset, length, base + offset);
+      while (contentEnd > offset && [9, 10, 13, 32].includes(buffer[contentEnd - 1])) contentEnd--;
+      while (cursor > offset) {
+        const newline = buffer.subarray(offset, cursor).lastIndexOf(10);
+        if (newline < 0 && (offset || base)) break;
+        const start = offset + newline + 1;
+        const line = buffer.subarray(start, end);
+        end = start - 1;
+        cursor = end;
+        if (!line.length) continue;
+        let row;
+        try {
+          const text = transcriptDecoder.decode(line).trim();
+          if (!text) continue;
+          row = JSON.parse(text);
+        } catch {
+          tail = null;
+          continue;
+        }
+        if (tail === undefined) tail = row;
+        if (expectedUser === undefined) return { answer: finalAnswer(tail) };
+        if (row?.type !== "USER_INPUT") continue;
+        if (typeof row.content !== "string" || row.content.trim() !== expectedUser.trim()) return null;
+        return {
+          file: fileIdentity(stat), start: base + start, end: stat.size,
+          contentEnd: base + contentEnd,
+          prefix: digest(buffer.subarray(start)), answer: finalAnswer(tail),
+        };
       }
     }
-  } catch {
-    // ignore
+    if (expectedUser !== undefined && base > 0) {
+      if (!contentEnd) return null;
+      const spansWindow = buffer.lastIndexOf(10, contentEnd - 1) < 0;
+      let rowHash;
+      if (spansWindow) {
+        const row = readPinnedRows(fd, base, buffer.subarray(0, contentEnd)).next().value;
+        if (!row) return null;
+        rowHash = digest(row);
+      }
+      return {
+        file: fileIdentity(stat), end: stat.size, tailHash: digest(buffer),
+        contentEnd: base + contentEnd,
+        ...(spansWindow ? { rowHash, changedAt: stat.ctimeMs } : {}),
+        rawUserHash: digest(expectedUser.trim()), answer: "",
+      };
+    }
+    return null;
+  } finally {
+    fs.closeSync(fd);
   }
-  return "";
+}
+
+async function readCaptureBytes(handle, offset, length) {
+  const buffer = Buffer.allocUnsafe(length);
+  for (let cursor = 0; cursor < length;) {
+    const { bytesRead } = await handle.read(buffer, cursor, length - cursor, offset + cursor);
+    if (!bytesRead) throw new Error("transcript_changed");
+    cursor += bytesRead;
+  }
+  return buffer;
+}
+
+function* readPinnedRows(fd, end, suffix) {
+  let pieces = suffix ? [suffix] : [];
+  let size = suffix?.length ?? 0;
+  for (let offset = end; offset > 0;) {
+    const length = Math.min(offset, 4 * CAPTURE_CHUNK);
+    offset -= length;
+    const buffer = Buffer.allocUnsafe(length);
+    readExactly(fd, buffer, 0, length, offset);
+    let right = length;
+    while (right > 0) {
+      const newline = buffer.lastIndexOf(10, right - 1);
+      const part = buffer.subarray(newline + 1, right);
+      size += part.length;
+      if (size > MAX_CAPTURE_ROW) throw new Error("capture_row_limit");
+      pieces.push(part);
+      if (newline < 0 && offset > 0) break;
+      const text = transcriptDecoder.decode(Buffer.concat(pieces.reverse(), size)).trim();
+      pieces = [];
+      size = 0;
+      if (text) yield text;
+      right = newline;
+    }
+  }
+}
+
+async function verifyLongAnswer(transcriptPath, { changedAt, ...window }) {
+  const handle = await fs.promises.open(transcriptPath, "r");
+  try {
+    const stat = await handle.stat();
+    if (fileIdentity(stat) !== window.file || stat.size < window.end) return null;
+    if (stat.size === window.end && stat.ctimeMs === changedAt) return window;
+    if (stat.size > window.end && window.contentEnd === window.end) {
+      const separator = await readCaptureBytes(handle, window.end, 1);
+      if (![10, 13].includes(separator[0])) return null;
+    }
+    const verified = readPinnedRows(handle.fd, window.end).next().value;
+    return verified && digest(verified) === window.rowHash ? window : null;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function recoverLongPair(handle, job, policy) {
+  const tail = await readCaptureBytes(handle, job.end - CAPTURE_WINDOW, CAPTURE_WINDOW);
+  if (digest(tail) !== job.tailHash) return null;
+  let assistant;
+  for (const text of readPinnedRows(handle.fd, job.end)) {
+    if (assistant === undefined && job.rowHash && digest(text) !== job.rowHash) return null;
+    const row = JSON.parse(text);
+    assistant ??= finalAnswer(row);
+    if (!assistant) return null;
+    if (row.type !== "USER_INPUT") continue;
+    if (typeof row.content !== "string" || digest(row.content.trim()) !== job.rawUserHash) return null;
+    const raw = row.content.trim();
+    const user = sliceUtf16Safe(policy.capture.stripEnvelopes === false ? raw : classifyAndCleanInput(raw, policy).text, 4000);
+    if (digest(user) !== job.userHash || (job.answerHash && digest(assistant) !== job.answerHash)) return null;
+    job.answerHash = digest(assistant);
+    return { user, assistant };
+  }
+  return null;
+}
+
+export function extractLastAssistantText(transcriptPath) {
+  try {
+    return readStopWindow(transcriptPath)?.answer || "";
+  } catch {
+    return "";
+  }
 }
 
 async function handleSessionStart(payload, policy, runtimePaths) {
@@ -912,72 +1072,260 @@ async function handlePreInvocation(payload, policy, runtimePaths) {
   };
 }
 
-async function runCaptureWorker(convId, userText, transcriptPath, runtimePaths) {
+function updateCapture(runtimePaths, convId, change) {
+  return withLockedJson(runtimePaths.sessionMapPath, (sessions) => {
+    const now = Math.floor(Date.now() / 1000);
+    const entry = Object.hasOwn(sessions, convId) ? sessions[convId] : {};
+    entry.queue ??= [];
+    entry.done ??= {};
+    entry.ts = now;
+    const result = change(entry, sessions);
+    if (result === false) return [null, false];
+    return [{ ...sessions, [convId]: entry }, result];
+  }, true);
+}
+
+export async function enqueueCapture(convId, rawUser, user, transcriptPath, runtimePaths) {
+  let snapshot;
+  try {
+    snapshot = readStopWindow(transcriptPath, rawUser);
+    if (snapshot?.rowHash) snapshot = await verifyLongAnswer(transcriptPath, snapshot);
+  } catch {
+    snapshot = null;
+  }
+  return updateCapture(runtimePaths, convId, (entry, sessions) => {
+    const userHash = digest(user);
+    const expiry = entry.ts - 2592000;
+    for (const [key, other] of Object.entries(sessions)) {
+      if (other?.ts < expiry && !other.queue?.length && !other.owner) delete sessions[key];
+    }
+    for (const history of [entry.done, entry.unresolved ?? {}, entry.deferred ?? {}]) {
+      for (const [key, record] of Object.entries(history)) {
+        if ((record?.ts ?? record) < expiry) delete history[key];
+      }
+    }
+    if (!snapshot) {
+      entry.unresolved ??= {};
+      entry.unresolved[userHash] = entry.ts;
+      return null;
+    }
+    if (entry.unresolved) delete entry.unresolved[userHash];
+    const { answer, ...window } = snapshot;
+    const rawHash = digest(rawUser.trim());
+    const captureId = boundary => digest(JSON.stringify([convId, window.file, boundary, rawHash]));
+    const id = captureId(answer || window.tailHash ? `end:${window.contentEnd}` : window.start);
+    const legacy = captureId(window.start ?? `end:${window.end}`);
+    if (entry.done[id] || entry.deferred?.[id] || entry.done[legacy] || entry.deferred?.[legacy]) return false;
+    const queued = entry.queue.find(item => item.id === id || item.id === legacy);
+    if (queued) return { id: queued.id, user, assistant: answer };
+    entry.queue.push({ ...window, id, path: path.resolve(transcriptPath), userHash,
+      answerHash: answer ? digest(answer) : null });
+    return { id, user, assistant: answer };
+  });
+}
+
+async function recoverPair(job, policy) {
+  const handle = await fs.promises.open(job.path, "r");
+  try {
+    const stat = await handle.stat();
+    if (fileIdentity(stat) !== job.file || stat.size < job.end) return null;
+    if (job.tailHash) return await recoverLongPair(handle, job, policy);
+    const length = Math.min(CAPTURE_WINDOW, (job.answerHash ? job.end : stat.size) - job.start);
+    const bytes = await readCaptureBytes(handle, job.start, length);
+    if (digest(bytes.subarray(0, job.end - job.start)) !== job.prefix) return null;
+    let user;
+    let last;
+    let end;
+    for (let offset = 0; offset < length;) {
+      const newline = bytes.indexOf(10, offset);
+      const text = transcriptDecoder.decode(bytes.subarray(offset, newline < 0 ? length : newline)).trim();
+      offset = newline < 0 ? length : newline + 1;
+      if (!text) continue;
+      const row = JSON.parse(text);
+      if (row.type === "USER_INPUT") {
+        if (user !== undefined) break;
+        const raw = row.content.trim();
+        user = sliceUtf16Safe(policy.capture.stripEnvelopes === false ? raw : classifyAndCleanInput(raw, policy).text, 4000);
+      }
+      last = row;
+      end = offset;
+    }
+    const assistant = finalAnswer(last);
+    if (!user || digest(user) !== job.userHash || !assistant || (job.answerHash && digest(assistant) !== job.answerHash)) return null;
+    if (!job.answerHash) {
+      if (job.start + end < job.end) return null;
+      job.end = job.start + end;
+      job.prefix = digest(bytes.subarray(0, end));
+      job.answerHash = digest(assistant);
+    }
+    return { user, assistant };
+  } finally {
+    await handle.close();
+  }
+}
+
+function ownerAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code !== "ESRCH";
+  }
+}
+
+async function submitCapture(entry, job, readPair, request, checkpoint) {
+  let pair;
+  while (true) {
+    const role = !entry.ov_session_id ? "create" : job.userAccepted ? "assistant" : "user";
+    const creating = role === "create";
+    const sessionId = entry.ov_session_id || job.id;
+    const sessionPath = `/api/v1/sessions/${encodeURIComponent(sessionId)}`;
+    if (job.missingSession === sessionId) {
+      const detail = await request("GET", sessionPath);
+      delete job.missingSession;
+      if (detail !== null) throw new Error("capture_unconfirmed");
+      if (role !== "user" || job.replacedSession) throw new Error("capture_session_expired");
+      job.replacedSession = sessionId;
+      delete entry.ov_session_id;
+      delete job.sending;
+      checkpoint();
+      continue;
+    }
+    if (job.sending) {
+      if (job.sending !== role) throw new Error("capture_stage_mismatch");
+      const remote = await request("GET", creating ? sessionPath : `${sessionPath}/context`);
+      const messages = remote?.messages;
+      const confirmed = creating ? remote?.session_id === sessionId : Array.isArray(messages) &&
+        messages.some((message) => message.turn_id === job.id && message.role === role);
+      if (!confirmed) {
+        if (creating) {
+          if (remote !== null) throw new Error("capture_unconfirmed");
+        } else {
+          const detail = await request("GET", sessionPath);
+          if (remote === null && detail === null) throw new Error("capture_session_expired");
+          if (detail?.session_id !== sessionId || !Array.isArray(messages) ||
+              detail.total_message_count !== messages.length || detail.message_count !== messages.length ||
+              remote.stats?.totalArchives !== 0 || messages.some(message => !message?.turn_id)) {
+            throw new Error("capture_unconfirmed");
+          }
+        }
+        delete job.sending;
+        checkpoint();
+        continue;
+      }
+      if (creating) entry.ov_session_id = sessionId;
+    } else {
+      pair ??= await readPair();
+      if (!pair) throw new Error("capture_pending_transcript");
+      job.sending = role;
+      checkpoint();
+      const result = creating
+        ? await request("POST", "/api/v1/sessions", { session_id: sessionId })
+        : await request("POST", `${sessionPath}/messages`, { role, content: pair[role], turn_id: job.id });
+      if (creating) {
+        if (typeof result?.session_id !== "string" || !result.session_id) throw new Error("capture_unconfirmed");
+        entry.ov_session_id = result.session_id;
+      } else if (result === null) {
+        job.missingSession = sessionId;
+        checkpoint();
+        continue;
+      }
+    }
+    delete job.sending;
+    delete job.attempts;
+    if (role === "assistant") return;
+    if (role === "user") job.userAccepted = true;
+    checkpoint();
+  }
+}
+
+async function runCaptureWorker(convId, snapshot, runtimePaths) {
   const policy = loadPolicy(runtimePaths);
+  const update = (change) => updateCapture(runtimePaths, convId, change);
+  const owner = { pid: process.pid, token: crypto.randomUUID() };
+  let claimed = false;
   try {
     const { baseUrl, apiKey } = loadConf(runtimePaths);
-    const asstText = extractLastAssistantText(transcriptPath);
-    const curHash = crypto.createHash("sha1").update(`${userText}\n${asstText}`, "utf8").digest("hex").slice(0, 16);
-
-    let [ovSid, lastHash] = withLockedJson(runtimePaths.sessionMapPath, (smap) => {
-      const e = smap[convId] && typeof smap[convId] === "object" ? smap[convId] : {};
-      return [null, [e.ov_session_id || "", e.last_hash || ""]];
-    });
-    if (curHash === lastHash) return;
-
-    if (!ovSid) {
-      const created = await ovRequest(baseUrl, apiKey, "POST", "/api/v1/sessions", {}, 5000);
-      ovSid = created?.session_id || "";
-      if (!ovSid) return;
-      const nowSec = Math.floor(Date.now() / 1000);
-      withLockedJson(runtimePaths.sessionMapPath, (smap) => {
-        smap[convId] = { ov_session_id: ovSid, last_hash: lastHash || "", ts: nowSec };
-        return [smap, null];
+    const request = (method, url, body) => ovRequest(baseUrl, apiKey, method, url, body, 5000);
+    while (true) {
+      const entry = update((current) => {
+        if (!current.queue.length || ownerAlive(current.owner?.pid)) return false;
+        current.owner = owner;
+        return current;
       });
-    }
-
-    const userRes = await ovRequest(
-      baseUrl,
-      apiKey,
-      "POST",
-      `/api/v1/sessions/${ovSid}/messages`,
-      { role: "user", content: sliceUtf16Safe(userText, 4000) },
-      5000,
-    );
-    if (userRes === null) throw new Error("capture_user_append_failed");
-    if (asstText) {
-      const asstRes = await ovRequest(
-        baseUrl,
-        apiKey,
-        "POST",
-        `/api/v1/sessions/${ovSid}/messages`,
-        { role: "assistant", content: sliceUtf16Safe(asstText, 4000) },
-        5000,
-      );
-      if (asstRes === null) throw new Error("capture_assistant_append_failed");
-    }
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    withLockedJson(runtimePaths.sessionMapPath, (smap) => {
-      const next = {};
-      for (const [k, v] of Object.entries(smap)) {
-        if (v && typeof v === "object" && nowSec - Number(v.ts || 0) < 2592000) next[k] = v;
+      if (!entry) return;
+      claimed = true;
+      const job = entry.queue[0];
+      const checkpoint = (complete = false) => update((current) => {
+        if (current.owner?.token !== owner.token || current.queue[0]?.id !== job.id) throw new Error("capture_ownership_lost");
+        current.ov_session_id = entry.ov_session_id;
+        current.queue[0] = job;
+        if (complete) {
+          current.done[job.id] = current.ts;
+          current.queue.shift();
+          delete current.owner;
+        }
+      });
+      const readPair = async () => {
+        if (snapshot?.id === job.id && digest(snapshot.user) === job.userHash &&
+            digest(snapshot.assistant) === job.answerHash) return snapshot;
+        try {
+          return await recoverPair(job, policy);
+        } catch {
+          return null;
+        }
+      };
+      try {
+        await submitCapture(entry, job, readPair, request, checkpoint);
+        checkpoint(true);
+      } catch (error) {
+        const reason = {
+          capture_pending_transcript: "transcript",
+          capture_rejected: "rejected",
+          capture_unconfirmed: "unconfirmed",
+          capture_session_expired: "expired",
+        }[error?.message];
+        if (!reason) throw error;
+        job.attempts = (job.attempts ?? 0) + 1;
+        const pending = update(current => {
+          if (current.owner?.token !== owner.token || current.queue[0]?.id !== job.id) throw new Error("capture_ownership_lost");
+          delete current.owner;
+          if (current.queue.length === 1 && (reason === "transcript" || reason === "unconfirmed") && job.attempts < 3) {
+            current.queue[0] = job;
+            return true;
+          }
+          current.deferred ??= {};
+          current.deferred[job.id] = { ...job, reason, ts: current.ts, sessionId: entry.ov_session_id };
+          if (reason === "expired") delete current.ov_session_id;
+          current.queue.shift();
+        });
+        claimed = false;
+        if (pending) throw error;
+        logMetric(policy, runtimePaths, {
+          ts: Math.floor(Date.now() / 1000), event: "CaptureWorker", conv: convId.slice(0, 8),
+          decision: "deferred", reason,
+        });
       }
-      next[convId] = { ov_session_id: ovSid, last_hash: curHash, ts: nowSec };
-      return [next, null];
-    });
+      claimed = false;
+    }
   } catch (err) {
     logMetric(policy, runtimePaths, {
       ts: Math.floor(Date.now() / 1000),
       event: "CaptureWorker",
-      conv: String(convId || "").slice(0, 8),
+      conv: convId.slice(0, 8),
       decision: "error",
-      err: err?.name || "Error",
+      err: /^capture_[a-z_]+$/.test(err?.message) ? err.message : err?.name || "Error",
+    });
+  } finally {
+    if (claimed) update((entry) => {
+      if (entry.owner?.token !== owner.token) return false;
+      delete entry.owner;
     });
   }
 }
 
-function handleStop(payload, policy, runtimePaths) {
+async function handleStop(payload, policy, runtimePaths) {
   if (payload?.terminationReason === "NO_TOOL_CALL") {
     const rawUser = String(payload?.lastUserInput || "");
     const convId = String(payload?.conversationId || "").trim();
@@ -1000,10 +1348,17 @@ function handleStop(payload, policy, runtimePaths) {
     const userToStore = cap.stripEnvelopes !== false ? cleaned : rawUser.trim();
     if (convId && userToStore.length >= minChars) {
       try {
-        const scriptFile = fileURLToPath(import.meta.url);
+        const snapshot = await enqueueCapture(convId, rawUser, sliceUtf16Safe(userToStore, 4000), transcriptPath, runtimePaths);
+        if (!snapshot) {
+          logMetric(policy, runtimePaths, {
+            ts: Math.floor(Date.now() / 1000), event: "Stop", conv: convId.slice(0, 8),
+            decision: snapshot === false ? "duplicate" : "pending_transcript",
+          });
+          return { decision: "" };
+        }
         const child = spawn(
           process.execPath,
-          [scriptFile, "--capture-worker", convId, transcriptPath],
+          [...(inlineEntry ? [...process.execArgv, "--"] : []), scriptFile, "--capture-worker", convId],
           {
             detached: true,
             windowsHide: true,
@@ -1011,7 +1366,13 @@ function handleStop(payload, policy, runtimePaths) {
           },
         );
         // Pass user text via stdin pipe rather than argv so it is not exposed in process listings
-        child.stdin.end(sliceUtf16Safe(userToStore, 4000));
+        const failed = (err) => logMetric(policy, runtimePaths, {
+          ts: Math.floor(Date.now() / 1000), event: "Stop", conv: convId.slice(0, 8),
+          decision: "error", err: err.name,
+        });
+        child.on("error", failed);
+        child.stdin.on("error", failed);
+        child.stdin.end(JSON.stringify(snapshot));
         child.unref();
         logMetric(policy, runtimePaths, {
           ts: Math.floor(Date.now() / 1000),
@@ -1044,11 +1405,12 @@ async function main() {
   const runtimePaths = resolveRuntimePaths();
   if (process.argv[2] === "--capture-worker") {
     const convId = process.argv[3] || "";
-    const transcriptPath = process.argv[4] || "";
-    const userText = (await readStdin()).trim();
-    if (convId && userText) {
-      await runCaptureWorker(convId, userText, transcriptPath, runtimePaths);
+    const raw = await readStdin();
+    if (convId && process.argv[4]) {
+      await enqueueCapture(convId, raw, raw, "", runtimePaths);
+      return;
     }
+    if (convId) await runCaptureWorker(convId, raw ? JSON.parse(raw) : null, runtimePaths);
     return;
   }
 
@@ -1070,7 +1432,7 @@ async function main() {
     } else if (event === "PreInvocation") {
       out = await handlePreInvocation(payload, policy, runtimePaths);
     } else if (event === "Stop") {
-      out = handleStop(payload, policy, runtimePaths);
+      out = await handleStop(payload, policy, runtimePaths);
     }
   } catch (err) {
     logMetric(policy, runtimePaths, {
@@ -1088,7 +1450,7 @@ async function main() {
 
 const isMain = (() => {
   try {
-    return process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+    return process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(scriptFile);
   } catch {
     return false;
   }

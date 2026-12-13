@@ -55,6 +55,21 @@ test("dsh metrics formatters mirror Paseo built-in provider conventions", () => 
   );
 });
 
+test("DshTurnMeter only reports Tokens and Cache for fully measured turns", () => {
+  const known = { input: 100, output: 25, cacheRead: 900, cacheWrite: 0 };
+  const meter = new DshTurnMeter();
+  for (const pair of [[known, null], [null, known], [null, null], [known, known]]) {
+    meter.begin(1000);
+    for (const tokens of pair) {
+      meter.recordStep({ tokens, model: null, modelMs: 500, ttftMs: 100, decodeMs: 400 });
+    }
+    const metrics = metricMap(meter.finish(2000, null, "en"));
+    assert.equal(metrics.Steps.value, "2");
+    assert.equal(metrics.Tokens?.value, pair.includes(null) ? undefined : "200 ↑ · 50 ↓");
+    assert.equal(metrics.Cache?.value, pair.includes(null) ? undefined : "90%");
+  }
+});
+
 test("DshTurnMeter merges overlapping tool intervals, omits unmeasured timing, and formats single vs multi-step TTFT", () => {
   const meter = new DshTurnMeter();
   meter.begin(1_000);

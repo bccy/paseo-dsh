@@ -14,7 +14,7 @@ import {
   type QuotaKeepaliveStatus,
 } from "../../shared/antigravity/contracts";
 import type { AccountService } from "./accounts";
-import { cleanKeepaliveConversation, sendKeepalivePing, type KeepalivePingResult } from "./agy";
+import { cleanKeepaliveConversation, sendKeepalivePing } from "./agy";
 import type { OrchestratorSettings } from "./orchestrator";
 
 const SUCCESS_COOLDOWN_MS = 15 * 60_000;
@@ -175,6 +175,7 @@ export function selectKeepaliveModel(
 }
 
 export interface KeepaliveAccountServiceLike {
+  backgroundAccess: AccountService["backgroundAccess"];
   init(): Promise<void>;
   agy(): Promise<string | null>;
   state(): Promise<AccountsState>;
@@ -190,12 +191,8 @@ export interface KeepaliveModelCatalogLike {
 
 export interface KeepaliveControllerOptions {
   now?: () => number;
-  sendPing?: (agyPath: string, accountId: string, model: string) => Promise<KeepalivePingResult>;
-  cleanConversation?: (
-    agyPath: string,
-    accountId: string,
-    conversationId: string,
-  ) => Promise<{ cleaned: boolean; detail?: string }>;
+  sendPing?: typeof sendKeepalivePing;
+  cleanConversation?: typeof cleanKeepaliveConversation;
   successCooldownMs?: number;
   refreshRetryCooldownMs?: number;
   resetSettleDelayMs?: number;
@@ -211,12 +208,8 @@ interface PoolThrottle {
 
 export class QuotaKeepaliveController {
   private readonly now: () => number;
-  private readonly sendPing: (agyPath: string, accountId: string, model: string) => Promise<KeepalivePingResult>;
-  private readonly cleanConversation: (
-    agyPath: string,
-    accountId: string,
-    conversationId: string,
-  ) => Promise<{ cleaned: boolean; detail?: string }>;
+  private readonly sendPing: typeof sendKeepalivePing;
+  private readonly cleanConversation: typeof cleanKeepaliveConversation;
   private readonly successCooldownMs: number;
   private readonly refreshRetryCooldownMs: number;
   private readonly resetSettleDelayMs: number;
@@ -240,11 +233,8 @@ export class QuotaKeepaliveController {
     options: KeepaliveControllerOptions = {},
   ) {
     this.now = options.now ?? (() => Date.now());
-    this.sendPing =
-      options.sendPing ?? ((agyPath, accountId, model) => sendKeepalivePing(agyPath, accountId, model));
-    this.cleanConversation =
-      options.cleanConversation ??
-      ((agyPath, accountId, conversationId) => cleanKeepaliveConversation(agyPath, accountId, conversationId));
+    this.sendPing = options.sendPing ?? sendKeepalivePing;
+    this.cleanConversation = options.cleanConversation ?? cleanKeepaliveConversation;
     this.successCooldownMs = options.successCooldownMs ?? SUCCESS_COOLDOWN_MS;
     this.refreshRetryCooldownMs = options.refreshRetryCooldownMs ?? REFRESH_RETRY_COOLDOWN_MS;
     this.resetSettleDelayMs = options.resetSettleDelayMs ?? RESET_SETTLE_DELAY_MS;
@@ -575,8 +565,10 @@ export class QuotaKeepaliveController {
         }
 
         let refreshedAfterPing = false;
+        const access = this.service.backgroundAccess(account.id);
+        const current = () => !this.disposed && access.current();
         for (const pool of pools) {
-          if (this.disposed) break;
+          if (!current()) break;
           const checkNow = this.now();
           if (this.hasActivePoolCooldown(account, pool, checkNow)) continue;
 
@@ -605,9 +597,11 @@ export class QuotaKeepaliveController {
           // Resolve the lightest available model in this pool dynamically from `agy models`.
           updateProgress(account, "refreshing", pool);
           let modelIds = await this.orchestrator.listModelsForAccount(account.id, false).catch(() => null);
+          if (!current()) return;
           let model = selectKeepaliveModel(modelIds, pool);
           if (!model) {
             modelIds = await this.orchestrator.listModelsForAccount(account.id, true).catch(() => null);
+            if (!current()) return;
             model = selectKeepaliveModel(modelIds, pool);
           }
           if (!model) {
@@ -628,12 +622,13 @@ export class QuotaKeepaliveController {
             continue;
           }
 
-          if (account.id !== SYSTEM_ACCOUNT_ID) {
-            await this.service.ensureAccountProfile(account.id);
-          }
-
-          updateProgress(account, "pinging", pool, model);
-          const pingResult = await this.sendPing(agyPath, account.id, model);
+          const pingResult = await access.run(async (signal) => {
+            if (account.id !== SYSTEM_ACCOUNT_ID) await this.service.ensureAccountProfile(account.id);
+            if (!current()) return null;
+            updateProgress(account, "pinging", pool, model);
+            return this.sendPing(agyPath, account.id, model, { current, signal });
+          });
+          if (!pingResult || !current()) return;
           const finishedAt = this.now();
 
           let cleaned: boolean | undefined;
@@ -641,7 +636,9 @@ export class QuotaKeepaliveController {
           const conversationId = pingResult.kind === "signed-out" ? null : pingResult.conversationId;
           if (settings.autoClean && conversationId) {
             updateProgress(account, "cleaning", pool, model);
-            const cleanRes = await this.cleanConversation(agyPath, account.id, conversationId);
+            const cleanRes = await access.run((signal) =>
+              this.cleanConversation(agyPath, account.id, conversationId, { current, signal }));
+            if (!cleanRes || !current()) return;
             cleaned = cleanRes.cleaned;
             if (!cleanRes.cleaned && cleanRes.detail) {
               cleanDetail = cleanRes.detail;
@@ -708,7 +705,7 @@ export class QuotaKeepaliveController {
           }
         }
 
-        if (refreshedAfterPing && !this.disposed) {
+        if (refreshedAfterPing && current()) {
           updateProgress(account, "refreshing", null);
           await this.service.refreshOne(account.id, { skipPlan: true }).catch(() => undefined);
         }

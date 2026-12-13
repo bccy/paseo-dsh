@@ -38,7 +38,7 @@
  * ### A failure to answer is not a refusal
  *
  * `400`/`404`/`422` on one `reasoning_effort` spelling is evidence about that
- * spelling only when the error body names the parameter under test. A `401`,
+ * spelling only when the error explicitly rejects the parameter under test. A `401`,
  * `402` or `403` is auth/quota/policy, a `429`, a `5xx` or a transport error
  * says the route never answered, and a generic 4xx does not point at the
  * parameter at all — eight consecutive calls make rate limiting likely, and a
@@ -52,11 +52,9 @@
  * @module paseo-dsh/lib/probe-provider
  */
 import { pathToFileURL } from "node:url";
+import { CREDENTIAL_REF, redactBaseUrlHost } from "../server/doctor-core.mjs";
 
 const CANDIDATE_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"];
-
-/** An environment variable *name*; used before echoing `--api-key-env` back. */
-const ENV_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Parse `--flag value` and `--flag=value` pairs into a plain object. */
 function parseArgs(argv) {
@@ -85,19 +83,16 @@ function parseArgs(argv) {
 function redact(text, apiKey) {
   let out = String(text ?? "");
   if (apiKey !== undefined && apiKey !== "") out = out.split(apiKey).join("***");
-  return out;
+  return out
+    .replace(/https?:\/\/[^\s"'<>]+/gi, (url) => redactBaseUrlHost(url) ?? "***")
+    .replace(/\b(Bearer\s+)[^\s"'<>]+/gi, "$1***")
+    .replace(/\b(?:sk|pk|ak|rk|ghp|gho|ghu|github_pat|xox[a-z]|AIza)[-_][A-Za-z0-9._-]{6,}/gi, "***")
+    .replace(/\b((?:api[_-]?key|token|secret|password)\s*[:=]\s*["']?)[^\s,"'&\]}]+/gi, "$1***")
+    .replace(/[\x00-\x1f\x7f]/g, " ");
 }
 
-/** Drop credentials a base URL carries in its userinfo before echoing it. */
-function redactUrl(value) {
-  try {
-    const url = new URL(value);
-    url.username = "";
-    url.password = "";
-    return url.toString();
-  } catch {
-    return value;
-  }
+function displayText(cleaned, limit = 240) {
+  return cleaned.slice(0, limit);
 }
 
 /** `error.message` plus undici's `cause`, which holds the DNS/TLS detail. */
@@ -137,10 +132,40 @@ function reasoningChars(message) {
   return String(message?.reasoning_content ?? message?.reasoning ?? "").length;
 }
 
+function errorEvidence(parsed, text, apiKey) {
+  const error = parsed?.error ?? parsed;
+  const message = typeof error === "string" ? error : error?.message ?? parsed?.message;
+  const source = parsed === undefined ? text : message;
+  const cleaned = typeof source === "string" ? redact(source, apiKey) : "";
+  const reason = cleaned.split(/\{\s*"(?:model|messages|max_tokens|reasoning_effort|request|body)"\s*:/i, 1)[0].trim();
+  return {
+    reason,
+    param: typeof error?.param === "string" ? redact(error.param, apiKey) : undefined,
+    code: typeof error?.code === "string" ? redact(error.code, apiKey) : undefined,
+  };
+}
+
+function refusalPattern(target) {
+  const before = String.raw`(?:unsupported|unrecognized|unknown|invalid|rejected|does not support|doesnt support)(?:\s+(?:parameter|argument|field|role|value(?: for)?))?[:\s]+`;
+  const after = String.raw`[\s:]+(?:(?:is|was)\s+)?(?:unsupported|not supported|not allowed|not accepted|rejected|unrecognized)`;
+  return new RegExp(String.raw`\b(?:${before}${target}|${target}${after})\b`, "i");
+}
+
+const REFUSALS = {
+  developerRole: {
+    param: /^(?:messages(?:\[0\]|\.0)\.role|role|developer)$/i,
+    message: refusalPattern(String.raw`developer(?:\s+role|(?=\s*(?:[.,:;!?]|$|with\b|is\b|was\b|not\b|unsupported\b)))`),
+  },
+  reasoningEffort: {
+    param: /^reasoning_effort$/i,
+    message: refusalPattern(String.raw`reasoning[_ -]effort`),
+  },
+};
+
 /**
  * Whether a failed attempt is evidence about *capability*.
  *
- * Only a 4xx whose body names the dimension this probe changed says "the route
+ * Only a 4xx that explicitly rejects the dimension this probe changed says "the route
  * refused this request". Everything else is evidence about the environment, not
  * the capability:
  *
@@ -160,9 +185,12 @@ function isVerdict(result, dimension) {
   if (result.status === 401 || result.status === 402 || result.status === 403) return false;
   if (result.status < 400 || result.status >= 500) return false;
   if (result.status === 408 || result.status === 429) return false;
-  const detail = typeof result.detail === "string" ? result.detail : "";
-  if (dimension === "developerRole") return /\bdeveloper\b/i.test(detail);
-  return /reasoning/i.test(detail);
+  if (result.evidence === undefined) return false;
+  const { reason, param, code } = result.evidence;
+  const refusal = REFUSALS[dimension];
+  if (param && !refusal.param.test(param)) return false;
+  if (param && /^(?:unsupported_parameter|unsupported_value|invalid_value|unknown_parameter)$/i.test(code)) return true;
+  return refusal.message.test(reason.replace(/['"`]/g, ""));
 }
 
 /** One chat completion, reporting whether the endpoint accepted the request. */
@@ -182,19 +210,20 @@ async function attempt(endpoint, apiKey, body) {
     // and abort every remaining model.
     text = await response.text();
   } catch (error) {
-    return { ok: false, status, detail: redact(describeError(error), apiKey) };
+    return { ok: false, status, detail: displayText(redact(describeError(error), apiKey)) };
   }
 
   const parsed = parseJson(text);
   if (status < 200 || status >= 300) {
-    const detail = parsed?.error?.message ?? parsed?.message ?? text.slice(0, 240);
-    return { ok: false, status, detail: redact(detail, apiKey) };
+    const evidence = errorEvidence(parsed, text, apiKey);
+    const detail = displayText(evidence.reason || evidence.code || "no error message");
+    return { ok: false, status, evidence, detail };
   }
 
   // HTTP 200 says nothing about the payload. See the module header.
   if (parsed === undefined || messageOf(parsed) === undefined) {
-    const shape = parsed === undefined ? `non-JSON body: ${text.slice(0, 160)}` : "no choices[0].message";
-    return { ok: false, status, detail: redact(shape, apiKey) };
+    const detail = parsed === undefined ? `non-JSON body: ${displayText(redact(text, apiKey), 160)}` : "no choices[0].message";
+    return { ok: false, status, detail };
   }
   return { ok: true, status, body: parsed };
 }
@@ -271,7 +300,7 @@ export async function runProbe(argv, program = "paseo-dsh probe") {
     usage(program);
     return;
   }
-  const baseUrl = typeof args["base-url"] === "string" ? args["base-url"].replace(/\/$/, "") : undefined;
+  const baseUrl = typeof args["base-url"] === "string" ? args["base-url"] : undefined;
   const keyEnv = typeof args["api-key-env"] === "string" ? args["api-key-env"] : undefined;
   const models = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -285,7 +314,7 @@ export async function runProbe(argv, program = "paseo-dsh probe") {
     usage(program, "--api-key-env is required");
     return;
   }
-  if (!ENV_VAR_NAME.test(keyEnv)) {
+  if (!CREDENTIAL_REF.test(keyEnv)) {
     // Never echo the value: an install agent handed "or just give me the key"
     // tends to put the secret here instead of the variable's name, and this
     // message is exactly what would surface it.
@@ -300,18 +329,26 @@ export async function runProbe(argv, program = "paseo-dsh probe") {
 
   const apiKey = process.env[keyEnv];
   if (apiKey === undefined || apiKey === "") {
-    process.stderr.write(`error: environment variable ${keyEnv} is empty or unset\n`);
+    process.stderr.write("error: the --api-key-env environment variable is empty or unset\n");
     process.exitCode = 2;
     return;
   }
 
-  const endpoint = `${baseUrl}/chat/completions`;
-  process.stdout.write(`endpoint: ${redactUrl(endpoint)}\n\n`);
+  const origin = redactBaseUrlHost(baseUrl);
+  if (origin === undefined) {
+    usage(program, "--base-url must be an HTTP or HTTPS URL");
+    return;
+  }
+  const endpoint = new URL(baseUrl);
+  endpoint.pathname = `${endpoint.pathname.replace(/\/$/, "")}/chat/completions`;
+  endpoint.hash = "";
+  process.stdout.write(`endpoint: ${displayText(redact(origin, apiKey))}\n\n`);
 
   let probed = 0;
   for (const model of models) {
-    process.stdout.write(`model: ${model}\n`);
-    const findings = await probeModel(endpoint, apiKey, model);
+    const displayModel = displayText(redact(model, apiKey));
+    process.stdout.write(`model: ${displayModel}\n`);
+    const findings = await probeModel(endpoint.href, apiKey, model);
     if (findings.fatal !== undefined) {
       process.stdout.write(
         `  baseline call .......... FAILED (${findings.fatal.status || "network"}) ${findings.fatal.detail}\n`,
@@ -347,8 +384,12 @@ export async function runProbe(argv, program = "paseo-dsh probe") {
       if (!entry.ok && entry.detail !== undefined) process.stdout.write(`  ${entry.detail}`);
       process.stdout.write("\n");
     }
-    process.stdout.write("\n  profile fragment:\n\n");
-    process.stdout.write(`${profileSnippet(model, findings)}\n`);
+    if (displayModel === model) {
+      process.stdout.write("\n  profile fragment:\n\n");
+      process.stdout.write(`${profileSnippet(displayModel, findings)}\n`);
+    } else {
+      process.stdout.write("\n  profile fragment omitted because the displayed model id was redacted or shortened\n");
+    }
     const accepted = findings.levels.filter((entry) => entry.ok);
     const unknown = findings.levels.filter((entry) => !entry.verdict);
     if (accepted.length === 0 && unknown.length > 0) {

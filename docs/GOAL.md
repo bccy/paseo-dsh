@@ -14,8 +14,12 @@ Paseo 0.14.0。
 **实现路线：全部复用 DSH 的 goal 栈，不重写状态机。** 状态与自动续跑来自
 `dsh-goal`（唯一持久状态服务 + `goal` 会话投影）与 `dsh-goal-round-driver`（同会话续跑），
 人类控制来自 `dsh-command-goal`，模型工具来自 `dsh-tool-goal`，UI 是我们自己的 pill 与时间线行
-（DSH Web 的 GoalBar 不适用于 Paseo）。插件不声明 goal 能力位、不新增 provider 事件、不推送
-——Paseo 的 provider 事件枚举里没有 goal（survey §E2），硬造就是自造协议形状。
+（DSH Web 的 GoalBar 不适用于 Paseo）。插件使用现有 `goal.snapshot` 订阅与宿主插件通知接口，保持 provider 协议不变。
+
+根会话在收到 DSH 的持久 `goal/change` 时观察目标状态。首次快照和历史重放只建立基线。
+同一目标从 `active` 变为 `complete` 或 `blocked` 时，插件通过宿主通知接口请求推送。
+同一会话按事件序号和目标修订号过滤重复事件，清除目标会释放此前的状态。
+客户端断开不影响活跃会话的推送，重连读快照不会补发旧通知。聚焦、静默和送达策略由宿主决定。
 
 ## 数据源（只有 DSH 的 goal）
 
@@ -59,9 +63,10 @@ Paseo 0.14.0。
   客户端从不回传；同一句目标可能完成两次，所以不能用 objective 当键）；时间戳不泄漏
   （`paseo-plugin/server/provider.ts:2116-2128`）。`currentTask` 是第二次 best-effort 读
   `todos` 投影的结果，只在 goal 非空时读（`paseo-plugin/server/provider.ts:2184-2195`）。
-- `goal.control {agentId, action: "pause"|"resume"|"clear"|"edit", objective?}` →
-  `{ok:true, message} | {ok:false, error}`；`edit` 必须带非空 objective（客户端与服务端各拦一次，
-  `paseo-plugin/shared/goal.ts:178-188`），失败把 DSH 原文透传，**不把失败报成成功**。
+- `goal.control` 接受 `agentId`、`action` 及操作参数。`edit` 必须带非空 `objective`。
+  `clear` 必须携带用户确认时的 `expected.id` 与 `expected.revision`。目标或修订变化会重置确认页，
+  服务端重读后还会通过桥调用 DSH 的 `goals.clear(agent, ref)` 原子核对目标版本。旧桥不支持时
+  清除请求会明确失败。手动输入的 `/goal` 命令仍走 DSH 命令通道。
 
 失败分级（`paseo-plugin/shared/goal.ts:69-99`、`paseo-plugin/server/dsh-process.ts:2177-2245`）：
 

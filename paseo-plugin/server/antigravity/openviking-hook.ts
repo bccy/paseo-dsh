@@ -81,7 +81,6 @@ function quoteCommandPath(filePath: string, platform: NodeJS.Platform): string {
     if (!/[\s"&|<>^()%!]/.test(filePath)) return filePath;
     return `"${filePath.replace(/"/g, '\\"')}"`;
   }
-  if (!/[\s"'$&|<>^();`~]/.test(filePath)) return filePath;
   return `'${filePath.replace(/'/g, "'\\''")}'`;
 }
 
@@ -90,10 +89,14 @@ export function buildOpenVikingHooksEntry(
   platform: NodeJS.Platform = process.platform,
 ): Record<string, Array<{ type: "command"; command: string; timeout: number }>> {
   const quoted = quoteCommandPath(scriptPath, platform);
+  const loader = platform !== "win32" && scriptPath.includes("\\")
+    ? ` --input-type=module -e 'import fs from "node:fs";await import("data:text/javascript;base64,"+fs.readFileSync(process.argv[1]).toString("base64"))' --`
+    : "";
+  const command = `node${loader} ${quoted}`;
   return {
-    SessionStart: [{ type: "command", command: `node ${quoted} SessionStart`, timeout: 4 }],
-    PreInvocation: [{ type: "command", command: `node ${quoted} PreInvocation`, timeout: 3 }],
-    Stop: [{ type: "command", command: `node ${quoted} Stop`, timeout: 3 }],
+    SessionStart: [{ type: "command", command: `${command} SessionStart`, timeout: 4 }],
+    PreInvocation: [{ type: "command", command: `${command} PreInvocation`, timeout: 3 }],
+    Stop: [{ type: "command", command: `${command} Stop`, timeout: 3 }],
   };
 }
 

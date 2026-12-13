@@ -7389,7 +7389,7 @@ test("[v0.4.2] agy: loginObservation resolves New Year timestamps and plain line
   assert.equal(lastLogEmail(`authenticated successfully as ${v042Alpha}.`), v042Alpha, "trailing punctuation is stripped");
 });
 
-test("[v0.4.2] agy: probeAccount extracts each probe's own incremental log email", async (t) => {
+test("[v0.4.2] agy: probeAccount extracts each probe's own email and removes its private log", async (t) => {
   const { probeAccount } = require("../server/antigravity/agy.ts");
   const root = makeTempDir(t, "paseo-ag-probe-email-");
   const prevPaseoHome = process.env.PASEO_HOME;
@@ -7407,7 +7407,7 @@ test("[v0.4.2] agy: probeAccount extracts each probe's own incremental log email
     writeJson(sampleFile, { email: v042Beta, reset: new Date(Date.now() + 2 * v042Hour).toISOString() });
     const second = await probeAccount(fakeAgy, "default", 15_000);
     assert.equal(second.kind, "signed-in");
-    assert.equal(second.email, v042Beta, "each probe reads only the bytes it appended");
+    assert.equal(second.email, v042Beta, "each probe reads only its own log");
     assert.notEqual(first.email, second.email);
 
     const logFile = path.join(
@@ -7418,8 +7418,7 @@ test("[v0.4.2] agy: probeAccount extracts each probe's own incremental log email
       "probe-logs",
       "default.log",
     );
-    const log = fs.readFileSync(logFile, "utf8");
-    assert.ok(log.includes(v042Alpha) && log.includes(v042Beta), "both sign-ins stay in the append-only probe log");
+    assert.deepEqual(fs.readdirSync(path.dirname(logFile)), [], "neither identity persists in shared or private logs");
   } finally {
     if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = prevPaseoHome;
@@ -7660,17 +7659,28 @@ function v042PbField(field, value) {
   return Buffer.concat([v042PbVarint((field << 3) | 2), v042PbVarint(raw.length), raw]);
 }
 
-function v042WriteStatsDb(cliDir, conversationId, calls) {
+function statsStep(at, responseId) {
+  const timestamp = Buffer.concat([
+    v042PbField(1, Math.floor(at / 1000)),
+    v042PbField(2, (at % 1000) * 1e6),
+  ]);
+  return Buffer.concat([v042PbField(1, timestamp), v042PbField(9, v042PbField(7, responseId))]);
+}
+
+function v042WriteStatsDb(cliDir, conversationId, calls, appendAt) {
   const { DatabaseSync } = require("node:sqlite");
   const dir = path.join(cliDir, "conversations");
   fs.mkdirSync(dir, { recursive: true });
   const db = new DatabaseSync(path.join(dir, `${conversationId}.db`));
   try {
-    db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);");
-    db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);");
+    if (appendAt === undefined) {
+      db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);");
+      db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);");
+    }
     const insertGen = db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)");
     const insertStep = db.prepare("INSERT INTO steps (idx, metadata) VALUES (?, ?)");
-    calls.forEach((call, index) => {
+    calls.forEach((call, offset) => {
+      const index = (appendAt ?? 0) + offset;
       const responseId = call.responseId ?? `resp-${index}`;
       const usage = Buffer.concat([
         v042PbField(2, call.input ?? 10),
@@ -7683,16 +7693,249 @@ function v042WriteStatsDb(cliDir, conversationId, calls) {
         v042PbField(21, call.modelLabel ?? "Gemini 3 Pro"),
       ]);
       insertGen.run(index, v042PbField(1, payload));
-      const timestamp = Buffer.concat([
-        v042PbField(1, Math.floor(call.at / 1000)),
-        v042PbField(2, (call.at % 1000) * 1e6),
-      ]);
-      insertStep.run(index, Buffer.concat([v042PbField(1, timestamp), v042PbField(9, v042PbField(7, responseId))]));
+      insertStep.run(index, statsStep(call.at, responseId));
     });
   } finally {
     db.close();
   }
 }
+
+for (const scenario of [
+  "rollback", "immediate reuse", "reuse with growth", "step timestamp", "first step", "append with history edit",
+  "decode failure", "malformed step during append", "unchanged signature",
+]) {
+  test(`stats: incremental ${scenario} matches fresh SQLite reads and daily account totals`, async (context) => {
+    const { DatabaseSync } = require("node:sqlite");
+    const { UsageStatsReader } = require("../server/antigravity/stats.ts");
+    const { AccountHistory } = require("../server/antigravity/accountHistory.ts");
+    const root = makeTempDir(context, "paseo-ag-incremental-");
+    const cliDir = path.join(root, "cli");
+    const history = new AccountHistory(path.join(root, "history.json"), []);
+    const midnight = new Date(2026, 4, 6).getTime();
+    let clock = midnight + v042Hour;
+    context.mock.method(Date, "now", () => clock);
+    history.record("default", v042Alpha, midnight - v042Hour);
+    history.record("default", v042Beta, midnight);
+    const options = { cliDir, accountHistory: history, attributionPath: path.join(root, "attribution.json") };
+    const reader = new UsageStatsReader(options);
+    context.after(() => reader.dispose());
+    const conversationId = "33333333-3333-4333-8333-333333333333";
+    const file = path.join(cliDir, "conversations", `${conversationId}.db`);
+    const initial = [100, 200, 300].map((input, index) => ({ input, at: midnight - (3 - index) * 1000 }));
+    v042WriteStatsDb(cliDir, conversationId, initial);
+    const stat = fs.statSync(file);
+    const daily = (adapter, account) => new UsageStatsEngine({ dshHome: root, antigravityStats: adapter })
+      .daily({ source: "antigravity", account });
+    function advanceSignature() {
+      clock += 6000;
+      fs.utimesSync(file, clock / 1000, clock / 1000);
+      assert.equal(fs.statSync(file).ino, stat.ino);
+      assert.equal(fs.statSync(file).size, stat.size);
+    }
+    async function compare(expected, advance = true) {
+      if (advance) advanceSignature();
+      const fresh = new UsageStatsReader(options);
+      try {
+        const records = await reader.allRecords();
+        assert.deepEqual(records, await fresh.allRecords());
+        assert.deepEqual(records.map(({ input, at, accountId }) => [input, at, accountId]),
+          expected.map(({ input, at }) => [input, at, at < midnight ? v042Alpha : v042Beta]));
+        for (const account of [undefined, v042Alpha, v042Beta]) {
+          assert.deepEqual(await daily(reader, account), await daily(fresh, account));
+        }
+      } finally {
+        fresh.dispose();
+      }
+    }
+    await compare(initial);
+    const database = new DatabaseSync(file);
+    try {
+      const updateStep = (index, at) => database.prepare("UPDATE steps SET metadata = ? WHERE idx = ?")
+        .run(statsStep(at, `resp-${index}`), index);
+      if (scenario === "rollback") {
+        database.exec("DELETE FROM gen_metadata WHERE idx > 0; DELETE FROM steps WHERE idx > 0;");
+        await compare(initial.slice(0, 1));
+        const appended = [{ input: 900, at: midnight + 1000 }, { input: 1000, at: midnight + 2000 }];
+        v042WriteStatsDb(cliDir, conversationId, appended, 1);
+        await compare([initial[0], ...appended]);
+        database.exec("DELETE FROM gen_metadata; DELETE FROM steps;");
+        await compare([]);
+        v042WriteStatsDb(cliDir, conversationId, appended, 0);
+        await compare(appended);
+      } else if (scenario === "immediate reuse" || scenario === "reuse with growth") {
+        database.exec("DELETE FROM gen_metadata WHERE idx > 0; DELETE FROM steps WHERE idx > 0;");
+        const replaced = [{ input: 900, at: midnight + 1000 }, initial[2]];
+        if (scenario === "reuse with growth") replaced.push({ input: 1000, at: midnight + 2000 });
+        v042WriteStatsDb(cliDir, conversationId, replaced, 1);
+        await compare([initial[0], ...replaced]);
+      } else if (scenario === "unchanged signature") {
+        const prepare = context.mock.method(DatabaseSync.prototype, "prepare");
+        clock += 6000;
+        assert.equal((await reader.allRecords()).length, initial.length);
+        assert.equal((await reader.conversationCost(conversationId)).unpricedRequests, initial.length);
+        const tableReads = () => prepare.mock.calls.filter(({ arguments: [sql] }) => /\bfrom\s+(steps|gen_metadata)\b/i.test(sql));
+        assert.equal(tableReads().length, 0);
+        updateStep(0, midnight + 1000);
+        advanceSignature();
+        await reader.conversationCost(conversationId);
+        assert.ok(tableReads().some(({ arguments: [sql] }) => /\bfrom\s+steps\b/i.test(sql)));
+        const reads = tableReads().length;
+        assert.equal((await reader.allRecords())[0].at, midnight + 1000);
+        assert.equal(tableReads().length, reads);
+      } else if (scenario === "malformed step during append") {
+        const previous = await reader.allRecords();
+        const at = midnight + 1000;
+        const appended = { input: 400, at: midnight + 2000 };
+        updateStep(0, at);
+        v042WriteStatsDb(cliDir, conversationId, [appended], initial.length);
+        database.prepare("UPDATE steps SET metadata = ? WHERE idx = 2").run(Buffer.from([0x80]));
+        const errors = context.mock.method(console, "error", () => {});
+        advanceSignature();
+        assert.deepEqual(await reader.allRecords(), previous);
+        assert.match(errors.mock.calls[0].arguments[1].message, /Invalid step metadata at idx 2/);
+        errors.mock.restore();
+        updateStep(2, initial[2].at);
+        await compare([{ input: 100, at }, ...initial.slice(1), appended]);
+      } else if (scenario === "decode failure") {
+        const previous = await reader.allRecords();
+        const previousDaily = await daily(reader, v042Beta);
+        const at = midnight + 1000;
+        updateStep(1, at);
+        const protobuf = require("../server/antigravity/protobuf.ts");
+        const decode = protobuf.decode;
+        const last = statsStep(initial[2].at, "resp-2");
+        const failure = new Error("injected step decode failure");
+        const decoder = context.mock.method(protobuf, "decode", (bytes) => {
+          if (last.equals(bytes)) throw failure;
+          return decode(bytes);
+        });
+        const errors = context.mock.method(console, "error", () => {});
+        advanceSignature();
+        const fallback = await reader.allRecords();
+        assert.ok(errors.mock.calls.some((call) => call.arguments.includes(failure)));
+        assert.deepEqual(fallback, previous);
+        const fallbackDaily = await daily(reader, v042Beta);
+        assert.deepEqual(fallbackDaily.days, previousDaily.days);
+        assert.deepEqual(fallbackDaily.summary, previousDaily.summary);
+        decoder.mock.restore();
+        errors.mock.restore();
+        clock += 6000;
+        await compare([initial[0], { input: 200, at }, initial[2]], false);
+      } else if (scenario === "step timestamp") {
+        const at = midnight + 1000;
+        updateStep(2, at);
+        await compare([...initial.slice(0, 2), { input: 300, at }]);
+      } else {
+        const at = midnight + 1000;
+        updateStep(0, at);
+        const expected = [{ input: 100, at }, ...initial.slice(1)];
+        if (scenario === "append with history edit") {
+          const appended = { input: 400, at: midnight + 2000 };
+          v042WriteStatsDb(cliDir, conversationId, [appended], initial.length);
+          expected.push(appended);
+        }
+        await compare(expected);
+      }
+    } finally {
+      database.close();
+    }
+  });
+}
+
+function weeklyStatsFixture(context, boundary, calls) {
+  const { UsageStatsReader } = require("../server/antigravity/stats.ts");
+  const { AccountHistory } = require("../server/antigravity/accountHistory.ts");
+  const { createPricingResolver } = require("../shared/pricing.ts");
+  const root = makeTempDir(context, "paseo-ag-weekly-price-");
+  const cliDir = path.join(root, "cli");
+  const now = boundary + v042Hour;
+  const start = boundary - v042Hour;
+  const history = new AccountHistory(path.join(root, "history.json"), []);
+  history.record("default", v042Alpha, start, v042Snapshot([v042QuotaGroup("Gemini", start)], now - 1000));
+  const conversationId = "44444444-4444-4444-8444-444444444444";
+  v042WriteStatsDb(cliDir, conversationId, calls);
+  const reader = new UsageStatsReader({
+    cliDir, accountHistory: history, attributionPath: path.join(root, "attribution.json"), now: () => now,
+  });
+  context.after(() => reader.dispose());
+  const pricer = createPricingResolver({ displayCurrency: "USD" });
+  const engine = new UsageStatsEngine({ dshHome: root, antigravityStats: reader, now: () => now, pricer });
+  context.after(() => engine.dispose());
+  return { reader, engine, pricer, conversationId };
+}
+
+test("stats: weekly quota samples and unified totals apply scheduled prices at each call start", async (context) => {
+  const scheduled = ANTIGRAVITY_DEFAULT_PRICING.find((entry) => entry.scheduled?.length);
+  const change = scheduled.scheduled[0];
+  const boundary = Date.parse(change.effectiveFrom);
+  const timestamps = [boundary - 1000, boundary, boundary + 1000];
+  const { reader, engine } = weeklyStatsFixture(context, boundary, timestamps.map((at) => ({
+    at, input: 1_000_000, output: 0, modelId: scheduled.key, modelLabel: scheduled.label,
+  })));
+  const seen = [];
+  await reader.weeklyEstimates(v042Alpha, (...args) => {
+    seen.push(args);
+    return null;
+  });
+  assert.deepEqual(seen, timestamps.map((at) => [scheduled.key, 1_000_000, 0, 0, at]));
+  const result = await engine.stats({ range: "weekly", source: "antigravity", account: v042Alpha });
+  const expected = scheduled.rates.input + 2 * change.rates.input;
+  assert.equal(result.totals.cost, expected);
+  const [estimate] = result.weeklyEstimates;
+  assert.equal(estimate.sampledRequests, timestamps.length);
+  assert.equal(estimate.sampledCostUsd, result.totals.cost);
+  assert.equal(estimate.origins.cli.costUsd, result.totals.cost);
+  assert.equal(estimate.estimatedLimitUsd, expected / 0.5);
+});
+
+test("stats: P2-23 raw variants, effort and worker aliases reconcile across every reader and unified billing", async (context) => {
+  const base = ANTIGRAVITY_DEFAULT_PRICING.find((entry) => entry.key === "gemini-4-neon");
+  const scheduled = ANTIGRAVITY_DEFAULT_PRICING.find((entry) => entry.scheduled?.length);
+  const worker = "gemini-flash-worker-agy";
+  const workerFamily = ANTIGRAVITY_DEFAULT_PRICING.find((entry) => entry.key === resolveAgPricingKey(worker));
+  const change = scheduled.scheduled[0];
+  const boundary = Date.parse(change.effectiveFrom);
+  const calls = [
+    [`${base.key} (Unlisted)`, base.label],
+    [`${scheduled.key} (Special Edition)`, scheduled.label],
+    [`${scheduled.key}-xhigh`, scheduled.label],
+    [`${scheduled.label} (High)`, scheduled.label],
+    [worker, workerFamily.label],
+    [base.key, base.label],
+  ].map(([modelId, modelLabel], index) => ({ modelId, modelLabel, at: boundary + (index - 3) * 1000, input: 1_000_000, output: 0 }));
+  const { reader, engine, pricer, conversationId } = weeklyStatsFixture(context, boundary, calls);
+  const filter = { source: "antigravity", account: v042Alpha };
+  const unified = await engine.stats({ ...filter, range: "weekly" });
+  const expected = scheduled.rates.input + change.rates.input + workerFamily.rates.input + base.rates.input;
+  assert.equal(unified.totals.requests, calls.length);
+  assert.equal(unified.totals.pricedRequests, 4);
+  assert.equal(unified.totals.cost, expected);
+  assert.equal((await engine.daily(filter)).summary.totalCost, expected);
+  const [pool] = unified.weeklyEstimates;
+  assert.equal(pool.origins.cli.costUsd, unified.totals.cost);
+  assert.equal(pool.sampledRequests, unified.totals.pricedRequests);
+  assert.equal(pool.sampledCostUsd, unified.totals.cost);
+  assert.equal(pool.blockedByUnpriced, true);
+  const price = context.mock.fn((model, input, cached, output, at) => pricer.priceCall({
+    model, provider: "antigravity", tokens: { input, cached, output, cacheWrite: 0 }, at,
+  }));
+  const checkCalls = () => {
+    assert.deepEqual(price.mock.calls.map((call) => call.arguments),
+      calls.map(({ modelId, input, output, at }) => [modelId, input, 0, output, at]));
+    price.mock.resetCalls();
+  };
+  assert.deepEqual(await reader.weeklyEstimates(v042Alpha, price), unified.weeklyEstimates);
+  checkCalls();
+  assert.deepEqual(await reader.conversationCost(conversationId, price), {
+    cost: expected, pricedRequests: 4, unpricedRequests: 2,
+  });
+  checkCalls();
+  assert.equal((await reader.querySummary({ range: "7d" }, price)).totals.cost, expected);
+  checkCalls();
+  const daily = await reader.queryDaily({}, price);
+  assert.equal(daily.days.reduce((sum, day) => sum + day.cost, 0), expected);
+  checkCalls();
+});
 
 test("[v0.4.2] stats: allRecords attributes emails from the timeline, explicit spans and fallbacks", async (t) => {
   const { UsageStatsReader } = require("../server/antigravity/stats.ts");

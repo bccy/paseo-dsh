@@ -82,6 +82,7 @@ interface SubagentCopy {
   copy: string;
   copied: string;
   runningNoReport: string;
+  liveUnavailable: string;
   steps: (count: number) => string;
   outputTokens: (formatted: string) => string;
   chips: {
@@ -125,6 +126,7 @@ const SUBAGENT_COPY: Record<Locale, SubagentCopy> = {
     copy: "复制",
     copied: "已复制",
     runningNoReport: "子智能体正在运行，尚未产生最终报告…",
+    liveUnavailable: "实时状态不可用",
     steps: (count) => `${integer(count, "zh-CN")} 步`,
     outputTokens: (formatted) => `${formatted} 输出`,
     chips: {
@@ -166,6 +168,7 @@ const SUBAGENT_COPY: Record<Locale, SubagentCopy> = {
     copy: "Copy",
     copied: "Copied",
     runningNoReport: "Subagent is running — waiting for final report…",
+    liveUnavailable: "Live status unavailable",
     steps: (count) => `${integer(count, "en")} ${count === 1 ? "step" : "steps"}`,
     outputTokens: (formatted) => `${formatted} out`,
     chips: {
@@ -607,10 +610,10 @@ export function SubagentCard({
   }, [onToggle]);
 
   const isFork = liveSubagent.kind === "subagent_fork";
-  const statusTone = STATUS_TONE[liveSubagent.status];
+  const statusTone = liveSubagent.liveUnavailable ? "warning" : STATUS_TONE[liveSubagent.status];
   const statusColor = toneColor(colors, statusTone);
-  const statusLabel = copy.statuses[liveSubagent.status];
-  const statusIcon: string | ReactNode =
+  const statusLabel = liveSubagent.liveUnavailable ? copy.liveUnavailable : copy.statuses[liveSubagent.status];
+  const statusIcon: string | ReactNode = liveSubagent.liveUnavailable ? "CircleAlert" :
     liveSubagent.status === "running"
       ? <StatusRingMark size={12} ring={10} color={statusColor} />
       : SETTLED_STATUS_ICON[liveSubagent.status];
@@ -984,7 +987,7 @@ export function SubagentCard({
                 </Text>
               </ScrollView>
             </View>
-          ) : liveSubagent.status === "running" ? (
+          ) : liveSubagent.status === "running" && !liveSubagent.liveUnavailable ? (
             <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
               {copy.runningNoReport}
             </Text>

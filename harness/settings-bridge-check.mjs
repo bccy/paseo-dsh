@@ -430,6 +430,53 @@ console.log('bridge server: paseo/settings/list|set\n');
   );
 }
 
+{
+  const fake = settingsService(candidateRows());
+  const services = { settings: fake.service, configEditor: configEditor() };
+  const server = makeServer(services);
+  const list = () => server.handleRequest('paseo/settings/list', {});
+  const write = () => server.handleRequest('paseo/settings/set', {
+    ns: 'unrestricted', path: ['enabled'], value: true, revision: 7,
+  });
+  const before = await list();
+  const tracked = server.settingsNamespaceTracked('unrestricted');
+  const unreadable = () => { throw new Error('profile read failed'); };
+  services.configEditor = { configuration: unreadable };
+  const failed = await list();
+  check('unreadable module names clear stale toggles and identify the failure',
+    tracked && failed.available === false && failed.items.length === 0
+      && /configuration.*profile read failed/.test(failed.reason)
+      && !server.settingsNamespaceTracked('unrestricted'), JSON.stringify(failed));
+  const rejected = await write();
+  check('a failed configuration read refuses writes without reporting a missing row',
+    rejected.error?.code === 'settings_unavailable' && rejected.error.message === failed.reason
+      && fake.calls.mutate.length === 0, JSON.stringify(rejected));
+  delete services.configEditor;
+  const missing = await list();
+  check('a missing configuration service cannot certify the list',
+    missing.available === false && /configEditor/.test(missing.reason), JSON.stringify(missing));
+  services.configEditor = { configuration: () => [] };
+  const empty = await list();
+  check('a readable empty configuration is available',
+    empty.available === true && empty.items.length === 0, JSON.stringify(empty));
+  services.configEditor = configEditor();
+  const recovered = await list();
+  check('configuration recovery restores the same list, tracking and writes',
+    JSON.stringify(recovered) === JSON.stringify(before) && server.settingsNamespaceTracked('unrestricted')
+      && (await write()).ok && fake.calls.mutate.length === 1);
+  const mutate = fake.service.mutate;
+  fake.service.mutate = async (...args) => {
+    await mutate(...args);
+    services.configEditor = { configuration: unreadable };
+  };
+  const unverified = await server.handleRequest('paseo/settings/set', {
+    ns: 'unrestricted', path: ['enabled'], value: false, revision: 8,
+  });
+  check('a committed write with an unreadable verification reports the read failure',
+    unverified.error?.code === 'settings_unavailable' && /profile read failed/.test(unverified.error.message)
+      && !server.settingsNamespaceTracked('unrestricted') && fake.calls.mutate.length === 2, JSON.stringify(unverified));
+}
+
 // ===== 2. no display metadata: no title, not a crash =====================
 {
   const fake = settingsService(candidateRows());

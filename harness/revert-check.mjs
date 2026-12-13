@@ -361,7 +361,7 @@ console.log('no deferred-notice chain (the rewind no longer closes the provider 
   // (which never reached the timeline) is caught.
   check(
     'a file restore failure is delivered as a warning report row, not a provider notice',
-    /文件回退未完成[\s\S]{0,400}?"warning",?\s*\)/.test(provider)
+    /UI\.rewind\.failureTitle[\s\S]{0,200}?\bdeliver\([^;]+"warning"\)/.test(provider)
       && !/#noticeAfterRewind/.test(provider),
   );
   check(
@@ -465,7 +465,7 @@ console.log('wiring (the pure module is useless if nothing calls it)');
   );
   check(
     'provider surfaces a failed file restore as a post-rewind warning row',
-    /文件回退未完成[\s\S]{0,400}?"warning",?\s*\)/.test(provider),
+    /UI\.rewind\.maintenanceTitle[\s\S]{0,200}?\bdeliver\([^;]+"warning"\)/.test(provider),
   );
   check(
     'no "timeline was not refreshed" warning is left (there is no refresh to fail)',
@@ -473,38 +473,9 @@ console.log('wiring (the pure module is useless if nothing calls it)');
   );
 
   const session = read('paseo-plugin/server/session.ts');
-  // `session.ts` emits the row from one helper, and its argument list spans
-  // several lines after the refactor. Match the *whole call* (helper name + its
-  // exact arguments), not one line: "the helper appears somewhere" would let a
-  // second, token-less emission through. Each branch must emit exactly one row
-  // and each row must carry the token built from the bridge's message id.
-  const emitUserMessageCalls = [...session.matchAll(/#emitUserMessage\(([\s\S]*?)\);/g)]
-    .map((match) => match[1].replace(/\s+/g, ' ').trim());
-  const carriesReplyToken = (body) =>
-    /reply\.messageId === undefined \? undefined : \{ messageId: reply\.messageId \}/.test(body);
-  const labelRows = emitUserMessageCalls.filter((body) => body.startsWith('prompt.clientMessageId, label'));
-  check(
-    'the live row is emitted once, with its revert token',
-    labelRows.length === 1 && carriesReplyToken(labelRows[0]),
-    `${labelRows.length} emission(s)`,
-  );
-  // A second check here ("no token-less live row is emitted before the prompt",
-  // `emitUserMessageCalls.every(...)`) was deleted rather than repaired: it
-  // quantified over a set the same file's regex produces, so when `#emitUserMessage`
-  // was renamed the set became empty and `[].every()` returned true — a green that
-  // asserts nothing (verified by mutation: renaming the helper gave 0 emissions
-  // and that check stayed PASS while the `labelRows.length === 1` check above went
-  // FAIL). The token-less-emission hole it was meant to cover is already closed by
-  // that `labelRows.length === 1` check, which is exact rather than quantified.
   check(
     'the replayed row carries the same token',
     /revertToken: \{ messageId: data\.id \}/.test(session),
-  );
-  const skillRows = emitUserMessageCalls.filter((body) => body.startsWith('prompt.clientMessageId, line'));
-  check(
-    'the skill row also carries a token',
-    skillRows.length === 1 && carriesReplyToken(skillRows[0]),
-    `${skillRows.length} emission(s)`,
   );
   // Read the call's arguments instead of its exact spelling: the one-process
   // rewrite made `setPermission` take the session id first, which reflowed the
@@ -546,7 +517,11 @@ console.log('wiring (the pure module is useless if nothing calls it)');
     })(),
   );
   check('the permission switch is its own bridge call', /"paseo\/permission\/set"/.test(process));
-  check('the revert receipt type carries the file outcome', /interface DshRevertFiles[\s\S]{0,200}failed: Array<\{ path: string; error: string \}>/.test(process));
+  const filesReceipt = /export interface DshRevertFiles\s*\{([\s\S]*?)\n\}/.exec(process)?.[1] ?? "";
+  check('the revert receipt type carries the file outcome',
+    /failed: Array<\{ path: string; error: string \}>/.test(filesReceipt)
+    && /maintenanceFailed\?: boolean/.test(filesReceipt)
+    && /conflicts\?: string\[\]/.test(filesReceipt));
 
   const bridge = read('dsh-bridge/lib/server.js');
   check('the bridge serves paseo/revert', /case 'paseo\/revert':/.test(bridge) && /return this\.revert\(params\)/.test(bridge));
@@ -906,6 +881,31 @@ console.log('shared-process lifecycle (behaviour, not source text)');
     });
     return { session, pool, events };
   };
+
+  for (const [kind, input, expected] of [
+    ['message', { type: 'message', content: [{ type: 'text', text: 'hello' }] }, 'hello'],
+    ['skill', { type: 'command', name: 'example', arguments: 'detail' }, '/example detail'],
+  ]) {
+    const { session, pool, events } = makeSession(`revert-${kind}`, { provider: 'fixture', model: 'alpha' });
+    await session.open();
+    try {
+      const transport = pool.spawned[0];
+      const rows = () => events.filter(event => event.type === 'timeline.item' && event.item.type === 'user_message');
+      let submitted;
+      transport.prompt = async (sessionId, label) => {
+        submitted = { sessionId, label, early: rows().length };
+        return { messageId: `receipt-${kind}` };
+      };
+      await session.prompt({ clientMessageId: `client-${kind}`, delivery: 'auto', input });
+      const emitted = rows();
+      check(`the live ${kind} row waits for its receipt and carries the bridge revert token exactly once`,
+        submitted?.sessionId === `revert-${kind}` && submitted.label === expected && submitted.early === 0
+        && emitted.length === 1 && emitted[0].item.revertToken?.messageId === `receipt-${kind}`,
+        JSON.stringify({ submitted, emitted }));
+    } finally {
+      await session.close();
+    }
+  }
 
   // ---- 1. open acquires the shared child and attaches this session -------
   {

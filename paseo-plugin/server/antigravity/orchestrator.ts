@@ -313,7 +313,8 @@ export class OrchestratorSettings {
     }
     const inflight = this.fetching.get(accountId);
     if (inflight) return inflight;
-    const task = (async () => {
+    const access = this.service.backgroundAccess(accountId);
+    const task = access.run(async (signal) => {
       if (
         accountId !== SYSTEM_ACCOUNT_ID &&
         typeof this.service.hasSignInFile === "function" &&
@@ -322,19 +323,23 @@ export class OrchestratorSettings {
         return null;
       }
       const agy = await this.service.agy();
+      if (!access.current()) return null;
       if (!agy) throw new Error("Antigravity CLI (agy) was not found.");
       if (accountId !== SYSTEM_ACCOUNT_ID) await this.service.ensureAccountProfile(accountId);
       const env = await requireProbeCommandEnv(accountId);
+      if (!access.current()) return null;
       if (!env) {
         this.failures.set(accountId, Date.now());
         return usable?.models ?? null;
       }
       const result = await runAgy(agy, ["models"], {
         env,
+        signal,
         cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
         timeoutMs: 30_000,
         stopWhen: NEEDS_SIGN_IN,
       });
+      if (!access.current()) return null;
       const models = result.code === 0 && !result.timedOut && !result.stopped ? parseCatalog(result.stdout) : [];
       if (!models.length) {
         this.failures.set(accountId, Date.now());
@@ -346,7 +351,7 @@ export class OrchestratorSettings {
       this.catalogs.set(accountId, { models, fetchedAt: Date.now(), identity });
       if (prevIds !== nextIds) this.service.notifyChange();
       return models;
-    })().finally(() => {
+    }).finally(() => {
       if (this.fetching.get(accountId) === task) this.fetching.delete(accountId);
     });
     this.fetching.set(accountId, task);

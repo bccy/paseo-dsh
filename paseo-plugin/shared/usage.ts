@@ -43,6 +43,11 @@ export const usageIndexingSchema = z.object({
   active: z.boolean(),
   done: z.number().int().nonnegative(),
   total: z.number().int().nonnegative(),
+  incomplete: z.object({
+    directories: z.number().int().nonnegative(),
+    staleFiles: z.number().int().nonnegative(),
+    missingFiles: z.number().int().nonnegative(),
+  }).optional(),
 });
 export type UsageIndexingStatus = z.infer<typeof usageIndexingSchema>;
 

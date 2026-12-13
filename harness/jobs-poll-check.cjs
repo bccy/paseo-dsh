@@ -39,7 +39,7 @@ const {
   createJobsProjection,
   jobsPillViewState,
 } = require("./client/jobs-polling.js");
-const { createAgentSubscriptions } = require("./client/agent-subscriptions.js");
+const { createAgentSubscriptions, createAgentDirectory } = require("./client/agent-subscriptions.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const {
@@ -527,7 +527,6 @@ async function runControllerChecks() {
     const live = new Map();
     const settle = () => new Promise((resolve) => setImmediate(resolve));
     /** Set below; `removeAgent` uses it exactly like the pill's own teardown. */
-    let projection;
     const host = {
       open(agentId, onAnswer, onEnd, signal) {
         calls.opens.push(agentId);
@@ -551,10 +550,6 @@ async function runControllerChecks() {
         calls.updatedAgents.push(agent);
       },
       removeAgent(agentId, reason, error) {
-        // The real jobs pill drops both per-agent maps here (`createJobsProjection`'s
-        // `forget`); the latch's teardown rule is only meaningful if the fake does
-        // the same.
-        projection?.forget(agentId);
         calls.removed.push([agentId, reason, error === undefined ? undefined : error.code]);
       },
       publishState(agentId, state) {
@@ -580,10 +575,10 @@ async function runControllerChecks() {
       pillLabel: "jobs pill",
     };
     if (host.project === undefined) {
-      projection = createJobsProjection({ onError: host.onError });
-      host.project = (agentId, answer) => projection.project(agentId, answer);
+      Object.assign(host, createJobsProjection({ onError: host.onError }));
     }
-    const subscriptions = createAgentSubscriptions(host);
+    const subscriptions = createAgentDirectory(host);
+    subscriptions.subscribe(createAgentSubscriptions(host));
 
     /**
      * The answer the server would push for one agent now.

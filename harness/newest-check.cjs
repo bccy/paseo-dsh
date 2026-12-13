@@ -2477,10 +2477,12 @@ async function main() {
       const subscribeCounts = new Map();
       const releasedTimelines = [];
       let dirReleased = false;
+      let pendingPage;
       const fakePaseo = {
         agents: {
-          async list() {
-            return {
+          async list(options) {
+            if (!options.subscribe) return pendingPage;
+            const result = {
               requestId: "req-1",
               entries: [
                 { agent: { id: "mon-running", status: "running" } },
@@ -2490,12 +2492,14 @@ async function main() {
               subscription: {
                 subscribe(observer) {
                   dirHandlers.push(observer);
+                  observer.snapshot(result);
                 },
                 async release() {
                   dirReleased = true;
                 },
               },
             };
+            return result;
           },
           ref(agentId) {
             return {
@@ -2605,6 +2609,32 @@ async function main() {
         payload: { kind: "upsert", agent: { id: "mon-idle", status: "idle" } },
       });
       const releasedImmediatelyOnIdle = timelineHandlers.has("mon-idle") === false;
+
+      const snapshot = (agents, cursor = null) => ({ entries: agents.map(agent => ({ agent })), pageInfo: { hasMore: !!cursor, nextCursor: cursor } });
+      const upsert = (id, status) => dirHandlers[0].update({ type: "agent_update", payload: { kind: "upsert", agent: { id, status } } });
+      const remove = agentId => dirHandlers[0].update({ type: "agent_update", payload: { kind: "remove", agentId } });
+      let finishPage;
+      pendingPage = new Promise(resolve => { finishPage = resolve; });
+      dirHandlers[0].snapshot(snapshot([{ id: "mon-idle", status: "idle" }], "later"));
+      check("incomplete directory retains unlisted running agents", monNewest.getAgentRunningState("mon-running") === true);
+      upsert("mon-idle", "running");
+      upsert("became-idle", "idle");
+      remove("mon-running");
+      finishPage(snapshot([{ id: "mon-running", status: "running" }, { id: "became-idle", status: "running" }, { id: "mon-idle", status: "idle" }]));
+      await settle();
+      check("older pages cannot restore removed agents", monNewest.getAgentRunningState("mon-running") === undefined);
+      check("live running and idle win over stale pages", monNewest.getAgentRunningState("mon-idle") === true && monNewest.getAgentRunningState("became-idle") === false && timelineHandlers.has("mon-idle"));
+      pendingPage = Promise.reject(new Error("page offline"));
+      dirHandlers[0].snapshot(snapshot([], "later"));
+      await settle();
+      check("failed page retains the running agent and watch", monNewest.getAgentRunningState("mon-idle") === true && timelineHandlers.has("mon-idle"));
+      const fullPage = Array.from({ length: 200 }, (_, position) => ({ id: `page-${position}`, status: "idle" }));
+      pendingPage = Promise.resolve(snapshot(fullPage));
+      dirHandlers[0].snapshot(snapshot([{ id: "mon-idle", status: "running" }], "full"));
+      await settle();
+      check("a full later page cannot evict visible activity", monNewest.getAgentRunningState("mon-idle") === true && timelineHandlers.has("mon-idle"));
+      dirHandlers[0].snapshot(snapshot([]));
+      check("completed directory releases omitted states and watches", monNewest.getAgentRunningState("mon-idle") === undefined && !timelineHandlers.has("mon-idle"));
 
       // `dispose()` releases directory + clears observed state
       monitorHarness.unmountAll();

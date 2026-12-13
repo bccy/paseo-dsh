@@ -27,8 +27,8 @@
  * scripted fake server without a DSH profile.
  */
 import { spawn } from 'node:child_process';
-import { createInterface } from 'node:readline';
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess';
+import { MAX_MCP_BYTES, serverReply, ToolCatalog, waitForShared } from './mcp-common.js';
 
 /**
  * Default per-request budget for one JSON-RPC round trip.
@@ -41,16 +41,6 @@ export const DEFAULT_MCP_TIMEOUT_MS = 60_000;
 
 /** Protocol revision this client speaks; the server may answer with its own. */
 const PROTOCOL_VERSION = '2025-06-18';
-
-/**
- * Ceiling on `tools/list` pages walked in one read.
- *
- * A paginated server is supposed to end with a page that carries no `nextCursor`,
- * but a buggy one can hand back a cursor that names itself forever. Without a
- * bound that is an infinite loop inside a model turn, which is strictly worse than
- * a named failure; with one, the catalog is refused rather than half-cached.
- */
-const MAX_TOOL_PAGES = 100;
 
 /**
  * How long the server gets to exit after its stdin is closed.
@@ -74,39 +64,91 @@ function settledWithin(promise, ms) {
   });
 }
 
-/**
- * Wait for one shared promise while observing a caller's cancellation.
- *
- * The handshake is shared child state: aborting it because one caller gave up
- * would fail every other caller waiting on the same client. The shared work
- * therefore keeps running; only the cancelling caller's wait is rejected.
- *
- * @param promise - The shared operation.
- * @param signal - The caller's cancellation signal, when it has one.
- * @param label - Server label used in the error.
- * @param method - Method name used in the error.
- * @returns The shared result, or a rejection for this caller alone.
- */
-function waitForShared(promise, signal, label, method) {
-  if (signal === undefined) return promise;
-  if (signal.aborted) return Promise.reject(new Error(`mcp: ${label}: ${method} canceled before the request was sent`));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      signal.removeEventListener('abort', onAbort);
-      reject(new Error(`mcp: ${label}: ${method} canceled`));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
+const MAX_ENVELOPE_BYTES = 4096;
+const MAX_ENVELOPE_DEPTH = 256;
+const MAX_ENVELOPE_STRING = 128;
+
+function oversizedEnvelope() {
+  const closers = [];
+  let header = '';
+  let fields = 1;
+  let quoted = false;
+  let token = '';
+  let escaped = false;
+  let invalid = false;
+  return {
+    push(part) {
+      for (let offset = 0; offset < part.length && !invalid; offset++) {
+        const char = String.fromCharCode(part[offset]);
+        if (quoted) {
+          if (escaped) escaped = false;
+          else if (char === '\\') escaped = true;
+          else if (char === '"') quoted = false;
+          if (closers.length > 1) continue;
+          if (quoted) {
+            if (token.length <= MAX_ENVELOPE_STRING) token += char;
+            continue;
+          }
+          header += token.length > MAX_ENVELOPE_STRING ? '"..."' : `"${token}"`;
+        } else if (char === '"') {
+          quoted = true;
+          token = '';
+        } else if (char === '{' || char === '[') {
+          if (closers.length <= 1) header += char;
+          closers.push(char === '{' ? '}' : ']');
+          if (closers.length > MAX_ENVELOPE_DEPTH) invalid = true;
+        } else if (char === '}' || char === ']') {
+          if (closers.pop() !== char) invalid = true;
+          if (closers.length <= 1) header += char;
+        } else if (closers.length <= 1) {
+          if (char === ',') fields++;
+          if (char === ' ' || char === '\t' || char === '\r') {
+            if (!header.endsWith(' ')) header += ' ';
+          } else header += char;
+        }
+        if (header.length > MAX_ENVELOPE_BYTES) invalid = true;
+      }
+    },
+    finish() {
+      if (invalid || quoted || closers.length) return;
+      try {
+        const frame = JSON.parse(header);
+        if (frame?.jsonrpc === '2.0' && Object.keys(frame).length === fields) return frame;
+      } catch {
+        return undefined;
+      }
+    },
+  };
+}
+
+function lineReader(onLine, onOverflow) {
+  let parts = [];
+  let bytes = 0;
+  let overflow;
+  return chunk => {
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf(10, start);
+      const part = chunk.subarray(start, newline < 0 ? chunk.length : newline);
+      if (!overflow && bytes + part.length > MAX_MCP_BYTES) {
+        overflow = onOverflow();
+        for (const buffered of parts) overflow.push(buffered);
+        parts = [];
+      }
+      if (overflow) overflow.push(part);
+      else {
+        bytes += part.length;
+        parts.push(part);
+      }
+      if (newline < 0) return;
+      if (overflow) overflow.finish();
+      else onLine(Buffer.concat(parts, bytes).toString('utf8'));
+      overflow = undefined;
+      parts = [];
+      bytes = 0;
+      start = newline + 1;
+    }
+  };
 }
 
 /**
@@ -126,12 +168,12 @@ function waitForShared(promise, signal, label, method) {
  */
 export class McpStdioClient {
   #child;
-  #lines;
   #label;
   #pending = new Map();
   #nextId = 0;
+  #uncertainThrough = 0;
   #initialized;
-  #tools;
+  #catalog = new ToolCatalog();
   #failure;
   #exit;
   #resolveExit;
@@ -192,8 +234,8 @@ export class McpStdioClient {
     });
     this.#child = child;
     this.#exit = new Promise((resolve) => { this.#resolveExit = resolve; });
-    this.#lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    this.#lines.on('line', (line) => this.#onLine(line));
+    child.stdout.on('data', lineReader(line => this.#onLine(line), () => this.#beginOverflow()));
+    child.stdout.on('error', error => this.#fail(`stdout read failed: ${error.message}`));
     // Server diagnostics belong to whoever is reading the bridge's log, verbatim.
     child.stderr.on('data', (chunk) => { process.stderr.write(chunk); });
     child.stdin.on('error', (error) => { this.#fail(`stdin write failed: ${error.message}`); });
@@ -204,7 +246,6 @@ export class McpStdioClient {
       this.#resolveExit?.();
     });
     child.on('exit', (code, signal) => {
-      this.#lines?.close();
       child.stdout?.destroy();
       this.#fail(signal === null ? `stdio server exited with code ${code}` : `stdio server killed by ${signal}`);
       this.#resolveExit?.();
@@ -236,12 +277,44 @@ export class McpStdioClient {
    */
   #fail(reason) {
     this.#failure ??= reason;
-    const entries = [...this.#pending.values()];
-    this.#pending.clear();
-    for (const entry of entries) {
+    for (const [id, entry] of this.#pending) {
       entry.cleanup();
-      entry.reject(new Error(`mcp: ${this.#label}: ${entry.method} failed: ${reason}`));
+      entry.reject(new Error(`mcp: ${this.#label}: ${entry.method} failed: ${reason}${this.#uncertainty(id)}`));
     }
+    this.#pending.clear();
+  }
+
+  #uncertainty(id) {
+    return id <= this.#uncertainThrough ? `; stdio frame exceeds ${MAX_MCP_BYTES} bytes, result unknown` : '';
+  }
+
+  #beginOverflow() {
+    const envelope = oversizedEnvelope();
+    const previous = this.#uncertainThrough;
+    const through = this.#nextId;
+    this.#uncertainThrough = through;
+    return {
+      push: envelope.push,
+      finish: () => {
+        const frame = envelope.finish();
+        if (typeof frame?.method === 'string') {
+          this.#uncertainThrough = previous;
+          if (frame.method === 'notifications/tools/list_changed') this.#catalog.invalidate();
+          return;
+        }
+        if (Number.isSafeInteger(frame?.id) && frame.id > 0 && frame.id <= through && frame.method === undefined
+            && (Object.hasOwn(frame, 'result') !== Object.hasOwn(frame, 'error'))) {
+          this.#uncertainThrough = previous;
+          const entry = this.#pending.get(frame.id);
+          if (!entry) return;
+          this.#pending.delete(frame.id);
+          entry.cleanup();
+          entry.reject(new Error(`mcp: ${this.#label}: ${entry.method} failed: stdio frame exceeds ${MAX_MCP_BYTES} bytes; result unknown`));
+          return;
+        }
+        this.#catalog.invalidate();
+      },
+    };
   }
 
   /** Consume one stdout line: a JSON-RPC response, or server noise to ignore. */
@@ -269,13 +342,16 @@ export class McpStdioClient {
     //     call reporting success with no content — because both sides number from
     //     1 and the collision is the ordinary case. Dropping the frame instead
     //     leaves the server's handler waiting to its own timeout.
-    //
-    // This client implements none of those methods, so the reply is `-32601`
-    // naming the method. A fabricated answer would be worse than a refusal: the
-    // server would act on a result nobody produced.
     if (frame.method !== undefined) {
-      if (frame.id === undefined || frame.id === null) return;
-      this.#respondUnsupported(frame.id, frame.method);
+      if (frame.id === undefined || frame.id === null) {
+        if (frame.method === 'notifications/tools/list_changed') this.#catalog.invalidate();
+        return;
+      }
+      try {
+        this.#child.stdin.write(`${JSON.stringify(serverReply(frame))}\n`);
+      } catch (error) {
+        this.#fail(`could not answer server request: ${error.message}`);
+      }
       return;
     }
     if (frame.id === undefined || frame.id === null) return;
@@ -291,25 +367,6 @@ export class McpStdioClient {
       return;
     }
     entry.resolve(frame.result);
-  }
-
-  /**
-   * Answer a server-initiated request with "method not found".
-   *
-   * Writing is best-effort: the child may already be gone, and a failed write here
-   * must not become an unhandled rejection on the stdout path (which would take
-   * the whole bridge down over a courtesy reply).
-   */
-  #respondUnsupported(id, method) {
-    try {
-      this.#child?.stdin?.write(`${JSON.stringify({
-        jsonrpc: '2.0',
-        id,
-        error: { code: -32601, message: `unsupported ${method}` },
-      })}\n`);
-    } catch (error) {
-      process.stderr.write(`mcp: ${this.#label}: could not answer server request "${method}": ${error.message}\n`);
-    }
   }
 
   /**
@@ -347,24 +404,25 @@ export class McpStdioClient {
         clearTimeout(entry.timer);
         if (entry.onAbort !== undefined) signal?.removeEventListener('abort', entry.onAbort);
       };
-      entry.timer = setTimeout(() => {
+      let sent = false;
+      const withdraw = reason => {
         if (this.#pending.get(id) !== entry) return;
         this.#pending.delete(id);
         entry.cleanup();
-        reject(new Error(`mcp: ${this.#label}: ${method} timed out after ${this.timeoutMs}ms`));
-      }, this.timeoutMs);
-      entry.onAbort = () => {
-        if (this.#pending.get(id) !== entry) return;
-        this.#pending.delete(id);
-        entry.cleanup();
-        this.#notifyCancelled(id, method);
-        reject(new Error(`mcp: ${this.#label}: ${method} canceled`));
+        if (sent && method !== 'initialize') this.#notifyCancelled(id, method);
+        reject(new Error(`mcp: ${this.#label}: ${method} ${reason}${this.#uncertainty(id)}`));
       };
+      const timeoutMs = this.timeoutMs;
+      entry.timer = setTimeout(() => withdraw(`timed out after ${timeoutMs}ms`), timeoutMs);
+      entry.onAbort = () => withdraw('canceled');
       if (signal !== undefined) signal.addEventListener('abort', entry.onAbort, { once: true });
       this.#pending.set(id, entry);
       try {
         const frame = { jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) };
-        this.#start().stdin.write(`${JSON.stringify(frame)}\n`);
+        const line = `${JSON.stringify(frame)}\n`;
+        if (this.#pending.get(id) !== entry) return;
+        this.#start().stdin.write(line);
+        sent = true;
       } catch (error) {
         if (this.#pending.get(id) === entry) this.#pending.delete(id);
         entry.cleanup();
@@ -381,6 +439,7 @@ export class McpStdioClient {
 
   /** Handshake once; a failed handshake is retried on the next call. */
   async ensureInitialized(signal) {
+    if (signal?.aborted) throw new Error(`mcp: ${this.#label}: initialize canceled before the request was sent`);
     this.#initialized ??= (async () => {
       // The handshake itself is not passed the caller's signal: it is shared
       // child state, and one cancelled caller must not tear it down for others.
@@ -390,7 +449,7 @@ export class McpStdioClient {
       this.#initialized = undefined;
       throw error;
     });
-    return waitForShared(this.#initialized, signal, this.#label, 'initialize');
+    return waitForShared(this.#initialized, signal, `mcp: ${this.#label}: initialize`);
   }
 
   /**
@@ -404,33 +463,9 @@ export class McpStdioClient {
    */
   async listTools({ refresh = false, signal } = {}) {
     await this.ensureInitialized(signal);
-    if (this.#tools === undefined || refresh || this.cacheTools !== true) {
-      const tools = [];
-      let cursor;
-      for (let page = 0; ; page += 1) {
-        if (page >= MAX_TOOL_PAGES) {
-          throw new Error(`mcp: ${this.#label}: tools/list still paginating after ${MAX_TOOL_PAGES} pages; refusing to cache a partial catalog`);
-        }
-        const result = await this.#request('tools/list', cursor === undefined ? {} : { cursor }, { signal });
-        // "We could not read the catalog" is not "the server has no tools". Both
-        // used to be `[]`, and the emptiness was cached, so a server that recovered
-        // stayed empty for the rest of the session with no way to tell.
-        if (result === null || typeof result !== 'object' || !Array.isArray(result.tools)) {
-          throw new Error(`mcp: ${this.#label}: tools/list returned no tool array; the catalog is unknown, not empty`);
-        }
-        tools.push(...result.tools);
-        const next = result.nextCursor;
-        if (typeof next !== 'string' || next === '') break;
-        cursor = next;
-      }
-      this.#tools = tools;
-    } else {
-      // A cache hit sends nothing, so nothing else on this path would ever
-      // notice that the server has since exited (or that the client was
-      // disposed) — the catalog would be served from a connection that is gone.
-      this.#assertUsable();
-    }
-    return this.#tools;
+    this.#assertUsable();
+    return this.#catalog.read((params, sharedSignal) => this.#request('tools/list', params, { signal: sharedSignal }),
+      { refresh, signal, cacheTools: this.cacheTools, label: `mcp: ${this.#label}: tools/list` });
   }
 
   /** Invoke one tool by its server-side name. */

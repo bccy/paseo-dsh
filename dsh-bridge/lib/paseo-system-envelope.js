@@ -20,14 +20,13 @@
  * (`source: { kind: "schedule" }`), so `paseo` is the producer kind this bridge
  * claims for the host's notices.
  *
- * ## Two envelope forms reach this bridge
+ * ## Historical envelope forms
  *
  * Both come from `@getpaseo/server@0.12.0`
  * (`dist/server/server/agent/agent-messages/index.js`):
  *
  * - **Legacy, attribute-free** — `<paseo-system>\n…\n</paseo-system>`
- *   (`formatSystemNotificationPrompt`). Schedule fires still use this form, and
- *   0.11 history still contains it. Host-injected → `paseo`.
+ *   (`formatSystemNotificationPrompt`). Host-injected → `paseo`.
  * - **Versioned** — `<paseo-system version="1" kind="…" message-id="…" …>`
  *   (`formatAgentMessage`), which names the sender:
  *   - `kind="agent-message"` / `kind="agent-notification"` — another agent
@@ -49,8 +48,9 @@
  * both sides agreeing on the same prompt: a user who types something that
  * merely resembles an envelope stays an authored turn, while anything the
  * daemon's own generator emits is recognized. The attribute parser, the
- * `version === "1"` gate, the XML unescaping and the per-kind validation below
- * are a dependency-free port of `parseAgentMessage` from that same 0.12 file.
+ * `version === "1"` gate, XML unescaping and trailing marker batches mirror
+ * `parseAgentMessages` in `@getpaseo/server` 0.21.0 and 0.21.2
+ * (`dist/server/server/agent/agent-messages/envelope.js`).
  *
  * Pure module on purpose: the rest of the bridge imports profile-only packages,
  * and this rule needs to be checkable offline (`harness/paseo-system-envelope-check.mjs`).
@@ -74,6 +74,8 @@ export const PASEO_VERSIONED_ENVELOPE = /^<paseo-system((?:\s+[a-z-]+="[^"<>]*")
 /** The fixed delimiters of the legacy envelope, for slicing its body out. */
 const LEGACY_OPEN = '<paseo-system>\n';
 const LEGACY_CLOSE = '\n</paseo-system>';
+const MARKER_START = '\n\n<paseo-message ';
+const MARKER_PATTERN = /^<paseo-message((?:\s+[a-z-]+="[^"<>]*")+)\/>$/;
 
 /** `event` values Paseo's `agent-notification` source schema accepts. */
 const AGENT_NOTIFICATION_EVENTS = new Set(['finished', 'errored', 'permission-required', 'closed']);
@@ -103,6 +105,16 @@ function unescapeXml(value) {
   });
 }
 
+function parseAttributes(raw) {
+  const attributes = new Map();
+  for (const match of raw.matchAll(/\s+([a-z-]+)="([^"<>]*)"/g)) {
+    const value = unescapeXml(match[2]);
+    if (value === null || attributes.has(match[1])) return null;
+    attributes.set(match[1], value);
+  }
+  return attributes;
+}
+
 /**
  * The `source` Paseo's versioned envelope names, validated the way its own
  * `sourceSchema` does: a non-empty agent id always, an accepted `event` for a
@@ -117,12 +129,88 @@ function agentMessageSource(attributes) {
   const title = attributes.get('source-agent-title');
   const event = attributes.get('event');
   if (typeof agentId !== 'string' || agentId === '') return null;
-  if (title === '') return null; // `z.string().min(1).optional()` rejects an empty title
+  if (title === '' || attributes.get('source-server-id') === '') return null;
   const named = title === undefined ? {} : { title };
   if (kind === 'agent-message') return { kind, agentId, ...named };
   if (kind !== 'agent-notification') return null;
   if (!AGENT_NOTIFICATION_EVENTS.has(event)) return null;
   return { kind, agentId, event, ...named };
+}
+
+function decodeMessage(attributes, body, form) {
+  const messageId = attributes.get('message-id');
+  if (!messageId) return null;
+  const kind = attributes.get('kind');
+  const message = { form, kind, messageId, body, systemInjected: kind !== 'user-message' };
+  if (form === 'versioned') message.version = '1';
+  if (kind === 'user-message') {
+    if (attributes.has('source-agent-id') || attributes.has('event')) return null;
+    return message;
+  }
+  if (kind === 'schedule') return message;
+  if (kind === 'change-request-update') {
+    const url = attributes.get('source-url')?.trim();
+    return url && /^https?:\/\//i.test(url) && URL.canParse(url) ? message : null;
+  }
+  const source = agentMessageSource(attributes);
+  if (source === null) return null;
+  return {
+    ...message,
+    sourceAgentId: source.agentId,
+    ...(source.title === undefined ? {} : { sourceAgentTitle: source.title }),
+    ...(source.event === undefined ? {} : { event: source.event }),
+  };
+}
+
+function parseMarkedMessages(text) {
+  const messages = [];
+  let end = text.length;
+  while (end > 0 && text[end - 1] === '\n') end--;
+  while (end > 0) {
+    const markerStart = text.lastIndexOf(MARKER_START, end - MARKER_START.length);
+    if (markerStart < 0) return null;
+    const marker = MARKER_PATTERN.exec(text.slice(markerStart + 2, end));
+    const attributes = marker && parseAttributes(marker[1]);
+    const length = attributes?.get('length');
+    if (!length || !/^\d+$/.test(length)) return null;
+    const start = markerStart - Number(length);
+    if (start < 0) return null;
+    const message = decodeMessage(attributes, text.slice(start, markerStart), 'marked');
+    if (message === null) return null;
+    messages.push(message);
+    end = start;
+    while (end > 0 && text[end - 1] === '\n') end--;
+    if (end === start && end > 0) return null;
+  }
+  return messages.length ? messages.reverse() : null;
+}
+
+function parseVersioned(text) {
+  const envelope = PASEO_VERSIONED_ENVELOPE.exec(text);
+  const attributes = envelope && parseAttributes(envelope[1]);
+  if (attributes?.get('version') !== '1') return null;
+  const body = unescapeXml(envelope[2]);
+  if (body === null) return null;
+  if (attributes.get('kind') === 'agent-notification' && attributes.get('event') === 'message') {
+    attributes.set('kind', 'agent-message');
+  }
+  return decodeMessage(attributes, body, 'versioned');
+}
+
+function parseEnvelopes(text) {
+  if (typeof text !== 'string') return null;
+  const marked = parseMarkedMessages(text);
+  if (marked) return marked;
+  if (PASEO_SYSTEM_ENVELOPE.test(text)) {
+    return [{
+      form: 'legacy',
+      body: text.slice(LEGACY_OPEN.length, text.length - LEGACY_CLOSE.length),
+      systemInjected: true,
+    }];
+  }
+  if (!text.startsWith('<paseo-system')) return null;
+  const messages = text.split(/(?<=<\/paseo-system>)\n+(?=<paseo-system )/).map(parseVersioned);
+  return messages.includes(null) ? null : messages;
 }
 
 /**
@@ -134,7 +222,7 @@ function agentMessageSource(attributes) {
  *
  * @param {unknown} text
  * @returns {{
- *   form: 'legacy' | 'versioned',
+ *   form: 'legacy' | 'versioned' | 'marked',
  *   body: string,
  *   systemInjected: boolean,
  *   version?: string,
@@ -146,53 +234,12 @@ function agentMessageSource(attributes) {
  * } | null}
  */
 export function parsePaseoSystemEnvelope(text) {
-  if (typeof text !== 'string') return null;
-
-  const versioned = PASEO_VERSIONED_ENVELOPE.exec(text);
-  if (versioned !== null) {
-    const attributes = new Map();
-    for (const match of versioned[1].matchAll(/\s+([a-z-]+)="([^"<>]*)"/g)) {
-      const value = unescapeXml(match[2]);
-      // A duplicate attribute is ambiguous provenance, not a last-write-wins.
-      if (value === null || attributes.has(match[1])) return null;
-      attributes.set(match[1], value);
-    }
-    if (attributes.get('version') !== '1') return null;
-    const messageId = attributes.get('message-id');
-    const body = unescapeXml(versioned[2]);
-    if (messageId === undefined || messageId === '' || body === null) return null;
-    if (attributes.get('kind') === 'user-message') {
-      if (attributes.has('source-agent-id') || attributes.has('event')) return null;
-      return { form: 'versioned', version: '1', kind: 'user-message', messageId, body, systemInjected: false };
-    }
-    const source = agentMessageSource(attributes);
-    if (source === null) return null;
-    return {
-      form: 'versioned',
-      version: '1',
-      kind: source.kind,
-      messageId,
-      body,
-      systemInjected: true,
-      sourceAgentId: source.agentId,
-      ...(source.title === undefined ? {} : { sourceAgentTitle: source.title }),
-      ...(source.event === undefined ? {} : { event: source.event }),
-    };
-  }
-
-  if (PASEO_SYSTEM_ENVELOPE.test(text)) {
-    return {
-      form: 'legacy',
-      body: text.slice(LEGACY_OPEN.length, text.length - LEGACY_CLOSE.length),
-      systemInjected: true,
-    };
-  }
-  return null;
+  const messages = parseEnvelopes(text);
+  return messages?.length === 1 ? messages[0] : null;
 }
 
 /**
- * Whether `text` is exactly one Paseo envelope that declares system-injected
- * context, in either form.
+ * Whether every message in `text` declares system-injected context.
  *
  * A versioned `kind="user-message"` wrapper is a Paseo envelope too — the
  * decoder reports it — but it quotes the user's own text, so it is not one of
@@ -200,16 +247,14 @@ export function parsePaseoSystemEnvelope(text) {
  * predicate skip a real user turn.
  */
 export function isPaseoSystemEnvelope(text) {
-  const parsed = parsePaseoSystemEnvelope(text);
-  return parsed !== null && parsed.systemInjected;
+  return parseEnvelopes(text)?.every((message) => message.systemInjected) ?? false;
 }
 
 /**
  * The `source` for one prompt: the producer kind Paseo claimed when it wrapped
  * the body, or `user` for anything the user authored.
  *
- * Only text blocks take part — the envelope is Paseo's text framing, and a
- * prompt carrying an image is a user turn by construction. Blocks span the
+ * Only text blocks take part — images may accompany a marked message. Blocks span the
  * envelope only if Paseo ever splits it, so joining first keeps that case
  * recognized instead of silently downgrading it.
  *
@@ -230,6 +275,5 @@ export function promptSource(content) {
     .filter((block) => block?.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text)
     .join('\n');
-  const envelope = parsePaseoSystemEnvelope(text);
-  return envelope !== null && envelope.systemInjected ? { kind: 'paseo' } : { kind: 'user' };
+  return isPaseoSystemEnvelope(text) ? { kind: 'paseo' } : { kind: 'user' };
 }

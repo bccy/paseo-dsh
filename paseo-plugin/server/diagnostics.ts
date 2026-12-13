@@ -246,19 +246,7 @@ export function redactSecrets(text: string): string {
     .replace(/((?:api[_-]?key|token|secret|password)\s*[:=]\s*["']?)([^\s,"'\]}]+)/gi, "$1<redacted>");
 }
 
-/**
- * Redact a baseURL to `scheme://host` only (strips userinfo, path, query, and fragment).
- */
-export function redactBaseUrlHost(rawUrl: unknown): string | undefined {
-  if (typeof rawUrl !== "string" || rawUrl.trim() === "") return undefined;
-  try {
-    const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
-    return `${parsed.protocol}//${parsed.host}`;
-  } catch {
-    return undefined;
-  }
-}
+export const redactBaseUrlHost = bundledDoctorModule.redactBaseUrlHost;
 
 function shortPath(target: string): string {
   const home = homedir();
@@ -442,11 +430,7 @@ function probeVersionAsync(
         finish(undefined);
         return;
       }
-      const first = out
-        .trim()
-        .split("\n")
-        .find((line) => line.trim() !== "");
-      finish(first?.trim() || undefined);
+      finish(out.trim());
     });
   });
 }
@@ -587,6 +571,18 @@ function discoverPluginVersion(options: {
   return undefined;
 }
 
+function requireDoctorModule(candidate: unknown): DoctorModule {
+  const doctor = candidate as Partial<DoctorModule> | null;
+  if (
+    typeof doctor?.inspectInstallFiles !== "function" || typeof doctor.runDoctorChecksAsync !== "function" ||
+    typeof doctor.resolveDshHome !== "function" || typeof doctor.parseVersion !== "function" ||
+    typeof doctor.compareCore !== "function" || typeof doctor.MINIMUM_DSH !== "string"
+  ) {
+    throw new Error("Invalid doctor module: missing required diagnostic exports");
+  }
+  return doctor as DoctorModule;
+}
+
 function sanitizeCheckItem(item: DoctorCheckItem): DoctorCheckItem {
   return {
     id: item.id,
@@ -640,7 +636,7 @@ export class DiagnosticsService {
 
   async #loadDoctor(): Promise<DoctorModule> {
     if (this.#options.doctorModule !== undefined) {
-      return this.#options.doctorModule;
+      return requireDoctorModule(this.#options.doctorModule);
     }
     if (this.#options.doctorModulePath === undefined) {
       return bundledDoctorModule;
@@ -658,16 +654,7 @@ export class DiagnosticsService {
       throw new Error(`could not locate doctor module at ${this.#options.doctorModulePath}`);
     }
     this.#doctorModulePath = resolved;
-    const loading = nativeDynamicImport(pathToFileURL(resolved).href).then((mod) => {
-      const candidate = mod as Partial<DoctorModule>;
-      if (
-        typeof candidate.inspectInstallFiles !== "function" ||
-        typeof candidate.runDoctorChecksAsync !== "function"
-      ) {
-        throw new Error(`doctor module at ${resolved} does not export inspectInstallFiles/runDoctorChecksAsync`);
-      }
-      return candidate as DoctorModule;
-    });
+    const loading = nativeDynamicImport(pathToFileURL(resolved).href).then(requireDoctorModule);
     this.#doctorModulePromise = loading.catch((error) => {
       this.#doctorModulePromise = undefined;
       throw error;
@@ -705,18 +692,6 @@ export class DiagnosticsService {
     return { key, entryPath };
   }
 
-  #seedVersionCache(
-    configuredBinary: string,
-    resolvedPath: string | undefined,
-    launch: { command: string; args: string[] },
-    cwd: string,
-    version: string | undefined,
-  ): void {
-    if (version === undefined || version.trim() === "") return;
-    const { key } = this.#versionCacheKey(configuredBinary, resolvedPath, launch, cwd);
-    this.#versionCache.set(key, { version: version.trim(), cachedAt: this.#now() });
-  }
-
   async #resolveCachedDshVersion(
     doctor: DoctorModule,
     configuredBinary: string,
@@ -735,17 +710,23 @@ export class DiagnosticsService {
       error?: string,
     ): DiagnosticsOverview["dsh"] => {
       let versionOk: boolean | undefined;
-      if (version !== undefined) {
+      if (version === undefined) {
+        error ??= "dsh --version probe failed";
+      } else if (version === "") {
+        error = "dsh --version returned empty output";
+      } else {
         const got = doctor.parseVersion(version);
         const min = doctor.parseVersion(doctor.MINIMUM_DSH);
         if (got !== undefined && min !== undefined) {
           versionOk = doctor.compareCore(got, min) >= 0;
+        } else {
+          error = "could not parse the DSH version";
         }
       }
       return {
         configuredBinary,
         ...(resolvedPath === undefined ? {} : { resolvedPath }),
-        ...(version === undefined ? {} : { version }),
+        ...(error === undefined ? { version } : {}),
         minimumVersion: doctor.MINIMUM_DSH,
         ...(versionOk === undefined ? {} : { versionOk }),
         cached,
@@ -765,20 +746,22 @@ export class DiagnosticsService {
         return buildResult(hit.version, true);
       }
     }
+    this.#versionCache.delete(key);
 
     // Fast path (0 subprocesses): read version directly from `@deepseek-ai/dsh/package.json`.
     const pkgAnchor = entryPath ?? resolvedPath;
     if (pkgAnchor !== undefined) {
       const fromPkg = readDshPackageVersion(pkgAnchor);
       if (fromPkg !== undefined) {
-        this.#versionCache.set(key, { version: fromPkg, cachedAt: this.#now() });
-        return buildResult(fromPkg, false);
+        const result = buildResult(fromPkg, false);
+        if (result.version !== undefined) this.#versionCache.set(key, { version: result.version, cachedAt: this.#now() });
+        return result;
       }
     }
 
     // Fallback for custom wrappers/shims: bounded, deduplicated `--version` probe cached in memory.
     if (this.#options.probeVersionOnCacheMiss === false) {
-      return buildResult(undefined, false, resolvedPath === undefined ? "dsh not found on PATH" : undefined);
+      return buildResult(undefined, false, resolvedPath === undefined ? "dsh not found on PATH" : "DSH version not checked");
     }
     if (resolvedPath === undefined && this.#options.runner?.exec === undefined) {
       return buildResult(undefined, false, "dsh not found on PATH");
@@ -789,7 +772,7 @@ export class DiagnosticsService {
       const execFn = this.#options.runner?.exec;
       inFlight = (
         execFn !== undefined
-          ? Promise.resolve(
+          ? Promise.resolve().then(() =>
               execFn(launch.command, [...launch.args, "--version"], {
                 env,
                 cwd,
@@ -799,16 +782,11 @@ export class DiagnosticsService {
           : probeVersionAsync(launch.command, [...launch.args, "--version"], env, cwd, VERSION_PROBE_TIMEOUT_MS)
       )
         .then((raw) => {
-          const clean = raw
-            ?.trim()
-            .split("\n")
-            .find((line) => line.trim() !== "")
-            ?.trim();
-          if (clean !== undefined && clean !== "") {
+          const clean = raw?.trim().split("\n", 1)[0]?.trim();
+          if (clean && doctor.parseVersion(clean) && this.#versionProbes.get(key) === inFlight) {
             this.#versionCache.set(key, { version: clean, cachedAt: this.#now() });
-            return clean;
           }
-          return undefined;
+          return clean;
         })
         .catch(() => undefined)
         .finally(() => {
@@ -876,7 +854,7 @@ export class DiagnosticsService {
 
     const hasIssues =
       dsh.error !== undefined ||
-      dsh.versionOk === false ||
+      dsh.versionOk !== true ||
       !files.profileExists ||
       !files.profileBundle.ok ||
       files.bridge.status === "incomplete" ||
@@ -966,6 +944,7 @@ export class DiagnosticsService {
         ? Math.min(MAX_RPC_TIMEOUT_MS, Math.max(MIN_RPC_TIMEOUT_MS, Math.trunc(input.timeoutMs)))
         : (this.#options.doctorTimeoutMs ?? DEFAULT_DOCTOR_TIMEOUT_MS);
 
+    this.clearVersionCache();
     const task = this.#executeDoctor(effectiveTimeoutMs);
     this.#inFlightDoctor = task;
     try {
@@ -1099,12 +1078,14 @@ export class DiagnosticsService {
       };
 
       // Warm the lightweight overview version cache from the real doctor probe.
-      if (winner.dshVersion !== undefined) {
+      this.clearVersionCache();
+      if (winner.dshVersion && doctor.parseVersion(winner.dshVersion)) {
         const launch = resolveDshCommand(binary, env, cwd);
         const execCheck = resolveExecutable(binary, env, cwd, platform);
         const resolvedPath =
           execCheck.resolvedPath ?? (launch.args.length > 0 ? resolve(cwd, launch.args[0]) : undefined);
-        this.#seedVersionCache(binary, resolvedPath, launch, cwd, winner.dshVersion);
+        const { key } = this.#versionCacheKey(binary, resolvedPath, launch, cwd);
+        this.#versionCache.set(key, { version: winner.dshVersion.trim(), cachedAt: this.#now() });
       }
 
       const timedOut = winner.timedOut === true;
@@ -1171,14 +1152,14 @@ export class DiagnosticsService {
 
   clearVersionCache(): void {
     this.#versionCache.clear();
+    this.#versionProbes.clear();
   }
 
   dispose(): void {
     this.#disposed = true;
     this.#activeAbort?.abort();
     this.#activeAbort = undefined;
-    this.#versionCache.clear();
-    this.#versionProbes.clear();
+    this.clearVersionCache();
   }
 }
 

@@ -21,6 +21,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_POLICY } from "../paseo-plugin/lib/openviking-hook.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "..");
@@ -107,6 +108,16 @@ check(
 // whether the bytes still match.
 const longest = actual.split("\n").reduce((most, line) => Math.max(most, line.length), 0);
 check("and no line is long enough to make its diff quadratic", longest <= 200, `longest line ${longest} characters`);
+
+const plugin = join(repoRoot, "paseo-plugin");
+const hookAssets = readFileSync(join(plugin, "server", "antigravity", "openviking-hook-asset.ts"), "utf8");
+for (const [key, source] of [
+  ["OPENVIKING_HOOK_SOURCE_BASE64", readFileSync(join(plugin, "lib", "openviking-hook.mjs"), "utf8")],
+  ["DEFAULT_OPENVIKING_POLICY_BASE64", `${JSON.stringify(DEFAULT_POLICY, null, 2)}\n`],
+]) {
+  const declaration = `export const ${key} =\n${literal(b64(source), "  ")};`;
+  check(`${key} matches its source`, hookAssets.includes(declaration));
+}
 
 // ---- and when it differs, say which file drifted ------------------------
 // A bare byte comparison tells a maintainer to regenerate; naming the file tells

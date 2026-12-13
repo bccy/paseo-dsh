@@ -221,18 +221,17 @@ export function useMcpToolLabelTranslation(
   appActive = true,
 ): string | undefined {
   const cacheKey = target?.cacheKey ?? "";
-  const [cached, setCached] = useState<string | undefined>(() =>
-    cacheKey === "" ? undefined : getCachedMcpToolLabel(cacheKey),
-  );
+  const [cached, setCached] = useState(() => ({
+    cacheKey,
+    label: cacheKey === "" ? undefined : getCachedMcpToolLabel(cacheKey),
+  }));
   const [regVersion, setRegVersion] = useState<number>(() => translatorVersion);
 
   useEffect(() => {
-    if (cacheKey === "") {
-      setCached(undefined);
-      return;
-    }
+    if (cacheKey === "") return;
     const sync = () => {
-      setCached(getCachedMcpToolLabel(cacheKey));
+      const label = getCachedMcpToolLabel(cacheKey);
+      setCached((prev) => prev.cacheKey === cacheKey && prev.label === label ? prev : { cacheKey, label });
       setRegVersion(translatorVersion);
     };
     sync();
@@ -245,7 +244,8 @@ export function useMcpToolLabelTranslation(
     };
   }, [cacheKey, appActive, regVersion]);
 
-  return cached;
+  if (cacheKey === "") return undefined;
+  return cached.cacheKey === cacheKey ? cached.label : getCachedMcpToolLabel(cacheKey);
 }
 
 /** Test-only reset helper. */

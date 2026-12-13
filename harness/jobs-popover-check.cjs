@@ -47,7 +47,7 @@ const EXPECTED = {
   ROW_PADDING_VERTICAL_WIDE: 4,
   ROW_MARGIN_HORIZONTAL: 4,
   ROW_BORDER_RADIUS: 6,
-  ROW_MIN_HEIGHT_COMPACT: 40,
+  ROW_MIN_HEIGHT_COMPACT: 44,
   ROW_MIN_HEIGHT_WIDE: 32,
   MARK_BOX: 14,
   MARK_DOT_SIZE: 6,
@@ -73,16 +73,19 @@ for (const [name, expected] of Object.entries(EXPECTED)) check(name, layout[name
 // only one of them is red here.
 check("the chevron box is the row mark's box", layout.CHEVRON_BOX, layout.MARK_BOX);
 
-const wide = layout.rowBox({ compact: false });
+const wide = layout.rowBox({ compact: false, touchPrimary: false });
 check("rowBox(wide).gap", wide.gap, 8);
 check("rowBox(wide).paddingVertical", wide.paddingVertical, 4);
 check("rowBox(wide).minHeight", wide.minHeight, 32);
 check("rowBox(wide).marginHorizontal", wide.marginHorizontal, 4);
 check("rowBox(wide).paddingHorizontal", wide.paddingHorizontal, 8);
 check("rowBox(wide).borderRadius", wide.borderRadius, 6);
-const compact = layout.rowBox({ compact: true });
+const compact = layout.rowBox({ compact: true, touchPrimary: false });
 check("rowBox(compact).paddingVertical", compact.paddingVertical, 8);
-check("rowBox(compact).minHeight", compact.minHeight, 40);
+check("rowBox(compact).minHeight", compact.minHeight, 44);
+const wideTouch = layout.rowBox({ compact: false, touchPrimary: true });
+check("rowBox(wide touch).paddingVertical", wideTouch.paddingVertical, 8);
+check("rowBox(wide touch).minHeight", wideTouch.minHeight, 44);
 
 const column = layout.rowTextColumn();
 check("rowTextColumn().flexGrow", column.flexGrow, 1);
@@ -680,42 +683,76 @@ if (hostApp === undefined || hostApp === "") {
   try {
   const read = (relative) => shape.codeOnly(fs.readFileSync(path.join(hostApp, relative), "utf8"));
 
-  // Run host data; stubs affect fonts/highlighting only, never surfaces or status colours.
-  function loadHostData(relative) {
+  const appSource = "packages/app/src/";
+  const modules = new Map();
+  function loadHostData(relative, touchPrimary = false) {
+    const key = `${touchPrimary}:${relative}`;
+    if (modules.has(key)) return modules.get(key);
     const result = {};
-    vm.runInNewContext(ts.transpileModule(read(relative), {
+    const source = fs.readFileSync(path.join(hostApp, relative), "utf8");
+    vm.runInNewContext(ts.transpileModule(source, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     }).outputText, {
       exports: result,
       require(name) {
-        if (name === "react-native") return { Platform: { select: (options) => options.web ?? options.default } };
-        if (name === "@getpaseo/highlight") return { lightHighlightColors: {}, darkHighlightColors: {} };
-        throw new Error(`unhandled host theme dependency: ${name}`);
+        if (name === "react-native") return { Platform: { OS: "web", select: (options) => options.web ?? options.default } };
+        if (name === "@/constants/platform" || name === "./platform") return { isWeb: true };
+        if (name === "@/hooks/pointer-capabilities") return { hasTouchPrimaryPointer: () => touchPrimary };
+        if (name === "@/shell-layout/viewport-context") return {};
+        if (name === "@getpaseo/highlight") return loadHostData("packages/highlight/src/colors.ts");
+        const dependency = name.startsWith("@/") ? appSource + name.slice(2) :
+          name.startsWith("./") ? path.posix.join(path.posix.dirname(relative), name) : "";
+        if (dependency.startsWith(appSource) && !dependency.includes("..")) {
+          return loadHostData(`${dependency}.ts`, touchPrimary);
+        }
+        throw new Error(`unhandled host dependency in ${relative}: ${name}`);
       },
     }, { filename: relative, timeout: 1000 });
+    modules.set(key, result);
     return result;
   }
   const host = loadHostData("packages/app/src/styles/theme.ts");
+  const { toPluginTheme } = loadHostData("packages/app/src/plugins/theme.ts");
+  const pluginColors = toPluginTheme(host.lightTheme).colors;
   check("host SPACING[2]", host.SPACING?.[2], 8);
   check("host SPACING[1]", host.SPACING?.[1], 4);
-  check("host SPACING[3] (the popover body's padding)", host.SPACING?.[3], 12);
+  check("host SPACING[3]", host.SPACING?.[3], 12);
   check("host FONT_SIZE.base", host.FONT_SIZE?.base, 14);
   check("host FONT_SIZE.sm", host.FONT_SIZE?.sm, 12);
   check("host BORDER_RADIUS.md", host.BORDER_RADIUS?.md, 6);
   check("the mark slot matches host ICON_SIZE.sm", layout.MARK_BOX, host.ICON_SIZE?.sm);
-  check("compact height matches host menu geometry", layout.ROW_MIN_HEIGHT_COMPACT,
-    loadHostData("packages/app/src/components/ui/menu/menu-geometry.ts").MENU_ITEM_HEIGHT?.xs);
   check("settled dot matches host status geometry", layout.MARK_DOT_SIZE,
     loadHostData("packages/app/src/utils/status-indicator-geometry.ts").STATUS_INDICATOR_FILLED_DOT_SIZE);
 
   const tracks = read("packages/app/src/composer/tracks.tsx");
-  assert("tracks.tsx row gaps by spacing[2]", /gap: theme\.spacing\[2\]/.test(tracks));
-  assert(
-    "tracks.tsx row insets 8 compact / 4 wide",
-    /paddingVertical: \{ xs: theme\.spacing\[2\], md: theme\.spacing\[1\] \}/.test(tracks),
-  );
-  assert("tracks.tsx row margins by spacing[1]", /marginHorizontal: theme\.spacing\[1\]/.test(tracks));
-  assert("tracks.tsx row floors at 32 wide", /minHeight: \{ xs: MENU_ITEM_HEIGHT\.xs, md: 32 \}/.test(tracks));
+  const trackFile = ts.createSourceFile("tracks.tsx", tracks, ts.ScriptTarget.Latest, true);
+  const rows = [];
+  function findTrackRow(node) {
+    if (ts.isVariableDeclaration(node) && node.name.getText(trackFile) === "trackRow" && node.initializer) {
+      rows.push(node.initializer.getText(trackFile));
+    }
+    ts.forEachChild(node, findTrackRow);
+  }
+  findTrackRow(trackFile);
+  if (rows.length !== 1) throw new Error(`expected one composer trackRow, found ${rows.length}`);
+  assert("composer rows use trackRow", /\brow:\s*trackRow\b/.test(tracks));
+  const rowScript = ts.transpileModule(`exports.row = (${rows[0]});`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  for (const touchPrimary of [false, true]) {
+    const { bySizing, resolveLayoutValue } = loadHostData(`${appSource}components/ui/control-geometry.ts`, touchPrimary);
+    const { MENU_ITEM_HEIGHT } = loadHostData(`${appSource}components/ui/menu/menu-geometry.ts`, touchPrimary);
+    const result = {};
+    vm.runInNewContext(rowScript, { exports: result, theme: host.lightTheme, bySizing, resolveLayoutValue, MENU_ITEM_HEIGHT },
+      { filename: "tracks.tsx", timeout: 1000 });
+    for (const compactLayout of [true, false]) {
+      const mode = `${compactLayout ? "compact" : "wide"} ${touchPrimary ? "touch" : "pointer"}`;
+      const actual = layout.rowBox({ compact: compactLayout, touchPrimary });
+      for (const field of ["gap", "minHeight", "paddingVertical", "paddingHorizontal", "marginHorizontal", "borderRadius"]) {
+        check(`${mode} row ${field} matches composer`, actual[field], resolveLayoutValue(result.row[field], { compactLayout }));
+      }
+    }
+  }
 
   const menuItem = read("packages/app/src/components/ui/menu/menu-item.tsx");
   assert(
@@ -749,12 +786,17 @@ if (hostApp === undefined || hostApp === "") {
   // what makes the claim falsifiable.
   assert(
     "the host's menu rows use surface2 for both hover and press",
-    /itemHovered[\s\S]{0,400}?surface2/.test(menuItem) && /itemPressed[\s\S]{0,400}?surface2/.test(menuItem),
+    ["itemHovered", "itemPressed"].every(name => new RegExp(`${name}:\\s*\\{[^}]*backgroundColor:\\s*theme\\.colors\\.surface2\\b`).test(menuItem)),
   );
   assert("the host theme carries a surface3 the settings page paints pressed rows with",
-    typeof host.lightTheme?.colors.surface3 === "string");
+    typeof host.lightTheme?.colors.surface3 === "string" && /pressed:\s*\{[^}]*theme\.colors\.surface3\b/.test(rowHeader));
+  const contracts = ts.createSourceFile("contracts.ts", read("packages/plugin/src/contracts.ts"), ts.ScriptTarget.Latest, true);
+  const themeInterface = contracts.statements.find(node => ts.isInterfaceDeclaration(node) && node.name.text === "PluginTheme");
+  const colorType = themeInterface?.members.find(member => member.name?.getText(contracts) === "colors")?.type;
+  if (!colorType || !ts.isTypeLiteralNode(colorType)) throw new Error("cannot resolve PluginTheme.colors");
+  const tokens = new Set(colorType.members.map(member => member.name.getText(contracts)));
   assert("the plugin theme contract exposes no surface3, which is why the pressed fill degrades",
-    !/surface3/.test(read("packages/plugin/src/contracts.ts")));
+    !tokens.has("surface3") && !("surface3" in pluginColors));
 
   // The rule between the groups: a `MenuSeparator` is a bare View with these numbers.
   assert(
@@ -783,11 +825,11 @@ if (hostApp === undefined || hostApp === "") {
   // substitution nobody verified. Both halves asserted for the same reason as above.
   assert(
     "the plugin theme contract exposes no borderAccent, which is why the rule uses border",
-    !/borderAccent/.test(read("packages/plugin/src/contracts.ts")),
+    !tokens.has("borderAccent") && !("borderAccent" in pluginColors),
   );
   assert(
     "the plugin's separator token is a key the theme actually carries",
-    layout.SECTION_SEPARATOR_COLOR === "border" && typeof host.lightTheme?.colors.border === "string",
+    layout.SECTION_SEPARATOR_COLOR === "border" && tokens.has("border") && typeof pluginColors.border === "string",
   );
 
   // The label/count split is the host's `rowTrailing` / `summary` shape.
@@ -845,24 +887,24 @@ if (hostApp === undefined || hostApp === "") {
   const palettes = (host.THEME_OPTIONS ?? []).filter((option) => option.name !== "auto");
   assert("the host exposes concrete palettes", palettes.length >= 2);
   for (const { name, theme } of palettes) {
+    const projected = toPluginTheme(theme).colors;
     assert(`${name}: host surface and running colour are present`,
       typeof theme?.colors.surface0 === "string" && typeof theme?.colors.statusDotRunning === "string");
     check(
       `${name}: surface picks that host palette's running ring`,
-      layout.ringColorFor(theme?.colors.surface0),
+      layout.ringColorFor(projected.surface0),
       theme?.colors.statusDotRunning,
     );
     assert(`${name}: settled mark colours exist in the host theme`, Object.values(marks).every((mark) =>
-      mark !== undefined && (mark.kind === "ring" || typeof theme?.colors[mark.color] === "string")));
+      mark !== undefined && (mark.kind === "ring" || (typeof projected[mark.color] === "string" && projected[mark.color] === theme.colors[mark.color]))));
   }
   check("a missing theme falls back to the host's light ring", layout.ringColorFor(undefined), hostLightBlue);
   check("an unparseable surface falls back to the host's light ring", layout.ringColorFor("nope"), hostLightBlue);
 
-  const permissions = read("packages/server/src/server/authorization/operation-permissions.ts");
-  assert(
-    "plugin.rpc.invoke is still a daemon.manage operation",
-    /"plugin\.rpc\.invoke\.request":\s*"daemon\.manage"/.test(permissions),
-  );
+  const { requiredPermissionForInbound } = loadHostData("packages/server/src/server/authorization/operation-permissions.ts");
+  for (const operation of ["plugin.rpc.invoke.request", "plugin.rpc.subscribe.request"]) {
+    check(`${operation} is a daemon.manage operation`, requiredPermissionForInbound(operation), "daemon.manage");
+  }
   const serverSession = read("packages/server/src/server/session.ts");
   assert(
     "a refused request still answers access_denied (permission_denied only for hosts.*)",

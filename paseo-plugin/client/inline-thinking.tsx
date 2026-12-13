@@ -750,11 +750,11 @@ const NATIVE_MARQUEE_KEEP_RUNNING_MIN_MS = 160;
 
 type MarqueeEdge = Animated.AnimatedInterpolation<number> | number | null;
 
-function createMarqueePosition() {
-  const node = new Animated.Value(0, { useNativeDriver: true });
+function createMarqueePosition(initial = 0) {
+  const node = new Animated.Value(initial, { useNativeDriver: true });
   return {
     node,
-    current: 0,
+    current: initial,
     setValue(position: number) {
       if (position === this.current) return;
       node.setValue(position);
@@ -823,10 +823,6 @@ function useNativeSmoothMarquee(
   const effectiveActive = canUseNative && active && lineWidth > 0 && allChunks.length > 0;
   const appActive = useAppActive(effectiveActive);
 
-  const revealed = useMemo(
-    () => canUseNative && keepAlive ? createMarqueePosition() : null,
-    [canUseNative, keepAlive, resetKey],
-  );
   const cancelMotion = useRef<(() => void) | null>(null);
 
   const chunkWidthsRef = useRef<number[]>([]);
@@ -843,7 +839,7 @@ function useNativeSmoothMarquee(
     lastVelocityAt: 0,
     running: false,
   });
-  const [retireState, setRetireState] = useState<{
+  const [savedRetireState, setRetireState] = useState<{
     epoch: string | number;
     retiredCount: number;
     retiredWidth: number;
@@ -875,6 +871,7 @@ function useNativeSmoothMarquee(
   const lineWidthRef = useRef<number>(lineWidth);
   lineWidthRef.current = lineWidth;
   const allChunksRef = useRef(allChunks);
+  const previousChunks = allChunksRef.current;
   allChunksRef.current = allChunks;
   const effectiveActiveRef = useRef<boolean>(effectiveActive && appActive);
   effectiveActiveRef.current = effectiveActive && appActive;
@@ -885,6 +882,10 @@ function useNativeSmoothMarquee(
 
   const needsReset =
     prevResetKeyRef.current !== resetKey || (!keepAlive && prevKeepAliveRef.current);
+  const revisionRef = useRef(0);
+  const previousPosition = useRef<ReturnType<typeof createMarqueePosition> | null>(null);
+  let retireState = savedRetireState;
+  let restartAt = 0;
   if (needsReset) {
     prevResetKeyRef.current = resetKey;
     prevKeepAliveRef.current = keepAlive;
@@ -909,10 +910,24 @@ function useNativeSmoothMarquee(
     };
   } else {
     prevKeepAliveRef.current = keepAlive;
-    if (prevNormalizedRef.current !== "" && !normalized.startsWith(prevNormalizedRef.current)) {
-      if (chunkWidthsRef.current.length > allChunks.length) {
-        chunkWidthsRef.current.length = allChunks.length;
+    if (keepAlive && !normalized.startsWith(prevNormalizedRef.current)) {
+      const widths = chunkWidthsRef.current;
+      let common = 0;
+      let commonWidth = 0;
+      while (common < allChunks.length && previousChunks[common]?.text === allChunks[common]!.text) {
+        const width = widths[common];
+        if (width === undefined) break;
+        commonWidth += width;
+        common += 1;
       }
+      widths.length = common;
+      restartAt = Math.min(previousPosition.current?.current ?? 0, commonWidth);
+      const retiredCount = Math.min(common, retireState.retiredCount, Math.max(0, allChunks.length - 2));
+      if (retiredCount < retireState.retiredCount) {
+        const retiredWidth = widths.slice(0, retiredCount).reduce((sum, width) => sum + width, 0);
+        retireState = { ...retireState, retiredCount, retiredWidth };
+      }
+      revisionRef.current += 1;
       maxTargetWRef.current = 0;
     } else if (chunkWidthsRef.current.length > allChunks.length) {
       chunkWidthsRef.current.length = allChunks.length;
@@ -920,6 +935,16 @@ function useNativeSmoothMarquee(
     }
     prevNormalizedRef.current = normalized;
   }
+
+  const revision = revisionRef.current;
+  const revealed = useMemo(
+    () => canUseNative && keepAlive ? createMarqueePosition(restartAt) : null,
+    [canUseNative, keepAlive, resetKey, revision],
+  );
+  previousPosition.current = revealed;
+  useCommitLayoutEffect(() => {
+    if (retireState !== savedRetireState) setRetireState(retireState);
+  }, [retireState, savedRetireState]);
 
   const retireOutOfRange =
     retireState.epoch === resetKey &&
@@ -1348,6 +1373,8 @@ function useNativeSmoothMarquee(
   };
 
   useEffect(() => {
+    const initial = revealed?.current ?? 0;
+    animStateRef.current = { ...animStateRef.current, fromPx: initial, toPx: initial };
     return () => {
       effectiveActiveRef.current = false;
       clearAllTimers();
@@ -1424,7 +1451,7 @@ function useNativeSmoothMarquee(
 
   const onChunkLayout = useMemo(
     () => (chunkIndex: number, width: number) => {
-      if (resetKeyRef.current !== resetKey) return;
+      if (resetKeyRef.current !== resetKey || revisionRef.current !== revision) return;
       if (chunkIndex < 0 || chunkIndex >= allChunksRef.current.length) return;
       if (!Number.isFinite(width) || width < 0) return;
       const prev = chunkWidthsRef.current[chunkIndex];
@@ -1433,7 +1460,7 @@ function useNativeSmoothMarquee(
       ensureAdaptiveWindowRef.current();
       scheduleCoalescedKickRef.current();
     },
-    [resetKey],
+    [resetKey, revision],
   );
 
   const interpolations = useMemo(() => {
@@ -1517,7 +1544,7 @@ function useNativeSmoothMarquee(
   return useMemo(
     () => ({
       active: effectiveActive && interpolations.clipX !== null && interpolations.innerX !== null,
-      resetKey,
+      resetKey: `${resetKey}:${revision}`,
       lineWidth,
       rowLineHeight,
       retiredCount: effectiveRetiredCount,
@@ -1534,6 +1561,7 @@ function useNativeSmoothMarquee(
     [
       effectiveActive,
       resetKey,
+      revision,
       interpolations,
       fixedEdges,
       lineWidth,

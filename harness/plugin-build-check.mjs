@@ -62,6 +62,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -584,6 +585,45 @@ try {
     writeFileSync(packagePath, packageText);
     restamp();
     check('restoring package.json returns to fresh', build.freshness(outDir).fresh === true, JSON.stringify(build.freshness(outDir).reasons));
+  }
+
+  group('TI-08. runtime asset removal, rename and stray output');
+  {
+    const relativeAsset = 'server/dsh-command.mjs';
+    const asset = join(pluginDir, relativeAsset);
+    const output = join(outDir, relativeAsset);
+    const renamed = 'server/renamed-command.mjs';
+    const orphan = join(outDir, 'server/orphan.mjs');
+    const original = readFileSync(asset);
+    cpSync(asset, orphan);
+    const stray = build.freshness(outDir);
+    check('an unrecorded runtime output is stale', !stray.fresh && reasonMentions(stray, 'server/orphan.mjs'));
+    rmSync(orphan);
+    check('removing just the stray runtime output restores freshness', build.freshness(outDir).fresh);
+    rmSync(output);
+    const missing = build.freshness(outDir);
+    check('a missing runtime output is stale', !missing.fresh && reasonMentions(missing, relativeAsset));
+    rmSync(asset);
+    const removed = build.freshness(outDir);
+    check('the stamp detects removal even when the output is gone', !removed.fresh && reasonMentions(removed, relativeAsset));
+    writeFileSync(asset, original);
+    cpSync(asset, output);
+    restamp();
+    check('restoring the runtime asset and output restores freshness', build.freshness(outDir).fresh);
+    renameSync(asset, join(pluginDir, renamed));
+    const moved = build.freshness(outDir);
+    check('a rename reports both paths', !moved.fresh && reasonMentions(moved, relativeAsset) && reasonMentions(moved, renamed));
+    build.buildPlugin({ dir: buildDirName, quiet: true });
+    check('rebuild drops the old module and copies the renamed asset',
+      !existsSync(output) && readFileSync(join(outDir, renamed)).equals(original) && build.freshness(outDir).fresh);
+    rmSync(join(pluginDir, renamed));
+    check('deleting a runtime source while its output remains is stale', !build.freshness(outDir).fresh);
+    build.buildPlugin({ dir: buildDirName, quiet: true });
+    check('rebuild after removal leaves no stale asset', !existsSync(join(outDir, renamed)) && build.freshness(outDir).fresh);
+    writeFileSync(asset, original);
+    cpSync(asset, output);
+    restamp();
+    check('the original asset is fresh again', build.freshness(outDir).fresh);
   }
 
   // ----------------------------- 11. the verdict is wired to the reuse decision

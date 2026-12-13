@@ -127,7 +127,7 @@ async function requestCatalog(cwd) {
   return events.slice(mark);
 }
 
-console.log("catalog cache: A → B → A keeps the first workspace warm");
+console.log("catalog cache: A → B → A retries transiently empty catalogs");
 {
   const firstA = await requestCatalog(workspaceA);
   const b = await requestCatalog(workspaceB);
@@ -141,8 +141,8 @@ console.log("catalog cache: A → B → A keeps the first workspace warm");
   const catalogFrames = frames.filter((frame) => frame.method === "paseo/catalog");
   const catalogPids = new Set(catalogFrames.map((frame) => frame.pid));
   check(
-    "the third request reuses the first workspace's cached catalog (2 runtime reads, not 3)",
-    catalogFrames.length === 2,
+    "an empty model list is never cached (3 runtime reads)",
+    catalogFrames.length === 3 && [firstA, b, secondA].every((events) => events.find((item) => item.type === "catalog").catalog.models.length === 0),
     `${String(catalogFrames.length)} paseo/catalog frame(s) from ${String(catalogPids.size)} pid(s)`,
   );
   check(

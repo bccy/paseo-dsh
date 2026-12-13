@@ -8,6 +8,7 @@
  *
  * @module dsh-paseo/server/provider
  */
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -19,14 +20,17 @@ import {
   type ProviderInput,
   type ProviderInspection,
   type ProviderModel,
+  type ProviderPersistence,
   type ProviderRegistration,
   type ProviderThinkingOption,
 } from "@getpaseo/plugin/server/provider";
 import { resolveDshCommand } from "./dsh-command.mjs";
 import {
   AGENT_IDENTITY_ENV_KEYS,
+  DSH_AGENT_IDENTITY_ENV_KEYS,
   browserMcpGap,
   DshProcess,
+  normalizeDshEnv,
   resolveDshBinary,
   stableProcessCwd,
   validateMcpServers,
@@ -42,13 +46,13 @@ import {
   DSH_SETTINGS_ID_PREFIX,
   DshChildSession,
   DshSession,
+  type DshSessionOptions,
   dshSettingBooleanValue,
   modes,
   OPTION_PERMISSION,
   OPTION_PRESET,
   parseRoute,
 } from "./session";
-import { dshHome, profileName } from "./bootstrap";
 import {
   catalogCachePath,
   catalogFingerprints,
@@ -80,25 +84,6 @@ import type { JobErrorCode, JobStopResult } from "../shared/jobs";
 import { teamMemberSchema, teamProjectionSchema, type TeamErrorCode, type TeamView } from "../shared/team";
 import type { SubagentLiveEvent } from "../shared/subagent-live";
 import { PROVIDER_ID } from "../shared/provider";
-
-/**
- * The bridge's rewind receipt also carries fields the host-neutral wire type
- * predates:
- *
- * - `unrecoverable`: paths that changed after the target but whose pre-image
- *   could not be captured (too large, not a regular file, read failure);
- * - `error`: the file restore never ran because the post-durability re-plan
- *   failed, so there is no per-path outcome to report (and no rescue directory
- *   to point at).
- *
- * `DshRevertResult` is the stable wire shape other consumers share, so the extra
- * (optional) fields are narrowed here, at their single consumer. A bridge that
- * predates them omits both, which this reads as "no such condition".
- */
-type RevertFilesReceipt = NonNullable<DshRevertResult["files"]> & {
-  unrecoverable?: Array<{ path: string; reason: string }>;
-  error?: string;
-};
 
 const CAPABILITIES = [
   "prompt.message",
@@ -383,19 +368,51 @@ function cacheCatalog(cwd: string, fingerprint: string, value: DisplayCatalog): 
 /**
  * Compute the current full catalog input fingerprint for this process.
  *
- * Always resolves relative launch paths against `process.cwd()` so `loadCatalog`,
+ * Always resolves relative launch paths against `stableProcessCwd()` so `loadCatalog`,
  * `#prewarmRoute`, `#ensurePoolProcess`, and `#retireIdleStalePool` share one
  * consistent baseline across workspaces.
  */
-function currentCatalogFingerprint(change?: AppliedDshSetting) {
-  const home = dshHome(process.env);
-  const profile = profileName(process.env);
+function runtimeEnv(overrides: Readonly<NodeJS.ProcessEnv> = {}) {
+  const env = normalizeDshEnv(overrides);
+  for (const key of AGENT_IDENTITY_ENV_KEYS) delete env[key];
+  for (const key of DSH_AGENT_IDENTITY_ENV_KEYS) delete env[key];
+  return env;
+}
+
+function sessionStore(overrides: Readonly<NodeJS.ProcessEnv> = {}) {
+  const { DSH_HOME, DSH_PASEO_PROFILE } = runtimeEnv(overrides);
+  const sourceDigest = createHash("sha256").update(JSON.stringify([DSH_HOME, DSH_PASEO_PROFILE])).digest("hex");
+  return { env: { DSH_HOME, DSH_PASEO_PROFILE }, sourceDigest };
+}
+
+function sessionPersistence(sessionId: string, sourceDigest: string): ProviderPersistence {
+  return { version: 1, data: { sessionId, sourceDigest } };
+}
+
+function persistentSessionId(persistence: ProviderPersistence, sourceDigest: string, purpose: "open" | "archive"): string {
+  const { data } = persistence;
+  if (persistence.version !== 1 || !isRecord(data) || typeof data.sessionId !== "string" || data.sessionId.trim() === "") {
+    throw new Error("the persistence handle names no DSH session");
+  }
+  if (!Object.hasOwn(data, "sourceDigest")) {
+    if (purpose === "archive") {
+      throw new Error("DSH persistence source is unknown. Reopen the session in its original DSH_HOME and DSH_PASEO_PROFILE before archiving or restoring.");
+    }
+  } else if (data.sourceDigest !== sourceDigest) {
+    throw new Error("DSH persistence source mismatch. Reopen with the original DSH_HOME and DSH_PASEO_PROFILE.");
+  }
+  return data.sessionId;
+}
+
+function currentCatalogFingerprint(overrides: Readonly<NodeJS.ProcessEnv> = {}, change?: AppliedDshSetting) {
+  const env = runtimeEnv(overrides);
+  const { DSH_HOME: home, DSH_PASEO_PROFILE: profile } = env;
   const fingerprints = catalogFingerprints({
     home,
     profile,
-    binary: resolveDshBinary(),
-    env: process.env,
-    cwd: process.cwd(),
+    binary: env.DSH_BINARY ?? resolveDshBinary(env),
+    env,
+    cwd: stableProcessCwd(),
   }, change);
   return { home, profile, ...fingerprints };
 }
@@ -416,9 +433,10 @@ interface DisplayCatalog {
  * set and the session store are global (a home-level storage domain and the
  * session root), so a probe run in any directory sees them.
  */
-function probeProcess(cwd: string, sessionId: string): DshProcess {
+function probeProcess(cwd: string, sessionId: string, env: Record<string, string> = {}): DshProcess {
   return new DshProcess({
     cwd,
+    env,
     sessionId,
     route: FALLBACK_ROUTE,
     initializeRoute: false,
@@ -489,9 +507,7 @@ function sharedDshIdentity(env: Readonly<Record<string, string | undefined>>): {
   home: string;
   profile: string;
 } {
-  const merged: Record<string, string | undefined> = { ...process.env, ...env };
-  const home = dshHome(merged);
-  const profile = profileName(merged);
+  const { DSH_HOME: home, DSH_PASEO_PROFILE: profile } = runtimeEnv(env);
   return { path: sharedDshRecordPath(home, profile), home, profile };
 }
 
@@ -515,12 +531,9 @@ async function awaitPreviousSharedDshRecord(options: {
   log: (line: string) => void;
 }): Promise<void> {
   const state = sharedDshIdentity(options.env);
-  const recorded = readSharedDshRecord(state.path);
-  if (recorded !== undefined && SERVING_SHARED_DSH.has(recorded.pid)) {
-    // Another live connection of this process is serving that child. Its port is
-    // not an orphan's port: this spawn may proceed (the two contexts are as
-    // separate as they were before the record existed).
-    return;
+  const owner = SERVING_SHARED_DSH.get(state.path);
+  if (owner !== undefined && (!owner.retiring || !await owner.child.waitForExit(sharedDshWaitMs()))) {
+    throw new Error(`another provider connection owns this DSH home and profile (pid ${String(owner.child.pid)}); close it before retrying`);
   }
   const outcome = await reclaimPreviousSharedDsh({
     path: state.path,
@@ -568,6 +581,8 @@ async function awaitPreviousSharedDshRecord(options: {
 }
 
 interface ProfileProbeAccess {
+  env?: Record<string, string>;
+  assertResidentEnv?: () => void;
   awaitResident?: () => Promise<void>;
   resident?: () => DshProcess | undefined;
   /** Verified catalog fingerprint of the live shared child, if known. */
@@ -575,7 +590,7 @@ interface ProfileProbeAccess {
   /** Number of active sessions claiming the live shared child. */
   residentClaims?: () => number;
   /** Safely retire an idle (zero-claim) shared child and wait for its port to release. */
-  retireIdleResident?: () => Promise<void>;
+  retireIdleResident?: (expectedFingerprint?: string) => Promise<void>;
   /**
    * Spawn (or join an in-flight spawn of) the connection's resident shared child
    * when the pool is empty, so a cold catalog/controls/sessions probe warms the
@@ -619,7 +634,6 @@ async function withProfileProbe<T>(
   options: ProfileProbeAccess & {
     cwd: string;
     sessionId: string;
-    env?: Readonly<Record<string, string | undefined>>;
     expectedFingerprint?: string;
     onStaleResident?: () => void;
     use: (child: DshProcess) => Promise<T>;
@@ -631,17 +645,9 @@ async function withProfileProbe<T>(
   }
   throwIfAborted(options.signal);
 
-  if (options.expectedFingerprint !== undefined && options.retireIdleResident !== undefined) {
-    const currentResident = options.resident?.();
-    if (
-      currentResident !== undefined &&
-      currentResident.running &&
-      options.residentFingerprint?.() !== options.expectedFingerprint &&
-      (options.residentClaims?.() ?? 0) === 0
-    ) {
-      await raceAbort(options.retireIdleResident(), options.signal);
-      throwIfAborted(options.signal);
-    }
+  if (options.retireIdleResident !== undefined) {
+    await raceAbort(options.retireIdleResident(options.expectedFingerprint), options.signal);
+    throwIfAborted(options.signal);
   }
 
   // Promote an empty-pool probe into the resident shared child (outside the
@@ -660,6 +666,7 @@ async function withProfileProbe<T>(
     throwIfAborted(options.signal);
     const resident = options.resident?.();
     if (resident !== undefined && resident.running) {
+      options.assertResidentEnv?.();
       if (
         options.expectedFingerprint !== undefined &&
         options.residentFingerprint?.() !== options.expectedFingerprint
@@ -692,7 +699,7 @@ async function withProfileProbe<T>(
     );
     throwIfAborted(options.signal);
 
-    const probe = probeProcess(options.cwd, options.sessionId);
+    const probe = probeProcess(options.cwd, options.sessionId, options.env);
     let resolveCleanup!: () => void;
     const cleanupDone = new Promise<void>((resolve) => {
       resolveCleanup = resolve;
@@ -786,12 +793,13 @@ async function loadCatalog(
     let diskPath: string | undefined;
     let beforeFingerprint: string | undefined;
     try {
-      const info = currentCatalogFingerprint();
+      const info = currentCatalogFingerprint(access.env);
       beforeFingerprint = info.fingerprint;
       diskPath = catalogCachePath({ home: info.home, profile: info.profile, cwd });
-      const inMemory = cachedCatalog(cwd, beforeFingerprint);
+      const liveOnly = (access.residentClaims?.() ?? 0) > 0 && access.residentFingerprint?.() !== beforeFingerprint;
+      const inMemory = liveOnly ? undefined : cachedCatalog(cwd, beforeFingerprint);
       if (inMemory !== undefined) return inMemory;
-      const persisted = readCatalogCache<DisplayCatalog>({ path: diskPath, fingerprint: beforeFingerprint });
+      const persisted = liveOnly ? undefined : readCatalogCache<DisplayCatalog>({ path: diskPath, fingerprint: beforeFingerprint });
       if (persisted !== undefined) {
         if (isUsableDisplayCatalog(persisted)) {
           cacheCatalog(cwd, beforeFingerprint, persisted);
@@ -828,13 +836,11 @@ async function loadCatalog(
     // A file or env change saved while DSH was reading may or may not be in
     // this answer, so cache it under neither fingerprint; reread once from
     // whichever version is on disk now, and if inputs still churn, return uncached.
-    const afterFingerprint = currentCatalogFingerprint().fingerprint;
+    const afterFingerprint = currentCatalogFingerprint(access.env).fingerprint;
     if (afterFingerprint === beforeFingerprint) {
-      if (!usedStaleResident) {
+      if (!usedStaleResident && isUsableDisplayCatalog(value)) {
         cacheCatalog(cwd, beforeFingerprint, value);
         if (diskPath !== undefined) {
-          // `writeCatalogCache` refuses an empty model list itself: that answer is the
-          // asynchronous-materialization race, not a fact about the profile.
           writeCatalogCache({ path: diskPath, fingerprint: beforeFingerprint, catalog: value });
         }
       }
@@ -1014,6 +1020,7 @@ class DshConnection implements ProviderConnection {
    */
   readonly #openingProviders = new Map<string, { nativeId: string; closed: boolean }>();
   readonly #pluginId: string;
+  readonly #goalNotifications: DshSessionOptions["goalNotifications"];
   /** Aborted by `close()`, which stops this connection's in-flight probes. */
   readonly #stopProbes = new AbortController();
   /** Exclusive throwaway probe exit waits, awaited by `close()` so ports are released. */
@@ -1055,17 +1062,7 @@ class DshConnection implements ProviderConnection {
    * the retirement it collided with instead of failing its open.
    */
   #poolShutdown: Promise<void> | undefined;
-  /**
-   * The env the current child was **asked to spawn with**.
-   *
-   * The environment is process-wide (`DshProcessOptions.env` is applied at
-   * spawn) and a later session's `config.env` has no channel to it, so this is
-   * only kept to *report* a divergence loudly instead of dropping it in silence
-   * (see {@link #warnEnvDiffers}). It is the requested env, not the child's final
-   * one: the daemon's agent identity keys are exempt from the comparison and all
-   * three are removed before `spawn` (`dsh-process.ts`).
-   */
-  #poolEnv: Record<string, string> | undefined;
+  #poolEnv: NodeJS.ProcessEnv | undefined;
   /** Catalog inputs at spawn or after a verified live settings write. */
   #poolFingerprint: string | undefined;
   /**
@@ -1148,9 +1145,10 @@ class DshConnection implements ProviderConnection {
   /** Per-request abort controllers for host-cancelable requests (`catalog`, `sessions`). */
   readonly #requestControllers = new Map<string, AbortController>();
 
-  constructor(capabilities: readonly string[], pluginId: string = DEFAULT_PLUGIN_ID) {
+  constructor(capabilities: readonly string[], pluginId: string = DEFAULT_PLUGIN_ID, goalNotifications?: DshSessionOptions["goalNotifications"]) {
     this.capabilities = capabilities;
     this.#pluginId = pluginId;
+    this.#goalNotifications = goalNotifications;
   }
 
   /**
@@ -1287,19 +1285,19 @@ class DshConnection implements ProviderConnection {
    * empty-pool probes so neither boots a throwaway child that gets killed right
    * before the user's next session open.
    */
-  async #spawnPrewarmPoolProcess(): Promise<{
+  async #spawnPrewarmPoolProcess(env: Record<string, string> = {}): Promise<{
     process: DshProcess;
     reused: boolean;
     route: DshRoute | undefined;
   }> {
     if (this.#closed) throw new Error("the provider connection is closed");
-    const route = this.#prewarmRoute();
+    const route = this.#prewarmRoute(env);
     this.#prewarmSpawners += 1;
     let ensured: { process: DshProcess; reused: boolean };
     try {
       ensured = await this.#ensurePoolProcess({
         route: route ?? FALLBACK_ROUTE,
-        env: {},
+        env,
         deferRoute: route === undefined,
       });
     } finally {
@@ -1356,8 +1354,8 @@ class DshConnection implements ProviderConnection {
    * @returns the route to spawn with, or undefined when the cache has no usable
    *   catalog (or the profile declares no default at all).
    */
-  #prewarmRoute(): DshRoute | undefined {
-    const { home, fingerprint } = currentCatalogFingerprint();
+  #prewarmRoute(env: Record<string, string>): DshRoute | undefined {
+    const { home, fingerprint } = currentCatalogFingerprint(env);
     // No `profile` argument: the fingerprint already hashes this profile's
     // composition files, which is what scopes an entry to a profile
     // (`catalog-cache.ts#readAnyCatalogCache`).
@@ -1392,9 +1390,6 @@ class DshConnection implements ProviderConnection {
     this.#poolEnv = undefined;
     this.#poolFingerprint = undefined;
     this.#poolPrewarmed = false;
-    if (pooled.pid !== undefined) {
-      SERVING_SHARED_DSH.delete(pooled.pid);
-    }
     this.#dropPoolClaims(pooled);
     return undefined;
   }
@@ -1407,8 +1402,10 @@ class DshConnection implements ProviderConnection {
    * `awaitResident` half waits for an in-flight spawn to publish, and is called
    * outside the spawn gate by design (the spawn holds it).
    */
-  #probeAccess(extraSignal?: AbortSignal): ProfileProbeAccess {
+  #probeAccess(extraSignal?: AbortSignal, env: Record<string, string> = {}): ProfileProbeAccess {
     return {
+      env,
+      assertResidentEnv: () => this.#assertPoolEnv(env),
       awaitResident: () => this.#awaitPoolSpawn(),
       resident: () => this.#livePoolProcess(),
       residentFingerprint: () => this.#poolFingerprint,
@@ -1416,15 +1413,18 @@ class DshConnection implements ProviderConnection {
         const pooled = this.#livePoolProcess();
         return pooled === undefined ? 0 : this.#claimsOf(pooled);
       },
-      retireIdleResident: async () => {
+      retireIdleResident: async (expectedFingerprint) => {
         const pooled = this.#livePoolProcess();
         if (pooled === undefined || this.#claimsOf(pooled) > 0) return;
+        if (expectedFingerprint === undefined || expectedFingerprint === this.#poolFingerprint) {
+          return this.#retireIdleEnvMismatch(env);
+        }
         process.stderr.write(
           `[${PROVIDER_ID}] catalog configuration fingerprint changed; retiring idle shared dsh (pid ${String(pooled.pid)}) before probing\n`,
         );
         await this.#shutdownPool();
       },
-      ensureResident: async () => (await this.#spawnPrewarmPoolProcess()).process,
+      ensureResident: async () => (await this.#spawnPrewarmPoolProcess(env)).process,
       signal: extraSignal ?? this.#stopProbes.signal,
       trackCleanup: (cleanup) => {
         this.#activeProbeCleanups.add(cleanup);
@@ -1474,7 +1474,7 @@ class DshConnection implements ProviderConnection {
    * **The environment is the other exception**: it is applied once at spawn and
    * DSH exposes no channel to change it per session, so a later session's
    * `config.env` cannot be honoured. That divergence is not swallowed — it is
-   * reported by {@link #warnEnvDiffers}, and {@link #acquirePoolProcess} retires a
+   * rejected by {@link #assertPoolEnv}, and {@link #acquirePoolProcess} retires a
    * prewarmed-but-unused child so the **first** session's environment still
    * wins. The identity keys are not merely unapplied: the child drops all three
    * before spawn, because a process-wide value could only be the first session's
@@ -1537,9 +1537,11 @@ class DshConnection implements ProviderConnection {
       // window dies at profile boot with `listen EADDRINUSE`.
       await this.#awaitPreviousSharedDsh(options.env);
       if (this.#closed) throw new Error("the provider connection is closed");
+      const spawnEnv = runtimeEnv(options.env);
+      const ownerKey = sharedDshIdentity(spawnEnv).path;
       let spawnFingerprint: string | undefined;
       try {
-        spawnFingerprint = currentCatalogFingerprint().fingerprint;
+        spawnFingerprint = currentCatalogFingerprint(spawnEnv).fingerprint;
       } catch {
         spawnFingerprint = undefined;
       }
@@ -1574,14 +1576,20 @@ class DshConnection implements ProviderConnection {
         },
         onSettingApplied: (change) => this.#acceptLiveSetting(child, change),
         onLog: (line) => process.stderr.write(`[${PROVIDER_ID}] ${line}\n`),
-        onExit: (code, signal) => this.#onPoolExit(child, code, signal),
+        onExit: (code, signal) => {
+          if (SERVING_SHARED_DSH.get(ownerKey)?.child === child) SERVING_SHARED_DSH.delete(ownerKey);
+          this.#onPoolExit(child, code, signal);
+        },
         onProtocolError: (message) => {
           process.stderr.write(`[${PROVIDER_ID}] protocol: ${message}\n`);
         },
         // Recorded in the same tick as the spawn, before the child can bind the
         // profile's fixed port: the successor that lands after a reload has to
         // see it there (see `shared-dsh-record.ts`).
-        onSpawned: (pid, command) => this.#onSharedDshSpawned(pid, command, options.env),
+        onSpawned: (pid, command) => {
+          SERVING_SHARED_DSH.set(ownerKey, { child, retiring: false });
+          this.#onSharedDshSpawned(pid, command, options.env);
+        },
       });
       try {
         await child.start();
@@ -1601,9 +1609,6 @@ class DshConnection implements ProviderConnection {
         throw new Error("the provider connection is closed");
       }
       this.#pooled = child;
-      if (child.pid !== undefined) {
-        SERVING_SHARED_DSH.add(child.pid);
-      }
       // Marked here, while the spawn is still inside the gate: `#prewarmSpawn` is
       // true exactly when the prewarm is the spawner (a session never spawns
       // beside an in-flight prewarm — it joins it). A first session that lands
@@ -1611,7 +1616,7 @@ class DshConnection implements ProviderConnection {
       // "prewarmed and untouched" child the published-after case sees, so the
       // retirement decision cannot depend on that microtask race.
       this.#poolPrewarmed = this.#prewarmSpawners > 0;
-      this.#poolEnv = { ...options.env };
+      this.#poolEnv = spawnEnv;
       this.#poolFingerprint = spawnFingerprint;
       return child;
     }))();
@@ -1643,13 +1648,12 @@ class DshConnection implements ProviderConnection {
    * contract that the **first** session of a connection defines the environment.
    *
    * @param options - the route/env this session would spawn with.
-   * @returns the live shared child, whether it was already serving a session, and
-   *   the env keys this session asked for that the child will not apply.
+   * @returns the live shared child and whether it was already serving a session.
    */
   async #acquirePoolProcess(options: {
     route: DshRoute;
     env: Record<string, string>;
-  }): Promise<{ process: DshProcess; reused: boolean; envDiffering: string[] }> {
+  }): Promise<{ process: DshProcess; reused: boolean }> {
     // A first session that lands **inside** the prewarm's spawn used to join an
     // env-less child and only get a warning, while the same session arriving a
     // moment later took `#retireUnusedPrewarmFor` and defined the spawn env — the
@@ -1661,6 +1665,8 @@ class DshConnection implements ProviderConnection {
     await this.#retireIdleEnvMismatch(options.env);
     await this.#retireIdleStalePool();
     const { process, reused } = await this.#ensurePoolProcess(options);
+    this.#assertPoolEnv(options.env);
+    if (process !== this.#pooled || this.#poolShutdown) throw new Error("the shared DSH runtime changed during open; retry");
     // Claim in the same synchronous tick as `#ensurePoolProcess` settles so no
     // concurrent `#retireIdleStalePool()` or catalog probe can see `claims === 0`
     // and retire this child while `pinRoute()` awaits.
@@ -1678,15 +1684,7 @@ class DshConnection implements ProviderConnection {
     // session joined a child that has served conversations. Both no-service cases
     // are classified there — the completed prewarm (`#poolPrewarmed`) and its
     // in-flight spawn (`#prewarmSpawn`) — so this path must not second-guess them.
-    //
-    // `envDiffering` is **not** gated on `reused`: whether this session's env was
-    // applied depends on the env the child was actually spawned with, which
-    // `#envDifference` compares (a fresh spawn reports nothing by itself). It now
-    // covers the *later* sessions of a connection: once one session claimed the
-    // child, its env is the process-wide truth and a divergence is reported, never
-    // repaired by a respawn. The first session can no longer land here: it waits
-    // out an in-flight prewarm and retires the unused child above.
-    return { process, reused, envDiffering: this.#warnEnvDiffers(options.env) };
+    return { process, reused };
   }
 
   /**
@@ -1722,8 +1720,7 @@ class DshConnection implements ProviderConnection {
    * disagrees with the opening session's requested environment.
    *
    * Never touches a child that still serves active sessions (`#claimsOf > 0`):
-   * killing it would tear down live conversations (those sessions receive the
-   * `#warnEnvDiffers` timeline notice instead). When the child is idle, keeping
+   * killing it would tear down live conversations. When the child is idle, keeping
    * a finished session's custom `launchEnv` pinned to the shared process would
    * warn and leak those keys into every later ordinary session for the rest of
    * the connection's lifetime.
@@ -1746,9 +1743,7 @@ class DshConnection implements ProviderConnection {
   #acceptLiveSetting(child: DshProcess, change: AppliedDshSetting): void {
     if (this.#closed || child !== this.#pooled || !child.running || this.#poolFingerprint === undefined) return;
     try {
-      const identity = sharedDshIdentity(this.#poolEnv ?? {});
-      const { home, profile, fingerprint, previousFingerprint } = currentCatalogFingerprint(change);
-      if (home !== identity.home || profile !== identity.profile) return;
+      const { fingerprint, previousFingerprint } = currentCatalogFingerprint(this.#poolEnv, change);
       if (fingerprint === this.#poolFingerprint) return;
       if (previousFingerprint === this.#poolFingerprint) {
         this.#poolFingerprint = fingerprint;
@@ -1774,7 +1769,7 @@ class DshConnection implements ProviderConnection {
     if (this.#poolFingerprint === undefined) return;
     let current: string;
     try {
-      current = currentCatalogFingerprint().fingerprint;
+      current = currentCatalogFingerprint(this.#poolEnv).fingerprint;
     } catch {
       return;
     }
@@ -1847,22 +1842,19 @@ class DshConnection implements ProviderConnection {
    * stderr line is the one thing a user pastes into an issue.
    *
    * @param env - the joining session's `config.env`.
-   * @returns the differing key names, in a stable order, or an empty array.
    */
-  #warnEnvDiffers(env: Record<string, string>): string[] {
+  #assertPoolEnv(env: Record<string, string>): void {
     const differing = this.#envDifference(env);
-    if (differing.length === 0) return [];
-    process.stderr.write(
-      `[${PROVIDER_ID}] session env differs from the shared process's spawn env (${differing.join(", ")}): `
-        + "the environment is process-wide, so the values the first session opened with stay in effect — these are NOT applied\n",
+    if (differing.length === 0) return;
+    throw new Error(
+      `incompatible shared DSH environment (${differing.join(", ")}). Close sessions using the other environment and retry.`,
     );
-    return differing;
   }
 
   /**
    * The keys in `env` the shared child was not spawned with.
    *
-   * The comparison {@link #warnEnvDiffers} reports and
+   * The comparison {@link #assertPoolEnv} reports and
    * {@link #retireUnusedPrewarmFor} acts on, kept separate so the retirement
    * decision costs no stderr line of its own. Both scan the **union** of the two
    * key sets, because a key the child was spawned with and this session does not
@@ -1877,9 +1869,9 @@ class DshConnection implements ProviderConnection {
     const spawned = this.#poolEnv;
     if (spawned === undefined) return [];
     const differing: string[] = [];
-    for (const key of new Set([...Object.keys(spawned), ...Object.keys(env)])) {
-      if (AGENT_IDENTITY_ENV_KEYS.includes(key)) continue;
-      if (spawned[key] !== env[key]) differing.push(key);
+    const requested = runtimeEnv(env);
+    for (const key of new Set([...Object.keys(spawned), ...Object.keys(requested)])) {
+      if (spawned[key] !== requested[key]) differing.push(key);
     }
     return differing;
   }
@@ -2106,10 +2098,8 @@ class DshConnection implements ProviderConnection {
     this.#poolEnv = undefined;
     this.#poolFingerprint = undefined;
     if (pooled === undefined) return;
-    if (pooled.pid !== undefined) {
-      // Retiring, not gone: a spawn that lands before the reap must wait for it,
-      // and the record still names it until `#forgetSharedDsh` below.
-      SERVING_SHARED_DSH.delete(pooled.pid);
+    for (const owner of SERVING_SHARED_DSH.values()) {
+      if (owner.child === pooled) owner.retiring = true;
     }
     // Only this child's claims are dropped. Other children can still have
     // outstanding claims (a session that opened onto a child which was later
@@ -2160,9 +2150,6 @@ class DshConnection implements ProviderConnection {
     // child's entry keeps any older child's claims intact for their own release.
     this.#dropPoolClaims(child);
     this.#poolPrewarmed = false;
-    if (child.pid !== undefined) {
-      SERVING_SHARED_DSH.delete(child.pid);
-    }
     // An open that follows must not wait for a child that is already reaped; a
     // crash is as final as a shutdown for this purpose.
     this.#forgetSharedDsh(child.pid);
@@ -2375,18 +2362,14 @@ class DshConnection implements ProviderConnection {
           this.#notice(input.sessionId, "info", canary.title, canary.description);
         }
         this.#emit({ type: "request.completed", requestId: input.requestId });
-        const files = result?.files as RevertFilesReceipt | undefined;
+        const files = result?.files;
         const failedFiles = files?.failed ?? [];
         const skippedFiles = files?.skipped ?? [];
         const unrecoverable = files?.unrecoverable ?? [];
-        // The bridge sends `error` instead of per-path outcomes when the file
-        // restore was aborted before it could run (the post-durability re-plan
-        // failed). Treat a non-empty one as its own failure kind: the paths above
-        // are empty in that shape, and the receipt's `rescueDir` is empty too, so
-        // the failed-path wording must not be reused.
-        const planError = typeof files?.error === "string" && files.error !== "" ? files.error : undefined;
+        const fileError = typeof files?.error === "string" && files.error !== "" ? files.error : undefined;
         if (
-          planError !== undefined
+          fileError !== undefined
+          || files?.maintenanceFailed
           || failedFiles.length > 0
           || skippedFiles.length > 0
           || unrecoverable.length > 0
@@ -2407,15 +2390,16 @@ class DshConnection implements ProviderConnection {
           // Verbatim, as its own part: the bridge's text names both the cause and
           // where the journal is, and rewriting it here would drift from the half
           // that actually knows what failed.
-          if (planError !== undefined) parts.push(planError);
+          if (fileError !== undefined) parts.push(fileError);
           if (failedFiles.length > 0) {
-            parts.push(`${failedFiles.map((entry) => entry.path).join("、")} 恢复失败（撤回前备份已保留，可重试撤回）`);
+            parts.push(`${failedFiles.map((entry) => `${entry.path}（${entry.error}）`).join("、")} 恢复失败，快照索引已保留`);
           }
           // The bridge folds `unrecoverable` paths into `skipped` for consumers
           // that only know the older field; they are reported once here, with the
           // reason, rather than again as generic skipped paths.
           const unrecoverablePaths = new Set(unrecoverable.map((entry) => entry.path));
-          const skippedOnly = skippedFiles.filter((file) => !unrecoverablePaths.has(file));
+          const conflicts = new Set(fileError ? files?.conflicts : []);
+          const skippedOnly = skippedFiles.filter((file) => !unrecoverablePaths.has(file) && !conflicts.has(file));
           if (skippedOnly.length > 0) {
             parts.push(`${skippedOnly.join("、")} 未能恢复（路径已变化，撤回前备份已保留）`);
           }
@@ -2427,18 +2411,17 @@ class DshConnection implements ProviderConnection {
           // No rescue directory is claimed when the restore never ran: there is
           // nothing in it, and the `error` shape deliberately sends `rescueDir`
           // empty. The bridge's own text already names the journal.
-          const rescueDir = files?.rescueDir ?? "(未知目录)";
-          const tail = planError !== undefined
+          const rescueDir = files?.rescueDir;
+          const tail = !rescueDir || !files?.rescue?.length
             ? ""
             : `${
               failedFiles.length > 0
                 ? `被替换的当前内容已另存到 ${rescueDir}。`
                 : `journal 与 rescue 目录：${rescueDir}。`
             }`;
-          deliver(
-            tail === "" ? `文件回退未完成\n${parts.join("；")}` : `文件回退未完成\n${parts.join("；")}。${tail}`,
-            "warning",
-          );
+          const title = files?.maintenanceFailed && !failedFiles.length && !skippedFiles.length && !unrecoverable.length
+            ? UI.rewind.maintenanceTitle : UI.rewind.failureTitle;
+          deliver(`${title}\n${parts.join("；")}${tail ? `。${tail}` : ""}`, "warning");
           // A partial rewind gets exactly one report: the failure above. A
           // success line next to it would read as "the conversation is fine and
           // the files are fine", which is the one thing this outcome is not.
@@ -2455,7 +2438,7 @@ class DshConnection implements ProviderConnection {
         // and how to refresh); mixing the two would break its meaning.
         //
         // Counts come from the bridge receipt's own `files.restored` /
-        // `files.deleted` arrays (`RevertFilesReceipt`). When the receipt has no
+        // `files.deleted` arrays. When the receipt has no
         // file half, the copy says nothing changed; when it has one but the
         // arrays cannot be read, `rewindSuccessText` falls back to a sentence
         // without a number rather than inventing one.
@@ -2558,6 +2541,7 @@ class DshConnection implements ProviderConnection {
   /** List DSH's stored sessions so Paseo can offer to import them. */
   async #listSessions(input: Extract<ProviderInput, { type: "sessions" }>): Promise<void> {
     const cwd = input.cwd ?? process.cwd();
+    const { env, sourceDigest } = sessionStore();
     const controller = new AbortController();
     this.#requestControllers.set(input.requestId, controller);
     let sessions: Array<{ sessionId: string; cwd?: string; title?: string; preview?: string; updatedAt?: string }>;
@@ -2570,7 +2554,7 @@ class DshConnection implements ProviderConnection {
         ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
         ...(input.query === undefined ? {} : { query: input.query }),
         ...(input.limit === undefined ? {} : { limit: input.limit }),
-      }, this.#probeAccess(controller.signal));
+      }, this.#probeAccess(controller.signal, env));
       if (controller.signal.aborted) return;
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -2585,7 +2569,7 @@ class DshConnection implements ProviderConnection {
       type: "sessions",
       requestId: input.requestId,
       sessions: sessions.map((session) => ({
-        persistence: { version: 1, data: { sessionId: session.sessionId } },
+        persistence: sessionPersistence(session.sessionId, sourceDigest),
         cwd: session.cwd ?? cwd,
         ...(session.title === undefined ? {} : { title: session.title }),
         // A short first-message preview, so rows with the same title still differ.
@@ -2692,9 +2676,9 @@ class DshConnection implements ProviderConnection {
    * failure), not when the session closes.
    */
   async #openTransaction(input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> {
-    const data = input.persistence?.data;
-    const nativeId = isRecord(data) && typeof data["sessionId"] === "string"
-      ? data["sessionId"] : input.sessionId;
+    const { env: storeEnv, sourceDigest } = sessionStore(input.config.env);
+    const env = { ...input.config.env, ...storeEnv };
+    const nativeId = input.persistence === undefined ? input.sessionId : persistentSessionId(input.persistence, sourceDigest, "open");
     if (this.#opening.has(nativeId)) {
       throw new Error(
         `cannot open ${input.sessionId}: another open for DSH session ${nativeId} is already in flight`,
@@ -2709,7 +2693,7 @@ class DshConnection implements ProviderConnection {
     this.#opening.add(nativeId);
     this.#openingProviders.set(input.sessionId, opening);
     try {
-      await this.#open(input, opening);
+      await this.#open(input, opening, env, sourceDigest);
     } finally {
       // Retain both claims through failure cleanup: a closing old instance must
       // never dispose a new instance that reused the same native identity.
@@ -2753,6 +2737,8 @@ class DshConnection implements ProviderConnection {
   async #open(
     input: Extract<ProviderInput, { type: "session.open" }>,
     opening: { nativeId: string; closed: boolean },
+    env: Record<string, string>,
+    sourceDigest: string,
   ): Promise<void> {
     const { sessionId, config } = input;
     // `send()` guards only at its entry. An open still running when the
@@ -2763,7 +2749,12 @@ class DshConnection implements ProviderConnection {
     this.#assertConnected();
     // Read through the fingerprinted cache rather than reusing a connection-wide
     // snapshot, so thinking options and modes reflect the profile as it is now.
-    const display = await loadCatalog(config.cwd, this.#probeAccess());
+    await this.#awaitPoolSpawn();
+    this.#assertOpening(sessionId, opening);
+    await this.#retireUnusedPrewarmFor(env);
+    await this.#retireIdleEnvMismatch(env);
+    this.#assertPoolEnv(env);
+    const display = await loadCatalog(config.cwd, this.#probeAccess(undefined, env));
     // The catalog load awaits, so the claim taken by `#openTransaction` is
     // re-checked before anything is torn down or spawned on its behalf.
     this.#assertOpening(sessionId, opening);
@@ -2908,7 +2899,7 @@ class DshConnection implements ProviderConnection {
         sessionId,
         dshSessionId,
         cwd: config.cwd,
-        env: config.env ?? {},
+        env,
         // Stable across the provider-session re-mints a reload performs; native
         // child ids are scoped by it so a reload upserts the same Paseo rows
         // instead of adding a duplicate set (see `DshSessionOptions.agentId`).
@@ -2942,7 +2933,15 @@ class DshConnection implements ProviderConnection {
         // `session.metrics`; older hosts reject the `session.metrics` event.
         metrics: this.capabilities.includes("session.metrics"),
         pluginId: this.#pluginId,
-        emit: (event) => this.#emit(event),
+        goalNotifications: this.#goalNotifications,
+        emit: (event) => {
+          if ((event.type === "session.opened" || event.type === "session.persistence") && event.persistence) {
+            const nativeId = persistentSessionId(event.persistence, sourceDigest, "open");
+            this.#emit({ ...event, persistence: sessionPersistence(nativeId, sourceDigest) });
+          } else {
+            this.#emit(event);
+          }
+        },
         log: (line) => {
           process.stderr.write(`[${PROVIDER_ID}] ${line}\n`);
         },
@@ -2950,37 +2949,7 @@ class DshConnection implements ProviderConnection {
         // its reference count. A session never spawns, parks or shuts a process
         // down — with one child serving every conversation, any of those by a
         // single session would take the others with it.
-        acquireProcess: async () => {
-          const acquired = await this.#acquirePoolProcess({
-            route,
-            env: config.env ?? {},
-          });
-          // The env keys this session asked for that the shared child cannot
-          // apply. Reported on stderr by `#warnEnvDiffers` and collected here for
-          // the timeline, because stderr is a channel the user never sees and
-          // "my FOO=bar was ignored" otherwise has no symptom at all.
-          if (acquired.envDiffering.length > 0) {
-            openWarnings.push({
-              severity: "warning",
-              title: "会话环境变量未生效",
-              // Key names only. An env value can be a token, and a timeline notice
-              // is both rendered in the UI and persisted in the client's store.
-              //
-              // The wording covers **both** directions of the difference, because
-              // `#warnEnvDiffers` scans the union of the two key sets: a key this
-              // session set that the child was not spawned with (its value is not
-              // in effect), and a key the child was spawned with that this session
-              // does not set (the first session's value is still in effect — the
-              // opposite surprise). Saying only "沿用首个会话打开时的值" describes
-              // the second case and is wrong for the first.
-              description:
-                `${acquired.envDiffering.join("、")} 与共享 DSH 进程启动时的环境不同；`
-                + "环境是进程级的，本会话请求的值没有生效——该进程仍按首个会话打开时的环境运行"
-                + "（本会话设置的键未生效，本会话未设置的键沿用首个会话的值）。",
-            });
-          }
-          return acquired;
-        },
+        acquireProcess: () => this.#acquirePoolProcess({ route, env }),
         releaseProcess: (process) => {
           this.#releasePoolProcess(process);
         },
@@ -3221,7 +3190,7 @@ class DshConnection implements ProviderConnection {
       // Reopen key: DSH persists the session under this exact id, so a plugin
       // reload or daemon restart resumes it. `data.sessionId` is DSH's id, which
       // stays the native one when an imported session is reopened.
-      persistence: { version: 1, data: { sessionId: dshSessionId } },
+      persistence: sessionPersistence(dshSessionId, sourceDigest),
       ...(config.title === undefined ? {} : { title: config.title }),
     });
     // `#emit` calls the listeners synchronously, and the daemon's `session.opened`
@@ -3232,6 +3201,20 @@ class DshConnection implements ProviderConnection {
     this.#assertOpening(sessionId, opening, session);
     this.#emit({ type: "session.config", sessionId, config: session.configState() });
     this.#assertOpening(sessionId, opening, session);
+    if (input.persistence && isRecord(input.persistence.data) && !Object.hasOwn(input.persistence.data, "sourceDigest")) {
+      this.#emit({
+        type: "session.notice",
+        sessionId,
+        notice: {
+          id: `dsh-persistence-migration-${sessionId}`,
+          severity: "info",
+          title: LOCALE === "en"
+            ? "This older session is now linked to the current DSH home and profile for archive and restore."
+            : "旧会话已绑定到本次打开的 DSH 目录和配置，归档和恢复时将核对来源。",
+        },
+      });
+      this.#assertOpening(sessionId, opening, session);
+    }
     // Rebuild the native subagent tree on every open (a fresh `skip` or a reopen
     // `replay`) **before** readiness is published. It reads DSH's durable catalog
     // and child logs; it never creates an agent, and a fresh session simply has
@@ -3310,21 +3293,8 @@ class DshConnection implements ProviderConnection {
    * A handle we cannot resolve fails loudly: reporting success for an archive
    * that did nothing is exactly the bug this replaces.
    */
-  async #setArchived(persistence: unknown, archived: boolean): Promise<void> {
-    const data = isRecord(persistence) ? persistence["data"] : undefined;
-    const dshSessionId =
-      isRecord(data) && typeof data["sessionId"] === "string" ? data["sessionId"] : "";
-    if (dshSessionId === "") {
-      throw new Error(
-        `cannot ${archived ? "archive" : "unarchive"}: the persistence handle names no DSH session`,
-      );
-    }
+  async #setArchived(persistence: ProviderPersistence, archived: boolean): Promise<void> {
     const verb = archived ? "archive" : "unarchive";
-    const reasons: string[] = [];
-    const note = (via: string, error: unknown): void => {
-      reasons.push(messageOf(error));
-      process.stderr.write(`[${PROVIDER_ID}] ${verb} via ${via} failed: ${messageOf(error)}\n`);
-    };
     // **The write must land in the process that answers the gate.** DSH's
     // `archived-session-gate` reads `workspaceRegistry.archivedSessionIds` from
     // the memory of the process that runs the step (`archived-session-gate.js`
@@ -3338,80 +3308,26 @@ class DshConnection implements ProviderConnection {
     // - Writing from a process that does NOT own the session leaves the owner
     //   stale: every later turn of that session is rejected as `blocked` with no
     //   model request, which Paseo shows as "the turn ended with blocked".
-    // - Therefore the owner carries the write, and **nothing is ever killed to
-    //   make that true.** Under one-process-multi-session every session shares one
-    //   child, so the old "discard the parked process" step here would have killed
-    //   every other open conversation along with it. The discard calls are gone;
-    //   the tiers below only ever *add* a carrier.
-    //
-    // Tier 1 — the open session that holds this DSH session (the root itself, or
-    // its native child, which has no process of its own).
-    const ordered = [...this.#sessions.values()].sort(
-      (a, b) => Number(b.holdsDshSession(dshSessionId)) - Number(a.holdsDshSession(dshSessionId)),
-    );
-    const holder = ordered.find((session) => session.holdsDshSession(dshSessionId));
-    if (holder !== undefined) {
-      try {
-        await holder.archiveDshSession(dshSessionId, archived);
-        return;
-      } catch (error) {
-        // A rescued failure still means this process did not do it, so it is
-        // reported rather than swallowed; the reasons are also what the caller
-        // sees if every attempt fails.
-        note(holder.dshId, error);
-      }
-    }
-    // Tier 2 — any other open root. DSH's registry is process-global, so a root
-    // that already has a process can carry the request for a session it does not
-    // hold. This is what lets a native child be archived through its root, and
-    // what honours the common "Paseo closed it, then archived it" order.
-    for (const session of ordered) {
-      if (session === holder) continue;
-      try {
-        await session.archiveDshSession(dshSessionId, archived);
-        return;
-      } catch (error) {
-        note(session.dshId, error);
-      }
-    }
-    // Tier 3 — the shared pool process, even when no provider session is attached
-    // to it right now (every session closed but the delayed shutdown has not run
-    // yet). `DshProcess.setArchived` does not require the session to be attached:
-    // the bridge's `applyArchived` handler uses the process-wide
-    // `workspaceRegistry` (see `paseo/archive` in `dsh-bridge/lib/server.js`),
-    // and that request is not gated on `initialize` (only `prompt` is — same
-    // file, the `initialize` check in its request dispatcher). Using the pool
-    // here is what keeps the write inside the one process that answers the gate.
-    // (Symbol names, not line numbers: `server.js` changes far more often than
-    // this comment and the numbers had already drifted.)
+    await this.#awaitPoolSpawn();
     const pooled = this.#livePoolProcess();
-    if (pooled !== undefined) {
-      try {
+    if (pooled !== undefined && this.#poolEnv !== undefined) {
+      const { sourceDigest } = sessionStore(this.#poolEnv);
+      const data = persistence.data;
+      if (isRecord(data) && data.sourceDigest === sourceDigest) {
+        const dshSessionId = persistentSessionId(persistence, sourceDigest, "archive");
         const result = await pooled.setArchived(dshSessionId, archived);
-        if (!result.available) throw new Error(result.error?.message ?? `${verb} failed`);
+        if (!result.available) {
+          throw new Error(`cannot ${verb} ${dshSessionId}: ${result.error?.message ?? `${verb} failed`}`);
+        }
         return;
-      } catch (error) {
-        note("the shared process", error);
       }
     }
-    // Tier 4 — a throwaway runtime, only when **no live process can carry it**.
-    // That is the only case where writing outside the pool is safe: the next
-    // spawn reads the archive set from DSH's storage (`dsh-workspace/lib/index.js:379-384`,
-    // `Service.init`), so it cannot inherit a stale snapshot. A live pool makes
-    // this tier unreachable on purpose — a probe write while the pool was alive
-    // would desync the very process that answers the gate, and the fallback for
-    // *that* used to be killing it (which is exactly what this rewrite forbids).
-    if (pooled !== undefined) {
-      throw new Error(
-        `cannot ${verb} ${dshSessionId}: the shared DeepSeek Harness process refused it (${reasons.join("; ")}); `
-          + "it was not retried in a throwaway runtime because that would leave the shared process on a stale archive set",
-      );
-    }
+    const { env, sourceDigest } = sessionStore();
+    const dshSessionId = persistentSessionId(persistence, sourceDigest, "archive");
     try {
-      await applyArchivedStandalone(dshSessionId, archived, this.#probeAccess());
+      await applyArchivedStandalone(dshSessionId, archived, this.#probeAccess(undefined, env));
     } catch (error) {
-      reasons.push(messageOf(error));
-      throw new Error(`cannot ${verb} ${dshSessionId}: ${reasons.join("; ")}`);
+      throw new Error(`cannot ${verb} ${dshSessionId}: ${messageOf(error)}`);
     }
   }
 
@@ -3497,31 +3413,7 @@ class DshConnection implements ProviderConnection {
  */
 const CONNECTIONS = new Set<DshConnection>();
 
-/**
- * Shared children **this process** is currently serving, by pid.
- *
- * The on-disk record is per DSH home and profile, which is the right granularity
- * across processes but one level too coarse inside this one: every provider
- * connection owns its own pool, so two live connections legitimately serve two
- * children (a harness opens a second connection while the first is in use, and
- * nothing in the SDK promises one at a time — see {@link CONNECTIONS}). A
- * successor must wait for an *orphan*, and a pid another live connection of this
- * very process is serving is not one: waiting on it would stall that connection's
- * open behind a process that is not going away.
- *
- * Kept here (module scope) rather than on the connection because the waiting
- * connection is a different object from the one being waited for.
- */
-const SERVING_SHARED_DSH = new Set<number>();
-
-/*
- * There is deliberately no second registry here. A child this process has stopped
- * serving is covered by the record's `ownerPid === process.pid`: `reclaimPreviousSharedDsh`
- * treats a record owned by this process as "never signal, wait only", which is
- * exactly the retiring case (the pool owns its teardown and has already waited for
- * it). A `RETIRING` set would be a second source of truth for the same fact and
- * was, in fact, only ever written.
- */
+const SERVING_SHARED_DSH = new Map<string, { child: DshProcess; retiring: boolean }>();
 
 /**
  * Live event-driven subscribers for cross-turn `subagent` / `subagent_fork`
@@ -3856,11 +3748,12 @@ export async function controlAgentGoal(
   agentId: string,
   action: GoalAction,
   objective?: string,
+  expected?: Pick<GoalState, "id" | "revision">,
 ): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
   for (const connection of CONNECTIONS) {
     const session = connection.sessionForAgent(agentId);
     if (session === undefined) continue;
-    return await session.controlGoal(action, objective);
+    return await session.controlGoal(action, objective, expected);
   }
   return {
     ok: false,
@@ -3931,6 +3824,7 @@ async function inspectDshInstallation({ signal }: { signal: AbortSignal }): Prom
 }
 
 export interface DshProviderOptions {
+  goalNotifications?: DshSessionOptions["goalNotifications"];
   /**
    * ID of the plugin that registers this provider. Paseo accepts a plugin's
    * timeline items only under that plugin's own ID, so a plugin that reuses
@@ -3957,7 +3851,7 @@ export function createDshProvider(options: DshProviderOptions = {}): ProviderReg
     },
     async connect(request) {
       const capabilities = negotiateProviderCapabilities(request.capabilities, CAPABILITIES);
-      const connection = new DshConnection(capabilities, pluginId);
+      const connection = new DshConnection(capabilities, pluginId, options.goalNotifications);
       // Registered here rather than in the constructor so a connection that is
       // never handed to the daemon cannot be observed; `close()` deregisters it,
       // which is what keeps a reload from leaving dead connections behind for

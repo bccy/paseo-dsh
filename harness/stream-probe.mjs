@@ -27,6 +27,7 @@ import { resolveDshCommand } from "../paseo-plugin/server/dsh-command.mjs";
 
 const require = createRequire(import.meta.url);
 const { announceDshHome, prepareDshHome } = require("./isolated-dsh-home.cjs");
+const { classifyRouteOutcome, projectTimelineLikePaseo } = require("./harness-gates.cjs");
 
 const PROFILE = process.env.DSH_PASEO_PROFILE ?? "paseo";
 const positional = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));
@@ -55,13 +56,20 @@ const pending = new Map();
 let nextId = 1;
 let buffer = "";
 const startedAt = Date.now();
-const deltas = [];
+const snapshots = new Map();
+let deltas = [];
 let durable = null;
 let durableAt = -1;
-let turnCompleted = false;
+let prompting = false;
+const beforeReceipt = [];
+let promptMessageId = null;
+let openTurn = null;
+let targetTurn = null;
+let turnEnd = null;
+let deadline = Infinity;
 let failed = null;
 
-const at = () => ((Date.now() - startedAt) / 1000).toFixed(2).padStart(6);
+const at = (elapsed = Date.now() - startedAt) => (elapsed / 1000).toFixed(2).padStart(6);
 
 function send(frame) {
   child.stdin.write(`${JSON.stringify(frame)}\n`);
@@ -78,40 +86,70 @@ function request(method, params, timeoutMs = 180000) {
   });
 }
 
-function handleFrame(frame) {
-  const method = frame.method;
-  if (method === "session.event") {
-    const { event } = frame.params;
-    if (event?.type === "paseo/assistant-delta") {
-      const { text = "", reasoning = "", turn = 0, step = 0 } = event.data ?? {};
+function observe(event, elapsed) {
+  if (turnEnd !== null) return;
+  const { turn, step } = event?.data ?? {};
+  if (targetTurn === null) {
+    if (event?.type === "turn/start") openTurn = Number.isSafeInteger(turn) ? turn : null;
+    if (event?.type === "turn/end" && turn === openTurn) openTurn = null;
+    if (event?.type === "user/message" && event.data?.id === promptMessageId) {
+      if (openTurn === null) failed = "prompt user/message outside an open turn";
+      else targetTurn = openTurn;
+    }
+    return;
+  }
+  if (turn === targetTurn) {
+    if (event.type === "turn/end") {
+      const reason = event.data.reason;
+      turnEnd = reason?.kind ?? "unknown";
+      if (turnEnd === "error") failed = reason.error?.message ?? "turn error";
+      return;
+    }
+    if (!Number.isSafeInteger(step)) return;
+    if (event.type === "assistant/attempt") {
+      snapshots.delete(step);
+      return;
+    }
+    if (event.type === "paseo/assistant-delta") {
+      const { text = "", reasoning = "" } = event.data;
+      if (typeof text !== "string" || typeof reasoning !== "string") {
+        failed = "invalid assistant snapshot";
+        return;
+      }
+      if (event.data.text === "" && snapshots.get(step)?.some((delta) => delta.text)) {
+        failed = "assistant text reset to empty";
+      }
       const fields = `${reasoning !== "" ? "r" : ""}${text !== "" ? "t" : ""}` || "-";
-      deltas.push({ at: Date.now() - startedAt, text, reasoning, turn, step, fields });
+      if (fields === "-") return;
+      if (!snapshots.has(step)) snapshots.set(step, []);
+      snapshots.get(step).push({ at: elapsed, text, reasoning, turn, step, fields });
       console.log(
-        `  ${at()}s  delta[${fields}]  r=${String(reasoning.length).padStart(5)} t=${String(text.length).padStart(5)}  ${JSON.stringify(text.slice(-30))}`,
+        `  ${at(elapsed)}s  delta[${fields}]  r=${String(reasoning.length).padStart(5)} t=${String(text.length).padStart(5)}  ${JSON.stringify(text.slice(-30))}`,
       );
       return;
     }
-    if (event?.type === "assistant/message") {
+    if (event.type === "assistant/message") {
+      deltas = snapshots.get(step) ?? [];
+      snapshots.delete(step);
+      if (event.data.interrupted) failed = "interrupted assistant message";
       durable = (event.data?.message?.content ?? [])
         .filter((b) => b.type === "text")
         .map((b) => b.text ?? "")
         .join("");
-      // Stamped here, on arrival. Reading the clock at assertion time measured
-      // how long the *check* took — it waits for the turn to end and then sleeps
-      // 500 ms — so "the first delta arrived well before the durable message"
-      // held even when the durable message arrived first.
-      durableAt = Date.now() - startedAt;
-      console.log(`  ${at()}s  DURABLE assistant/message (${durable.length} chars)`);
+      durableAt = elapsed;
+      console.log(`  ${at(elapsed)}s  DURABLE assistant/message (${durable.length} chars)`);
       return;
     }
-    if (event?.type === "turn/end") {
-      turnCompleted = true;
-      return;
-    }
-    return;
   }
-  if (method === "session.status") {
-    if (frame.params?.status === "idle") turnCompleted = true;
+}
+
+function handleFrame(frame) {
+  if (frame.method === "session.event") {
+    const now = Date.now();
+    if (!prompting || frame.params?.sessionId !== sessionId || now >= deadline) return;
+    const { event } = frame.params;
+    if (promptMessageId === null) beforeReceipt.push({ event, elapsed: now - startedAt });
+    else observe(event, now - startedAt);
     return;
   }
   if (frame.id !== undefined && typeof frame.id === "number") {
@@ -123,6 +161,17 @@ function handleFrame(frame) {
   }
 }
 
+function failBridge(error) {
+  failed = error.message;
+  for (const entry of pending.values()) entry.reject(error);
+  pending.clear();
+}
+child.on("error", failBridge);
+child.stdin.on("error", failBridge);
+child.on("close", (code) => {
+  if (turnEnd === null || pending.size > 0) failBridge(new Error(`bridge closed (exit ${code})`));
+});
+
 child.stdout.setEncoding("utf8");
 child.stdout.on("data", (chunk) => {
   buffer += chunk;
@@ -130,11 +179,13 @@ child.stdout.on("data", (chunk) => {
   buffer = lines.pop() ?? "";
   for (const line of lines) {
     if (line.trim() === "") continue;
+    let frame;
     try {
-      handleFrame(JSON.parse(line));
+      frame = JSON.parse(line);
     } catch {
-      /* a non-frame line is DSH noise, not protocol */
+      continue;
     }
+    handleFrame(frame);
   }
 });
 child.stderr.setEncoding("utf8");
@@ -165,31 +216,7 @@ function projectLikePaseo(deltas, turnId) {
       items.push({ type: "assistant_message", id, messageId: id, text: d.text });
     }
   }
-  const snapshots = new Map();
-  const rows = [];
-  for (const item of items) {
-    const previous = snapshots.get(item.id);
-    snapshots.set(item.id, item);
-    const previousText = previous && previous.type === item.type ? previous.text : "";
-    const delta = item.text.startsWith(previousText) ? item.text.slice(previousText.length) : item.text;
-    if (delta.length === 0) continue;
-    const last = rows[rows.length - 1];
-    const sameType = last && last.type === item.type && last.turnId === turnId;
-    const sameId =
-      item.type !== "assistant_message" || item.messageId === undefined || last?.messageId === item.messageId;
-    if (sameType && sameId) {
-      last.text += delta;
-      if (last.messageId === undefined && item.type === "assistant_message") last.messageId = item.messageId;
-    } else {
-      rows.push({
-        type: item.type,
-        text: delta,
-        turnId,
-        ...(item.type === "assistant_message" ? { messageId: item.messageId } : {}),
-      });
-    }
-  }
-  return rows;
+  return projectTimelineLikePaseo(items, turnId);
 }
 
 try {
@@ -198,22 +225,34 @@ try {
   // shared-process bridge refuses a prompt from a session it never initialized.
   await request("initialize", { cwd: process.cwd(), sessionId });
   console.log(`  ${at()}s  prompt (${JSON.stringify(PROMPT.slice(0, 60))}...)`);
-  await request("session/prompt", {
+  prompting = true;
+  const timeoutMs = Number(process.env.DSH_STREAM_TIMEOUT_MS ?? 180000);
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new Error("invalid DSH_STREAM_TIMEOUT_MS");
+  deadline = Date.now() + timeoutMs;
+  const receipt = await request("session/prompt", {
     sessionId,
     contentBlocks: [{ type: "text", text: PROMPT }],
-  });
+  }, timeoutMs);
+  if (typeof receipt?.messageId !== "string" || !receipt.messageId.trim()) {
+    failed = "session/prompt returned no messageId";
+  } else {
+    promptMessageId = receipt.messageId;
+    for (const { event, elapsed } of beforeReceipt) observe(event, elapsed);
+  }
+  beforeReceipt.length = 0;
 
-  const deadline = Date.now() + 180000;
-  while (!turnCompleted && failed === null && Date.now() < deadline) {
+  while (turnEnd === null && failed === null && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 100));
   }
-  await new Promise((r) => setTimeout(r, 500));
 
-  const texts = deltas.map((d) => d.text);
-  const nonDecreasing = texts.every((t, i) => i === 0 || t.startsWith(texts[i - 1]));
+  if (targetTurn === null) failed ??= "no matching prompt user/message in an open turn";
+  const outcome = classifyRouteOutcome({ text: durable, failure: failed, turnEnd, timedOut: turnEnd === null });
+  const texts = deltas.map((delta) => delta.text).filter((text) => text !== "");
+  const nonDecreasing = texts.every((text, index) => index === 0 || text.startsWith(texts[index - 1]));
   const firstAt = deltas[0]?.at ?? -1;
 
   console.log("");
+  check("the target turn completed successfully", outcome.works, `turn=${targetTurn} ${turnEnd ?? outcome.status} ${outcome.error ?? ""}`);
   check(
     "several live snapshots arrived before the durable message",
     deltas.length >= 3,
@@ -226,7 +265,7 @@ try {
   );
   check(
     "the durable message is covered by the last snapshot",
-    durable !== null && deltas.length > 0 && durable.startsWith(texts[texts.length - 1]),
+    Boolean(durable?.trim()) && durable === texts.at(-1),
     durable === null ? "(no durable message)" : `durable=${durable.length} last=${texts[texts.length - 1]?.length ?? 0}`,
   );
   check(
@@ -238,7 +277,7 @@ try {
   // Paseo merges only *adjacent* same-type rows, so the projected result must
   // be one row per type. A frame carrying both halves is fine as long as it is
   // the single transition point; repeated alternation would fragment the answer.
-  const projected = projectLikePaseo(deltas, "turn:1");
+  const projected = projectLikePaseo(deltas, `turn:${targetTurn}`);
   const assistantRows = projected.filter((r) => r.type === "assistant_message");
   const reasoningRows = projected.filter((r) => r.type === "reasoning");
   const both = deltas.filter((d) => d.fields === "rt").length;

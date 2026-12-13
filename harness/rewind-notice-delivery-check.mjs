@@ -16,17 +16,16 @@
  * This file drives the real `PluginAgentClientRegistry`, `AgentManager` and
  * `agent-run-state` from the installed host, with the plugin's own compiled
  * provider connected to them, `harness/fake-dsh-bridge.mjs` underneath as the
- * `dsh` runtime, and a **fake Paseo API** whose `timeline.append` /
- * `timeline.subscribe` / `timeline.refetch` call the host's own methods and
- * event stream. One process, no daemon, no model. It asserts:
+ * `dsh` runtime, and the installed Paseo client API over a local transport.
+ * One process, no daemon, no model. It asserts:
  *
  *   1. a rewind report lands in the daemon's timeline store exactly once, with
  *      the copy the shared table produces;
  *   2. conversation/`both` reports land **after** the host dispatched
- *      `agent.timeline.replacement` — the rebuild before it wipes rows, and the
- *      rebuild after it is what a stale order would have eaten;
+ *      `agent.timeline.rewind` (legacy clients get `agent.timeline.replacement`)
+ *      for the committed retirement of the withdrawn rows;
  *   3. the same holds on a slow host (a 2 s snapshot write and a 5 s timeline
- *      rebuild — both far past the old 300 ms guess);
+ *      retirement — both far past the old 300 ms guess);
  *   4. the row is **not** in the provider history, so a later conversation
  *      rewind cannot resurrect it (the old notice path accumulated old rows);
  *   5. a rewind that happens before the plugin process captured the Paseo API
@@ -94,15 +93,15 @@ const degraded = args.includes("--degraded") || lateReplacement;
 const buildArg = args.find((value) => !value.startsWith("--"));
 
 // ---------------------------------------------------------------------------
-// The `dsh` underneath the plugin: the scripted fake bridge, in `live` mode so
-// a prompt produces real timeline rows. The plugin is required *after* these are
+// The `dsh` underneath the plugin: the scripted fake bridge, in `multi` mode so
+// each prompt produces real timeline rows. The plugin is required *after* these are
 // set: it reads `DSH_BINARY` and pins its display locale at module load, exactly
 // like the daemon's process.
 // ---------------------------------------------------------------------------
 const fakeBridge = join(here, "fake-dsh-bridge.mjs");
-fs.chmodSync(fakeBridge, 0o755);
 process.env.DSH_BINARY = fakeBridge;
-process.env.DSH_FAKE_MODE = "live";
+delete process.env.DSH_FAKE_MODE_FILE;
+process.env.DSH_FAKE_MODE = "multi";
 process.env.DSH_PASEO_LANG = "zh-CN";
 // Never touch the user's live profile: loading the plugin calls
 // `ensurePaseoProfile()`, which rewrites `$DSH_HOME/profiles/<name>`.
@@ -237,16 +236,15 @@ if (registration === undefined) {
 }
 
 // ---------------------------------------------------------------------------
-// The fake Paseo API. Its `append` is the daemon's `appendTimelineItem`, its
-// `subscribe` is the session's live timeline delivery, its `refetch` is the
-// daemon's `fetchTimeline` — i.e. the three host paths the fix depends on.
+// In-process transport for the installed client's timeline API.
 // ---------------------------------------------------------------------------
 const emitted = [];
 const appends = [];
-const replacements = [];
+const retirements = [];
 const subscriptions = new Set();
-let refetches = 0;
+const refetches = [];
 let subscribes = 0;
+let legacyClient = false;
 /** Number of timeline appends the fake Paseo refuses (drives the fallback path). */
 let failAppends = 0;
 /** Set by the mechanism scenario: inject a notice in the receipt's own turn. */
@@ -254,78 +252,70 @@ let probeMode = false;
 let connectionListener;
 
 /** False in the degraded child: the host dispatches, the subscription never sees it. */
-const deliverReplacements = !degraded || lateReplacement;
+const deliverRetirements = !degraded || lateReplacement;
+let injectedNotices = 0;
+
+const hostSession = join(hostAgentDir, "..", "session.js");
+const { Session } = await import(pathToFileURL(hostSession).href);
+const clientEntry = createRequire(hostSession).resolve("@getpaseo/client");
+const { createPaseoApi } = await import(pathToFileURL(clientEntry).href);
+const { DEFAULT_CLIENT_CAPABILITIES } = await import(pathToFileURL(join(dirname(clientEntry), "connection", "index.js")).href);
+const { CLIENT_CAPS } = await import(pathToFileURL(createRequire(hostSession).resolve("@getpaseo/protocol/client-capabilities")).href);
 
 function makePaseo(manager) {
-  const managerUnsubscribe = manager.subscribe((event) => {
-    if (event.type === "timeline_replacement") {
-      const record = { agentId: event.agentId, at: Date.now(), epoch: event.epoch };
-      replacements.push(record);
-      if (!deliverReplacements) return;
-      for (const subscription of subscriptions) {
-        if (subscription.agentId !== event.agentId) continue;
-        subscription.handler({ agentId: event.agentId, event: { type: "replacement", epoch: event.epoch } });
-      }
-      return;
-    }
-    if (event.type !== "agent_stream" || event.event?.type !== "timeline") return;
+  function dispatch(message) {
     for (const subscription of subscriptions) {
-      if (subscription.agentId !== event.agentId) continue;
-      subscription.handler({
-        agentId: event.agentId,
-        event: event.event,
-        ...(event.seq === undefined ? {} : { seq: event.seq }),
-        ...(event.epoch === undefined ? {} : { epoch: event.epoch }),
-        ...(event.timestamp === undefined ? {} : { timestamp: event.timestamp }),
-      });
+      if (subscription.agentId === message.payload.agentId) subscription.handler(message);
     }
-  });
-  return {
-    async dispose() {
-      managerUnsubscribe();
+  }
+  const transport = {
+    agentManager: manager,
+    clientSources: new Map(),
+    appliesRewinds: Session.prototype.appliesRewinds,
+    supports(capability) {
+      if (legacyClient && capability === CLIENT_CAPS.timelineRewindOperations) return false;
+      return DEFAULT_CLIENT_CAPABILITIES[capability] === true;
     },
-    agents: {
-      async list() {
-        throw new Error("the server half must not read the agent directory");
-      },
-      ref(agentId) {
-        return {
-          timeline: {
-            async append(item) {
-              if (failAppends > 0) {
-                failAppends -= 1;
-                throw new Error("p17: the timeline append failed on purpose");
-              }
-              const at = Date.now();
-              const result = await manager.appendTimelineItem(agentId, { ...item, pluginId: PLUGIN_ID });
-              appends.push({ agentId, item, at, result });
-              return result;
-            },
-            async refetch(options) {
-              refetches += 1;
-              const page = manager.fetchTimeline(agentId, {
-                direction: options?.direction ?? "tail",
-                limit: options?.limit ?? 20,
-              });
-              return { ...page, entries: page.rows };
-            },
-            subscribe(handler) {
-              subscribes += 1;
-              const subscription = { agentId, handler };
-              subscriptions.add(subscription);
-              const unsubscribe = () => subscriptions.delete(subscription);
-              unsubscribe.ready = Promise.resolve();
-              unsubscribe.subscriptionId = "sim";
-              unsubscribe.release = async () => {
-                subscriptions.delete(subscription);
-              };
-              return unsubscribe;
-            },
-          },
-        };
-      },
+    emit(message) {
+      retirements.push({ ...message.payload, type: message.type, at: performance.now() });
+      if (deliverRetirements) dispatch(message);
     },
   };
+  manager.subscribe((event) => {
+    if (event.type === "timeline_retirement") {
+      void Session.prototype.deliverTimelineRetirement.call(transport, event);
+    } else if (event.type === "agent_stream" && event.event?.type === "timeline") {
+      dispatch({ type: "agent_stream", payload: event });
+    }
+  });
+  return createPaseoApi({
+    getLastServerInfoMessage: () => null,
+    async appendAgentTimelineItem(agentId, item) {
+      if (failAppends > 0) {
+        failAppends -= 1;
+        throw new Error("p17: the timeline append failed on purpose");
+      }
+      const at = performance.now();
+      const result = await manager.appendTimelineItem(agentId, { ...item, pluginId: PLUGIN_ID });
+      appends.push({ agentId, item, at, result });
+      return result;
+    },
+    async fetchAgentTimeline(agentId, options) {
+      const { rows, ...page } = await manager.fetchTimeline(agentId, options);
+      refetches.push(rows);
+      return { ...page, entries: rows };
+    },
+    subscribeAgentTimeline(agentId, handler) {
+      subscribes += 1;
+      const subscription = { agentId, handler };
+      subscriptions.add(subscription);
+      const unsubscribe = () => subscriptions.delete(subscription);
+      unsubscribe.ready = Promise.resolve();
+      unsubscribe.subscriptionId = "sim";
+      unsubscribe.release = async () => unsubscribe();
+      return unsubscribe;
+    },
+  });
 }
 
 /**
@@ -349,6 +339,7 @@ const wrappedRegistration = {
     connection.send = async (input) => {
       const result = await originalSend(input);
       if (probeMode && input?.type === "session.revert" && connectionListener !== undefined) {
+        injectedNotices += 1;
         connectionListener({
           type: "session.notice",
           sessionId: input.sessionId,
@@ -401,30 +392,24 @@ const manager = new AgentManager({
 });
 const paseo = makePaseo(manager);
 
-/** The plugin timeline rows the daemon's timeline store holds for one agent. */
-function reportRows(agentId) {
-  return manager.timelineStore
-    .getRows(agentId)
-    .filter((row) => row.item.type === "plugin" && row.item.kind === REWIND_NOTICE_KIND);
+function isReport(row) {
+  return row.item.type === "plugin" && row.item.kind === REWIND_NOTICE_KIND && row.item.pluginId === PLUGIN_ID;
 }
-function describeRows(agentId) {
-  const rows = manager.timelineStore
-    .getRows(agentId)
-    .map((row) => (row.item.type === "plugin" ? `plugin(${row.item.data?.message})` : row.item.type));
-  const joined = rows.join(" | ") || "(no rows)";
-  return joined.length > 260 ? `${joined.slice(0, 257)}…` : joined;
+async function readTimeline() {
+  const rows = await manager.getTimelineRows(agent.id);
+  const reports = rows.filter(isReport);
+  const joined = rows.map(({ item }) => item.type === "plugin" ? `plugin(${item.data?.message})` : item.type).join(" | ");
+  const detail = joined.length > 260 ? `${joined.slice(0, 257)}…` : joined || "(no rows)";
+  return { rows, reports, detail };
 }
 async function waitFor(predicate, timeoutMs = 4000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
-    const value = predicate();
+    const value = await predicate();
     if (value) return value;
     await sleep(10);
   }
   return undefined;
-}
-function reportFor(agentId) {
-  return reportRows(agentId)[0];
 }
 
 const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-rewind-append-cwd-"));
@@ -441,54 +426,53 @@ process.on("exit", () => {
 // ---------------------------------------------------------------------------
 const agent = await manager.createAgent({ provider: registration.id, cwd }, undefined, { env: {} });
 await sleep(200);
-await manager.runAgent(agent.id, "hello", {});
-const userRow = manager.timelineStore.getRows(agent.id).find((row) => row.item.type === "user_message");
-if (userRow === undefined) {
-  console.error("the fake prompt produced no user row; cannot drive a rewind");
-  process.exit(2);
-}
-const messageId = userRow.item.messageId;
 const session = manager.agents.get(agent.id).session;
-
-/**
- * A fresh revert token for a follow-up rewind.
- *
- * The fake bridge answers one prompt with a scripted turn; a second prompt has
- * no turn events to resolve against. The host's own contract for a rewind is
- * `PluginAgentSession.revert(messageId)`, which only needs a token in its map —
- * so a unique id is registered there directly. The host then treats it exactly
- * like a message id it translated from provider history: the receipt, the
- * rebuild and the replacement are all real host code paths.
- */
-let tokenSeq = 0;
-function freshRevertToken() {
-  tokenSeq += 1;
-  const messageId = `p17-message-${String(tokenSeq)}`;
-  const tokens = session.revertTokens;
-  if (!(tokens instanceof Map)) throw new Error("the host session no longer exposes revertTokens");
-  tokens.set(messageId, { messageId });
-  return messageId;
+let promptSeq = 0;
+async function freshTarget() {
+  const text = `rewind prompt ${++promptSeq}`;
+  await manager.runAgent(agent.id, text, {});
+  const { rows, detail } = await readTimeline();
+  const user = rows.find(({ item }) => item.type === "user_message" && item.text === text);
+  if (!user?.item.messageId || !rows.some((row) => row.item.type === "assistant_message" && row.seqStart > user.seqStart)) {
+    throw new Error(`No completed prompt for ${text}: ${detail}`);
+  }
+  return user.item.messageId;
 }
+const messageId = await freshTarget();
+
+let retirementDelayMs = 0;
+const completeRewind = manager.timeline.completeRewind.bind(manager.timeline);
+manager.timeline.completeRewind = async (...args) => {
+  if (retirementDelayMs) await sleep(retirementDelayMs);
+  return completeRewind(...args);
+};
 
 /** Rewind, then wait until the plugin row for that rewind settles. */
 async function rewindAndWait(scope, label, targetMessageId = messageId) {
   const before = appends.length;
-  const replacementBefore = replacements.length;
-  const started = Date.now();
+  const retirementBefore = retirements.length;
+  const started = performance.now();
   await manager.rewind(agent.id, targetMessageId, scope);
-  const resolvedAt = Date.now();
-  const appended = await waitFor(() => (appends.length > before ? appends[appends.length - 1] : undefined));
+  const appended = await waitFor(() => appends[before], scope === "files" ? 4000 : appendModule.REWIND_REPLACEMENT_TIMEOUT_MS + 3000);
+  const retirement = retirements[retirementBefore];
+  if (scope !== "files" && !degraded) {
+    const expected = legacyClient ? "agent.timeline.replacement" : "agent.timeline.rewind";
+    check(`${label} dispatched ${expected}`, retirement?.type === expected && retirement.agentId === agent.id);
+    check(`${label} appended once after the host commit without a timeout`,
+      retirement !== undefined && appended !== undefined && appended.at >= retirement.at
+        && appended.at - started < appendModule.REWIND_REPLACEMENT_TIMEOUT_MS
+        && appends.length === before + 1 && subscriptions.size === 0,
+      `${appends.length - before} append(s), ${subscriptions.size} subscription(s) left, append +${Math.round(appended?.at - started)}ms`);
+  }
   return {
-    label,
-    scope,
     startedAt: started,
-    resolvedAt,
     appended,
-    replacement: replacements[replacementBefore],
+    retirement,
+    ...await readTimeline(),
   };
 }
 
-console.log(`\nscenario: ${degraded ? "degraded (no timeline replacement)" : "normal"}`);
+console.log(`\nscenario: ${lateReplacement ? "late retirement" : degraded ? "missed retirement" : "normal"}`);
 
 // ---------------------------------------------------------------------------
 // 0. Before any hook/RPC captured a handle: the report must be queued, not
@@ -504,10 +488,11 @@ if (!degraded) {
   );
   await manager.rewind(agent.id, messageId, "files");
   await sleep(300);
+  const queued = await readTimeline();
   check(
     "a report with no handle is queued, not appended and not lost",
-    reportRows(agent.id).length === 0 && appendModule.hasPaseoHandle() === false,
-    describeRows(agent.id),
+    queued.reports.length === 0 && appendModule.hasPaseoHandle() === false,
+    queued.detail,
   );
   // The real host hands the handle to every lifecycle hook. Model the first
   // turn hook firing after the rewind.
@@ -516,11 +501,11 @@ if (!degraded) {
   if (typeof turnHook === "function") {
     turnHook({ agent: { id: agent.id }, turnId: null }, { paseo, signal: new AbortController().signal });
   }
-  const flushed = await waitFor(() => reportFor(agent.id));
+  const flushed = await waitFor(async () => (await readTimeline()).reports[0]);
   check(
     "the queued report is appended once a callback captures the handle",
-    flushed !== undefined,
-    describeRows(agent.id),
+    flushed !== undefined && await waitFor(() => appends.length === 1) === true,
+    (await readTimeline()).detail,
   );
   check(
     "…and it carries the scope's copy",
@@ -539,138 +524,135 @@ if (!degraded) {
   const direct = await rewindAndWait("files", "files after arm");
   check(
     "a files report is appended with the handle already captured",
-    direct.appended !== undefined,
-    describeRows(agent.id),
+    direct.appended !== undefined && direct.appended.item.data.message === FILES_REPORT,
+    direct.detail,
   );
   check(
     "…exactly one report row is on the timeline",
-    reportRows(agent.id).length === 1,
-    describeRows(agent.id),
+    direct.reports.length === 1,
+    direct.detail,
   );
   check(
     "…and a second files rewind replaces it instead of stacking",
-    reportRows(agent.id).length === 1,
-    describeRows(agent.id),
+    direct.reports.length === 1 && flushed?.item.id === REWIND_NOTICE_ITEM_ID
+      && direct.reports[0].item.id === REWIND_NOTICE_ITEM_ID
+      && direct.reports[0].item.data.noticeId !== flushed.item.data.noticeId
+      && direct.reports[0].item.data.noticeId === direct.appended?.item.data.noticeId,
+    direct.detail,
   );
 }
 
 // ---------------------------------------------------------------------------
-// 2. Conversation rewind: the row must land after the rebuild's replacement.
+// 2. Conversation rewind: the row must land after retirement.
 // ---------------------------------------------------------------------------
 if (!degraded) {
   console.log("\nconversation rewind");
   const result = await rewindAndWait("conversation", "conversation");
-  const row = reportFor(agent.id);
-  check("the conversation report reached the timeline", row !== undefined, describeRows(agent.id));
+  const row = result.reports[0];
+  check("the conversation report reached the timeline", row !== undefined, result.detail);
   check(
-    "…after the host dispatched the timeline replacement",
-    result.replacement !== undefined && result.appended !== undefined && result.appended.at >= result.replacement.at,
-    result.replacement === undefined || result.appended === undefined
-      ? "missing replacement or append"
-      : `append +${String(result.appended.at - result.replacement.at)}ms after replacement`,
+    "…after the host dispatched the retirement",
+    result.appended !== undefined && result.retirement !== undefined
+      && result.appended.result.seq > result.retirement.seq && result.appended.at >= result.retirement.at,
+    result.detail,
   );
   check(
     "…with the conversation copy",
     row?.item.data?.message === CONVERSATION_REPORT,
     JSON.stringify(row?.item.data?.message),
   );
-  const rows = manager.timelineStore.getRows(agent.id);
   check(
     "the withdrawn conversation is gone from the rebuilt timeline",
-    !rows.some((candidate) => candidate.item.type === "assistant_message"),
-    rows.map((candidate) => candidate.item.type).join(" | "),
+    !result.rows.some(({ item }) => item.type === "assistant_message" || item.type === "user_message"),
+    result.detail,
   );
-  // The host's provider history is a `PluginSessionHistory`, not an array
-  // (Paseo 0.16 / PR #7675): `read(provider)` replays the canonical timeline
-  // items in order. Calling `.some` on the object itself threw here, before this
-  // assertion could run — the report row never entered provider history either
-  // way, but "the check crashed" is not evidence for it.
-  const historyHasRow = session.history.read(session.provider).some(
+  const history = await Array.fromAsync(session.streamHistory());
+  const historyHasRow = history.some(
     (event) => event.type === "timeline" && event.item.type === "plugin",
   );
   check("the report row never entered the provider history", historyHasRow === false);
+  check("the replayed provider history also excludes the withdrawn answer",
+    !history.some((event) => event.type === "timeline" && event.item.type === "assistant_message"));
 
   // 3. A second conversation rewind: the rebuild must not resurrect the first
   //    report, and the new one replaces it.
   const firstNoticeId = row?.item.data?.noticeId;
   await sleep(50);
-  const secondMessageId = freshRevertToken();
-  const second = await rewindAndWait("conversation", "conversation again", secondMessageId);
-  const rowsAfter = reportRows(agent.id);
+  const secondMessageId = await freshTarget();
+  legacyClient = true;
+  const second = await rewindAndWait("conversation", "conversation again (legacy client)", secondMessageId);
+  legacyClient = false;
+  const rowsAfter = second.reports;
   check(
     "a later conversation rewind shows exactly one report row (no accumulation)",
     rowsAfter.length === 1,
-    describeRows(agent.id),
+    second.detail,
   );
   check(
     "…and it is the new report, not the previous one resurrected",
-    rowsAfter[0]?.item.data?.noticeId !== undefined && rowsAfter[0]?.item.data?.noticeId !== firstNoticeId,
+    firstNoticeId !== undefined && rowsAfter[0]?.item.data?.noticeId !== undefined
+      && rowsAfter[0].item.data.noticeId !== firstNoticeId
+      && rowsAfter[0].item.data.noticeId === second.appended?.item.data.noticeId
+      && rowsAfter[0].item.id === REWIND_NOTICE_ITEM_ID && row.item.id === REWIND_NOTICE_ITEM_ID,
     `first=${String(firstNoticeId)} second=${String(rowsAfter[0]?.item.data?.noticeId)}`,
   );
   check(
     "…the old delivery path left no rewind notification in the rebuilt timeline",
-    !manager.timelineStore
-      .getRows(agent.id)
-      .some((candidate) => candidate.item.type === "notification" && rewindNoticeTone(String(candidate.item.message ?? "")) !== undefined),
-    describeRows(agent.id),
+    !second.rows.some((candidate) => candidate.item.type === "notification" && rewindNoticeTone(String(candidate.item.message ?? "")) !== undefined),
+    second.detail,
   );
-  void second;
 
   // 4. `both`: same rebuild, different copy.
   console.log("\nboth rewind");
-  const bothMessageId = freshRevertToken();
+  const bothMessageId = await freshTarget();
+  const beforeBoth = emitted.length;
   const both = await rewindAndWait("both", "both", bothMessageId);
-  const bothRow = reportFor(agent.id);
-  check("the both report reached the timeline", bothRow !== undefined, describeRows(agent.id));
+  const bothRow = both.reports[0];
+  check("the both report reached the timeline", bothRow !== undefined, both.detail);
   check(
-    "…after the replacement",
-    both.replacement !== undefined && both.appended !== undefined && both.appended.at >= both.replacement.at,
-    both.replacement === undefined || both.appended === undefined
-      ? "missing replacement or append"
-      : `append +${String(both.appended.at - both.replacement.at)}ms after replacement`,
+    "…after the retirement",
+    both.retirement !== undefined && both.appended !== undefined && both.appended.at >= both.retirement.at
+      && both.appended.result.seq > both.retirement.seq && bothRow?.item.data.noticeId === both.appended.item.data.noticeId,
+    both.detail,
   );
   check(
     "…with the both copy (the fake receipt has no file half)",
     bothRow?.item.data?.message === BOTH_REPORT,
     JSON.stringify(bothRow?.item.data?.message),
   );
-  check("…exactly one report row", reportRows(agent.id).length === 1, describeRows(agent.id));
+  check("…exactly one report row", both.reports.length === 1, both.detail);
 
   // 5. The canary is unchanged: still sent before the receipt, still not a
   //    report row (it is a notice, and the report path never emits one).
-  const canaryEvents = emitted.filter(
+  const canaryIndex = emitted.slice(beforeBoth).findIndex(
     (entry) => entry.event.type === "session.notice" && String(entry.event.notice?.title ?? "").startsWith(CANARY_PREFIX),
   );
-  check("the rewind canary is still emitted", canaryEvents.length > 0, `${String(canaryEvents.length)} notices`);
+  const receiptIndex = emitted.slice(beforeBoth).findIndex(({ event }) => event.type === "request.completed");
+  check("the rewind canary is still emitted before the receipt", canaryIndex >= 0 && receiptIndex > canaryIndex);
 }
 
 // ---------------------------------------------------------------------------
-// 6. Slow host: a 2 s snapshot write and a 5 s timeline rebuild, both far past
-//    the old 300 ms guess. The row must still land after the replacement.
+// 6. Slow host: a 2 s snapshot write and a 5 s retirement.
 // ---------------------------------------------------------------------------
 if (!degraded) {
-  console.log("\nslow host (2 s snapshot write, 5 s timeline rebuild)");
+  console.log("\nslow host (2 s snapshot write, 5 s retirement)");
+  const slowMessageId = await freshTarget();
   snapshotWriteMs = 2000;
-  const originalStreamHistory = session.streamHistory.bind(session);
-  session.streamHistory = async function* slowHistory() {
-    await sleep(5000);
-    yield* originalStreamHistory();
-  };
+  retirementDelayMs = 5000;
   try {
-    const slowMessageId = freshRevertToken();
     const slow = await rewindAndWait("conversation", "slow conversation", slowMessageId);
-    const row = reportFor(agent.id);
-    check("the slow host's report still reached the timeline", row !== undefined, describeRows(agent.id));
+    const row = slow.reports[0];
+    check("the slow host's report still reached the timeline", row !== undefined
+      && row.item.data.noticeId === slow.appended?.item.data.noticeId, slow.detail);
     check(
-      "…after the slow rebuild's replacement, not before it",
-      slow.replacement !== undefined && slow.appended !== undefined && slow.appended.at >= slow.replacement.at,
-      slow.replacement === undefined || slow.appended === undefined
-        ? "missing replacement or append"
-        : `replacement +${String(slow.replacement.at - slow.startedAt)}ms, append +${String(slow.appended.at - slow.replacement.at)}ms after it`,
+      "…after the slow retirement, not before it",
+      slow.retirement !== undefined && slow.appended !== undefined && slow.appended.at >= slow.retirement.at
+        && slow.retirement.at - slow.startedAt >= 6900,
+      `retired after ${Math.round(slow.retirement?.at - slow.startedAt)}ms`,
     );
-    check("…exactly one report row", reportRows(agent.id).length === 1, describeRows(agent.id));
+    check("…exactly one report row", slow.reports.length === 1, slow.detail);
   } finally {
-    session.streamHistory = originalStreamHistory;
+    retirementDelayMs = 0;
     snapshotWriteMs = 3;
   }
 }
@@ -683,11 +665,12 @@ if (!degraded) {
 // ---------------------------------------------------------------------------
 if (!degraded) {
   console.log("\nappend failure: the fallback notice is marked, not legacy");
+  const fallbackMessageId = await freshTarget();
   const before = emitted.length;
   failAppends = 1;
   try {
-    const fallbackMessageId = freshRevertToken();
     await manager.rewind(agent.id, fallbackMessageId, "files");
+    check("the files report reached the failing append", await waitFor(() => failAppends === 0) === true);
   } finally {
     failAppends = 0;
   }
@@ -733,14 +716,10 @@ if (!degraded) {
   check("a fresh report module has no Paseo API handle", freshAppend.hasPaseoHandle() === false);
   const raceDelivery = freshAppend.beginRewindReport(agent.id, "conversation");
   freshAppend.capturePaseo(paseo);
+  const raceMessageId = await freshTarget();
   const appendsBefore = appends.length;
-  const replacementsBefore = replacements.length;
-  const raceMessageId = freshRevertToken();
-  const originalStreamHistory = session.streamHistory.bind(session);
-  session.streamHistory = async function* slowRaceHistory() {
-    await sleep(3000);
-    yield* originalStreamHistory();
-  };
+  const retirementsBefore = retirements.length;
+  retirementDelayMs = 3000;
   try {
     const rewindPromise = manager.rewind(agent.id, raceMessageId, "conversation");
     // Deliver while the host's rebuild is still running: this is the window the
@@ -757,24 +736,24 @@ if (!degraded) {
       `${String(subscribes - subscribesBeforeDeliver)} subscription(s) at deliver time`,
     );
     await rewindPromise;
-    const raceAppends = await waitFor(() =>
-      appends.length > appendsBefore ? appends.slice(appendsBefore) : undefined,
-    );
-    const replacement = replacements[replacementsBefore];
-    check("the host dispatched the replacement for the race rewind", replacement !== undefined);
+    await waitFor(() => appends.length >= appendsBefore + 2, appendModule.REWIND_REPLACEMENT_TIMEOUT_MS + 1000);
+    const raceAppends = appends.slice(appendsBefore);
+    const retirement = retirements[retirementsBefore];
+    check("the host dispatched the retirement for the race rewind", retirement?.type === "agent.timeline.rewind");
+    check("both listeners observed the retirement without timing out", subscriptions.size === 0);
     check(
       "…no report row was appended before it (the old blind append)",
-      raceAppends !== undefined
-        && raceAppends.length > 0
-        && raceAppends.every((entry) => entry.at >= (replacement?.at ?? 0)),
-      raceAppends === undefined
-        ? "no appends"
-        : raceAppends.map((entry) => `${String(entry.at - (replacement?.at ?? 0))}ms`).join(", "),
+      raceAppends.length === 2 && retirement !== undefined
+        && raceAppends.every((entry) => entry.at >= retirement.at && entry.result.seq > retirement.seq),
+      `${raceAppends.length} append(s)`,
     );
     await sleep(100);
-    check("…the report row is on the timeline", reportRows(agent.id).length === 1, describeRows(agent.id));
+    const race = await readTimeline();
+    check("…the report row is on the timeline", race.reports.length === 1
+      && race.reports[0].item.data.noticeId === raceAppends.at(-1)?.item.data.noticeId, race.detail);
   } finally {
-    session.streamHistory = originalStreamHistory;
+    raceDelivery.cancel();
+    retirementDelayMs = 0;
   }
 }
 
@@ -786,36 +765,26 @@ if (!degraded) {
 if (degraded) {
   console.log(
     lateReplacement
-      ? "\ntimeline replacement arrives after the timeout (slow rebuild)"
-      : "\ntimeline replacement never dispatched",
+      ? "\ntimeline retirement arrives after the timeout"
+      : "\ntimeline retirement withheld from the subscriber",
   );
-  // The host dispatches the replacement; the fake subscription is what never
-  // receives it in `--degraded` (`deliverReplacements` is false there). The handle
-  // is captured through the arm RPC — the path a freshly loaded client bundle uses.
   const arm = rpcHandlers.get("rewind.notice.arm");
   if (typeof arm === "function") arm({}, { paseo });
   check("the arm RPC captured the handle before the rewind", appendModule.hasPaseoHandle() === true);
   // `--degraded-late` models a host whose rebuild finishes after the timeout: the
   // row is appended before the rebuild wipes it, so the verification has to
   // re-append it.
-  const originalStreamHistory = session.streamHistory.bind(session);
-  if (lateReplacement) {
-    session.streamHistory = async function* slowLateHistory() {
-      await sleep(3000);
-      yield* originalStreamHistory();
-    };
-  }
+  if (lateReplacement) retirementDelayMs = 3000;
   try {
     const before = appends.length;
-    const replacementsBefore = replacements.length;
-    const refetchesBefore = refetches;
-    const started = Date.now();
-    const degradedMessageId = freshRevertToken();
-    await manager.rewind(agent.id, degradedMessageId, "conversation");
+    const started = performance.now();
+    await manager.rewind(agent.id, messageId, "conversation");
+    const retirement = retirements[0];
+    check("the host committed the conversation rewind", retirement?.type === "agent.timeline.rewind");
     const appended = await waitFor(() => (appends.length > before ? appends[before] : undefined), 6000);
     check(
       "the report is appended after the replacement timeout",
-      appended !== undefined,
+      appended !== undefined && appended.at - started >= appendModule.REWIND_REPLACEMENT_TIMEOUT_MS - 2,
       `appended after ${String(appended === undefined ? -1 : appended.at - started)}ms`,
     );
     check(
@@ -824,17 +793,18 @@ if (degraded) {
       `timeout ${String(appendModule.REWIND_REPLACEMENT_TIMEOUT_MS)}ms`,
     );
     if (lateReplacement) {
-      const replacement = replacements[replacementsBefore];
       check(
-        "the slow rebuild dispatched its replacement after the append",
-        appended !== undefined && replacement !== undefined && replacement.at > appended.at,
+        "the slow host retired the appended row",
+        appended !== undefined && retirement !== undefined && retirement.at > appended.at
+          && retirement.retireFromSeq <= appended.result.seq && appended.result.seq < retirement.seq,
         `append +${String((appended?.at ?? 0) - started)}ms, `
-          + `replacement +${String(replacement === undefined ? -1 : replacement.at - started)}ms`,
+          + `retirement +${String(retirement === undefined ? -1 : retirement.at - started)}ms`,
       );
       const repaired = await waitFor(() => (appends.length > before + 1 ? appends[before + 1] : undefined), 8000);
       check(
         "the rebuild wiped the appended row and the verification appended it again",
-        repaired !== undefined,
+        repaired !== undefined && repaired.result.seq > retirement?.seq
+          && refetches.some((rows) => !rows.some(isReport)),
         `${String(appends.length - before)} append(s)`,
       );
       check(
@@ -844,34 +814,53 @@ if (degraded) {
           && repaired.item.data.noticeId === appended.item.data.noticeId,
         `${String(appended?.item.data.noticeId)} -> ${String(repaired?.item.data.noticeId)}`,
       );
-      await waitFor(() => (refetches >= refetchesBefore + 3 ? true : undefined), 8000);
-      await sleep(300);
+      await waitFor(() => subscriptions.size === 0, 8000);
+      const final = await readTimeline();
+      check("the late retirement was acknowledged before the verification budget ran out",
+        subscriptions.size === 0 && refetches.length < appendModule.REWIND_REPLACEMENT_VERIFY_ATTEMPTS,
+        `${refetches.length} verification(s)`);
       check(
         "…and exactly one report row remains after the verification pass",
-        reportRows(agent.id).length === 1,
-        describeRows(agent.id),
+        final.reports.length === 1 && appends.length === before + 2 && subscriptions.size === 0,
+        final.detail,
       );
       check(
         "…it is the repaired report",
-        reportRows(agent.id)[0]?.item.data?.noticeId === appended?.item.data?.noticeId,
-        describeRows(agent.id),
+        appended !== undefined && final.reports[0]?.item.data?.noticeId === appended.item.data.noticeId
+          && refetches.at(-1)?.find(isReport)?.item.data.noticeId === appended.item.data.noticeId,
+        final.detail,
       );
     } else {
-      // Wait for the bounded checks to run out, so the "could not be confirmed"
-      // log is emitted before the process exits (the parent asserts that log).
-      await waitFor(
-        () => (refetches >= refetchesBefore + appendModule.REWIND_REPLACEMENT_VERIFY_ATTEMPTS ? true : undefined),
-        12_000,
-      );
-      await sleep(600);
+      await waitFor(() => subscriptions.size === 0, 12_000);
+      const final = await readTimeline();
+      check("all bounded checks found the original report before the watch was released",
+        subscriptions.size === 0 && refetches.length === appendModule.REWIND_REPLACEMENT_VERIFY_ATTEMPTS
+          && refetches.every((rows) => rows.find(isReport)?.item.data.noticeId === appended?.item.data.noticeId));
       check(
         "…and exactly one report row remains after the verification pass",
-        reportRows(agent.id).length === 1,
-        describeRows(agent.id),
+        final.reports.length === 1 && appends.length === before + 1
+          && final.reports[0].item.data.noticeId === appended?.item.data.noticeId,
+        final.detail,
       );
+
+      const pendingTarget = await freshTarget();
+      const pending = await rewindAndWait("conversation", "missed retirement", pendingTarget);
+      check("the timed-out report still has a live watch", pending.appended !== undefined && subscriptions.size === 1);
+      const nextTarget = await freshTarget();
+      const next = await rewindAndWait("files", "newer files report", nextTarget);
+      check("the next report releases the earlier watch", subscriptions.size === 0);
+      await sleep(appendModule.REWIND_REPLACEMENT_VERIFY_DELAY_MS + 150);
+      const latest = await readTimeline();
+      check("the old timeout cannot overwrite the second report with the same item id",
+        latest.reports.length === 1 && appends.length === before + 3
+          && pending.appended?.item.id === REWIND_NOTICE_ITEM_ID
+          && latest.reports[0].item.id === REWIND_NOTICE_ITEM_ID
+          && latest.reports[0].item.data.message === FILES_REPORT
+          && latest.reports[0].item.data.noticeId !== pending.appended.item.data.noticeId
+          && latest.reports[0].item.data.noticeId === next.appended?.item.data.noticeId, latest.detail);
     }
   } finally {
-    session.streamHistory = originalStreamHistory;
+    retirementDelayMs = 0;
   }
 }
 
@@ -884,21 +873,20 @@ if (!degraded) {
   console.log("\nmechanism: a notice sent with the receipt is dropped");
   probeMode = true;
   try {
-    const probeMessageId = freshRevertToken();
-    await manager.rewind(agent.id, probeMessageId, "files");
+    const probeMessageId = await freshTarget();
+    const probe = await rewindAndWait("files", "probe", probeMessageId);
     await sleep(300);
-    const noticeRows = manager.timelineStore
-      .getRows(agent.id)
-      .filter((row) => row.item.type === "notification");
+    const final = await readTimeline();
+    const noticeRows = final.rows.filter((row) => row.item.type === "notification");
     check(
       "a notice sent in the receipt's turn is dropped by the host",
-      !noticeRows.some((row) => String(row.item.message ?? "").includes("p17-immediate-probe")),
+      injectedNotices === 1 && !noticeRows.some((row) => String(row.item.message ?? "").includes("p17-immediate-probe")),
       noticeRows.map((row) => String(row.item.message ?? "")).join(" | ") || "(no notification rows)",
     );
     check(
       "…while the appended report row survives the same rewind",
-      reportRows(agent.id).length === 1,
-      describeRows(agent.id),
+      final.reports.length === 1 && final.reports[0].item.data.noticeId === probe.appended?.item.data.noticeId,
+      final.detail,
     );
   } finally {
     probeMode = false;
@@ -936,13 +924,13 @@ if (!degraded) {
     },
   ];
   for (const run of degradedRuns) {
-    const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), run.mode], {
+    const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), run.mode, buildDir], {
       env: { ...process.env, DSH_PASEO_REWIND_REPLACEMENT_TIMEOUT_MS: "300" },
       encoding: "utf8",
     });
     console.log(child.stdout ?? "");
     const childStderr = child.stderr ?? "";
-    if (child.status !== 0) console.log(childStderr);
+    if (child.status !== 0 || run.expectations.some(([, phrase]) => !childStderr.includes(phrase))) console.log(childStderr);
     check(`the ${run.mode} child run passed`, child.status === 0, `exit ${String(child.status)}`);
     for (const [label, phrase] of run.expectations) {
       check(
@@ -955,6 +943,7 @@ if (!degraded) {
 }
 
 console.log(`\n  ${passed}/${passed + failed} passed`);
+await paseo.dispose();
 await registry.shutdown().catch(() => undefined);
 if (failed > 0) {
   console.log(`  ${failed} FAILED`);

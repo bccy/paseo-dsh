@@ -101,7 +101,12 @@ export type AntigravityPricerCallback = (
   input: number,
   cached: number,
   output: number,
+  at: number,
 ) => { cost: number; priced: boolean } | null;
+
+function priceGeneration(pricer: AntigravityPricerCallback | undefined, record: Generation, at: number) {
+  return pricer?.(record.modelId ?? record.pricingKey, record.input, record.cached, record.output, at) ?? null;
+}
 
 export type AntigravityRange = "today" | "24h" | "7d" | "30d";
 export type AntigravityScope = "all" | "main" | "subagent";
@@ -205,23 +210,13 @@ export interface UsageStatsReaderOptions {
   now?: () => number;
 }
 
-interface StepTimestampCache {
-  /** Highest `steps.idx` seen; incremental reads resume after this row. */
-  lastStepIdx: number;
-  /** Row count at the last read, so truncation/rewrites force a full rebuild. */
-  stepCount: number;
-  /** response id -> step start timestamp (ms). */
-  started: Map<string, number>;
-}
-
 interface FileCache {
   ino: number;
   size: number;
   conversationId: string;
   signature: string;
-  lastGenIndex: number;
   generations: Generation[];
-  steps: StepTimestampCache;
+  stepStarts: ReadonlyMap<string, number>;
   fallback: number;
 }
 
@@ -325,79 +320,24 @@ async function mapConcurrent<T, R>(
   return results;
 }
 
-/**
- * Incrementally reads `steps.metadata` timestamps by primary key `idx`, avoiding full-table
- * protobuf decodes on large (up to 49 MB) conversation DBs. Falls back to a full scan whenever
- * rows were truncated or deleted (`maxIdx < lastStepIdx` or `stepCount < previous.stepCount`),
- * and always re-checks the last 2 trailing steps in case an in-progress step updated in place.
- */
-function readStepTimestampsIncremental(
-  db: InstanceType<SqliteModule["DatabaseSync"]>,
-  previous?: StepTimestampCache,
-): { cache: StepTimestampCache; rebuilt: boolean; changedIds: Set<string> } {
-  const changedIds = new Set<string>();
+function readStepTimestamps(db: InstanceType<SqliteModule["DatabaseSync"]>): ReadonlyMap<string, number> {
+  const started = new Map<string, number>();
+  let statement;
   try {
-    const summary = db
-      .prepare("SELECT COUNT(*) AS count, MAX(idx) AS maxIdx FROM steps")
-      .get() as { count?: number | null; maxIdx?: number | null } | undefined;
-    const stepCount = typeof summary?.count === "number" ? summary.count : 0;
-    const maxIdx = typeof summary?.maxIdx === "number" ? summary.maxIdx : -1;
-
-    const canIncrement =
-      Boolean(previous) && maxIdx >= previous!.lastStepIdx && stepCount >= previous!.stepCount;
-
-    if (canIncrement && previous) {
-      const started = previous.started;
-      const fromIdx = Math.max(-1, previous.lastStepIdx - 2);
-      const rows = db
-        .prepare("SELECT idx, metadata FROM steps WHERE idx > ? AND metadata IS NOT NULL ORDER BY idx")
-        .all(fromIdx) as Array<{ idx: number; metadata: Uint8Array | null }>;
-      let lastStepIdx = previous.lastStepIdx;
-      for (const step of rows) {
-        if (step.idx > lastStepIdx) lastStepIdx = step.idx;
-        if (!step.metadata) continue;
-        const meta = decode(new Uint8Array(step.metadata));
-        const id = text(message(meta, [9]), 7);
-        const at = seconds(message(meta, [1]));
-        if (id && at > 0) {
-          const ts = at * 1000;
-          if (started.get(id) !== ts) {
-            started.set(id, ts);
-            changedIds.add(id);
-          }
-        }
-      }
-      return {
-        cache: { lastStepIdx: Math.max(lastStepIdx, maxIdx), stepCount, started },
-        rebuilt: false,
-        changedIds,
-      };
-    }
-
-    const started = new Map<string, number>();
-    let lastStepIdx = -1;
-    const rows = db
-      .prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx")
-      .all() as Array<{ idx: number; metadata: Uint8Array | null }>;
-    for (const step of rows) {
-      if (step.idx > lastStepIdx) lastStepIdx = step.idx;
-      if (!step.metadata) continue;
-      const meta = decode(new Uint8Array(step.metadata));
-      const id = text(message(meta, [9]), 7);
-      const at = seconds(message(meta, [1]));
-      if (id && at > 0) started.set(id, at * 1000);
-    }
-    return {
-      cache: { lastStepIdx: Math.max(lastStepIdx, maxIdx), stepCount, started },
-      rebuilt: true,
-      changedIds,
-    };
+    statement = db.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx");
   } catch (error) {
-    if (error instanceof Error && /no such table: steps/i.test(error.message)) {
-      return { cache: { lastStepIdx: -1, stepCount: 0, started: new Map() }, rebuilt: false, changedIds };
-    }
+    if (error instanceof Error && /no such table: steps/i.test(error.message)) return started;
     throw error;
   }
+  const rows = typeof statement.iterate === "function" ? statement.iterate() : statement.all();
+  for (const { idx, metadata } of rows) {
+    const meta = metadata instanceof Uint8Array ? decode(metadata) : null;
+    if (!meta) throw new Error(`Invalid step metadata at idx ${idx}`);
+    const id = text(message(meta, [9]), 7);
+    const at = seconds(message(meta, [1]));
+    if (id && at > 0) started.set(id, at * 1000);
+  }
+  return started;
 }
 
 export interface ConversationMeta {
@@ -928,48 +868,30 @@ export class UsageStatsReader {
   ): Promise<FileCache | null> {
     const module = await loadSqlite();
     if (!module) return null;
-    let previous = this.files.get(file);
-    // A replaced or truncated DB invalidates the incremental state; re-read it from scratch.
-    if (previous && (previous.ino !== stat.ino || stat.size < previous.size)) previous = undefined;
-    const nextGenerations = previous ? [...previous.generations] : [];
-    let nextLastGenIndex = previous ? previous.lastGenIndex : -1;
+    const previous = this.files.get(file);
     let opened: { db: InstanceType<SqliteModule["DatabaseSync"]>; close: () => void } | null = null;
     try {
       opened = await openUsageDatabase(module, file);
       const db = opened.db;
       // One read transaction keeps `gen_metadata` and `steps` mutually consistent.
       db.exec("BEGIN");
-      if (previous) {
-        const max = db.prepare("SELECT MAX(idx) AS maxIdx FROM gen_metadata").get() as { maxIdx?: number | null } | undefined;
-        if (Number(max?.maxIdx ?? -1) < previous.lastGenIndex) previous = undefined;
+      const generations: Generation[] = [];
+      const statement = db.prepare("SELECT data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx");
+      const rows = typeof statement.iterate === "function" ? statement.iterate() : statement.all();
+      for (const { data } of rows) {
+        if (!(data instanceof Uint8Array)) throw new Error("Invalid generation data");
+        const generation = parseGeneration(data);
+        if (generation) generations.push(generation);
       }
-      const rows = db
-        .prepare("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx")
-        .all(previous ? previous.lastGenIndex : -1) as Array<{ idx: number; data: Uint8Array | null }>;
-      const appended: Generation[] = [];
-      for (const row of rows) {
-        nextLastGenIndex = Math.max(nextLastGenIndex, row.idx);
-        if (!row.data) continue;
-        const generation = parseGeneration(new Uint8Array(row.data));
-        if (generation) appended.push(generation);
-      }
-      // Generation records are append-only, so only new rows are decoded.
-      const prev = previous;
-      const needsSteps =
-        !prev ||
-        rows.length > 0 ||
-        prev.generations.some((generation) => generation.responseId !== null && !prev.steps.started.has(generation.responseId));
-      const steps = needsSteps ? readStepTimestampsIncremental(db, prev?.steps).cache : prev.steps;
-      for (const generation of appended) nextGenerations.push(generation);
+      const stepStarts = readStepTimestamps(db);
       const next: FileCache = {
         ino: stat.ino,
         size: stat.size,
         conversationId,
         signature,
-        lastGenIndex: nextLastGenIndex,
-        generations: nextGenerations,
-        steps,
-        fallback: previous?.fallback ?? (stat.birthtimeMs || stat.mtimeMs),
+        generations,
+        stepStarts,
+        fallback: stat.birthtimeMs || stat.mtimeMs,
       };
       this.files.delete(file);
       this.files.set(file, next);
@@ -983,7 +905,7 @@ export class UsageStatsReader {
       if (!(error instanceof WalSnapshotBusyError)) {
         console.error(`dsh-paseo/antigravity: could not read usage from ${path.basename(file)}`, error);
       }
-      return previous ?? null;
+      return previous && previous.ino === stat.ino && previous.size <= stat.size ? previous : null;
     } finally {
       try {
         opened?.close();
@@ -1082,9 +1004,9 @@ export class UsageStatsReader {
       const meta = metaByConv.get(conversationId);
       // Earliest step timestamp for a subagent/worker, used when an async child finishes after the parent's turn.
       let subagentSpawnAt: number | undefined;
-      if (isSubagent && cache.steps.started.size > 0) {
+      if (isSubagent && cache.stepStarts.size > 0) {
         let earliest = Infinity;
-        for (const ts of cache.steps.started.values()) {
+        for (const ts of cache.stepStarts.values()) {
           if (ts < earliest) earliest = ts;
         }
         if (Number.isFinite(earliest)) subagentSpawnAt = earliest;
@@ -1092,7 +1014,7 @@ export class UsageStatsReader {
       // A call whose step is missing takes the time of the call before it.
       let last = cache.fallback;
       for (const generation of cache.generations) {
-        const at = (generation.responseId && cache.steps.started.get(generation.responseId)) || last;
+        const at = (generation.responseId && cache.stepStarts.get(generation.responseId)) || last;
         last = at;
         records.push({
           ...generation,
@@ -1232,11 +1154,9 @@ export class UsageStatsReader {
     let unpricedRequests = 0;
     let last = cache.fallback;
     for (const generation of cache.generations) {
-      const at = (generation.responseId && cache.steps.started.get(generation.responseId)) || last;
+      const at = (generation.responseId && cache.stepStarts.get(generation.responseId)) || last;
       last = at;
-      const priced = pricer
-        ? pricer(generation.pricingKey, generation.input, generation.cached, generation.output)
-        : null;
+      const priced = priceGeneration(pricer, generation, at);
       if (priced?.priced) {
         cost += priced.cost;
         pricedRequests += 1;
@@ -1293,9 +1213,7 @@ export class UsageStatsReader {
         parentById,
         record.subagentSpawnAt,
       );
-      const priced = pricer
-        ? pricer(record.pricingKey, record.input, record.cached, record.output)
-        : null;
+      const priced = priceGeneration(pricer, record, record.at);
 
       // Track per-account totals respecting scope and selected model so account rows match the top tiles.
       if ((scope === "all" || (scope === "subagent") === record.isSubagent) && matchesModel(record)) {
@@ -1396,9 +1314,7 @@ export class UsageStatsReader {
       if (scope === "main" && record.isSubagent) continue;
       if (scope === "subagent" && !record.isSubagent) continue;
       if (!matchesModel(record)) continue;
-      const priced = pricer
-        ? pricer(record.pricingKey, record.input, record.cached, record.output)
-        : null;
+      const priced = priceGeneration(pricer, record, record.at);
       const key = dayKey(Math.min(record.at, tomorrowStart - 1));
       let totals = days.get(key);
       if (!totals) {
@@ -1489,9 +1405,7 @@ export class UsageStatsReader {
         record.subagentSpawnAt,
       );
       if (recordAccountId !== email) continue;
-      const priced = pricer
-        ? pricer(record.pricingKey, record.input, record.cached, record.output)
-        : null;
+      const priced = priceGeneration(pricer, record, record.at);
       const cost = priced && priced.priced ? priced.cost : null;
       calls.push({
         at: record.at,

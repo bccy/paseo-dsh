@@ -2,7 +2,7 @@
  * Usage analytics tab for the DSH console.
  *
  * Consumes `dsh.usage.stats` and `dsh.usage.daily` via `PluginClientContext.rpc`
- * and updates display currency via `dsh.pricing.update`. Pure React Native
+ * and delegates currency preferences to the console. Pure React Native
  * (`View` + `Pressable`), zero SVG charting libraries, zero browser-only APIs,
  * Hermes-safe, dark/light theme friendly, and fully bilingual (`zh-CN` / `en`).
  *
@@ -24,7 +24,6 @@ import {
   type WeeklyPoolEstimate,
   type WeeklyWindow,
 } from "../shared/antigravity/contracts";
-import { pricingUpdateRpc } from "../shared/pricing";
 import { useAppActive } from "./app-active";
 import type { CapabilitiesSnapshot } from "../shared/capabilities";
 import {
@@ -111,6 +110,7 @@ interface UsageCopy {
   clearFilters: string;
   indexingScanning: string;
   indexingProgress(done: string, total: string): string;
+  incompleteUsage(issues: NonNullable<UsageIndexingStatus["incomplete"]>): string;
   retry: string;
   loadErrorTitle: string;
   emptyRange: string;
@@ -185,6 +185,8 @@ const COPY_EN: UsageCopy = {
   clearFilters: "Clear filters",
   indexingScanning: "Scanning session logs…",
   indexingProgress: (done, total) => `Indexing session logs (${done} / ${total})`,
+  incompleteUsage: ({ directories, staleFiles, missingFiles }) =>
+    `Incomplete usage data. Unreadable folders ${directories} · Logs using cached values ${staleFiles} · Logs omitted ${missingFiles}`,
   retry: "Retry",
   loadErrorTitle: "Could not load usage statistics",
   emptyRange: "No usage recorded in this window.",
@@ -275,6 +277,8 @@ const COPY_ZH: UsageCopy = {
   clearFilters: "清除全部筛选",
   indexingScanning: "正在扫描会话日志…",
   indexingProgress: (done, total) => `正在索引会话日志（${done} / ${total}）`,
+  incompleteUsage: ({ directories, staleFiles, missingFiles }) =>
+    `用量数据不完整。${directories} 个目录无法读取，${staleFiles} 份日志沿用缓存，${missingFiles} 份日志未计入。`,
   retry: "重试",
   loadErrorTitle: "无法加载用量统计",
   emptyRange: "当前时间范围内暂无用量记录。",
@@ -1200,15 +1204,23 @@ function ModelTable({
     descending: true,
   });
 
-  const showProviderSublabel = useMemo(() => {
-    const distinctProviders = new Set(stats.models.map((row) => row.provider));
-    return distinctProviders.size > 1;
+  const displayRows = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of stats.models) {
+      const key = `${row.provider}/${row.label}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return stats.models.map((row) => (counts.get(`${row.provider}/${row.label}`) ?? 0) > 1
+      ? { ...row, label: `${row.label} · ${row.pricingKey}` }
+      : row);
   }, [stats.models]);
+
+  const showProviderSublabel = useMemo(() => new Set(displayRows.map((row) => row.provider)).size > 1, [displayRows]);
 
   const shareKey = shareKeyForSort(sort.key);
 
   const sortedRows = useMemo(() => {
-    const list = [...stats.models];
+    const list = [...displayRows];
     if (sort.key === null) {
       return list;
     }
@@ -1228,7 +1240,7 @@ function ModelTable({
       return sort.descending ? b - a : a - b;
     });
     return list;
-  }, [stats.models, sort]);
+  }, [displayRows, sort]);
 
   const shareTotal = useMemo(
     () => sortedRows.reduce((sum, row) => sum + rowShareMetric(row, shareKey), 0),
@@ -1297,6 +1309,7 @@ function ModelTable({
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.xs + 2 }}>
         <Text
           numberOfLines={1}
+          ellipsizeMode="middle"
           style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}
         >
           {row.label}
@@ -2148,8 +2161,6 @@ export function ConsoleUsageTab({
     }
   }, [effectiveSource]);
 
-  // Local currency override lets the toggle respond immediately and survive a failed pricingUpdateRpc.
-  const [localCurrency, setLocalCurrency] = useState<Currency | undefined>(displayCurrency);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
   const [stats, setStats] = useState<UsageStats | null>(null);
@@ -2173,25 +2184,10 @@ export function ConsoleUsageTab({
     };
   }, []);
 
-  // Sync external currency updates (e.g. from Settings tab or PricingDialog).
-  useEffect(() => {
-    if (displayCurrency !== undefined) {
-      setLocalCurrency(displayCurrency);
-    }
-  }, [displayCurrency]);
-
-  // When PricingDialog updates rates/currency, clear stale local override unless parent controls it.
-  const prevRevisionRef = useRef(pricingRevision);
-  useEffect(() => {
-    if (prevRevisionRef.current !== pricingRevision) {
-      prevRevisionRef.current = pricingRevision;
-      setLocalCurrency(displayCurrency);
-    }
-  }, [pricingRevision, displayCurrency]);
-
-  const requestedCurrency = localCurrency ?? displayCurrency;
-  const effectiveCurrency: Currency =
+  const requestedCurrency = displayCurrency;
+  const selectedCurrency: Currency =
     requestedCurrency ?? stats?.displayCurrency ?? daily?.displayCurrency ?? "USD";
+  const effectiveCurrency = stats?.displayCurrency ?? selectedCurrency;
 
   const activeProviderFilter = effectiveSource === "dsh" ? selectedProvider : null;
   const activeAccountFilter = effectiveSource === "antigravity" ? selectedAccount : null;
@@ -2313,6 +2309,7 @@ export function ConsoleUsageTab({
 
   // Smooth non-overlapping polling while cold indexing is active, then gentle 60s refresh.
   const indexing = activeIndexingOf(stats, daily);
+  const incomplete = stats?.indexing?.incomplete ?? daily?.indexing?.incomplete;
   const isIndexingActive = Boolean(indexing?.active);
   const appActive = useAppActive();
   const pausedByBackgroundRef = useRef(false);
@@ -2350,18 +2347,6 @@ export function ConsoleUsageTab({
       if (timer !== undefined) clearTimeout(timer);
     };
   }, [appActive, isIndexingActive, fetchStats, fetchDaily]);
-
-  const handleCurrencyToggle = useCallback(
-    (next: Currency) => {
-      if (next === effectiveCurrency) return;
-      setLocalCurrency(next);
-      onCurrencyChange?.(next);
-      void client.rpc(pricingUpdateRpc, { displayCurrency: next }).catch(() => {
-        // Keep local override active gracefully if pricing persistence fails.
-      });
-    },
-    [client, effectiveCurrency, onCurrencyChange],
-  );
 
   const handleToggleModel = useCallback((row: UsageModelRow) => {
     setSelectedModel((current) =>
@@ -2451,7 +2436,7 @@ export function ConsoleUsageTab({
     return copy.sessionsCount(stats.sessions, integer(stats.sessions, locale));
   }, [stats, hasSubagents, scope, selectedModel, copy, locale]);
 
-  const currencySym = currencySymbol(effectiveCurrency);
+  const currencySym = currencySymbol(selectedCurrency);
 
   const sourceControl = bothVisible ? (
     <SegmentedControl<UsageSource>
@@ -2527,9 +2512,10 @@ export function ConsoleUsageTab({
 
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={copy.switchCurrencyLabel(effectiveCurrency, currencySym)}
+        accessibilityLabel={copy.switchCurrencyLabel(selectedCurrency, currencySym)}
+        disabled={!onCurrencyChange}
         hitSlop={4}
-        onPress={() => handleCurrencyToggle(effectiveCurrency === "USD" ? "CNY" : "USD")}
+        onPress={() => onCurrencyChange?.(selectedCurrency === "USD" ? "CNY" : "USD")}
         style={(state) => {
           const active =
             (state as PressState).pressed || Boolean((state as PressState).hovered);
@@ -2558,7 +2544,7 @@ export function ConsoleUsageTab({
           numberOfLines={1}
           style={{ ...font.small, ...tabular, fontWeight: "600", color: colors.foreground }}
         >
-          {effectiveCurrency}
+          {selectedCurrency}
         </Text>
         <Icon name="ArrowLeftRight" size={12} color={colors.foregroundMuted} />
       </Pressable>
@@ -2566,6 +2552,7 @@ export function ConsoleUsageTab({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={copy.pricingButton}
+        disabled={!onOpenPricing}
         hitSlop={4}
         onPress={() => onOpenPricing?.(null)}
         style={(state) => {
@@ -2898,7 +2885,7 @@ export function ConsoleUsageTab({
         opacity: (state as PressState).pressed ? 0.75 : 1,
       })}
     >
-      <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "600", color: colors.accent }}>
+      <Text numberOfLines={1} ellipsizeMode="middle" style={{ ...font.caption, fontWeight: "600", color: colors.accent }}>
         {copy.filterModel(
           (effectiveSource === "all" || (providerRows.length > 1 && selectedProvider === null)) &&
             selectedModel.provider
@@ -3052,6 +3039,12 @@ export function ConsoleUsageTab({
         </View>
       ) : null}
 
+      {incomplete ? (
+        <Text style={{ ...font.caption, color: colors.statusWarning }}>
+          {copy.incompleteUsage(incomplete)}
+        </Text>
+      ) : null}
+
       {/* Adaptive filter chips: DSH providers, Antigravity Google accounts, + active model chip */}
       {showFilterRow ? (
         <View style={{ gap: space.xs + 2 }}>
@@ -3099,7 +3092,7 @@ export function ConsoleUsageTab({
       {/* 53-week activity heatmap */}
       <ConsoleHeatmap
         data={daily}
-        currency={effectiveCurrency}
+        currency={daily?.displayCurrency ?? selectedCurrency}
         locale={locale}
         colors={colors}
         width={width}

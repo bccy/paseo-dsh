@@ -112,7 +112,10 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { PassThrough, Writable } from 'node:stream';
+import { setImmediate as tick } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { PaseoTransport } from '../dsh-bridge/lib/transport.js';
 
 const DEFAULT_DSH_PACKAGES =
   `${homedir()}/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai`;
@@ -247,6 +250,154 @@ async function withShortTimers(fn) {
 }
 
 console.log('bridge server: usage gate and archive-state reporting\n');
+
+{
+  const event = { type: 'assistant/message', seq: 1, time: 1, surfaceOp: 'append',
+    data: { role: 'assistant', content: [{ type: 'text', text: '界'.repeat(512) }] } };
+  const sessions = { get: (id) => id === 'history' ? { snapshotEvents: () => [event] } : undefined };
+  const { server, handlers } = makeServer({ sessions });
+  const result = await server.history({ sessionId: 'history' });
+  const limit = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 1, result }) + '\n');
+  const input = new PassThrough();
+  const frames = [];
+  const callbacks = [];
+  const output = new Writable({
+    highWaterMark: 1,
+    write(chunk, encoding, callback) {
+      if (chunk.length) frames.push(JSON.parse(chunk));
+      callbacks.push(callback);
+    },
+  });
+  const transport = new PaseoTransport(input, output, { maxOutboundQueueBytes: limit });
+  server.transport = transport;
+  transport.onRequest((method, params) => server.handleRequest(method, params));
+  transport.start();
+  const rpc = async (id, method, params) => {
+    input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    await tick();
+  };
+  const deliveries = [];
+  let disposed = 0;
+  const agent = { id: 'busy', session: { id: 'busy' }, followup(message) { deliveries.push(String(message.id)); } };
+  server.ctx.agents = { get: (id) => id === agent.id ? agent : undefined };
+  server.initializedSessions.add(agent.id);
+  server.sessions.set(agent.id, { handle: { agent, dispose() { disposed++; } } });
+  await rpc(1, 'paseo/history', { sessionId: 'history' });
+  check('a real history reply fills the ordinary output budget', output.writableLength === limit && frames[0].result?.available);
+  await rpc(2, 'session/prompt', { sessionId: agent.id, contentBlocks: [{ type: 'text', text: 'hello' }] });
+  const session = { id: 'small-child', header: { origin: 'subagent', parentSession: agent.id } };
+  handlers.get('agent/status')({ agent: { session }, status: 'running' });
+  server.registerCatalogChild(session.id, agent.id, 'Child', 'continuable');
+  const largeChild = { id: 'large-child', header: { origin: 'subagent', parentSession: agent.id } };
+  handlers.get('agent/status')({ agent: { session: largeChild }, status: 'running' });
+  server.registerCatalogChild(largeChild.id, agent.id, 'Large ' + '界'.repeat(65536), 'continuable');
+  handlers.get('agent/status')({ agent: { session: largeChild }, status: 'idle' });
+  await rpc(3, 'session/close', { sessionId: agent.id });
+  check('congested prompt and close execute once while only history is writable',
+    deliveries.length === 1 && disposed === 1 && !server.owns(agent.id) && frames.length === 1);
+  const flushed = transport.flush();
+  while (callbacks.length) {
+    callbacks.shift()();
+    await tick();
+  }
+  await flushed;
+  transport.close();
+  const prompt = frames.find((frame) => frame.id === 2);
+  check('the executed prompt keeps its exact message id and source under congestion',
+    prompt?.result?.messageId === deliveries[0] && prompt?.result?.sourceKind === 'user', JSON.stringify(prompt));
+  const closed = frames.find((frame) => frame.id === 3);
+  check('the disposed session keeps its close receipt under congestion', closed?.result?.closed === true, JSON.stringify(closed));
+  const order = frames.map((frame) => frame.method ?? frame.id);
+  check('child route precedes its parked status and receipts stay in FIFO order',
+    order.join(',') === '1,2,session.child-opened,session.status,session.child-opened,session.status,session.status,3'
+      && frames[2].params.sessionId === session.id
+      && frames[2].params.parentSessionId === agent.id && frames[2].params.label === 'Child'
+      && frames[3].params.status === 'running', JSON.stringify(order));
+  const largeFrames = frames.filter((frame) => frame.params?.sessionId === largeChild.id);
+  check('oversized labels preserve the exact parent edge, short title and ordered child statuses',
+    largeFrames[0]?.method === 'session.child-opened' && largeFrames[0].params.parentSessionId === agent.id
+      && /^Large .*…$/u.test(largeFrames[0].params.label)
+      && largeFrames.slice(1).map((frame) => frame.params.status).join(',') === 'running,idle');
+}
+
+{
+  const { Session } = await import('@deepseek-ai/dsh-session');
+  const session = Session.create('turn-child');
+  const { server, handlers } = makeServer();
+  const frames = [];
+  const callbacks = [];
+  const output = new Writable({
+    highWaterMark: 1,
+    write(chunk, encoding, callback) {
+      if (chunk.length) frames.push(JSON.parse(chunk));
+      callbacks.push(callback);
+    },
+  });
+  const drain = async () => {
+    while (callbacks.length) {
+      callbacks.shift()();
+      await tick();
+    }
+  };
+  server.transport = new PaseoTransport(new PassThrough(), output, { maxOutboundQueueBytes: 512 });
+  server.registerCatalogChild(session.id, 'turn-root', 'Worker');
+  const forward = (type, data, ...options) => {
+    const event = session.append(type, data, ...options);
+    handlers.get('session/event')(session, event);
+    return event;
+  };
+  const received = [];
+  received.push(forward('turn/start', { turn: 1 }));
+  await drain();
+  server.transport.notify('session.event', { sessionId: 'other', event: { type: 'step/start', data: 'x'.repeat(380) } });
+  forward('assistant/message', { turn: 1, step: 1, message: { id: 'reply', role: 'assistant',
+    source: { kind: 'model', provider: 'fixture', model: 'fixture' }, content: [{ type: 'text', text: 'lost' }] } },
+  { surfaceOp: 'append' });
+  received.push(forward('turn/end', { turn: 1, reason: { kind: 'completed' } }));
+  received.push(forward('turn/start', { turn: 2 }));
+  handlers.get('agent/status')({ agent: { session }, status: 'running' });
+  received.push(forward('turn/end', { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } }));
+  await drain();
+  received.push(forward('turn/start', { turn: 3 }));
+  received.push(forward('turn/end', { turn: 3, reason: { kind: 'completed' } }));
+  await drain();
+  server.transport.close();
+  const child = frames.filter((frame) => frame.params.sessionId === session.id);
+  const order = child.map((frame) => frame.params.event?.type ?? frame.method);
+  check('real DSH child turn events survive congestion with absent or late status and a clean next turn',
+    order.join(',') === 'session.child-opened,turn/start,paseo/output-error,turn/end,turn/start,session.status,turn/end,turn/start,turn/end',
+    JSON.stringify(order));
+  check('turn boundaries preserve real DSH sequence, time, turn number and cancellation reason',
+    JSON.stringify(child.flatMap((frame) => frame.params.event ?? [])) === JSON.stringify(received));
+}
+
+{
+  const { server, handlers, frames } = makeServer();
+  const child = { id: 'retry-child', header: { origin: 'subagent', parentSession: 'root' } };
+  server.registerCatalogChild(child.id, 'root', 'Retry');
+  const notify = server.transport.notify;
+  server.transport.notify = () => false;
+  handlers.get('agent/status')({ agent: { session: child }, status: 'running' });
+  const state = server.children.get(child.id);
+  check('a rejected child announcement stays unopened with its status parked', !state.opened && state.buffered.length === 1);
+  server.transport.notify = notify;
+  handlers.get('agent/status')({ agent: { session: child }, status: 'idle' });
+  check('a void-returning transport can retry the announcement and release held frames once',
+    state.opened && state.buffered.length === 0 && frames.map((frame) => frame.params.status ?? frame.method).join(',')
+      === 'session.child-opened,running,idle');
+}
+
+{
+  const { server, handlers } = makeServer();
+  const session = { id: 'blocked-child', header: { origin: 'subagent', parentSession: 'root' } };
+  server.registerCatalogChild(session.id, 'root', 'Blocked');
+  server.transport.notify = () => false;
+  for (let count = 0; count < 550; count++) {
+    handlers.get('agent/status')({ agent: { session }, status: 'running' });
+  }
+  const state = server.children.get(session.id);
+  check('persistent announcement rejection keeps the child hold bounded', !state.opened && state.buffered.length === 500);
+}
 
 // ===== 1. usage() must not resurrect a closed session =====================
 {

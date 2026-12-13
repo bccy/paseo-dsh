@@ -10,6 +10,7 @@ import type {
 import { useToast, type ToastApi, type ToastOptions } from "@getpaseo/plugin/client/ui";
 import { createElement, useEffect, type ComponentType } from "react";
 import {
+  RUNTIME_ACCOUNT_METADATA_KEY,
   SYSTEM_ACCOUNT_ID,
   accountIdFromMetadata,
   cancelPendingSwitchRpc,
@@ -60,16 +61,24 @@ type AgentRow = {
   model?: string | null;
   title?: string | null;
   status: string;
+  activeTurn?: { turnId?: string | null } | null;
 };
 
 export interface ObservedAgent {
   id: string;
   workspace: string | null;
   account: string;
+  accountUnconfirmed?: boolean;
   pendingAccount?: string | null;
   running: boolean;
+  turnId?: string | null;
   model: string | null;
   title: string | null;
+}
+
+function accountUnconfirmed(metadata: AgentRow["metadata"]): boolean {
+  const record = metadata?.[RUNTIME_ACCOUNT_METADATA_KEY];
+  return Boolean(record && typeof record === "object" && "unconfirmed" in record && record.unconfirmed === true);
 }
 
 export interface ObserveAgentsNavigation {
@@ -351,15 +360,17 @@ export function observeAgents(
     account: AccountSummary,
     when: "now" | "after-turn",
     toast?: ToastApi,
+    turnId?: string | null,
   ) {
-    if (when === "now") {
-      notify(translateAntigravity("switchingNow", { label: nameOf(account.label, account.kind) }), {
-        toast,
-        options: { durationMs: 6000 },
-      });
-    }
     try {
-      const result = await client.rpc(switchAgentAccountRpc, { agentId, accountId: account.id, when });
+      const result = await client.rpc(switchAgentAccountRpc, {
+        agentId, accountId: account.id, when,
+        ...(when === "now" ? { confirmInterrupt: true, expectedTurnId: turnId ?? null } : {}),
+      });
+      if (result.result === "busy") {
+        notify(translateAntigravity("busy"), { toast, isError: true });
+        return;
+      }
       if (result.result === "scheduled") scheduledSwitches.set(agentId, account.id);
       else scheduledSwitches.delete(agentId);
       const tracked = agents.get(agentId);
@@ -407,7 +418,8 @@ export function observeAgents(
     const scheduledAccount = scheduledTarget ? list.find((account) => account.id === scheduledTarget) : undefined;
     const icon: "UserRound" | "UserX" = healthy ? "UserRound" : "UserX";
     const title = healthy ? translateAntigravity("pill") : translateAntigravity("pillSignedOut");
-    const baseLabel = current ? nameOf(current.label, current.kind) : agent.account;
+    const accountLabel = current ? nameOf(current.label, current.kind) : agent.account;
+    const baseLabel = agent.accountUnconfirmed ? `${accountLabel} ?` : accountLabel;
     const label =
       scheduledTarget && scheduledTarget !== agent.account
         ? `${baseLabel} → ${scheduledAccount ? nameOf(scheduledAccount.label, scheduledAccount.kind) : scheduledTarget}`
@@ -440,9 +452,10 @@ export function observeAgents(
               const live = agents.get(agentId);
               return {
                 accounts: accounts?.accounts ?? [],
-                currentAccountId: live?.account ?? agent.account,
+                currentAccountId: (live ?? agent).accountUnconfirmed ? "" : (live ?? agent).account,
                 pendingAccountId: live?.pendingAccount ?? scheduledSwitches.get(agentId) ?? null,
                 running: live?.running ?? false,
+                turnId: live?.turnId,
               };
             },
             subscribe: (listener) => {
@@ -451,8 +464,8 @@ export function observeAgents(
                 listeners.delete(listener);
               };
             },
-            onSwitch: (targetAccount, when, toast) => {
-              void switchTo(agentId, targetAccount, when, toast);
+            onSwitch: (targetAccount, when, toast, turnId) => {
+              void switchTo(agentId, targetAccount, when, toast, turnId);
             },
             onCancelPending: (toast) => {
               void cancelScheduledSwitch(agentId, toast);
@@ -1134,8 +1147,10 @@ export function observeAgents(
       id: row.id,
       workspace: row.workspaceId ?? null,
       account: accountIdFromMetadata(row.metadata),
+      accountUnconfirmed: accountUnconfirmed(row.metadata),
       pendingAccount: pendingAccountIdFromMetadata(row.metadata),
-      running: row.status === "running" || row.status === "initializing",
+      running: Boolean(row.activeTurn) || row.status === "running" || row.status === "initializing",
+      turnId: row.activeTurn?.turnId ?? null,
       model: row.model ?? null,
       title: row.title ?? null,
     };
@@ -1153,8 +1168,10 @@ export function observeAgents(
       old &&
       old.workspace === member.workspace &&
       old.account === member.account &&
+      old.accountUnconfirmed === member.accountUnconfirmed &&
       old.pendingAccount === member.pendingAccount &&
       old.running === member.running &&
+      old.turnId === member.turnId &&
       old.model === member.model &&
       old.title === member.title
     ) {
@@ -1221,7 +1238,8 @@ export function observeAgents(
             const curAccount = list.find((account) => account.id === current);
             return notify(
               translateAntigravity("choices", {
-                label: curAccount ? nameOf(curAccount.label, curAccount.kind) : current,
+                label: accountUnconfirmed(agent.metadata) ? translateAntigravity("status.unknown") :
+                  curAccount ? nameOf(curAccount.label, curAccount.kind) : current,
                 list: list.map((account, index) => `${index + 1}. ${nameOf(account.label, account.kind)}`).join("\n"),
               }),
             );
@@ -1235,8 +1253,7 @@ export function observeAgents(
           if (!target.usable || target.status === "signed-out") {
             return notify(target.statusDetail || translateAntigravity("unusable"));
           }
-          const busy = agent.status === "running" || agent.status === "initializing";
-          await switchTo(agent.id, target, busy ? "after-turn" : "now");
+          await switchTo(agent.id, target, "after-turn");
         } catch (error) {
           notify(errorMessage(error));
         }

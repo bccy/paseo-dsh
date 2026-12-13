@@ -22,6 +22,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import type { DshSubagentMetadata } from "../shared/subagent-card";
 import { subagentLiveSnapshot, type SubagentLiveEvent } from "../shared/subagent-live";
 import type { SubagentCardData } from "./tool-call-data";
+import { isPermissionDeniedError } from "./jobs-popover-layout";
 
 const MAX_CACHED_AGENTS = 32;
 const MAX_CACHED_CARDS_PER_AGENT = 128;
@@ -30,7 +31,11 @@ interface AgentLiveEntry {
   readonly agentId: string;
   readonly cards: Map<string, SubagentCardData>;
   refs: number;
+  readonly mounted: Map<string, number>;
   controller: AbortController | null;
+  retry?: ReturnType<typeof setTimeout>;
+  failures: number;
+  unavailable: boolean;
 }
 
 let boundClient: PluginClientContext | null = null;
@@ -61,21 +66,40 @@ function getOrCreateEntry(agentId: string): AgentLiveEntry {
     agentId,
     cards: new Map(),
     refs: 0,
+    mounted: new Map(),
     controller: null,
+    failures: 0,
+    unavailable: false,
   };
   entries.set(agentId, created);
+  return created;
+}
+
+function trimEntries(): void {
   if (entries.size > MAX_CACHED_AGENTS) {
     for (const [key, candidate] of entries) {
-      if (candidate.refs === 0 && candidate.controller === null) {
+      if (candidate.mounted.size === 0 && candidate.refs === 0 && candidate.controller === null) {
         entries.delete(key);
         if (entries.size <= MAX_CACHED_AGENTS) break;
       }
     }
   }
-  return created;
+}
+
+function trimCards(entry: AgentLiveEntry): void {
+  if (entry.cards.size <= MAX_CACHED_CARDS_PER_AGENT) return;
+  for (const callId of entry.cards.keys()) {
+    if (entry.mounted.has(callId)) continue;
+    entry.cards.delete(callId);
+    if (entry.cards.size <= MAX_CACHED_CARDS_PER_AGENT) break;
+  }
 }
 
 function stopSubscription(entry: AgentLiveEntry): void {
+  if (entry.retry !== undefined) clearTimeout(entry.retry);
+  entry.retry = undefined;
+  entry.failures = 0;
+  entry.unavailable = false;
   const controller = entry.controller;
   if (controller === null) return;
   entry.controller = null;
@@ -83,28 +107,45 @@ function stopSubscription(entry: AgentLiveEntry): void {
 }
 
 function applyIncomingCards(entry: AgentLiveEntry, event: SubagentLiveEvent): void {
-  let changed = false;
+  let changed = entry.unavailable;
+  entry.unavailable = false;
+  entry.failures = 0;
   for (const [callId, raw] of Object.entries(event.cards)) {
     if (callId === "") continue;
     const next: SubagentCardData = { ...(raw as DshSubagentMetadata) };
     const prev = entry.cards.get(callId);
     if (prev !== undefined && JSON.stringify(prev) === JSON.stringify(next)) continue;
     entry.cards.set(callId, next);
-    if (entry.cards.size > MAX_CACHED_CARDS_PER_AGENT) {
-      const oldest = entry.cards.keys().next().value;
-      if (oldest !== undefined) entry.cards.delete(oldest);
-    }
     changed = true;
   }
+  trimCards(entry);
   if (changed) notify();
 }
 
 function startSubscription(entry: AgentLiveEntry): void {
-  if (entry.controller !== null || entry.refs <= 0) return;
+  if (entry.controller !== null || entry.refs <= 0 || entry.retry !== undefined) return;
   const client = boundClient;
   if (client === null || typeof client.subscribe !== "function") return;
   const controller = new AbortController();
   entry.controller = controller;
+  const failed = (error?: unknown) => {
+    if (entry.controller !== controller) return;
+    entry.controller = null;
+    controller.abort();
+    if (!isPermissionDeniedError(error)) {
+      const delay = Math.min(1000 * 2 ** entry.failures, 30_000);
+      entry.failures++;
+      entry.retry = setTimeout(() => {
+        entry.retry = undefined;
+        startSubscription(entry);
+      }, delay);
+    }
+    if (!entry.unavailable) {
+      entry.unavailable = true;
+      console.error(`[dsh-paseo] subagent live updates unavailable for ${entry.agentId}`, error);
+      notify();
+    }
+  };
   try {
     const handle = client.subscribe(
       subagentLiveSnapshot,
@@ -115,29 +156,20 @@ function startSubscription(entry: AgentLiveEntry): void {
       },
       {
         signal: controller.signal,
-        onClosed: () => {
-          if (entry.controller === controller) {
-            entry.controller = null;
-          }
-        },
+        onClosed: closed => failed(closed?.error),
       },
     );
-    void handle.ready.catch(() => {
-      if (entry.controller === controller) {
-        entry.controller = null;
-      }
-    });
-  } catch {
-    if (entry.controller === controller) {
-      entry.controller = null;
-    }
+    void handle.ready.catch(failed);
+  } catch (error) {
+    failed(error);
   }
 }
 
 function retain(agentId: string): () => void {
   const entry = getOrCreateEntry(agentId);
   entry.refs += 1;
-  startSubscription(entry);
+  trimEntries();
+  if (entry.refs === 1) startSubscription(entry);
   let released = false;
   return () => {
     if (released) return;
@@ -145,6 +177,7 @@ function retain(agentId: string): () => void {
     entry.refs = Math.max(0, entry.refs - 1);
     if (entry.refs === 0) {
       stopSubscription(entry);
+      trimEntries();
     }
   };
 }
@@ -197,16 +230,17 @@ export function useLiveSubagentCard(
   agentId: string | undefined,
   callId: string | undefined,
   initial: SubagentCardData,
-): SubagentCardData {
+): SubagentCardData & { liveUnavailable?: boolean } {
   // Re-render when the store receives a new card snapshot.
   useSyncExternalStore(subscribeStore, getRevision, getRevision);
 
   const normalizedAgentId = typeof agentId === "string" && agentId !== "" ? agentId : undefined;
   const normalizedCallId = typeof callId === "string" && callId !== "" ? callId : undefined;
-  const cached =
+  const entry =
     normalizedAgentId !== undefined && normalizedCallId !== undefined
-      ? entries.get(normalizedAgentId)?.cards.get(normalizedCallId)
+      ? entries.get(normalizedAgentId)
       : undefined;
+  const cached = normalizedCallId === undefined ? undefined : entry?.cards.get(normalizedCallId);
 
   // Prefer the cached live snapshot whenever the timeline item's own snapshot
   // is still `"running"` (the exact live cross-turn case where Paseo's frozen
@@ -230,9 +264,27 @@ export function useLiveSubagentCard(
     effective.status === "running";
 
   useEffect(() => {
+    if (normalizedAgentId === undefined || normalizedCallId === undefined) return;
+    const pinned = getOrCreateEntry(normalizedAgentId);
+    const mounted = pinned.mounted;
+    mounted.set(normalizedCallId, (mounted.get(normalizedCallId) ?? 0) + 1);
+    trimEntries();
+    return () => {
+      const count = mounted.get(normalizedCallId) ?? 0;
+      if (count > 1) {
+        mounted.set(normalizedCallId, count - 1);
+        return;
+      }
+      mounted.delete(normalizedCallId);
+      trimCards(pinned);
+      trimEntries();
+    };
+  }, [normalizedAgentId, normalizedCallId]);
+
+  useEffect(() => {
     if (!needsLive || normalizedAgentId === undefined) return;
     return retain(normalizedAgentId);
   }, [needsLive, normalizedAgentId]);
 
-  return effective;
+  return needsLive && entry?.unavailable ? { ...effective, liveUnavailable: true } : effective;
 }

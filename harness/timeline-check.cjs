@@ -467,6 +467,39 @@ console.log("a call-less result recovers the name from its existing row");
   check("a named call in the new turn names its row", fresh[0]?.name === "grep", JSON.stringify(fresh[0]));
 }
 
+console.log("long history keeps the inputs needed to rebuild a pruned tool result");
+{
+  const content = "text".repeat(2560);
+  const history = [
+    { type: "tool/call", data: { callId: "job", name: "job_output", jobTitle: "Compile", arguments: { job_id: "compile" } } },
+    { type: "tool/result", data: { message: { toolCallId: "job", content: [{ type: "text", text: "done" }] } } },
+  ];
+  for (let turn = 1; turn <= 100; turn++) {
+    const callId = `write-${turn}`;
+    const args = JSON.stringify({ file_path: `out/${turn}`, content });
+    history.push(
+      { type: "tool/call", time: turn * 100, data: { turn, callId, name: "write", arguments: args } },
+      { type: "tool/result", data: { turn, message: { toolCallId: callId, content: [{ type: "text", text: "saved" }] } } },
+      { type: "turn/end", data: { turn, reason: { kind: "completed" } } },
+    );
+  }
+  const replay = () => {
+    const builder = new TimelineBuilder({ warn: (line) => warnings.push(line) });
+    for (const event of history) builder.consume(event);
+    builder.settleRunningTools();
+    const replace = (toolCallId) => builder.consume({
+      type: "tool/result",
+      data: { turn: 101, message: { toolCallId, content: [{ type: "text", text: "pruned" }] } },
+    })[0];
+    return [replace("write-1"), replace("job")];
+  };
+  const rows = replay();
+  check("a late write replacement preserves the original path and entire body",
+    rows[0]?.detail.filePath === "out/1" && rows[0]?.detail.content === content);
+  check("a late job replacement preserves the title", rows[1]?.metadata?.jobTitle === "Compile");
+  check("replaying the entire history reproduces both replacement rows", JSON.stringify(replay()) === JSON.stringify(rows));
+}
+
 console.log("a truly orphan result drops the tool row but keeps its pictures");
 {
   // No call this turn and no row to recover a name from. The tool row must not be
@@ -1179,6 +1212,19 @@ console.log("\na /compact command row steps aside for the compaction marker");
     failedRow?.error?.message === "compaction failed",
     JSON.stringify(failedRow?.error),
   );
+
+  for (const kind of ["success", "error"]) {
+    const commandId = "cmd-e0bf8ecc-1";
+    const next = run([
+      ...log(kind),
+      { type: "compaction/end", seq: 5, data: { compactionId: "cmp-c1", sourceCommandId: commandId, turn: null } },
+      { type: "command/run", seq: 6, data: { commandId, name: "status" } },
+      { type: "command/done", seq: 7, data: { commandId, kind: "success", text: "ready" } },
+    ]);
+    check(`a completed ${kind} compaction cannot claim a later command with the same id`, next.at(-1)?.name === "/status");
+    check(`a late end after ${kind} does not duplicate the completed marker`,
+      next.filter(item => item.type === "compaction" && item.status === "completed").length === 1);
+  }
 
   // A command no compaction claimed is untouched, and its arguments remain the
   // head's second half (see the section above).

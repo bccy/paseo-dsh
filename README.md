@@ -54,7 +54,7 @@ DSH 侧是一个 profile bundle。
 先完整读一遍 docs/ADOPTION.md 再动手。不要凭猜测改任何文件。
 
 ■ 第一步：检查前提
-确认 dsh、paseo、node 都在 PATH 上，paseo 版本 >= 0.16.0（正式版），dsh 版本 >= 0.2.1。
+确认 dsh、paseo、node 都在 PATH 上，paseo 版本 >= 0.19.0（正式版），dsh 版本 >= 0.2.1。
 缺任何一样就停下来告诉我，不要替我安装它们。
 
 ■ 第二步：确定用哪个模型
@@ -375,7 +375,7 @@ rm -rf ../.dbg
 
 ## 环境要求
 
-- **Paseo ≥ 0.16.0 正式版**：宿主兼容下限为 `0.16.0`（开发与测试用 SDK 版本见 `paseo-plugin/package.json` 的 `devDependencies`），使用 `server.addHook` 与正式版工作区徽标 API。App 与 daemon 可独立升级；较旧 App 没有徽标 API 时跳过徽标注册。composer 继续由 `controls` / `providerOptions` 提供。完整逐项取舍见 [0.16 适配矩阵](docs/PASEO-016-ADAPTATION.md)。
+- **Paseo 宿主 ≥ 0.19.0 正式版**。宿主下限见 `paseo-plugin/paseo-plugin.json` 的 `requirements.paseo`，开发与测试用 SDK 版本见 `paseo-plugin/package.json` 的 `devDependencies`。App 与 daemon 可独立升级。较旧 App 没有徽标 API 时跳过徽标注册。composer 继续由 `controls` / `providerOptions` 提供。早期能力取舍见 [0.16 适配矩阵](docs/PASEO-016-ADAPTATION.md)。
 - **DSH ≥ 0.2.1**（随 0.2.x 线）：桥直接 import 九个 DSH 内部包
   （`@deepseek-ai/dsh-cmdline` / `dsh-brand` / `dsh-llm` / `dsh-attachment` / `dsh-agent` /
   `dsh-tools` / `dsh-subprocess` / `dsh-host-plugin-inventory` / `schemastery`），并且 0.2.1 改过 prompt 变量注册与 catalog

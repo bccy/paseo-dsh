@@ -82,7 +82,7 @@ const {
   teamRosterProjectionSchema,
   teamViewSchema,
 } = require("./shared/team.js");
-const { createAgentSubscriptions } = require("./client/agent-subscriptions.js");
+const { createAgentSubscriptions, createAgentDirectory } = require("./client/agent-subscriptions.js");
 const { createSeenMetadataStore } = require("./client/seen-metadata.js");
 const { TEAM_SEEN_METADATA_KEY } = require("./shared/pill-metadata.js");
 
@@ -502,7 +502,8 @@ async function subscriptionChecks() {
       pillLabel: "team pill",
       publishOnTransientError: false,
     };
-    const subscriptions = createAgentSubscriptions(host);
+    const subscriptions = createAgentDirectory(host);
+    subscriptions.subscribe(createAgentSubscriptions(host));
     let i = 0;
     const deliver = async () => {
       for (const [agentId, record] of [...live.entries()]) {

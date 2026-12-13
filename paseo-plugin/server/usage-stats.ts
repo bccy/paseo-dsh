@@ -14,6 +14,7 @@
  * @module dsh-paseo/server/usage-stats
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
@@ -59,6 +60,7 @@ import {
 } from "../shared/usage";
 import { dshHome } from "./bootstrap";
 import { assistantStreamFirstTokenTime } from "./first-token";
+import { PricingStore } from "./pricing";
 import {
   CALENDAR_BIN_RANGES as RANGES,
   buildCalendarBins,
@@ -75,6 +77,7 @@ const DEFAULT_CONCURRENCY = 8;
 const DEFAULT_PREWARM_DELAY_MS = 3_000;
 const DEFAULT_RPC_WAIT_MS = 250;
 const DAY_MS = 86_400_000;
+const CTIME_COLLISION_WINDOW_MS = 1_000;
 /** Corrupt files modified within this window are not cached as empty (may still be mid-write). */
 const RECENT_CORRUPT_GRACE_MS = 10_000;
 
@@ -107,6 +110,8 @@ export interface CachedSessionEntry {
   isSubagent: boolean;
   calls: CachedCallRecord[];
   corrupt?: boolean;
+  ctimeMs?: number;
+  fingerprint?: string;
 }
 
 export interface UsageCacheFile {
@@ -119,6 +124,7 @@ export interface UsageRefreshReport {
   parsed: number;
   pruned: number;
   corrupt: number;
+  incomplete?: UsageIndexingStatus["incomplete"];
 }
 
 /** Normalized Antigravity model call record supplied by `server/antigravity/stats.ts`. */
@@ -155,10 +161,11 @@ export interface AntigravityStatsAdapter {
   weeklyEstimates?(
     account?: string,
     pricer?: (
-      modelId: string,
+      pricingKey: string,
       input: number,
       cached: number,
       output: number,
+      at: number,
     ) => { cost: number; priced: boolean } | null,
     now?: number,
   ): Promise<WeeklyPoolEstimate[]> | WeeklyPoolEstimate[];
@@ -200,6 +207,7 @@ interface DiscoveredFile {
   relPath: string;
   absPath: string;
   mtimeMs: number;
+  ctimeMs: number;
   size: number;
   isZstd: boolean;
 }
@@ -379,8 +387,9 @@ function findInheritedSeedCut(content: string): number | undefined {
 export function parseSessionJsonl(
   content: string,
   fallbackTimeMs?: number,
-): { isSubagent: boolean; calls: CachedCallRecord[] } {
+): { isSubagent: boolean; calls: CachedCallRecord[]; incomplete?: true } {
   let isSubagent = false;
+  let incomplete = false;
   /** Last inherited `session/end-seed` seq; only events after it are child-owned. */
   let inheritedCut: number | undefined;
   const calls: CachedCallRecord[] = [];
@@ -390,6 +399,7 @@ export function parseSessionJsonl(
 
   let lineStart = 0;
   let sawFirstLine = false;
+  let sawRecord = false;
   const len = content.length;
 
   while (lineStart < len) {
@@ -408,8 +418,10 @@ export function parseSessionJsonl(
       try {
         header = JSON.parse(content.slice(start, trimmedEnd));
       } catch {
+        if (content.slice(start, trimmedEnd).trim()) incomplete = true;
         continue;
       }
+      sawRecord = isRecord(header) && typeof header.type === "string";
       if (isRecord(header) && header.type === "session") {
         isSubagent =
           header.origin === "subagent" ||
@@ -427,6 +439,15 @@ export function parseSessionJsonl(
         processEvent(header);
       }
       continue;
+    }
+
+    if (content[trimmedEnd - 1] !== "}") {
+      const trimmed = content.slice(start, trimmedEnd).trimEnd();
+      if (!trimmed) continue;
+      if (!trimmed.endsWith("}")) {
+        incomplete = true;
+        continue;
+      }
     }
 
     // O(1) zero-allocation skip for canonical DSH events (tool/result, user/message, etc.).
@@ -450,9 +471,11 @@ export function parseSessionJsonl(
     try {
       event = JSON.parse(rawLine);
     } catch {
+      incomplete = true;
       continue;
     }
     if (isRecord(event)) {
+      if (typeof event.type === "string") sawRecord = true;
       // Seeded sessions: everything at or before the inherited cut is the fork
       // parent's history, already counted in the parent file.
       if (inheritedCut !== undefined && !(typeof event.seq === "number" && event.seq > inheritedCut)) {
@@ -586,7 +609,8 @@ export function parseSessionJsonl(
     calls.push(record);
   }
 
-  return { isSubagent, calls };
+  if (!sawRecord) throw new Error("session log contains no readable records");
+  return { isSubagent, calls, ...(incomplete ? { incomplete: true } : {}) };
 }
 
 function dayNumberFromKey(key: string): number {
@@ -634,6 +658,23 @@ function matchesModelFilter(
 }
 
 const ANTIGRAVITY_PROVIDER = "antigravity" as const;
+const ANTIGRAVITY_PRICE_ROW_PREFIX = `${ANTIGRAVITY_PROVIDER}/pricing/`;
+
+function matchesAntigravityFilter(
+  filter: string,
+  record: AntigravityUsageRecord,
+  label: string,
+  pricingKey: string,
+): boolean {
+  if (filter.startsWith(ANTIGRAVITY_PRICE_ROW_PREFIX)) {
+    return filter === `${ANTIGRAVITY_PRICE_ROW_PREFIX}${pricingKey}`;
+  }
+  return matchesModelFilter(ANTIGRAVITY_PROVIDER, label, filter, [record.modelId, record.pricingKey, pricingKey]);
+}
+
+function antigravityPricingModel(record: AntigravityUsageRecord): string {
+  return nonEmptyString(record.modelId) ?? nonEmptyString(record.pricingKey) ?? record.label;
+}
 
 function antigravityRecordToCall(record: AntigravityUsageRecord): CachedCallRecord {
   const input = nonNegNumber(record.input);
@@ -678,14 +719,18 @@ function isSupportedSessionFile(name: string): { supported: boolean; isZstd: boo
   return { supported: false, isZstd: false };
 }
 
-async function discoverSessionFiles(sessionsDir: string): Promise<DiscoveredFile[]> {
+async function discoverSessionFiles(sessionsDir: string, hasCache: boolean) {
   const found: DiscoveredFile[] = [];
+  const failedDirectories = new Set<string>();
+  const failedFiles = new Set<string>();
 
   async function walk(dir: string, relPrefix: string): Promise<void> {
     let entries;
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (!relPrefix && !hasCache && (error as NodeJS.ErrnoException).code === "ENOENT") return;
+      failedDirectories.add(relPrefix);
       return;
     }
 
@@ -709,11 +754,16 @@ async function discoverSessionFiles(sessionsDir: string): Promise<DiscoveredFile
       await Promise.all(
         fileCandidates.map(async (item) => {
           const stat = await fs.stat(item.abs).catch(() => null);
-          if (!stat || !stat.isFile()) return;
+          if (!stat) {
+            failedFiles.add(item.rel);
+            return;
+          }
+          if (!stat.isFile()) return;
           found.push({
             relPath: item.rel,
             absPath: item.abs,
             mtimeMs: stat.mtimeMs,
+            ctimeMs: stat.ctimeMs,
             size: stat.size,
             isZstd: item.isZstd,
           });
@@ -730,7 +780,19 @@ async function discoverSessionFiles(sessionsDir: string): Promise<DiscoveredFile
   }
 
   await walk(sessionsDir, "");
-  return found;
+  return { found, failedDirectories, failedFiles };
+}
+
+function inFailedDirectory(relPath: string, directories: ReadonlySet<string>): boolean {
+  if (directories.has("")) return true;
+  for (let slash = relPath.indexOf("/"); slash >= 0; slash = relPath.indexOf("/", slash + 1)) {
+    if (directories.has(relPath.slice(0, slash))) return true;
+  }
+  return false;
+}
+
+function isNonNegative(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 function sanitizeCachedEntry(raw: unknown): CachedSessionEntry | null {
@@ -748,17 +810,21 @@ function sanitizeCachedEntry(raw: unknown): CachedSessionEntry | null {
 
   const calls: CachedCallRecord[] = [];
   for (const item of raw.calls) {
-    if (!isRecord(item)) continue;
+    if (!isRecord(item)) return null;
     if (
       typeof item.at !== "number" ||
       !Number.isFinite(item.at) ||
       typeof item.provider !== "string" ||
       typeof item.model !== "string" ||
-      typeof item.input !== "number" ||
-      typeof item.cached !== "number" ||
-      typeof item.output !== "number"
+      !isNonNegative(item.input) ||
+      !isNonNegative(item.cached) ||
+      !isNonNegative(item.output) ||
+      (item.cacheWrite !== undefined && !isNonNegative(item.cacheWrite)) ||
+      (item.firstTokenSec !== undefined &&
+        (!isNonNegative(item.firstTokenSec) || item.firstTokenSec > USAGE_MAX_TTFT_SECONDS)) ||
+      (item.generationSec !== undefined && !isNonNegative(item.generationSec))
     ) {
-      continue;
+      return null;
     }
     const rec: CachedCallRecord = {
       at: item.at,
@@ -786,6 +852,8 @@ function sanitizeCachedEntry(raw: unknown): CachedSessionEntry | null {
     calls,
   };
   if (raw.corrupt === true) entry.corrupt = true;
+  if (typeof raw.ctimeMs === "number") entry.ctimeMs = raw.ctimeMs;
+  if (typeof raw.fingerprint === "string") entry.fingerprint = raw.fingerprint;
   return entry;
 }
 
@@ -850,6 +918,52 @@ function priceCallInCurrency(
   return { pricingKey: result.pricingKey, cost: null };
 }
 
+type CallPrice = ReturnType<typeof priceCallInCurrency>;
+
+class UsagePrices {
+  readonly dsh = new WeakMap<CachedSessionEntry, CallPrice[]>();
+  readonly antigravity: Array<{
+    account: string | null;
+    conversation: string;
+    model: string;
+    call: CachedCallRecord;
+    price: CallPrice;
+  }> = [];
+  readonly priceCall: UsagePricer["priceCall"];
+
+  constructor(
+    readonly pricer: UsagePricer,
+    readonly currency: UsageCurrency,
+    readonly rate: number,
+    readonly day: string,
+  ) {
+    this.priceCall = pricer.priceCall;
+  }
+
+  forSession(entry: CachedSessionEntry): CallPrice[] {
+    let prices = this.dsh.get(entry);
+    if (!prices) {
+      prices = [];
+      this.dsh.set(entry, prices);
+    }
+    return prices;
+  }
+
+  forAntigravity(index: number, record: AntigravityUsageRecord, call: CachedCallRecord): CallPrice {
+    const model = antigravityPricingModel(record);
+    const cached = this.antigravity[index];
+    if (cached && cached.account === record.accountId && cached.conversation === record.conversationId &&
+        cached.model === model && cached.call.at === call.at && cached.call.input === call.input &&
+        cached.call.cached === call.cached && cached.call.output === call.output) {
+      return cached.price;
+    }
+    const price = priceCallInCurrency(this.pricer, call, this.currency, this.rate, model);
+    if (!price.pricingKey) price.pricingKey = record.pricingKey || normalizeUsagePricingKey(model);
+    this.antigravity[index] = { account: record.accountId, conversation: record.conversationId, model, call, price };
+    return price;
+  }
+}
+
 /**
  * Stateful incremental usage indexer and analytics engine.
  *
@@ -866,6 +980,8 @@ export class UsageStatsEngine {
 
   private readonly now: () => number;
   private pricer: UsagePricerSource;
+  private storeResolver?: { revision: string; pricer: UsagePricer };
+  private prices?: UsagePrices;
   private antigravityStats: AntigravityStatsAdapter | null;
   private readonly entries = new Map<string, CachedSessionEntry>();
   private diskCacheLoaded: Promise<void> | null = null;
@@ -891,14 +1007,40 @@ export class UsageStatsEngine {
 
   setPricer(pricer: UsagePricerSource): void {
     this.pricer = pricer;
+    this.storeResolver = undefined;
+    this.prices = undefined;
   }
 
   setAntigravityStats(adapter: AntigravityStatsAdapter | null): void {
     this.antigravityStats = adapter;
+    this.prices = undefined;
+  }
+
+  private async pricingSnapshot(): Promise<UsagePricer> {
+    const source = this.pricer;
+    if (!(source instanceof PricingStore)) return resolvePricer(source);
+    await source.load();
+    const revision = JSON.stringify([source.snapshot(), source.catalogSnapshot()]);
+    if (this.storeResolver?.revision === revision) return this.storeResolver.pricer;
+    const pricer = source.createResolver();
+    if (this.pricer === source) this.storeResolver = { revision, pricer };
+    return pricer;
+  }
+
+  private callPrices(pricer: UsagePricer, currency: UsageCurrency, rate: number, now: number): UsagePrices {
+    const day = localDayKey(now);
+    const prices = this.prices;
+    if (prices && prices.pricer === pricer && prices.priceCall === pricer.priceCall &&
+        prices.currency === currency && prices.rate === rate && prices.day === day) {
+      return prices;
+    }
+    this.prices = new UsagePrices(pricer, currency, rate, day);
+    return this.prices;
   }
 
   getIndexingStatus(): UsageIndexingStatus {
-    return { ...this.indexing };
+    const { incomplete, ...progress } = this.indexing;
+    return incomplete ? { ...progress, incomplete: { ...incomplete } } : progress;
   }
 
   /**
@@ -980,37 +1122,51 @@ export class UsageStatsEngine {
     return run;
   }
 
-  private async parseOneFile(file: DiscoveredFile): Promise<{ entry: CachedSessionEntry | null; corrupt: boolean }> {
+  private async parseOneFile(file: DiscoveredFile, cached?: CachedSessionEntry): Promise<{
+    entry: CachedSessionEntry | null;
+    corrupt: boolean;
+    verified?: boolean;
+  }> {
+    const readStarted = Date.now();
+    const recent = readStarted - file.ctimeMs <= CTIME_COLLISION_WINDOW_MS;
+    const metadata = { mtimeMs: file.mtimeMs, ctimeMs: file.ctimeMs, size: file.size };
+    let read = false;
+    let fingerprint: string | undefined;
     try {
-      let text: string;
-      if (file.isZstd) {
-        const compressed = await fs.readFile(file.absPath);
-        const decompressed = await decompressZstd(compressed, file.absPath);
-        text = decompressed.toString("utf8");
-      } else {
-        text = await fs.readFile(file.absPath, "utf8");
+      const bytes = await fs.readFile(file.absPath);
+      read = true;
+      if (recent || cached?.fingerprint) {
+        const digest = createHash("sha256").update(bytes).digest("hex");
+        if (cached?.fingerprint === digest && cached.mtimeMs === file.mtimeMs &&
+            cached.ctimeMs === file.ctimeMs && cached.size === file.size) {
+          if (!recent) delete cached.fingerprint;
+          return { entry: cached, corrupt: !!cached.corrupt, verified: true };
+        }
+        if (recent) fingerprint = digest;
       }
+      const text = (file.isZstd ? await decompressZstd(bytes) : bytes).toString("utf8");
       const parsed = parseSessionJsonl(text, file.mtimeMs);
       return {
         entry: {
-          mtimeMs: file.mtimeMs,
-          size: file.size,
+          ...metadata,
+          fingerprint,
           isSubagent: parsed.isSubagent,
           calls: parsed.calls,
+          ...(parsed.incomplete ? { corrupt: true } : {}),
         },
-        corrupt: false,
+        corrupt: !!parsed.incomplete,
       };
     } catch {
       // Gracefully tolerate corrupt/truncated zstd or unreadable files.
       // If the file was modified very recently, skip caching so an active writer is retried.
-      const ageMs = this.now() - file.mtimeMs;
-      if (ageMs >= 0 && ageMs < RECENT_CORRUPT_GRACE_MS) {
+      const ageMs = readStarted - file.mtimeMs;
+      if (!read || ageMs < RECENT_CORRUPT_GRACE_MS) {
         return { entry: null, corrupt: true };
       }
       return {
         entry: {
-          mtimeMs: file.mtimeMs,
-          size: file.size,
+          ...metadata,
+          fingerprint,
           isSubagent: false,
           calls: [],
           corrupt: true,
@@ -1043,7 +1199,7 @@ export class UsageStatsEngine {
       return { scanned: 0, parsed: 0, pruned: 0, corrupt: 0 };
     }
 
-    this.indexing = { active: true, done: this.entries.size, total: this.entries.size };
+    this.indexing = { ...this.indexing, active: true, done: this.entries.size, total: this.entries.size };
 
     try {
       await this.loadDiskCache();
@@ -1051,35 +1207,52 @@ export class UsageStatsEngine {
         return { scanned: 0, parsed: 0, pruned: 0, corrupt: 0 };
       }
 
-      const discovered = await discoverSessionFiles(this.sessionsDir);
+      const { found, failedDirectories, failedFiles } = await discoverSessionFiles(this.sessionsDir, this.entries.size > 0);
       const seen = new Set<string>();
       const dirty: DiscoveredFile[] = [];
+      const issues = { directories: failedDirectories.size, staleFiles: 0, missingFiles: 0 };
+      const markUnavailable = (relPath: string) => {
+        const cached = this.entries.get(relPath);
+        if (cached && !cached.corrupt) issues.staleFiles += 1;
+        else issues.missingFiles += 1;
+      };
+      for (const relPath of failedFiles) markUnavailable(relPath);
+      let corruptCount = 0;
 
-      for (const file of discovered) {
+      for (const file of found) {
         seen.add(file.relPath);
         const cached = this.entries.get(file.relPath);
-        if (!cached || cached.mtimeMs !== file.mtimeMs || cached.size !== file.size) {
+        if (!cached || cached.fingerprint || cached.mtimeMs !== file.mtimeMs ||
+            cached.size !== file.size || cached.ctimeMs !== file.ctimeMs) {
           dirty.push(file);
+        } else if (cached.corrupt) {
+          corruptCount += 1;
+          markUnavailable(file.relPath);
         }
       }
 
       // Auto-prune deleted session files from cache.
       let pruned = 0;
       for (const relPath of this.entries.keys()) {
-        if (!seen.has(relPath)) {
+        if (seen.has(relPath) || failedFiles.has(relPath)) continue;
+        if (inFailedDirectory(relPath, failedDirectories)) {
+          markUnavailable(relPath);
+        } else {
           this.entries.delete(relPath);
           pruned += 1;
         }
       }
 
-      const total = discovered.length;
+      const total = found.length;
       const unchanged = total - dirty.length;
       let done = unchanged;
       let parsedCount = 0;
-      let corruptCount = 0;
       let cacheMutated = pruned > 0;
 
-      this.indexing = { active: true, done, total };
+      const diagnostics = () => issues.directories || issues.staleFiles || issues.missingFiles
+        ? { incomplete: issues }
+        : {};
+      this.indexing = { ...this.indexing, active: true, done, total, ...diagnostics() };
 
       if (dirty.length > 0) {
         for (let offset = 0; offset < dirty.length; offset += this.concurrency) {
@@ -1087,15 +1260,22 @@ export class UsageStatsEngine {
           const batch = dirty.slice(offset, offset + this.concurrency);
           await Promise.all(
             batch.map(async (file) => {
-              const result = await this.parseOneFile(file);
-              if (result.corrupt) corruptCount += 1;
-              if (result.entry) {
+              const cached = this.entries.get(file.relPath);
+              const result = await this.parseOneFile(file, cached);
+              if (result.corrupt) {
+                corruptCount += 1;
+                markUnavailable(file.relPath);
+                this.indexing.incomplete = issues;
+              }
+              if (result.verified) {
+                if (!cached?.fingerprint) cacheMutated = true;
+              } else if (result.entry && (!result.corrupt || !cached || cached.corrupt)) {
                 this.entries.set(file.relPath, result.entry);
                 cacheMutated = true;
               }
-              parsedCount += 1;
+              if (!result.verified) parsedCount += 1;
               done += 1;
-              this.indexing = { active: true, done, total };
+              this.indexing.done = done;
             }),
           );
           if (offset + this.concurrency < dirty.length) {
@@ -1111,9 +1291,10 @@ export class UsageStatsEngine {
         });
       }
 
-      return { scanned: total, parsed: parsedCount, pruned, corrupt: corruptCount };
+      this.indexing = { active: true, done, total, ...diagnostics() };
+      return { scanned: total, parsed: parsedCount, pruned, corrupt: corruptCount, ...diagnostics() };
     } finally {
-      this.indexing = { active: false, done: this.entries.size, total: this.entries.size };
+      this.indexing.active = false;
     }
   }
 
@@ -1168,7 +1349,7 @@ export class UsageStatsEngine {
     const [, agRecords, pricerSnapshot] = await Promise.all([
       this.prepareSnapshot(options),
       this.loadAntigravityRecords().catch(() => [] as readonly AntigravityUsageRecord[]),
-      resolvePricer(this.pricer),
+      this.pricingSnapshot(),
     ]);
     const seen = new Map<string, { provider: string; model: string; pricingKey: string }>();
     const resolveKeyFor = (model: string, provider: string): string =>
@@ -1198,9 +1379,9 @@ export class UsageStatsEngine {
         nonEmptyString(record.modelId) ??
         nonEmptyString(record.pricingKey) ??
         "Unknown model";
-      const key = `${ANTIGRAVITY_PROVIDER}/${label}`;
+      const pricingLookup = antigravityPricingModel(record);
+      const key = `${ANTIGRAVITY_PROVIDER}/${pricingLookup}`;
       if (seen.has(key)) continue;
-      const pricingLookup = nonEmptyString(record.pricingKey) ?? nonEmptyString(record.modelId) ?? label;
       seen.set(key, {
         provider: ANTIGRAVITY_PROVIDER,
         model: label,
@@ -1218,7 +1399,7 @@ export class UsageStatsEngine {
       this.antigravityStats?.seenPricingModels
         ? this.antigravityStats.seenPricingModels().catch(() => new Map<string, string>())
         : Promise.resolve(new Map<string, string>()),
-      resolvePricer(this.pricer),
+      this.pricingSnapshot(),
     ]);
     const map = new Map<string, string>();
     // Prefer clean Antigravity family labels (e.g. "Gemini 4 Carbon" without effort suffix).
@@ -1266,7 +1447,7 @@ export class UsageStatsEngine {
           : this.loadAntigravityRecords()
         : Promise.resolve([] as readonly AntigravityUsageRecord[]),
       includeAntigravity ? this.loadAntigravityAccountLabels() : Promise.resolve({} as Readonly<Record<string, string>>),
-      resolvePricer(this.pricer),
+      this.pricingSnapshot(),
       // The rolling weekly axis is anchored at the Antigravity quota window when the
       // adapter can observe one; adapters without a quota timeline leave this `null`.
       includeAntigravity && this.antigravityStats?.weeklyWindow
@@ -1288,20 +1469,19 @@ export class UsageStatsEngine {
         ? await Promise.resolve(
             this.antigravityStats.weeklyEstimates(
               input.account,
-              (modelId, inputTokens, cachedTokens, outputTokens) => {
+              (pricingKey, inputTokens, cachedTokens, outputTokens, at) => {
                 const { cost } = priceCallInCurrency(
                   pricerSnapshot,
                   {
-                    at: now,
+                    at,
                     provider: ANTIGRAVITY_PROVIDER,
-                    model: modelId,
+                    model: pricingKey,
                     input: inputTokens,
                     cached: cachedTokens,
                     output: outputTokens,
                   },
                   "USD",
                   usdToCnyRate,
-                  modelId,
                 );
                 return cost === null ? null : { cost, priced: true };
               },
@@ -1310,6 +1490,7 @@ export class UsageStatsEngine {
           ).catch(() => [])
         : [];
 
+    const prices = this.callPrices(pricerSnapshot, displayCurrency, usdToCnyRate, now);
     const scope: UsageScope = input.scope ?? "all";
     const filterProvider = input.provider;
     const filterAccount = input.account;
@@ -1439,18 +1620,15 @@ export class UsageStatsEngine {
     if (includeDsh) {
       for (const [sessionKey, entry] of this.entries) {
         const dshTitle = path.basename(sessionKey).replace(/\.v4\.jsonl\.zstd$|\.jsonl$/i, "");
-        for (const call of entry.calls) {
+        const sessionPrices = prices.forSession(entry);
+        for (const [index, call] of entry.calls.entries()) {
           if (entry.isSubagent && call.at >= dailyStart && call.at <= lastEnd) {
             hasSubagents = true;
           }
           if (!inRange(call.at)) continue;
 
-          const { pricingKey, cost: callCost } = priceCallInCurrency(
-            pricerSnapshot,
-            call,
-            displayCurrency,
-            usdToCnyRate,
-          );
+          const { pricingKey, cost: callCost } = sessionPrices[index] ??=
+            priceCallInCurrency(pricerSnapshot, call, displayCurrency, usdToCnyRate);
 
           // Provider chips: scoped by range + scope, BEFORE provider/model filters so users can switch freely.
           if (!filterAccount && (scope === "all" || (scope === "subagent") === entry.isSubagent)) {
@@ -1510,23 +1688,15 @@ export class UsageStatsEngine {
     }
 
     if (includeAntigravity) {
-      for (const record of agRecords) {
+      prices.antigravity.length = agRecords.length;
+      for (const [index, record] of agRecords.entries()) {
         if (record.isSubagent && record.at >= dailyStart && record.at <= lastEnd) {
           hasSubagents = true;
         }
         if (!inRange(record.at)) continue;
 
         const call = antigravityRecordToCall(record);
-        const pricingInputModel =
-          nonEmptyString(record.pricingKey) ?? nonEmptyString(record.modelId) ?? call.model;
-        const { pricingKey: resolvedKey, cost: callCost } = priceCallInCurrency(
-          pricerSnapshot,
-          call,
-          displayCurrency,
-          usdToCnyRate,
-          pricingInputModel,
-        );
-        const pricingKey = resolvedKey || record.pricingKey || normalizeUsagePricingKey(call.model);
+        const { pricingKey, cost: callCost } = prices.forAntigravity(index, record, call);
         const sessionKey = `ag:${record.conversationId}`;
         const effectiveAccountId = record.accountId ?? UNATTRIBUTED_ACCOUNT_ID;
 
@@ -1563,7 +1733,7 @@ export class UsageStatsEngine {
         if (scope === "main" && record.isSubagent) continue;
         if (scope === "subagent" && !record.isSubagent) continue;
 
-        const modelKey = `${ANTIGRAVITY_PROVIDER}/${call.model}`;
+        const modelKey = `${ANTIGRAVITY_PRICE_ROW_PREFIX}${pricingKey}`;
         let modelEntry = modelMap.get(modelKey);
         if (!modelEntry) {
           modelEntry = {
@@ -1574,19 +1744,13 @@ export class UsageStatsEngine {
             sessions: new Set(),
           };
           modelMap.set(modelKey, modelEntry);
+        } else if (call.model < modelEntry.model) {
+          modelEntry.model = call.model;
         }
         accumulateCall(modelEntry.totals, call, callCost);
         modelEntry.sessions.add(sessionKey);
 
-        if (
-          filterModel &&
-          !matchesModelFilter(ANTIGRAVITY_PROVIDER, call.model, filterModel, [
-            record.modelId,
-            record.pricingKey,
-          ])
-        ) {
-          continue;
-        }
+        if (filterModel && !matchesAntigravityFilter(filterModel, record, call.model, pricingKey)) continue;
 
         const binIdx = findBinIndex(windows, call.at);
         if (binIdx >= 0) {
@@ -1752,7 +1916,7 @@ export class UsageStatsEngine {
             })
           : this.loadAntigravityRecords()
         : Promise.resolve([] as readonly AntigravityUsageRecord[]),
-      resolvePricer(this.pricer),
+      this.pricingSnapshot(),
     ]);
 
     const displayCurrency: UsageCurrency = input.currency ?? pricerSnapshot.displayCurrency;
@@ -1766,6 +1930,7 @@ export class UsageStatsEngine {
     const filterAccount = input.account;
     const filterModel = input.model;
     const now = this.now();
+    const prices = this.callPrices(pricerSnapshot, displayCurrency, usdToCnyRate, now);
     const anchor = new Date(now);
     const firstStart = new Date(
       anchor.getFullYear(),
@@ -1780,7 +1945,8 @@ export class UsageStatsEngine {
 
     if (includeDsh) {
       for (const entry of this.entries.values()) {
-        for (const call of entry.calls) {
+        const sessionPrices = prices.forSession(entry);
+        for (const [index, call] of entry.calls.entries()) {
           if (call.at < firstStart || call.at > lastEnd) continue;
           if (entry.isSubagent) hasSubagents = true;
           if (filterAccount) continue;
@@ -1789,12 +1955,8 @@ export class UsageStatsEngine {
           if (scope === "subagent" && !entry.isSubagent) continue;
           if (filterModel && !matchesModelFilter(call.provider, call.model, filterModel)) continue;
 
-          const { cost: callCost } = priceCallInCurrency(
-            pricerSnapshot,
-            call,
-            displayCurrency,
-            usdToCnyRate,
-          );
+          const { cost: callCost } = sessionPrices[index] ??=
+            priceCallInCurrency(pricerSnapshot, call, displayCurrency, usdToCnyRate);
 
           const key = localDayKey(Math.min(call.at, tomorrowStart - 1));
           let totals = dayMap.get(key);
@@ -1808,7 +1970,8 @@ export class UsageStatsEngine {
     }
 
     if (includeAntigravity) {
-      for (const record of agRecords) {
+      prices.antigravity.length = agRecords.length;
+      for (const [index, record] of agRecords.entries()) {
         if (!Number.isFinite(record.at) || record.at < firstStart || record.at > lastEnd) continue;
         if (record.isSubagent) hasSubagents = true;
         if (filterProvider && filterProvider !== ANTIGRAVITY_PROVIDER) continue;
@@ -1818,25 +1981,8 @@ export class UsageStatsEngine {
         if (scope === "subagent" && !record.isSubagent) continue;
 
         const call = antigravityRecordToCall(record);
-        if (
-          filterModel &&
-          !matchesModelFilter(ANTIGRAVITY_PROVIDER, call.model, filterModel, [
-            record.modelId,
-            record.pricingKey,
-          ])
-        ) {
-          continue;
-        }
-
-        const pricingInputModel =
-          nonEmptyString(record.pricingKey) ?? nonEmptyString(record.modelId) ?? call.model;
-        const { cost: callCost } = priceCallInCurrency(
-          pricerSnapshot,
-          call,
-          displayCurrency,
-          usdToCnyRate,
-          pricingInputModel,
-        );
+        const { pricingKey, cost: callCost } = prices.forAntigravity(index, record, call);
+        if (filterModel && !matchesAntigravityFilter(filterModel, record, call.model, pricingKey)) continue;
 
         const key = localDayKey(Math.min(call.at, tomorrowStart - 1));
         let totals = dayMap.get(key);

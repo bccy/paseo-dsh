@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { probeCommandEnv } from "./agy";
+import { probeCommandEnv, redactDetail } from "./agy";
 import { profileCliDir, profileHome } from "./paths";
 
 const URL_PATTERN = /https:\/\/accounts\.google\.com\/[^\s"'<>]+/;
@@ -57,16 +57,8 @@ function terminateChild(child: ChildProcessWithoutNullStreams, exited: Promise<n
   void exited.then(() => clearTimeout(killTimer));
 }
 
-function redact(text: string): string {
-  return text
-    .replace(/https:\/\/\S+/g, "<url>")
-    .replace(/\b(code|token|access_token|refresh_token|id_token|client_secret)\s*[:=]\s*[^\s"'&,;)}\]]+/gi, "$1=<redacted>")
-    .replace(/(^|[\s"'=:,(])[\w./~+%=-]{32,}(?=$|[\s"'&;,)}\]])/g, "$1<redacted>")
-    .trim();
-}
-
 function tail(text: string, lines = 6): string {
-  return redact(text)
+  return redactDetail(text)
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean)
@@ -114,9 +106,10 @@ export function normalizeSignInResponse(pending: { state: string | null }, raw: 
   return value;
 }
 
-async function confirmFileStorageLog(logFile: string, inlineOutput: () => string): Promise<boolean> {
+async function confirmFileStorageLog(logFile: string, inlineOutput: () => string, signal: AbortSignal): Promise<boolean> {
   const deadline = Date.now() + FILE_STORAGE_LOG_WAIT_MS;
   while (true) {
+    if (signal.aborted) return false;
     if (FILE_STORAGE_LOG.test(inlineOutput())) return true;
     const startupLog = await fs.readFile(logFile, "utf8").catch(() => "");
     if (FILE_STORAGE_LOG.test(startupLog)) return true;
@@ -128,7 +121,8 @@ async function confirmFileStorageLog(logFile: string, inlineOutput: () => string
 /** Runs `agy acp --login` per profile and relays the code the user pastes. */
 export class SignInManager {
   private readonly pending = new Map<string, PendingSignIn>();
-  private readonly starting = new Map<string, { accountId: string; cancel: () => void }>();
+  private readonly starting = new Map<string, { accountId: string; controller: AbortController }>();
+  private readonly children = new Map<Promise<number | null>, string>();
   private readonly cancelledIds = new Set<string>();
   private disposed = false;
 
@@ -150,8 +144,17 @@ export class SignInManager {
     for (const [id, entry] of [...this.starting.entries()]) {
       if (entry.accountId === accountId && id !== loginId) this.cancel(id);
     }
+    const controller = new AbortController();
+    this.starting.set(loginId, { accountId, controller });
+    try {
+      return await this.launch(agyPath, accountId, loginId, Math.max(1000, options?.timeoutMs ?? URL_WAIT_MS), controller.signal);
+    } finally {
+      this.starting.delete(loginId);
+    }
+  }
+
+  private async launch(agyPath: string, accountId: string, loginId: string, waitMs: number, signal: AbortSignal) {
     const startedAt = Date.now();
-    const waitMs = Math.max(1000, options?.timeoutMs ?? URL_WAIT_MS);
     const logDir = path.join(profileCliDir(accountId), "log");
     await fs.mkdir(logDir, { recursive: true, mode: 0o700 });
     const env = await probeCommandEnv(accountId);
@@ -159,7 +162,7 @@ export class SignInManager {
     if (this.disposed) {
       throw new Error("Sign-in manager has been disposed.");
     }
-    if (this.cancelledIds.delete(loginId)) {
+    if (signal.aborted) {
       throw new Error("Sign-in was cancelled.");
     }
     const logFile = path.join(logDir, `acp-login-${loginId}.log`);
@@ -174,10 +177,11 @@ export class SignInManager {
     let output = "";
     const exited = new Promise<number | null>((resolve) => {
       child.on("close", (code) => resolve(code));
-      child.on("error", () => resolve(null));
+      child.on("error", () => undefined);
     });
-    let cancelStart: (() => void) | undefined;
-    const url = await new Promise<string>((resolve, reject) => {
+    this.children.set(exited, accountId);
+    void exited.then(() => this.children.delete(exited));
+    const waitForUrl = new Promise<string>((resolve, reject) => {
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
       const onData = (chunk: Buffer) => {
@@ -192,7 +196,7 @@ export class SignInManager {
       };
       const cleanup = () => {
         if (timer) clearTimeout(timer);
-        this.starting.delete(loginId);
+        signal.removeEventListener("abort", cancelStart);
         child.stdout.off("data", onData);
         child.stderr.off("data", onData);
         child.off("error", onError);
@@ -203,21 +207,10 @@ export class SignInManager {
         cleanup();
         callback();
       };
-      cancelStart = () => {
-        done(() => {
-          terminateChild(child, exited);
-          void fs.rm(logFile, { force: true }).catch(() => undefined);
-          reject(new Error("Sign-in was cancelled."));
-        });
-      };
-      this.starting.set(loginId, { accountId, cancel: cancelStart });
-      if (this.cancelledIds.delete(loginId)) {
-        cancelStart();
-        return;
-      }
+      const cancelStart = () => done(() => reject(new Error("Sign-in was cancelled.")));
+      signal.addEventListener("abort", cancelStart, { once: true });
       timer = setTimeout(() => {
         done(() => {
-          terminateChild(child, exited);
           reject(new Error(`agy did not print a sign-in link within ${Math.ceil(waitMs / 1000)} seconds. ${tail(output)}`));
         });
       }, waitMs);
@@ -238,15 +231,19 @@ export class SignInManager {
     });
     // agy logs its token-storage choice before requesting the code. Never expose an OAuth flow
     // that could write into the OS keyring instead of the profile file.
-    if (this.cancelledIds.has(loginId) || !(await confirmFileStorageLog(logFile, () => output))) {
-      const wasCancelled = this.cancelledIds.delete(loginId);
+    let url: string;
+    try {
+      url = await waitForUrl;
+      const confirmed = await confirmFileStorageLog(logFile, () => output, signal);
+      if (signal.aborted || this.disposed) throw new Error("Sign-in was cancelled.");
+      if (!confirmed) {
+        throw new Error("agy did not confirm file-backed sign-in. The authorization was stopped before accepting a code.");
+      }
+    } catch (error) {
       terminateChild(child, exited);
+      await exited;
       await fs.rm(logFile, { force: true }).catch(() => undefined);
-      throw new Error(
-        wasCancelled
-          ? "Sign-in was cancelled."
-          : "agy did not confirm file-backed sign-in. The authorization was stopped before accepting a code.",
-      );
+      throw error;
     }
     let state: string | null = null;
     try {
@@ -280,6 +277,7 @@ export class SignInManager {
       if (!entry.submitting) this.drop(loginId);
     });
     this.pending.set(loginId, entry);
+    this.starting.delete(loginId);
     return { loginId, url, expiresAt: new Date(expiresAt).toISOString() };
   }
 
@@ -344,6 +342,7 @@ export class SignInManager {
       ]);
       if (code === "timeout") {
         terminateChild(entry.child, entry.exited);
+        await entry.exited;
         return { exitedCleanly: false, submittedAt };
       }
       if (code !== 0) {
@@ -353,14 +352,18 @@ export class SignInManager {
       return { exitedCleanly: true, submittedAt };
     } finally {
       if (submitTimer) clearTimeout(submitTimer);
-      this.drop(loginId);
+      if (this.children.has(entry.exited)) {
+        if (!entry.child.killed) terminateChild(entry.child, entry.exited);
+        await entry.exited;
+      }
+      if (this.pending.get(loginId) === entry) this.drop(loginId);
     }
   }
 
   cancel(loginId: string): void {
     const starting = this.starting.get(loginId);
     if (starting) {
-      starting.cancel();
+      starting.controller.abort();
       return;
     }
     const entry = this.pending.get(loginId);
@@ -378,19 +381,21 @@ export class SignInManager {
     this.drop(loginId);
   }
 
-  cancelForAccount(accountId: string): void {
+  async cancelForAccount(accountId: string): Promise<void> {
     for (const [id, entry] of [...this.starting.entries()]) {
       if (entry.accountId === accountId) this.cancel(id);
     }
     for (const entry of [...this.pending.values()]) {
       if (entry.accountId === accountId) this.cancel(entry.loginId);
     }
+    await Promise.all([...this.children].filter(([, owner]) => owner === accountId).map(([exited]) => exited));
   }
 
-  cancelAll(): void {
+  async cancelAll(): Promise<void> {
     this.disposed = true;
     for (const id of [...this.starting.keys()]) this.cancel(id);
     for (const loginId of [...this.pending.keys()]) this.cancel(loginId);
+    await Promise.all(this.children.keys());
   }
 
   private drop(loginId: string): void {

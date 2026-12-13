@@ -41,7 +41,10 @@ process.env.DSH_FAKE_MODE = "live";
 // into the real profile by a check that is supposed to be offline, and every
 // later "real profile" check would go green on the old bridge. The fake `dsh`
 // needs no profile at all, so point DSH_HOME at a throwaway tree.
-process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-subagent-check-"));
+const testRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-subagent-check-"));
+const newHome = () => fs.mkdtempSync(path.join(testRoot, "home-"));
+const mainHome = newHome();
+process.env.DSH_HOME = mainHome;
 
 // The scenario the fake `dsh` should act out, delivered through a **file**.
 //
@@ -55,10 +58,7 @@ process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-subagent-check
 //
 // `DSH_FAKE_MODE_FILE` is re-read on every mode access (the fake bridge's
 // `currentMode()`), so writing this file retargets the already-running child.
-// `DSH_FAKE_MODE` is still set: a scenario that happens to spawn a *new* child
-// (a fresh connection after the pool retired) reads the environment, and both
-// channels must agree.
-const MODE_FILE = path.join(process.env.DSH_HOME, "fake-dsh-mode");
+const MODE_FILE = path.join(testRoot, "fake-dsh-mode");
 process.env.DSH_FAKE_MODE_FILE = MODE_FILE;
 fs.writeFileSync(MODE_FILE, "live\n");
 
@@ -69,20 +69,12 @@ const REPLAY_HANG_RELEASE = `${MODE_FILE}.replay-hang-release`;
 
 /** Point the long-lived fake child at a new scenario. */
 function setMode(value) {
-  process.env.DSH_FAKE_MODE = value;
   fs.writeFileSync(MODE_FILE, `${value}\n`);
 }
 
 process.on("exit", () => {
-  // The mode file lives inside DSH_HOME, so the recursive removal below covers it;
-  // deleting it explicitly keeps that true if the path ever moves.
   try {
-    fs.rmSync(MODE_FILE, { force: true });
-  } catch {
-    /* best-effort cleanup */
-  }
-  try {
-    fs.rmSync(process.env.DSH_HOME, { recursive: true, force: true });
+    fs.rmSync(testRoot, { recursive: true, force: true });
   } catch {
     /* best-effort cleanup */
   }
@@ -161,15 +153,36 @@ function parentCapViolations(list) {
   return violations;
 }
 
+async function connect(options, home = newHome()) {
+  const activate = () => {
+    process.env.DSH_HOME = home;
+    process.env.DSH_FAKE_LOG = path.join(home, "frames.jsonl");
+  };
+  activate();
+  const connection = await registration.connect(options);
+  return {
+    capabilities: connection.capabilities,
+    onEvent: (listener) => connection.onEvent(listener),
+    send(input) {
+      activate();
+      return connection.send(input);
+    },
+    close() {
+      activate();
+      return connection.close();
+    },
+  };
+}
+
 async function openSession(conn, sessionId, history) {
   await conn.send({ type: "session.open", sessionId, config: { cwd: process.cwd(), mode: "build" }, history });
   return until((e) => e.type === "session.ready" && e.sessionId === sessionId, `ready ${sessionId}`);
 }
 
 (async () => {
-  const conn = await registration.connect({
+  const conn = await connect({
     capabilities: ["prompt.message", "session.configure", "session.persistence", "session.list", "session.subsession", "permission"],
-  });
+  }, mainHome);
   conn.onEvent((event) => events.push(event));
 
   check("provider declares session.subsession", (conn.capabilities ?? []).includes("session.subsession"));
@@ -352,10 +365,11 @@ async function openSession(conn, sessionId, history) {
   // session id, which a reopen keeps. The provider session id never survives.
   const nativeRoot = `native-${Date.now()}`;
   const persistence = { version: 1, data: { sessionId: nativeRoot } };
+  const generationHome = newHome();
   const openGeneration = async (sessionId) => {
-    const generation = await registration.connect({
+    const generation = await connect({
       capabilities: ["prompt.message", "session.subsession", "session.persistence"],
-    });
+    }, generationHome);
     const generationEvents = [];
     generation.onEvent((event) => generationEvents.push(event));
     await generation.send({
@@ -408,7 +422,7 @@ async function openSession(conn, sessionId, history) {
   );
 
   // ---- host without session.subsession: stay root-only, never fail -------
-  const conn2 = await registration.connect({ capabilities: ["prompt.message", "session.persistence"] });
+  const conn2 = await connect({ capabilities: ["prompt.message", "session.persistence"] });
   const conn2Events = [];
   conn2.onEvent((e) => conn2Events.push(e));
   check("without subsession offered, the connection does not declare it", !(conn2.capabilities ?? []).includes("session.subsession"));
@@ -430,7 +444,7 @@ async function openSession(conn, sessionId, history) {
   // 2026-11-15 revert a child row is label-only: the notice must open at once
   // with `title = label` and no `description`, and the late catalog fact must
   // change neither field and leave no name log line behind.
-  const conn8 = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const conn8 = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const conn8Events = [];
   conn8.onEvent((e) => conn8Events.push(e));
   const rootZ = `subZ-${Date.now()}`;
@@ -486,7 +500,7 @@ async function openSession(conn, sessionId, history) {
   // shape: the flush is a batch whose size is whatever the bridge happened to
   // hold, so any small count fires before the name. Only the catalog fact itself
   // may release the notice.
-  const connA = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const connA = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const connAEvents = [];
   connA.onEvent((e) => connAEvents.push(e));
   const rootNG = `subNG-${Date.now()}`;
@@ -545,7 +559,7 @@ async function openSession(conn, sessionId, history) {
   // A label-only child must open immediately, as it always did. The root frame
   // emitted right behind the notice is the ordering witness: any wait would push
   // the announcement past it.
-  const conn9 = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const conn9 = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const conn9Events = [];
   conn9.onEvent((e) => conn9Events.push(e));
   const rootW = `subW-${Date.now()}`;
@@ -581,7 +595,7 @@ async function openSession(conn, sessionId, history) {
   // it immediately (twice), and the descriptor that releases the label is 850 ms
   // away. The name is ignored: the row opens on the label once that gate
   // releases, with no second line and no name log.
-  const connD = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const connD = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const connDEvents = [];
   connD.onEvent((e) => connDEvents.push(e));
   const rootEN = `subEN-${Date.now()}`;
@@ -623,7 +637,7 @@ async function openSession(conn, sessionId, history) {
   // rides the child session's channel — opened or not yet opened. Both are
   // ignored now, so the point is that the parent gate still orders the rows and
   // the labels are the only titles.
-  const connR4a = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const connR4a = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const connR4aEvents = [];
   connR4a.onEvent((e) => connR4aEvents.push(e));
   const rootR4tree = `subP-${Date.now()}`;
@@ -658,7 +672,7 @@ async function openSession(conn, sessionId, history) {
   // ---- the out-of-order variant: grandchild before its own parent --------
   // The orphan hold re-delivers the notice once the parent arrives; the ignored
   // catalog fact must not change the title in either order.
-  const connR4b = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const connR4b = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const connR4bEvents = [];
   connR4b.onEvent((e) => connR4bEvents.push(e));
   const rootR4early = `subQ-${Date.now()}`;
@@ -689,7 +703,7 @@ async function openSession(conn, sessionId, history) {
   // the row at once. The root marker is emitted right behind the frames, so the
   // announcement has to precede it — the deleted 750 ms cap would have put it
   // after.
-  const connR4c = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const connR4c = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const connR4cEvents = [];
   connR4c.onEvent((e) => connR4cEvents.push(e));
   const rootR4frames = `subM-${Date.now()}`;
@@ -739,7 +753,7 @@ async function openSession(conn, sessionId, history) {
   // label gate keeps it unopened the whole time. Then the descriptor releases
   // the label, the child opens with it (no second line), every frame arrives in
   // order, and no name wait exists to log anything.
-  const connR5 = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const connR5 = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const connR5Events = [];
   connR5.onEvent((e) => connR5Events.push(e));
   const rootR5 = `subR5-${Date.now()}`;
@@ -791,7 +805,7 @@ async function openSession(conn, sessionId, history) {
   await connR5.close();
 
   // ---- child reported before the parent is ready -------------------------
-  const conn3 = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const conn3 = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const conn3Events = [];
   conn3.onEvent((e) => conn3Events.push(e));
   const rootD = `subD-${Date.now()}`;
@@ -837,7 +851,7 @@ async function openSession(conn, sessionId, history) {
   // bounded by something other than a check that can only ever read zero. With
   // the wait evaluated only at `child-opened` time the child never opened at
   // all, and its output was buffered and quietly dropped.
-  const conn3c = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const conn3c = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const conn3cEvents = [];
   conn3c.onEvent((e) => conn3cEvents.push(e));
   const rootN = `subN-${Date.now()}`;
@@ -897,10 +911,12 @@ async function openSession(conn, sessionId, history) {
   // A connection with nothing open has no process to borrow, so the plugin must
   // stand a throwaway runtime up. This is the click that used to fail with
   // "no DSH session is open".
-  const connArchive = await registration.connect({ capabilities: ["session.persistence"] });
+  const connArchive = await connect({ capabilities: ["session.persistence", "session.list", "session.archive", "session.unarchive"] });
   const connArchiveEvents = [];
   connArchive.onEvent((e) => connArchiveEvents.push(e));
-  const probeHandle = { version: 1, data: { sessionId: "child-A" } };
+  await connArchive.send({ type: "sessions", requestId: "list-archive-probe" });
+  const listed = await untilIn(connArchiveEvents, (event) => event.requestId === "list-archive-probe", "stored handles");
+  const probeHandle = listed.sessions.find((row) => row.persistence.data.sessionId === "stored-A").persistence;
 
   await connArchive.send({ type: "session.archive", requestId: "arch-probe", persistence: probeHandle });
   const archProbe = await untilIn(connArchiveEvents, isReply("arch-probe"), "archive with no open session", 30000);
@@ -921,7 +937,7 @@ async function openSession(conn, sessionId, history) {
   await connArchive.send({
     type: "session.unarchive",
     requestId: "unarch-unknown",
-    persistence: { version: 1, data: { sessionId: "unknown-session" } },
+    persistence: { ...probeHandle, data: { ...probeHandle.data, sessionId: "unknown-session" } },
   });
   const unarchUnknown = await untilIn(connArchiveEvents, isReply("unarch-unknown"), "unknown handle", 30000);
   check(
@@ -944,7 +960,7 @@ async function openSession(conn, sessionId, history) {
   // survivor is the exact symptom a leftover `discard` produces.
   const survivorRoot = `subArc-survivor-${Date.now()}`;
   const victimRoot = `subArc-victim-${Date.now()}`;
-  const connArchivePair = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const connArchivePair = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const pairEvents = [];
   connArchivePair.onEvent((e) => pairEvents.push(e));
   setMode("live");
@@ -1082,14 +1098,8 @@ async function openSession(conn, sessionId, history) {
   // that is what the daemon does: `PluginAgentClient` caches ONE provider
   // connection per provider id, so every agent's archive request reaches the
   // process that parked the session.
-  const parkedLog = path.join(os.tmpdir(), `dsh-fake-log-parked-${Date.now()}.jsonl`);
-  process.env.DSH_FAKE_LOG = parkedLog;
   setMode("live");
-  const parkedFrames = () => (fs.existsSync(parkedLog)
-    ? fs.readFileSync(parkedLog, "utf8").split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line))
-    : []);
   const rootQ = `subQ-${Date.now()}`;
-  const parkedHandle = { version: 1, data: { sessionId: rootQ } };
   await conn.send({
     type: "session.open",
     requestId: "parked-open",
@@ -1098,16 +1108,6 @@ async function openSession(conn, sessionId, history) {
     history: "skip",
   });
   await until((e) => e.type === "session.ready" && e.sessionId === rootQ, "rootQ ready", 30000);
-  // This case used to assert "the parked session owns a process of its own", with
-  // the pid read from the fake bridge's frame log. Neither half survives the
-  // one-process rewrite:
-  //
-  //   - the child is **shared**, so there is no per-session process to own;
-  //   - the frame log is armed per test, but the shared child was spawned much
-  //     earlier and read `DSH_FAKE_LOG` as empty at its own start, so it writes
-  //     nothing. A frame log can only observe a child spawned *after* arming —
-  //     which is exactly the per-session spawn this change removes.
-  //
   // What the parked case needs, and what is still observable, is that the
   // session reached a ready state (asserted by the `until` above) and that the
   // plugin knows it as the *holder* — the property the archive path sorts by when
@@ -1121,6 +1121,7 @@ async function openSession(conn, sessionId, history) {
   const parkedOpened = events.find(
     (event) => event.type === "session.opened" && event.sessionId === rootQ,
   );
+  const parkedHandle = parkedOpened?.persistence;
   check(
     "the parked case is attached to a live process",
     parkedOpened !== undefined && parkedOpened.persistence?.data?.sessionId === rootQ,
@@ -1129,7 +1130,6 @@ async function openSession(conn, sessionId, history) {
   // The daemon closes the old provider session right before it archives.
   await conn.send({ type: "session.close", sessionId: rootQ });
   await sleep(300);
-  const parkedMark = parkedFrames().length;
   // The plugin runs in this process, so its own `parked:discard` line can be
   // captured: the negative "never writes" check below cannot fail an
   // implementation that simply does nothing, this one can.
@@ -1151,20 +1151,6 @@ async function openSession(conn, sessionId, history) {
     parkedReply.type === "request.completed",
     JSON.stringify(parkedReply.error ?? parkedReply.type),
   );
-  // The frame log is read only for the "nothing was discarded" line below; the
-  // per-frame assertions that used to live here were removed because a child
-  // spawned before the log was armed writes nothing to it, so they could not fail.
-  // **Two assertions were deleted here, not repaired.** Both rested on the frame
-  // log ("the parked process never writes the change", "the reopen re-initializes
-  // on the same pid"). The log only records children spawned *after* it is armed,
-  // and under one shared child the child always predates it — so those assertions
-  // could not fail whatever the code did. An assertion that cannot fail is worse
-  // than none: it reports PASS and buys false confidence.
-  //
-  // The properties they protected are covered where they are observable: the
-  // archive-isolation block above (survivor keeps running, still answers a turn)
-  // and the reopen assertions below (opened + config re-emitted, no runtime
-  // failure).
   // The old claim was "the stale parked process is dropped" — the pool used to
   // `discard` it so a reopen could not adopt a process whose in-memory archive
   // set was stale. That call is **gone on purpose** (`provider.ts:1384-1386`):
@@ -1195,14 +1181,6 @@ async function openSession(conn, sessionId, history) {
   // "Cold start" does not exist under a single shared pool: there is no
   // per-session process to cold-start, and the pid is necessarily identical.
   //
-  // The frame log cannot carry this claim either (it only sees children spawned
-  // after arming, and the shared child predates every test). What the reopen
-  // *does* have to produce is observable on the event stream, and that is what is
-  // asserted: the reopened session is re-attached (its own `session.opened` with
-  // a persistence handle and a fresh `session.config`), it becomes ready again,
-  // and it does not fail at runtime. A reopen that adopted a stale process would
-  // surface as `session.runtime_failed` or as a session that never re-configures
-  // — the exact "blocked turn" failure the pool's discard used to prevent.
   const reopenedEvents = events.slice(reopenMark);
   const reopenedOpened = reopenedEvents.find(
     (event) => event.type === "session.opened" && event.sessionId === rootQ,
@@ -1224,13 +1202,12 @@ async function openSession(conn, sessionId, history) {
       .map((event) => event.error?.message)
       .join(" | ") || "(none)",
   );
-  delete process.env.DSH_FAKE_LOG;
 
   // ---- a child whose label arrives after its notice ----------------------
   // Paseo shows a child whose title never arrived as "加载中…" forever, and a
   // child has no configuration channel, so the title it opens with is the only
   // one it can have. The durable label lives in the child's own descriptor.
-  const conn3b = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const conn3b = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const conn3bEvents = [];
   conn3b.onEvent((e) => conn3bEvents.push(e));
   const rootL = `subL-${Date.now()}`;
@@ -1258,7 +1235,7 @@ async function openSession(conn, sessionId, history) {
   check("its buffered output still arrives", true, "late-label child answer");
 
   // ---- grandchild reported before its parent, root already ready ---------
-  const conn5 = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const conn5 = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const conn5Events = [];
   conn5.onEvent((e) => conn5Events.push(e));
   const rootF = `subF-${Date.now()}`;
@@ -1354,7 +1331,7 @@ async function openSession(conn, sessionId, history) {
   // (d) a non-string `name`/`path` from a foreign bridge must not be coerced into
   // a title (`"[object Object]"`); this plugin ignores the keys, so the child
   // still opens on its label.
-  const conn6 = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const conn6 = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const conn6Events = [];
   conn6.onEvent((e) => conn6Events.push(e));
   const rootX = `subX-${Date.now()}`;
@@ -1403,7 +1380,7 @@ async function openSession(conn, sessionId, history) {
   // fallback title, not even before this feature existed. (g) a label equal to
   // the name: exactly one line, no description (nothing paints the same text
   // twice).
-  const conn7 = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const conn7 = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const conn7Events = [];
   conn7.onEvent((e) => conn7Events.push(e));
   const rootY = `subY-${Date.now()}`;
@@ -1571,9 +1548,10 @@ async function openSession(conn, sessionId, history) {
   // longer happens is what made the old form silently test the wrong shape. A
   // second connection has its own pool, so its first open spawns a child and that
   // child classifies as cold (`reused: false`) by construction.
-  const connCold = await registration.connect({
+  await conn.close();
+  const connCold = await connect({
     capabilities: ["prompt.message", "session.configure", "session.persistence", "session.list", "session.subsession", "permission"],
-  });
+  }, mainHome);
   connCold.onEvent((event) => events.push(event));
 
   setMode("replay");
@@ -1665,7 +1643,7 @@ async function openSession(conn, sessionId, history) {
   // reopen; the child replay already did this, the root path did not.
   const killedRoot = `killed-root-${Date.now()}`;
   const killedMark = events.length;
-  await conn.send({
+  await connCold.send({
     type: "session.open",
     requestId: "reopen-killed",
     sessionId: killedRoot,
@@ -1761,7 +1739,7 @@ async function openSession(conn, sessionId, history) {
   } // end of the ungated child-replay group
 
   const skipMark = events.length;
-  await conn.send({ type: "session.open", requestId: "reopen-skip", sessionId: rootA, config: { cwd: process.cwd(), mode: "build" }, persistence: { version: 1, data: { sessionId: rootA } }, history: "skip" });
+  await connCold.send({ type: "session.open", requestId: "reopen-skip", sessionId: rootA, config: { cwd: process.cwd(), mode: "build" }, persistence: { version: 1, data: { sessionId: rootA } }, history: "skip" });
   await untilSince(skipMark, (e) => e.type === "session.ready" && e.sessionId === rootA, "skip ready", 30000);
   await sleep(600);
   // Same claim for `history: "skip"`: the provider rebuilds the subagent tree on
@@ -1775,11 +1753,16 @@ async function openSession(conn, sessionId, history) {
       && since(skipMark).some((e) => e.type === "session.opened" && e.sessionId === childAScoped && e.parentSessionId === rootA),
     `${String(since(skipMark).filter((e) => e.type === "session.opened" && e.sessionId === childAScoped).length)} announcement(s)`,
   );
-  // `rootA` has been reopened three times on this connection and closed only once
-  // (before the first reopen). Each successful open takes a pool claim, so leaving
-  // two outstanding keeps the shared child alive forever — which is what made the
-  // later cold-start-only cases unreachable. Close this last one.
-  await conn.send({ type: "session.close", sessionId: rootA });
+  const rootPids = fs.readFileSync(path.join(mainHome, "frames.jsonl"), "utf8").trim().split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((frame) => frame.method === "initialize" && frame.params?.sessionId === rootA)
+    .map((frame) => frame.pid);
+  check(
+    "the original home keeps its process for reuse, changes it on cold replay and keeps it for skip",
+    rootPids.length === 4 && rootPids[0] === rootPids[1] && rootPids[1] !== rootPids[2] && rootPids[2] === rootPids[3],
+    JSON.stringify(rootPids),
+  );
+  await connCold.send({ type: "session.close", sessionId: rootA });
 
   // ---- adopted reopen: a mid-turn child hosted by the SAME process ---------
   // The rewind refresh closes the provider session and reopens it on the parked
@@ -1790,7 +1773,7 @@ async function openSession(conn, sessionId, history) {
   setMode("replay");
   const rootP = `subP-${Date.now()}`;
   const parkOpenMark = events.length;
-  await conn.send({
+  await connCold.send({
     type: "session.open",
     requestId: "adopt-open",
     sessionId: rootP,
@@ -1802,10 +1785,10 @@ async function openSession(conn, sessionId, history) {
   await sleep(300);
   // The daemon normally closes the old provider session right before the reopen;
   // an idle session is parked (not killed), which is the adoption precondition.
-  await conn.send({ type: "session.close", sessionId: rootP });
+  await connCold.send({ type: "session.close", sessionId: rootP });
   await sleep(300);
   const adoptMark = events.length;
-  await conn.send({
+  await connCold.send({
     type: "session.open",
     requestId: "adopt-reopen",
     sessionId: rootP,
@@ -1838,7 +1821,7 @@ async function openSession(conn, sessionId, history) {
   }
 
   // ---- subagent listing failure is honest, not a silent empty tree -------
-  const conn4 = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const conn4 = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const conn4Events = [];
   conn4.onEvent((e) => conn4Events.push(e));
   const rootE = `subE-${Date.now()}`;
@@ -1859,7 +1842,7 @@ async function openSession(conn, sessionId, history) {
   setMode("replay-no-turn");
   const rootN2 = `subN-${Date.now()}`;
   const noTurnOpenMark = events.length;
-  await conn.send({
+  await connCold.send({
     type: "session.open",
     requestId: "noturn-open",
     sessionId: rootN2,
@@ -1869,10 +1852,10 @@ async function openSession(conn, sessionId, history) {
   });
   await untilSince(noTurnOpenMark, (e) => e.type === "session.ready" && e.sessionId === rootN2, "noturn root ready", 30000);
   await sleep(200);
-  await conn.send({ type: "session.close", sessionId: rootN2 });
+  await connCold.send({ type: "session.close", sessionId: rootN2 });
   await sleep(200);
   const noTurnMark = events.length;
-  await conn.send({
+  await connCold.send({
     type: "session.open",
     requestId: "noturn-reopen",
     sessionId: rootN2,
@@ -1890,7 +1873,7 @@ async function openSession(conn, sessionId, history) {
   );
 
   // ---- unreadable child history: skip, never replay as empty -------------
-  const connH = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const connH = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const connHEvents = [];
   connH.onEvent((e) => connHEvents.push(e));
   const rootU = `subU-${Date.now()}`;
@@ -1917,7 +1900,7 @@ async function openSession(conn, sessionId, history) {
   await connH.close();
 
   // ---- a terminal arriving during the replay window is not lost ---------
-  const connR = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const connR = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const connREvents = [];
   connR.onEvent((e) => connREvents.push(e));
   const rootR = `subR-${Date.now()}`;
@@ -1960,13 +1943,13 @@ async function openSession(conn, sessionId, history) {
   // retry is therefore no longer the leak proof — the proof is "no new child, the
   // same child re-pins its route". Third, the child must still be retired exactly
   // once when the connection closes.
-  const failOpenLog = path.join(require("node:os").tmpdir(), `dsh-fake-log-${Date.now()}.jsonl`);
-  const connFailOpen = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const failOpenHome = newHome();
+  const failOpenLog = path.join(failOpenHome, "frames.jsonl");
+  const connFailOpen = await connect({ capabilities: ["prompt.message", "session.subsession"] }, failOpenHome);
   const connFailOpenEvents = [];
   connFailOpen.onEvent((e) => connFailOpenEvents.push(e));
   const rootFailOpen = `subFO-${Date.now()}`;
   setMode("failopen");
-  process.env.DSH_FAKE_LOG = failOpenLog;
   await connFailOpen
     .send({ type: "session.open", sessionId: rootFailOpen, config: { cwd: process.cwd(), mode: "build" } })
     .catch(() => undefined);
@@ -2062,7 +2045,6 @@ async function openSession(conn, sessionId, history) {
       ? `no shutdown frame; frames: ${readFailOpenFrames().map((frame) => frame.method).join(", ")}`
       : `${String(shutFrames.length)} shutdown frame(s): ${shutFrames.map((frame) => `pid ${String(frame.pid)}`).join(", ")}`,
   );
-  delete process.env.DSH_FAKE_LOG;
 
   // ---- a turn DSH ended for a reason that is not a clean finish ----------
   // The root's terminal `session.turn` is emitted later, from the remembered
@@ -2070,7 +2052,7 @@ async function openSession(conn, sessionId, history) {
   // took its `turn_completed` branch, which never resolves the permissions an
   // abandoned turn leaves behind — so a card from a turn that died stayed pending
   // forever — and the UI could not tell a failed turn from a finished one.
-  const connFail = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const connFail = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const connFailEvents = [];
   connFail.onEvent((e) => connFailEvents.push(e));
   const rootFail = `subF-${Date.now()}`;
@@ -2102,8 +2084,9 @@ async function openSession(conn, sessionId, history) {
   // reload mints a new root provider session id for the same agent. Scoping the
   // child id by the root provider id therefore replayed every child under a
   // fresh id after each reload and showed the whole subagent list twice.
+  const reloadHome = newHome();
   const openReplayWithAgent = async (root, agentId, sink) => {
-    const replayConn = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+    const replayConn = await connect({ capabilities: ["prompt.message", "session.subsession"] }, reloadHome);
     replayConn.onEvent((e) => sink.push(e));
     setMode("replay");
     await replayConn.send({
@@ -2167,7 +2150,7 @@ async function openSession(conn, sessionId, history) {
   //                   on turn 2 (the pre-existing path still works);
   //   reuse-child-V — turn/start only, on both turns, never a status frame (the
   //                   new source; count is 0 before the fix).
-  const connReuse = await registration.connect({ capabilities: ["prompt.message", "session.subsession"] });
+  const connReuse = await connect({ capabilities: ["prompt.message", "session.subsession"] });
   const reuseEvents = [];
   connReuse.onEvent((e) => reuseEvents.push(e));
   const reuseRoot = `subReuse-${Date.now()}`;
@@ -2251,7 +2234,7 @@ async function openSession(conn, sessionId, history) {
   // fake bridge's `replay-hang` mode parks the single child-log read until this
   // check releases it, so the budget is the only thing that can publish
   // readiness inside the wait below.
-  const connHang = await registration.connect({ capabilities: ["prompt.message", "session.subsession", "session.persistence"] });
+  const connHang = await connect({ capabilities: ["prompt.message", "session.subsession", "session.persistence"] });
   const hangEvents = [];
   connHang.onEvent((e) => hangEvents.push(e));
   const hangRoot = `subHang-${Date.now()}`;
@@ -2285,7 +2268,6 @@ async function openSession(conn, sessionId, history) {
   await sleep(300);
   await connHang.close().catch(() => undefined);
 
-  await conn.close();
   await connCold.close();
   await conn2.close();
   await conn3.close();

@@ -46,8 +46,10 @@
  * @module dsh-paso/server/shared-dsh-record
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { validateProfileName } from "./bootstrap";
 
 /** Subdirectory of `$DSH_HOME` this plugin owns (`bootstrap.ts` writes the profile elsewhere). */
 const STATE_DIR = "paseo";
@@ -145,9 +147,13 @@ export interface SharedDshRecord {
  *
  * @param profile - the DSH profile name.
  */
-export function recordFileProfile(profile: string): string {
+function legacyRecordFileProfile(profile: string): string {
   const cleaned = profile.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\..*/, "_").slice(0, 64);
   return cleaned === "" || cleaned === "_" ? "default" : cleaned;
+}
+
+export function recordFileProfile(profile: string): string {
+  return `${legacyRecordFileProfile(profile)}~${createHash("sha256").update(profile).digest("hex")}`;
 }
 
 /**
@@ -167,7 +173,7 @@ export function recordFileProfile(profile: string): string {
  * @param profile - the DSH profile this record is about.
  */
 export function sharedDshRecordPath(home: string, profile: string): string {
-  return join(home, STATE_DIR, `${RECORD_FILE_STEM}.${recordFileProfile(profile)}.json`);
+  return join(home, STATE_DIR, `${RECORD_FILE_STEM}.${recordFileProfile(validateProfileName(profile))}.json`);
 }
 
 /** The wait bound in force, honouring a valid `DSH_PASEO_SHARED_DSH_WAIT_MS` override. */
@@ -338,15 +344,11 @@ function observeLinux(pid: number): ProcessObservation | undefined {
 }
 
 /** POSIX `ps` inspection, used where `/proc` does not exist (macOS, BSDs). */
-function observePs(pid: number): ProcessObservation {
-  const text = runQuietly("ps", ["-p", String(pid), "-o", "lstart=,command="]);
-  if (text === undefined || text.trim() === "") return { alive: false };
-  const trimmed = text.trim();
-  // `lstart` is always five space-separated fields: "Thu Nov 13 10:41:02 2025".
-  const parts = trimmed.split(/\s+/);
-  if (parts.length < 6) return { alive: true, commandLine: trimmed.split(" ") };
-  const identity = `ps:${parts.slice(0, 5).join(" ")}`;
-  return { alive: true, identity, commandLine: trimmed.split(/\s+/).slice(5) };
+function observePs(pid: number, exec = runQuietly): ProcessObservation | undefined {
+  const text = exec("ps", ["-p", String(pid), "-o", "lstart="]);
+  const start = text?.trim().match(/^\S+\s+\S+\s+\d{1,2}\s+\d\d:\d\d:\d\d\s+\d{4}\b/);
+  if (!start) return undefined;
+  return { alive: true, identity: `ps:${start[0].replace(/\s+/g, " ")}` };
 }
 
 /* ------------------------------------------------------------------------- */
@@ -611,7 +613,7 @@ function existsBySignal(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
@@ -619,6 +621,7 @@ function existsBySignal(pid: number): boolean {
 export interface SystemProcessProbeOptions {
   /** Platform to behave as; defaults to `process.platform`. */
   platform?: NodeJS.Platform;
+  psExec?: (command: string, args: readonly string[]) => string | undefined;
   /**
    * Windows command runner; defaults to `execFileSync` with the Windows probe
    * budget. The checks pass a fake so the Windows branch runs on any host.
@@ -719,7 +722,7 @@ export function systemProcessProbe(options: SystemProcessProbeOptions = {}): Pro
   if (platform === "win32") return windowsProcessProbe(options.windowsExec);
   return {
     inspect(pid: number): ProcessObservation {
-      const observed = platform === "linux" ? observeLinux(pid) : observePs(pid);
+      const observed = platform === "linux" ? observeLinux(pid) : observePs(pid, options.psExec);
       if (observed !== undefined) return observed;
       return { alive: existsBySignal(pid) };
     },
@@ -849,7 +852,7 @@ export async function reclaimPreviousSharedDsh(options: {
   sleep?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
 }): Promise<ReclaimResult> {
-  const { path, home, profile, probe, waitMs } = options;
+  const { home, profile, probe, waitMs } = options;
   const pause = options.sleep ?? sleep;
   const log = options.log ?? ((line: string): void => { process.stderr.write(`${line}\n`); });
   const send = options.signal ?? ((pid: number, signal: NodeJS.Signals): void => {
@@ -857,7 +860,13 @@ export async function reclaimPreviousSharedDsh(options: {
   });
   const selfPid = options.selfPid ?? process.pid;
 
-  const initial = readSharedDshRecord(path);
+  let path = options.path;
+  let initial = readSharedDshRecord(path);
+  if (initial === undefined && path === sharedDshRecordPath(home, profile)) {
+    path = join(home, STATE_DIR, `${RECORD_FILE_STEM}.${legacyRecordFileProfile(profile)}.json`);
+    initial = readSharedDshRecord(path);
+    if (initial?.home !== home) return { state: "absent" };
+  }
   if (initial === undefined) return { state: "absent" };
   // A record is about one profile. Another profile's child is a different DSH
   // runtime (own bundles, own sessions, own port): not a claim on this spawn.
@@ -879,8 +888,8 @@ export async function reclaimPreviousSharedDsh(options: {
   // pool closes it (and has already waited for it), so it is never signalled here —
   // that is the "same plugin process, retiring child" case. An owner pid that is
   // still running is the same story one process over.
-  const ownerAlive = ownerPid === selfPid || (ownerPid > 0 && probe.inspect(ownerPid).alive);
-  const verified = !ownerAlive && initial.home === home && firstMatch === "match";
+  const ownerAlive = ownerPid === selfPid || !Number.isSafeInteger(ownerPid) || ownerPid <= 0 || probe.inspect(ownerPid).alive;
+  const verified = !ownerAlive && initial.home === home && firstMatch === "match" && first.identity === initial.identity;
 
   /** Wait up to `ms` for the recorded child to be gone; `true` when it is. */
   const waitGone = async (ms: number): Promise<boolean> => {
@@ -889,7 +898,8 @@ export async function reclaimPreviousSharedDsh(options: {
       const record = readSharedDshRecord(path);
       // Cleared, or a successor owns the path now: either way this pid is not ours
       // to wait for any more.
-      if (record === undefined || record.pid !== initial.pid) return true;
+      if (record === undefined || record.pid !== initial.pid || record.identity !== initial.identity
+        || record.profile !== initial.profile || record.home !== initial.home || record.ownerPid !== initial.ownerPid) return true;
       const observed = probe.inspect(initial.pid);
       if (!observed.alive) {
         clearSharedDshRecord(path, initial.pid);
@@ -937,7 +947,7 @@ export async function reclaimPreviousSharedDsh(options: {
     clearSharedDshRecord(path, initial.pid);
     return { state: "reused", pid: initial.pid, reason: describeMismatch(initial, beforeTerm) };
   }
-  if (beforeTermMatch === "unknown") {
+  if (beforeTermMatch === "unknown" || beforeTerm.identity === undefined) {
     // No evidence either way about the process the pid now names: report it as
     // unverified instead of signalling it (the caller fails loudly with the pid).
     return {
@@ -972,7 +982,7 @@ export async function reclaimPreviousSharedDsh(options: {
     clearSharedDshRecord(path, initial.pid);
     return { state: "reused", pid: initial.pid, reason: describeMismatch(initial, beforeKill) };
   }
-  if (beforeKillMatch === "unknown") {
+  if (beforeKillMatch === "unknown" || beforeKill.identity === undefined) {
     // No evidence either way about the process the pid now names: report it as
     // unverified instead of signalling it (the caller fails loudly with the pid).
     return {

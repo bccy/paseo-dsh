@@ -313,10 +313,300 @@ test("ThinkingTranslator honors PASEO_HOME for default cache path and refuses to
   assert.deepEqual(Object.values(persisted), ["完整且未截断的译文"]);
 });
 
-function loadTranslationHooks(context) {
+function translationFixture(context, fetchImpl) {
+  const home = makeTempDir(context);
+  const options = {
+    dshHomeDir: home,
+    profile: "paseo",
+    cacheFile: path.join(home, "cache", "thinking.json"),
+    toolLabelCacheFile: path.join(home, "cache", "labels.json"),
+    allowPublicFallback: false,
+    fetchImpl,
+  };
+  for (const profile of ["paseo", "selected", "override"]) {
+    const dir = path.join(home, "profiles", profile);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "cordis.patch.yml"), [
+      "providers:",
+      "  mock:",
+      "    api: openai-completions",
+      "    apiKey: dummy",
+      "    baseURL: https://example.test/v1",
+      "    models:",
+      `      - id: ${profile}-fast`,
+    ].join("\n"));
+  }
+  return options;
+}
+
+const completion = () => Response.json({ choices: [{ message: { content: "查询文档" } }] });
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+test("SPT-04 translation requests use the bootstrap profile unless explicitly overridden", async (context) => {
+  const models = [];
+  const options = translationFixture(context, async (_url, init) => {
+    models.push(JSON.parse(init.body).model);
+    return completion();
+  });
+  const previous = { DSH_PROFILE: process.env.DSH_PROFILE, DSH_PASEO_PROFILE: process.env.DSH_PASEO_PROFILE };
+  context.after(() => {
+    for (const key of ["DSH_PROFILE", "DSH_PASEO_PROFILE"]) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  });
+  for (const [selected, legacy, profile] of [
+    [undefined, undefined, undefined], ["selected", undefined, undefined],
+    ["selected", "paseo", undefined], ["selected", "paseo", "override"],
+  ]) {
+    if (selected) process.env.DSH_PASEO_PROFILE = selected;
+    else delete process.env.DSH_PASEO_PROFILE;
+    if (legacy) process.env.DSH_PROFILE = legacy;
+    else delete process.env.DSH_PROFILE;
+    const translator = new ThinkingTranslator({ ...options, profile });
+    await translator.translate(`Inspect the selected translation profile ${models.length}`);
+    await translator.dispose();
+  }
+  assert.deepEqual(models, ["paseo-fast", "selected-fast", "selected-fast", "override-fast"]);
+});
+
+test("SPT-01 slow bodies release all eight slots and disposal cancels pending work", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+  const started = Promise.withResolvers();
+  const signals = [];
+  const streams = [];
+  const options = translationFixture(context, async (_url, { signal }) => {
+    signals.push(signal);
+    if (signals.length === 9) return completion();
+    return new Response(new ReadableStream({
+      start(controller) {
+        streams.push(controller);
+        signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+        if (streams.length === 8) started.resolve();
+      },
+    }));
+  });
+  const translator = new ThinkingTranslator(options);
+  const results = Promise.allSettled(Array.from({ length: 9 }, (_, index) =>
+    translator.translate(`Read the translation response body ${index}`)));
+  await started.promise;
+  await nextTurn();
+  assert.equal(translator.queue.length, 1);
+  context.mock.timers.tick(11999);
+  streams[0].enqueue(Buffer.from("{"));
+  assert.ok(signals.every((signal) => !signal.aborted));
+  context.mock.timers.tick(1);
+  await nextTurn();
+  assert.equal(signals.filter((signal) => signal.aborted).length, 8);
+  const settled = await results;
+  assert.equal(settled.filter((result) => result.status === "rejected").length, 8);
+  assert.equal(settled[8].value.translated, "查询文档");
+  const pending = Promise.allSettled(Array.from({ length: 10 }, (_, index) =>
+    translator.translate(`Dispose the translation request ${index}`)));
+  await nextTurn();
+  assert.equal(translator.queue.length, 2);
+  await translator.dispose();
+  assert.ok(signals.slice(9).every((signal) => signal.aborted));
+  assert.ok((await pending).every((result) => result.status === "rejected"));
+  assert.equal(signals.length, 17);
+  assert.equal(translator.activeRequests, 0);
+  assert.equal(translator.inflight.size, 0);
+});
+
+test("SPT-01 label and public fallback body deadlines remain active after headers", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const timeout of [5000, 8000]) {
+    const started = Promise.withResolvers();
+    const options = translationFixture(context, async (_url, { signal }) => ({
+      ok: true,
+      json: () => new Promise((_resolve, reject) => {
+        started.resolve(signal);
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      }),
+    }));
+    const translator = new ThinkingTranslator(timeout === 5000 ? options : {
+      ...options, dshHomeDir: null, allowPublicFallback: true,
+    });
+    const rejection = assert.rejects(timeout === 5000
+      ? translator.translateToolLabel("mock:lookup", "mock", "lookup")
+      : translator.translate("Check the optional public fallback"));
+    const signal = await started.promise;
+    context.mock.timers.tick(timeout);
+    assert.ok(signal.aborted);
+    await rejection;
+    assert.equal(translator.activeToolLabelRequests + translator.activeRequests, 0);
+    await translator.dispose();
+  }
+});
+
+test("SPT-01 retry releases the previous body and oversized responses are cancelled", async (context) => {
+  let attempts = 0;
+  let cancelled = 0;
+  const translator = new ThinkingTranslator(translationFixture(context, async () => {
+    attempts++;
+    if (attempts === 2) return completion();
+    return new Response(new ReadableStream({
+      start(controller) {
+        if (attempts > 2) controller.enqueue(Buffer.alloc(1024 * 1024 + 1));
+      },
+      cancel() { cancelled++; },
+    }), { status: attempts === 1 ? 502 : 200 });
+  }));
+  assert.equal((await translator.translate("Retry an upstream error after cancelling the body")).translated, "查询文档");
+  assert.equal(cancelled, 1);
+  await assert.rejects(translator.translate("Stop reading an oversized response"), /invalid response/);
+  assert.equal(cancelled, 2);
+  assert.equal(attempts, 3);
+  await translator.dispose();
+});
+
+test("SPT-02 a failed chunk cancels siblings but holds its slot until they settle", async (context) => {
+  const release = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const signals = [];
+  let active = 0;
+  const translator = new ThinkingTranslator(translationFixture(context, async (_url, { signal }) => {
+    signals.push(signal);
+    if (signals.length === 1) return new Response(null, { status: 503 });
+    if (signals.length === 4) started.resolve();
+    active++;
+    await release.promise;
+    active--;
+    return completion();
+  }));
+  const outcome = assert.rejects(translator.translate("Many long chunks of English prose. ".repeat(280)), /HTTP 503/);
+  await started.promise;
+  await nextTurn();
+  try {
+    assert.equal(active, 3);
+    assert.equal(translator.activeRequests, 1);
+    assert.ok(signals.slice(1).every((signal) => signal.aborted));
+  } finally {
+    const disposed = translator.dispose();
+    release.resolve();
+    await Promise.all([outcome, disposed]);
+  }
+  assert.equal(signals.length, 4);
+  assert.equal(active, 0);
+  assert.equal(translator.activeRequests, 0);
+});
+
+test("SPT-06 queued cache snapshots survive delayed replacement, disposal and failed writes", async (context) => {
+  const options = translationFixture(context, completion);
+  const translator = new ThinkingTranslator(options);
+  const delayed = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const snapshots = [];
+  context.mock.method(fs.promises, "mkdir", async (...args) => fs.mkdirSync(...args));
+  context.mock.method(fs.promises, "writeFile", async (...args) => fs.writeFileSync(...args));
+  context.mock.method(fs.promises, "rename", async (source, target) => {
+    snapshots.push(Object.keys(JSON.parse(fs.readFileSync(source, "utf8"))).length);
+    if (snapshots.length === 1) {
+      delayed.resolve();
+      await release.promise;
+    }
+    fs.renameSync(source, target);
+  });
+  const first = "First item to persist in the private cache";
+  const second = "Second item to persist in the private cache";
+  await translator.translate(first);
+  const saving = translator.flushCache();
+  await delayed.promise;
+  const queued = translator.flushCache();
+  await nextTurn();
+  await translator.translate(second);
+  const disposed = translator.dispose();
+  await nextTurn();
+  release.resolve();
+  await Promise.all([saving, queued, disposed]);
+  assert.equal(Object.keys(JSON.parse(fs.readFileSync(options.cacheFile, "utf8"))).length, 2);
+  assert.equal(snapshots[1], 2);
+  const reopened = new ThinkingTranslator({ ...options, dshHomeDir: null });
+  for (const text of [first, second]) assert.equal((await reopened.translate(text)).cached, true);
+  fs.promises.rename.mock.mockImplementationOnce(async () => {
+    throw Object.assign(new Error("write failed"), { code: "EEXIST" });
+  });
+  await assert.rejects(reopened.flushCache(), /write failed/);
+  assert.deepEqual(fs.readdirSync(path.dirname(options.cacheFile)), ["thinking.json"]);
+  await reopened.flushCache();
+  await reopened.dispose();
+});
+
+test("SPT-07 both caches migrate permissions and replace privately under common umasks", {
+  skip: process.platform === "win32",
+}, async (context) => {
+  const previousHome = process.env.PASEO_HOME;
+  const originalMask = process.umask();
+  context.after(() => {
+    process.umask(originalMask);
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+  });
+  for (const mask of [0o022, 0o002]) {
+    process.umask(mask);
+    const { dshHomeDir, fetchImpl, profile } = translationFixture(context, completion);
+    process.env.PASEO_HOME = dshHomeDir;
+    const options = { dshHomeDir, fetchImpl, profile };
+    const translator = new ThinkingTranslator(options);
+    const text = "Check the permissions of the translation cache";
+    await translator.translate(text);
+    await translator.translateToolLabel("mock:lookup", "mock", "lookup");
+    await Promise.all([translator.flushCache(), translator.flushToolLabelCache()]);
+    await translator.dispose();
+    const files = [translator.cacheFile, translator.toolLabelCacheFile];
+    const dir = path.dirname(files[0]);
+    const check = () => {
+      assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+      for (const file of files) assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    };
+    check();
+    fs.chmodSync(dir, 0o755);
+    for (const file of files) fs.chmodSync(file, 0o644);
+    const reopened = new ThinkingTranslator(options);
+    assert.equal((await reopened.translate(text)).cached, true);
+    assert.equal((await reopened.translateToolLabel("mock:lookup", "mock", "lookup")).cached, true);
+    check();
+    await Promise.all([reopened.flushCache(), reopened.flushToolLabelCache()]);
+    check();
+    await reopened.dispose();
+  }
+});
+
+test("translation errors preserve categories without echoing injected exceptions or response content", async (context) => {
+  const marker = "private-fixture-marker";
+  const cases = [
+    [async () => { throw new Error(marker); }, /request failed/i],
+    [async () => ({ ok: true, json: async () => { throw new Error(marker); } }), /response/i],
+    [async () => new Response(marker, { status: 503 }), /HTTP 503/],
+  ];
+  for (const [fetchImpl, category] of cases) {
+    const options = translationFixture(context, fetchImpl);
+    const translator = new ThinkingTranslator(options);
+    const fallback = new ThinkingTranslator({ ...options, dshHomeDir: null, allowPublicFallback: true });
+    for (const request of [
+      () => translator.translate("Inspect a translation with a failing endpoint"),
+      () => translator.translateToolLabel("mock:lookup", "mock", "lookup"),
+      () => fallback.translate("Inspect a failing public fallback request"),
+    ]) {
+      await assert.rejects(request, (error) => {
+        assert.doesNotMatch(error.stack, new RegExp(marker));
+        assert.match(error.message, category);
+        return true;
+      });
+    }
+    await translator.dispose();
+    await fallback.dispose();
+  }
+  const invalid = new ThinkingTranslator(translationFixture(context, async () =>
+    Response.json({ choices: [{ message: { content: marker } }] })));
+  await assert.rejects(invalid.translateToolLabel("mock:lookup", "mock", "lookup"), /^Error: Invalid translated tool label$/);
+  await invalid.dispose();
+});
+
+function loadTranslationHooks(context, moduleName = "../client/thinking-translate.ts") {
   const { stub, mount } = createReactStub();
   const originalLoad = Module._load;
-  const modPath = require.resolve("../client/thinking-translate.ts");
+  const modPath = require.resolve(moduleName);
   delete require.cache[modPath];
   Module._load = function patchedLoad(id, parent, isMain) {
     if (id === "react") return stub;
@@ -333,6 +623,115 @@ function loadTranslationHooks(context) {
   });
   return { mod, mount };
 }
+
+test("switching targets returns the correct label or no translation on the first render", async (context) => {
+  const { mod, mount } = loadTranslationHooks(context, "../client/mcp-label-translate.ts");
+  const first = { cacheKey: "mock:first", server: "mock", namespace: "", bareTool: "first" };
+  const second = { ...first, cacheKey: "mock:second", bareTool: "second" };
+  const pending = Promise.withResolvers();
+  context.after(mod.registerMcpLabelTranslator(async ({ cacheKey }) =>
+    cacheKey === first.cacheKey ? "首次查询" : pending.promise));
+  await mod.requestMcpToolLabelTranslation(first);
+  let target = first;
+  const hook = mount(() => mod.useMcpToolLabelTranslation(target), { autoRerender: true });
+  context.after(hook.unmount);
+  assert.equal(hook.current(), "首次查询");
+  target = second;
+  assert.equal(hook.render(), undefined);
+  pending.resolve("再次查询");
+  await nextTurn();
+  assert.equal(hook.current(), "再次查询");
+  target = first;
+  assert.equal(hook.render(), "首次查询");
+  target = undefined;
+  assert.equal(hook.render(), undefined);
+});
+
+test("settled thinking switches sources without returning the previous translation", async (context) => {
+  const { mod, mount } = loadTranslationHooks(context);
+  context.after(mod.registerThinkingTranslator(async (source) => `译文${source}`));
+  let text = "A historical preview for the first thought";
+  const hook = mount(() => mod.useTranslatedThinking(text, true), { autoRerender: true });
+  context.after(hook.unmount);
+  await nextTurn();
+  assert.equal(hook.current(), `译文${text}`);
+  text = "A historical preview for another thought";
+  assert.equal(hook.render(), "");
+  await nextTurn();
+  assert.equal(hook.current(), `译文${text}`);
+});
+
+test("CS-01 stale tail completion cannot unlock a new row, a rewrite or an unmounted hook", async (context) => {
+  const { mod, mount } = loadTranslationHooks(context);
+  context.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const calls = [];
+  const unregister = mod.registerThinkingTranslator((text) => {
+    const request = Promise.withResolvers();
+    calls.push({ ...request, text });
+    return request.promise;
+  });
+  context.after(unregister);
+  let row = "first";
+  let text = "The previous row is waiting for its translation";
+  const render = () => mod.useStreamingTranslatedThinking(text, "streaming", true, row);
+  const hook = mount(render, { autoRerender: true });
+  context.after(hook.unmount);
+  context.mock.timers.tick(40);
+  row = "second";
+  text = "The next row has started translating this sentence";
+  hook.render();
+  context.mock.timers.tick(40);
+  assert.equal(calls.length, 2);
+  calls[0].resolve("旧行译文");
+  await nextTurn();
+  context.mock.timers.tick(320);
+  assert.equal(calls.length, 2);
+  text = "A rewritten prefix invalidates the previous request";
+  hook.render();
+  context.mock.timers.tick(40);
+  calls[1].reject(new Error("old request failed"));
+  await nextTurn();
+  context.mock.timers.tick(320);
+  assert.equal(calls.length, 3);
+  text = "A final revision arrives while another request is pending";
+  hook.render();
+  context.mock.timers.tick(40);
+  calls[3].resolve("最终译文");
+  await nextTurn();
+  calls[2].resolve("旧版译文");
+  await nextTurn();
+  assert.equal(hook.current().translated, "最终译文");
+  text = "Wait for another translation while unmounting this hook";
+  hook.render();
+  context.mock.timers.tick(40);
+  hook.unmount();
+  calls[4].reject(new Error("unmounted"));
+  await nextTurn();
+  const remounted = mount(render);
+  context.mock.timers.tick(40);
+  assert.equal(calls.length, 6);
+  remounted.unmount();
+  calls[5].resolve("重新挂载");
+  await nextTurn();
+});
+
+test("CS-02 closing a long translated tail can replace the entire provisional marquee", async (context) => {
+  const { mod, mount } = loadTranslationHooks(context);
+  context.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const preview = "暂".repeat(408);
+  const finalText = "终".repeat(456);
+  context.after(mod.registerThinkingTranslator(async (text) => text.endsWith(".") ? finalText : preview));
+  let text = "A long sentence awaiting its final punctuation ".repeat(8).trim();
+  const hook = mount(() => mod.useStreamingTranslatedThinking(text, "streaming", true, "row"), { autoRerender: true });
+  context.after(hook.unmount);
+  context.mock.timers.tick(40);
+  await nextTurn();
+  assert.equal(hook.current().marqueeTranslated, preview);
+  text += ".";
+  hook.render();
+  await nextTurn();
+  assert.equal(hook.current().marqueeTranslated, finalText);
+});
 
 test("background translation holds closed sentences, previews and tail timers until foreground", async (context) => {
   const { mod, mount } = loadTranslationHooks(context);

@@ -228,6 +228,8 @@ console.log("\npushes move the rows, the timer reports the stall");
 
   // The 5 s timer, while the job still runs: the button returns with the note.
   const timedOut = jobStopTimedOut(pending, job("a", "running"), ZH);
+  assert("late success cannot restore pending after timeout", jobStopAnswer(timedOut, "a", { ok: true }, ZH) === timedOut);
+  assert("late refusal cannot overwrite timeout", jobStopAnswer(timedOut, "a", { ok: false, error: { message: "late" } }, ZH) === timedOut);
   check("the timeout restores the button", jobStopPendingOf(timedOut, "a"), false);
   equal(
     "…with the “requested, still running” note",

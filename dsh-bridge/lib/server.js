@@ -639,6 +639,7 @@ export class PaseoHarnessServer {
      * here and applied when the agent is created.
      */
     this.pendingPresets = new Map();
+    this.presetChanges = new Map();
 
     /**
      * sessionId -> `{ selection, dispose }`. `selection.current` mirrors the
@@ -1086,6 +1087,7 @@ export class PaseoHarnessServer {
       if (child.label === undefined && data.label !== undefined) child.label = String(data.label);
       if (child.mode === undefined && data.mode !== undefined) child.mode = data.mode;
     }
+    if (child.buffered.length >= CHILD_BUFFER_CAP) child.buffered.shift();
     child.buffered.push(frame);
     if (child.label !== undefined || child.buffered.length >= CHILD_BUFFER_CAP) {
       this.openChild(sessionId, child);
@@ -1095,14 +1097,15 @@ export class PaseoHarnessServer {
   /** Report a child to Paseo and flush every frame held for it, in order. */
   openChild(sessionId, child) {
     if (child.opened) return;
-    child.opened = true;
-    this.transport.notify('session.child-opened', {
+    const accepted = this.transport.notify('session.child-opened', {
       sessionId,
       parentSessionId: child.parentId,
       ...(child.mode === undefined ? {} : { mode: child.mode }),
       ...(child.label === undefined ? {} : { label: child.label }),
       ...(child.cwd === undefined ? {} : { cwd: child.cwd }),
     });
+    if (accepted === false) return;
+    child.opened = true;
     const buffered = child.buffered;
     child.buffered = [];
     for (const frame of buffered) {
@@ -2061,8 +2064,8 @@ export class PaseoHarnessServer {
     const rec = this.sessions.get(sessionId);
     if (rec !== undefined) {
       try {
-        const stored = this.ctx.get('sessionProjections')?.stateOf(rec.handle.agent.session, 'agentPreset');
-        if (stored !== undefined) return stored;
+        const stored = this.storedAgentPreset(rec.handle.agent.session);
+        if (stored != null) return stored;
       } catch {
         /* projection unavailable; fall through to the default value */
       }
@@ -2080,67 +2083,56 @@ export class PaseoHarnessServer {
    * make every later creation attempt throw the same error: the Paseo session
    * was unopenable for the rest of the process's life. Dropping the queue on the
    * two terminal failures turns that into one readable failure; the next attempt
-   * then composes the stored header's preset (or the default) instead of failing
+   * then composes the stored session's preset (or the default) instead of failing
    * forever. A transient failure keeps the choice, because retrying may work.
    *
    * @param {string} sessionId
    * @param {string | undefined} id - requested preset, or undefined for the default.
    * @returns {Promise<string>} the resolved preset id.
    */
-  async resolvePreset(sessionId, id) {
+  async resolvePreset(sessionId, id, source = 'explicit', assertCurrent = () => {}) {
     const service = this.ctx.get('agentPresets');
     if (service === undefined) throw new Error('agent presets are not mounted in this profile');
-    let resolved;
+    let failure;
     try {
-      resolved = await service.resolve(id);
+      const resolved = await service.resolve(id);
+      if (resolved.broken === undefined) return resolved.id;
+      failure = new Error(`agent preset "${resolved.id}" cannot be used: ${resolved.broken}`);
     } catch (error) {
       // Only the terminal failure drops the queued choice: retrying an id the
       // registry does not declare can never succeed, while a transient failure
       // (a diagnostic that could not settle yet) must not throw the user's
       // selection away. The code is matched structurally, like DSH's own
       // `remoteErrorOf`, so a cross-bundle copy of the error still counts.
-      if (error?.isDSHRemoteError === true && error.code === 'agent-preset/not-found') {
-        this.pendingPresets.delete(sessionId);
-      }
-      throw error;
+      if (error?.isDSHRemoteError !== true || error.code !== 'agent-preset/not-found') throw error;
+      failure = error;
     }
-    if (resolved.broken !== undefined) {
+    assertCurrent();
+    if (source === 'queued' && this.pendingPresets.get(sessionId) === id) {
       this.pendingPresets.delete(sessionId);
-      throw new Error(`agent preset "${resolved.id}" cannot be used: ${resolved.broken}`);
     }
-    return resolved.id;
+    if (source !== 'stored' || id === undefined) throw failure;
+    process.stderr.write(
+      `[bridge] session ${sessionId} records agent preset ${String(id)} which this profile cannot compose `
+      + `(${failure.message}); composing the default preset instead\n`,
+    );
+    return this.resolvePreset(sessionId, undefined);
   }
 
-  /**
-   * The agent preset a stored Session was created with, read from its durable
-   * header.
-   *
-   * A Session being resumed is not live yet — that is *why* creation failed with
-   * "already exists" — and `sessions.get` answers only for live Sessions, so
-   * reading the preset there always produced `undefined` and the resume silently
-   * composed the default. The durable header is the same source the
-   * `agentPreset` projection seeds itself from
-   * (`init: (header) => header.agentPreset ?? null`, dsh-agent-preset-registry),
-   * so mounting this id keeps the composition, the projection and the log
-   * agreeing.
-   *
-   * @param {string} sessionId
-   * @returns {Promise<string | undefined>}
-   */
-  async storedAgentPreset(sessionId) {
-    const persistence = this.ctx.get('sessionPersistence');
-    if (persistence === undefined) return undefined;
-    try {
-      const snapshot = await persistence.stat(sessionId);
-      const preset = snapshot?.header?.agentPreset;
-      return typeof preset === 'string' && preset !== '' ? preset : undefined;
-    } catch (error) {
-      // An unreadable header is not "no preset"; say so, then let the resume
-      // compose the default rather than failing the whole open.
-      process.stderr.write(
-        `[bridge] could not read the stored agent preset for ${sessionId}: ${error instanceof Error ? error.message : String(error)}\n`,
-      );
-      return undefined;
+  storedAgentPreset(session) {
+    const registry = this.ctx.get('agentPresets');
+    if (typeof registry?.presetForSession === 'function') return registry.presetForSession(session);
+    const projections = this.ctx.get('sessionProjections');
+    if (projections === undefined) throw new Error('agent preset projection unavailable');
+    return projections.stateOf(session, 'agentPreset');
+  }
+
+  async #selectPreset(agent, id) {
+    const service = this.ctx.get('agentPresets');
+    const target = await service.select(agent, id) ?? id;
+    if (target !== id) throw new Error(`agent preset "${id}" was not applied (selected "${target}")`);
+    if (this.storedAgentPreset(agent.session) !== target) {
+      agent.session.append('agent-preset/selected', { agentPreset: target });
     }
   }
 
@@ -2152,34 +2144,29 @@ export class PaseoHarnessServer {
    * composer must honor.
    */
   async setPreset(sessionId, id) {
-    const resolved = await this.resolvePreset(sessionId, id);
-    const rec = this.sessions.get(sessionId);
-    if (rec === undefined) {
+    const changes = this.presetChanges.get(sessionId) ?? { tail: Promise.resolve() };
+    this.presetChanges.set(sessionId, changes);
+    const assertOpen = () => {
+      if (this.presetChanges.get(sessionId) !== changes) throw new Error(`session ${sessionId} closed during preset selection`);
+    };
+    const change = changes.tail.then(async () => {
+      assertOpen();
+      const resolved = await this.resolvePreset(sessionId, id);
+      assertOpen();
+      const rec = this.sessions.get(sessionId);
+      if (rec !== undefined) {
+        this.assertLiveAgent(rec, sessionId);
+        await this.#selectPreset(rec.handle.agent, resolved);
+        assertOpen();
+      }
       this.pendingPresets.set(sessionId, resolved);
-      return;
-    }
-    this.assertLiveAgent(rec, sessionId);
-    const service = this.ctx.get('agentPresets');
-    if (service === undefined) throw new Error('agent presets are not mounted in this profile');
-    const applied = await service.select(rec.handle.agent, resolved);
-    const target = applied ?? resolved;
-    this.pendingPresets.set(sessionId, target);
-    // Durable record of the switch. `select` itself logs nothing ("nothing is
-    // logged or announced" in the registry contract) and the `agentPreset`
-    // projection only folds this log-only event — plus the creation header — so
-    // without it a cold reopen would compose the creation preset again. The
-    // shape and the placement mirror the official session controller's
-    // `reuseSetup`: `session.append('agent-preset/selected', { agentPreset })`,
-    // log-only (no `surfaceOp`) and legal outside a turn, which is where the
-    // controller appends it (before publication).
-    let projected;
+    });
+    const tail = change.catch(() => undefined);
+    changes.tail = tail;
     try {
-      projected = this.ctx.get('sessionProjections')?.stateOf(rec.handle.agent.session, 'agentPreset');
-    } catch {
-      projected = undefined;
-    }
-    if (projected !== target) {
-      rec.handle.agent.session.append('agent-preset/selected', { agentPreset: target });
+      await change;
+    } finally {
+      if (this.presetChanges.get(sessionId) === changes && changes.tail === tail) this.presetChanges.delete(sessionId);
     }
   }
 
@@ -2654,9 +2641,8 @@ export class PaseoHarnessServer {
    * opencode adapter does exactly that in `setNativeSessionArchived`. So this is
    * a translation, not a local mark.
    *
-   * An active session must be stopped first, which is what `stopActivity` asks
-   * the registry to do; without it the registry refuses with
-   * `WorkspaceActiveSessionError`. A refusal is reported as `available: false`
+   * An active session is refused with `WorkspaceActiveSessionError`.
+   * A refusal is reported as `available: false`
    * with the message, never as success — an archive that quietly does nothing is
    * the bug this replaces.
    */
@@ -2669,7 +2655,7 @@ export class PaseoHarnessServer {
       return { available: false, error: { message: 'this DSH runtime composes no workspace registry' } };
     }
     try {
-      if (archived) await registry.archiveSession(sessionId, { stopActivity: true });
+      if (archived) await registry.archiveSession(sessionId);
       else await registry.unarchiveSession(sessionId);
     } catch (error) {
       return { available: false, error: { message: error instanceof Error ? error.message : String(error) } };
@@ -2960,6 +2946,19 @@ export class PaseoHarnessServer {
    */
   async runCommand(params) {
     const rec = this.requireSession(params.sessionId);
+    if (params.name === 'paseo/goal/clear') {
+      const expected = JSON.parse(params.arguments);
+      if (typeof expected?.id !== 'string' || !expected.id || !Number.isSafeInteger(expected.revision) || expected.revision < 1) {
+        throw new TypeError('Clearing a goal requires its confirmed id and revision.');
+      }
+      const goals = this.ctx.get('goals');
+      if (typeof goals?.clear !== 'function') throw new Error('This DSH runtime cannot clear a confirmed goal.');
+      const cleared = await goals.clear(rec.handle.agent, { id: expected.id, revision: expected.revision });
+      if (cleared?.id !== expected.id || cleared.revision !== expected.revision + 1) {
+        throw new Error('DSH did not acknowledge the confirmed goal revision.');
+      }
+      return { kind: 'success', text: 'Goal cleared.' };
+    }
     const commands = this.ctx.get('commands');
     if (commands === undefined) throw new Error('command registry is not mounted in this profile');
     const line = typeof params.arguments === 'string' && params.arguments.trim() !== ''
@@ -3503,10 +3502,8 @@ export class PaseoHarnessServer {
   /**
    * Snapshot one file before a tracked editing tool mutates it.
    *
-   * Called from `tools/execute`; never throws, because a snapshot problem must
-   * not stop the agent's turn. Once `capture` runs, its failures become durable
-   * `skip` lines (or the in-memory ledger when even the journal write fails), so
-   * the rewind can report the path instead of "no files changed". A call that
+   * Called from `tools/execute`. A durable skip allows the tool to proceed.
+   * Without durable evidence the hook rejects the write before dispatch. A call that
    * returns **before** `capture` — no session, no call id, no resolvable path, no
    * anchor — has nothing to record and is only logged; that residual is the part
    * of HC-01 this fix does not cover.
@@ -3556,14 +3553,14 @@ export class PaseoHarnessServer {
         callId,
         path,
       });
-      if (result.ok) this.snapshotOwners.set(snapshotOwnerKey(session, callId), String(owner.id));
-      if (result.ok && result.skipped !== undefined) {
+      if (!result.ok) throw new Error(`无法保存文件写入前的撤回记录，已阻止写入 ${path}：${result.error}`);
+      this.snapshotOwners.set(snapshotOwnerKey(session, callId), String(owner.id));
+      if (result.skipped !== undefined) {
         process.stderr.write(`[bridge] file snapshot skipped for ${path}: ${result.skipped}\n`);
-      } else if (!result.ok) {
-        process.stderr.write(`[bridge] file snapshot failed for ${path}: ${result.error}\n`);
       }
     } catch (error) {
       process.stderr.write(`[bridge] file snapshot hook: ${error instanceof Error ? error.message : String(error)}\n`);
+      throw error;
     }
   }
 
@@ -3786,22 +3783,14 @@ export class PaseoHarnessServer {
   /**
    * The oldest seq a future rewind can target in this session, or Infinity.
    *
-   * A rewind target is a visible, non-first human message: the first cannot be
-   * withdrawn and later targets are larger. So a future target is never below the
-   * second-oldest visible human message, and journal entries anchored below that
-   * seq can never be selected again. Infinity means no visible message is
-   * rewindable (only the first survives) — every existing entry is unreachable,
-   * because future messages get larger seqs.
-   *
    * @param {object} session
    * @returns {number}
    */
   minRewindableAnchor(session) {
-    const humanSeqs = [];
     for (const seq of session.surface.nodes) {
-      if (isHumanUserMessage(session.eventAt(seq))) humanSeqs.push(seq);
+      if (isHumanUserMessage(session.eventAt(seq))) return seq;
     }
-    return humanSeqs.length >= 2 ? humanSeqs[1] : Number.POSITIVE_INFINITY;
+    return Number.POSITIVE_INFINITY;
   }
 
   /**
@@ -3901,14 +3890,14 @@ export class PaseoHarnessServer {
       // untouched. An empty plan is not an error — the agent may not have edited
       // any file since that message.
       let filePlan;
+      let damagedLines = 0;
+      let conflicts = [];
       // Paths that changed after the target but whose snapshot could not be
       // taken. They cannot be restored; the receipt must say so (BF-03).
       let unrecoverable = [];
       if (restores) {
         const planned = await this.fileSnapshots.planRestore(sessionKey, resolved.targetSeq);
-        if (planned.skippedLines > 0) {
-          process.stderr.write(`[bridge] ${planned.skippedLines} unreadable file-snapshot journal line(s) were ignored\n`);
-        }
+        damagedLines = planned.skippedLines;
         filePlan = planned.actions;
       }
       // A `files` rewind has no conversation half: it must not append the
@@ -3984,6 +3973,8 @@ export class PaseoHarnessServer {
           // still had to drain) would be missing from it — that file would be
           // left modified and its journal line pruned as if it had been handled.
           const finalPlanned = await this.fileSnapshots.planRestore(sessionKey, resolved.targetSeq);
+          damagedLines = Math.max(damagedLines, finalPlanned.skippedLines);
+          conflicts = finalPlanned.conflicts;
           filePlan = finalPlanned.actions;
           unrecoverable = finalPlanned.unrecoverable;
         } catch (error) {
@@ -4019,9 +4010,10 @@ export class PaseoHarnessServer {
         // user-visible "skipped" list for that outcome. The detailed reason stays
         // on `unrecoverable` so the notice can say why no backup exists for it.
         files.unrecoverable = unrecoverable;
-        if (unrecoverable.length > 0) {
+        if (unrecoverable.length > 0 || conflicts.length > 0) {
           files.skipped = [...new Set([
             ...files.skipped,
+            ...conflicts,
             ...unrecoverable.map((entry) => entry.path),
           ])];
         }
@@ -4037,34 +4029,39 @@ export class PaseoHarnessServer {
             + `not captured: ${unrecoverable.map((entry) => entry.path).join(', ') || 'none'}); `
             + `journal kept for retry, rescue copies in ${files.rescueDir}\n`,
           );
-        } else if (rewindsConversation) {
-          // Only a conversation rewind may drop the journal lines it just
-          // applied. A files-only rewind leaves every message (and its edit
-          // anchors) in place, so a later rewind to an older or newer message
-          // still needs those pre-images; pruning here would make it restore a
-          // wrong (later) state or nothing at all.
-          await this.fileSnapshots.prune(sessionKey, resolved.targetSeq).catch((error) => {
-            process.stderr.write(`[bridge] pruning the file-snapshot journal failed: ${error instanceof Error ? error.message : String(error)}\n`);
-          });
-          await this.fileSnapshots.trim(sessionKey, this.minRewindableAnchor(session)).catch((error) => {
-            process.stderr.write(`[bridge] trimming the file-snapshot journal failed: ${error instanceof Error ? error.message : String(error)}\n`);
-          });
-          // Pruning/trimming only rewrites the index; drop the content objects that
-          // are no longer referenced so a long-lived session does not grow forever.
-          await this.fileSnapshots.collectGarbage(sessionKey).catch((error) => {
-            process.stderr.write(`[bridge] collecting unused file-snapshot objects failed: ${error instanceof Error ? error.message : String(error)}\n`);
-          });
         }
       } else if (filePlan !== undefined) {
         files = {
           restored: [],
           deleted: [],
-          skipped: unrecoverable.map((entry) => entry.path),
+          skipped: [...conflicts, ...unrecoverable.map((entry) => entry.path)],
           unrecoverable,
           failed: [],
           rescue: [],
           rescueDir: this.fileSnapshots.rescueDir(sessionKey),
         };
+      }
+      if (files !== undefined) {
+        const warnings = [];
+        if (conflicts.length > 0) {
+          files.conflicts = conflicts;
+          warnings.push(`文件冲突，恢复可能覆盖保留任务的编辑，已跳过：${conflicts.join('、')}`);
+        }
+        if (damagedLines > 0) {
+          warnings.push(`快照维护已停止，索引有 ${damagedLines} 行损坏，部分改动可能未恢复`);
+        } else if (rewindsConversation && filePlan.length > 0 && !files.failed.length && !files.skipped.length) {
+          try {
+            await this.fileSnapshots.prune(sessionKey, resolved.targetSeq, this.minRewindableAnchor(session));
+            await this.fileSnapshots.collectGarbage(sessionKey);
+          } catch (error) {
+            files.maintenanceFailed = true;
+            warnings.push(`快照维护已停止：${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        if (warnings.length > 0) {
+          files.error = `已恢复 ${files.restored.length} 个文件，已删除 ${files.deleted.length} 个文件。${warnings.join('。')}。索引：${this.fileSnapshots.journalPath(sessionKey)}`;
+          process.stderr.write(`[bridge] ${files.error}\n`);
+        }
       }
       return {
         kind: 'success',
@@ -4821,7 +4818,17 @@ export class PaseoHarnessServer {
       }
       return undefined;
     };
-    const moduleNames = this.#settingsModuleNames();
+    let moduleNames;
+    try {
+      moduleNames = this.#settingsModuleNames();
+    } catch (error) {
+      this.settingsNamespaces = new Set();
+      return {
+        available: false,
+        items: [],
+        reason: `configEditor.configuration() failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
     const items = simpleToggleItems({
       descriptors: rehydrated,
       moduleNameOf: (ns) => moduleNames.get(ns),
@@ -4954,6 +4961,12 @@ export class PaseoHarnessServer {
     // configEditor, and the value the composer shows must be the one the
     // runtime committed (a plugin's config setter may normalise it).
     const after = await this.settingsList();
+    if (!after.available) {
+      return {
+        ok: false,
+        error: { code: 'settings_unavailable', message: `setting written but verification failed: ${after.reason}` },
+      };
+    }
     const applied = after.items.find((row) => row.ns === ns);
     if (applied === undefined) {
       return {
@@ -4986,19 +4999,13 @@ export class PaseoHarnessServer {
    * is exactly the settings namespace `describe()` reports (the settings service
    * iterates the same rows), so no fuzzy matching is needed here.
    *
-   * @returns `ns` -> module specifier map; empty when the profile has no
-   *   configEditor (the settings service is absent then too).
+   * @returns `ns` -> module specifier map.
    */
   #settingsModuleNames() {
     const names = new Map();
     const editor = this.ctx.get('configEditor');
-    if (editor === undefined || typeof editor.configuration !== 'function') return names;
-    let rows;
-    try {
-      rows = editor.configuration();
-    } catch {
-      return names;
-    }
+    if (typeof editor?.configuration !== 'function') throw new Error('configEditor is unavailable');
+    const rows = editor.configuration();
     for (const row of rows) {
       const id = row?.entry?.options?.id;
       const name = row?.entry?.options?.name;
@@ -5217,9 +5224,6 @@ export class PaseoHarnessServer {
    * bounded (least-recently-initialized evicted) by `#trimSessionRouteTables`,
    * because a long-lived process accumulates one entry per distinct session.
    *
-   * A close racing an in-flight creation gets a second clear after that creation
-   * settles; see the race comment below.
-   *
    * @param {{sessionId?: unknown}} params
    * @returns {{closed: boolean}}
    */
@@ -5245,6 +5249,7 @@ export class PaseoHarnessServer {
       || this.controls.has(sessionId)
       || this.assistantStreams.has(sessionId)
       || this.pendingPresets.has(sessionId)
+      || this.presetChanges.has(sessionId)
       || this.pendingPlanMode.has(sessionId)
       || this.pendingMcpServers.has(sessionId)
       || this.children.has(sessionId)
@@ -5303,57 +5308,13 @@ export class PaseoHarnessServer {
     this.closedSessions.add(sessionId);
     for (const childId of descendants) this.closedSessions.add(childId);
 
-    // An in-flight creation is not in `sessions` yet, so the loop above could not
-    // dispose it. Await it here (settling either way) and dispose whatever it
-    // produced: a close racing a creation must not leave an unowned agent holding
-    // the write lease — that is the same permanent failure, just rarer.
     const creating = this.sessionCreations.get(sessionId);
-    if (creating !== undefined) {
-      this.sessionCreations.delete(sessionId);
-      const raced = await creating.then(
-        (created) => created,
-        () => undefined,
-      );
-      if (raced !== undefined) {
-        try {
-          raced.control?.dispose?.();
-        } catch (error) {
-          process.stderr.write(
-            `[bridge] disposing the model selection of a session created concurrently with close `
-            + `failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}\n`,
-          );
-        }
-        // `createSession` publishes its record (`controls`/`sessions`, and the
-        // queued plan intent it consumes) only AFTER `agents.create`/`resume`
-        // resolves — i.e. after the clears above ran. Without a second pass the
-        // close leaves a record for the agent it is about to dispose: `owns()`
-        // stays true forever (so `paseo/question` keeps targeting the closed
-        // session), `assertLiveAgent` throws "disposed outside the server", and
-        // the next open of the same id gets the dead record back from
-        // `getOrCreateSession`, so the session can never be reopened in this
-        // process. Identity-guarded because a `getOrCreateSession` that started
-        // while we awaited the race may have published a record of its own, which
-        // is NOT ours to drop.
-        if (this.sessions.get(sessionId) === raced) this.#forgetSessionState(sessionId);
-        // Same pending-teardown record as the ordinary close below: this dispose
-        // also closes a session log's write handle, and the reopen that follows an
-        // abandoned close must wait for it.
-        await this.#trackTeardown(sessionId, async () => {
-          try {
-            await raced.handle?.dispose?.();
-          } catch (error) {
-            process.stderr.write(
-              `[bridge] disposing a session created concurrently with close failed for ${sessionId}: `
-              + `${error instanceof Error ? error.message : String(error)}\n`,
-            );
-          }
-          // The dispose cancels and drains the in-flight tracked edits; only now
-          // is it settled whether their atomic writes landed. Journal those that
-          // did, so the pre-image is not lost (BF-02). Inside the teardown record
-          // so a reopen cannot plan a rewind before these lines are written.
-          await this.fileSnapshots.settleAbandoned();
-        });
-      }
+    this.sessionCreations.delete(sessionId);
+    if (creating !== undefined && rec === undefined) {
+      await this.#trackTeardown(sessionId, async () => {
+        await creating.catch(() => undefined);
+        await this.fileSnapshots.settleAbandoned(sessionId);
+      });
     }
 
     if (rec !== undefined) {
@@ -5383,7 +5344,7 @@ export class PaseoHarnessServer {
         // it settled whether their atomic writes landed. Journal those that did,
         // so the pre-image is not lost (BF-02). Inside the teardown record so a
         // reopen cannot plan a rewind before these lines are written.
-        await this.fileSnapshots.settleAbandoned();
+        await this.fileSnapshots.settleAbandoned(sessionId);
       });
     }
     return { closed: true };
@@ -5423,8 +5384,7 @@ export class PaseoHarnessServer {
    *
    * @param {string} sessionId
    */
-  async #awaitTeardown(sessionId) {
-    const pending = this.teardowns.get(sessionId);
+  async #awaitTeardown(sessionId, pending) {
     if (pending === undefined) return;
     let timer;
     const bounded = new Promise((resolve) => {
@@ -5445,8 +5405,8 @@ export class PaseoHarnessServer {
   /**
    * Drop every per-session entry this bridge keeps for one session id.
    *
-   * The single list of "what a close must clear", used both by `closeSession`
-   * (for the session and every descendant) and by its create/close race repair,
+   * The single list of "what a close must clear", used by `closeSession`
+   * for the session and every descendant,
    * so the two cannot drift apart: a table added to the server but not here
    * survives a close and leaves `owns()` true forever. The four tables that are
    * deliberately kept across a close (`sessionCwd`, `sessionRoutes`,
@@ -5463,6 +5423,7 @@ export class PaseoHarnessServer {
     this.controls.delete(sessionId);
     this.assistantStreams.delete(sessionId);
     this.pendingPresets.delete(sessionId);
+    this.presetChanges.delete(sessionId);
     this.pendingPlanMode.delete(sessionId);
     this.pendingMcpServers.delete(sessionId);
     this.promptDeliveries.delete(sessionId);
@@ -5581,26 +5542,30 @@ export class PaseoHarnessServer {
     // abandoned close (a Paseo close or refresh, or an open that replaced a stale
     // session instance), so it is exactly where the write-handle race used to land.
     // A rewind no longer comes through here: it reloads nothing.
-    await this.#awaitTeardown(sessionId);
-    // Re-checked after the wait: a creation that started while we waited has
-    // already been registered, and spawning a second one for the same id would
-    // give the session two agents and two write handles.
-    if (this.shuttingDown) throw new Error('paseo bridge is shutting down');
-    const raced = this.sessions.get(sessionId);
-    if (raced !== undefined) return raced;
-    const started = this.sessionCreations.get(sessionId);
-    if (started !== undefined) return started;
-    const creation = this.createSession(sessionId);
+    const previous = this.teardowns.get(sessionId);
+    const assertCurrent = () => {
+      if (this.shuttingDown) throw new Error('paseo bridge is shutting down');
+      if (this.sessionCreations.get(sessionId) !== creation) {
+        throw new Error(`session ${sessionId} closed during creation`);
+      }
+    };
+    const creation = Promise.resolve().then(async () => {
+      if (previous !== undefined) await this.#awaitTeardown(sessionId, previous);
+      assertCurrent();
+      return this.createSession(sessionId, {}, assertCurrent);
+    });
     this.sessionCreations.set(sessionId, creation);
-    creation.then(
-      () => this.sessionCreations.delete(sessionId),
-      () => {
-        this.sessionCreations.delete(sessionId);
+    try {
+      return await creation;
+    } catch (error) {
+      if (this.sessionCreations.get(sessionId) === creation) {
         this.systemPromptDisposers.get(sessionId)?.();
         this.systemPromptDisposers.delete(sessionId);
-      },
-    );
-    return creation;
+      }
+      throw error;
+    } finally {
+      if (this.sessionCreations.get(sessionId) === creation) this.sessionCreations.delete(sessionId);
+    }
   }
 
   /**
@@ -5615,17 +5580,19 @@ export class PaseoHarnessServer {
    *   by callers that already resolved the values (`initialize` does not, it
    *   writes the tables; this is for tests and future entry points).
    */
-  async createSession(sessionId, options = {}) {
-    const route = options.route === undefined ? this.routeFor(sessionId) : { ...this.routeFor(sessionId), ...options.route };
+  async createSession(sessionId, options = {}, assertCurrent = () => {}) {
+    const initialPin = this.sessionRoutes.get(sessionId);
+    const route = { ...this.routeFor(sessionId), ...options.route };
     // Mirrors the ACP adapter: the durable option carries the initial route and
     // later switches go through `agent.model.select` (DSH 0.2.2). The mutable
     // `control.selection` is only this bridge's mirror — `paseo/usage` reads it —
     // not the live controller it was up to 0.2.1.
-    const initial = {
-      provider: route.provider,
-      model: route.model,
-      ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
-    };
+    const selectionOf = ({ provider, model, reasoningEffort }) => ({
+      provider,
+      model,
+      ...(reasoningEffort == null ? {} : { reasoningEffort }),
+    });
+    const initial = selectionOf(route);
     const control = { selection: { current: initial, assembled: undefined }, dispose: undefined };
     // Model-selection only. The delegation tools need no wrapper here: DSH
     // 0.2.1-rc.2 starts every delegation as an independently managed activation
@@ -5644,19 +5611,21 @@ export class PaseoHarnessServer {
     // initial route through the same durable API. On 0.2.1 there is no
     // `agent.model`; `agentOptions` + the caller-owned selection ref remain the
     // whole contract, so this is a 0.2.2-only step.
-    const applyInitialModelSelection = (agent) => {
-      if (LEGACY_MODEL_SELECTION || typeof agent.model?.select !== 'function') return;
-      if (initial.provider === undefined || initial.model === undefined) return;
-      const previous = agent.model.current?.();
-      if (previous !== undefined
-        && previous.provider === initial.provider
-        && previous.model === initial.model
-        && previous.reasoningEffort === initial.reasoningEffort) {
-        return;
+    const matches = (actual, wanted) => actual?.provider === wanted.provider
+      && actual?.model === wanted.model && actual?.reasoningEffort === wanted.reasoningEffort;
+    const applySelection = (agent, wanted) => {
+      if (LEGACY_MODEL_SELECTION || wanted.provider === undefined || wanted.model === undefined) return;
+      if (typeof agent.model?.current !== 'function' || typeof agent.model.select !== 'function') {
+        throw new Error(`cannot apply and verify the model selection for session ${sessionId}`);
       }
-      agent.model.select({ ...initial });
+      if (matches(agent.model.current(), wanted)) return;
+      agent.model.select({ ...wanted });
+      if (!matches(agent.model.current(), wanted)) {
+        throw new Error(`model selection did not apply before publishing session ${sessionId}`);
+      }
     };
     const installSelection = (agentCtx, agent) => {
+      assertCurrent();
       // Two contracts share this symbol. `installModelSelection.length` decides
       // which one this DSH ships: 0.2.1 takes the caller-owned selection ref,
       // 0.2.2 takes only the agent scope and installs the switch notice.
@@ -5664,7 +5633,7 @@ export class PaseoHarnessServer {
         ? installModelSelection(agentCtx, control.selection)
         : installModelSelection(agentCtx);
       this.installSystemPrompt(sessionId, agentCtx);
-      applyInitialModelSelection(agent);
+      applySelection(agent, initial);
     };
 
     // Paseo's MCP servers are mounted at the AGENT scope, not as a profile-wide
@@ -5721,25 +5690,17 @@ export class PaseoHarnessServer {
     // (`setupAndPublish`), while 0.2.2-alpha moved the call after the announce
     // path. Setup itself is awaited before the agent is published on both lines,
     // so this is the placement that stays true on either.
-    let setup = async (agentCtx, agent) => {
+    if (presets !== undefined) {
+      agentPreset = await this.resolvePreset(sessionId, this.pendingPresets.get(sessionId), 'queued', assertCurrent);
+      assertCurrent();
+    }
+    const setup = async (agentCtx, agent) => {
       installSelection(agentCtx, agent);
+      if (presets !== undefined) await presets.mount(agentCtx, agentPreset);
+      assertCurrent();
       await mountMcp(agentCtx);
       this.fileSnapshots.beginOwner(sessionId);
     };
-    if (presets !== undefined) {
-      // `resolvePreset` validates before the session exists, so a stale queued id
-      // fails here (readably) instead of poisoning every later attempt.
-      const resolvedId = await this.resolvePreset(sessionId, this.pendingPresets.get(sessionId));
-      agentPreset = resolvedId;
-      setup = async (agentCtx, agent) => {
-        installSelection(agentCtx, agent);
-        await presets.mount(agentCtx, resolvedId);
-        await mountMcp(agentCtx);
-        // Same reason as the default `setup` above: last, so a failed mount
-        // cannot claim ownership it never reached.
-        this.fileSnapshots.beginOwner(sessionId);
-      };
-    }
 
     const agentOptions = {
       ...initial,
@@ -5761,85 +5722,72 @@ export class PaseoHarnessServer {
       // id on refresh and reconnect, so resume the persisted session and keep
       // the conversation alive instead of failing the open.
       if (!/already exists/i.test(String(error?.message ?? error))) throw error;
-      // A resumed session keeps the preset it was created with; re-mount the same
-      // one so its projected composition stays consistent.
-      //
-      // At this point the session is NOT live — that is exactly why `create`
-      // failed — and `sessions.get` answers only for live Sessions, so reading
-      // the projection there always yielded `undefined` and the resume silently
-      // composed the default preset against a log recorded under another one.
-      // The durable header is the right source (the `agentPreset` projection
-      // seeds itself from that same header). A preset Paseo explicitly sent for
-      // this reopen (`setPreset` queues only ids that already resolved) wins over
-      // the header, because it is the user's latest intent.
-      //
-      // A header naming a preset this deployment no longer declares is a special
-      // case, and the one place this bridge deliberately DIVERGES from DSH:
-      // upstream's session controller resolves the stored preset and lets the
-      // failure abort the open (`dsh-api-session-controller` `composeAgent` ->
-      // `presets.resolve`, which throws `agent-preset/not-found`). Here that
-      // would make the session unopenable FOREVER — every retry reads the same
-      // durable header — so the bridge composes the default instead, writes the
-      // reason to stderr, and records the composition that actually ran (see the
-      // append below) so `paseo/presets.current` cannot keep naming the preset
-      // that is gone. Rationale: a readable conversation under a different preset
-      // beats a conversation that can never be opened. This can happen after a
-      // deployment renames a preset, or when a newer DSH renames the built-in
-      // default that every existing session's header recorded.
-      let resumeSetup = async (agentCtx, agent) => {
-        installSelection(agentCtx, agent);
-        await mountMcp(agentCtx);
-        // A resume is a new writer epoch on the same journal (this process may
-        // have been a previous owner, or may be taking over from another one),
-        // so the cached high water has to be re-read before the first capture.
-        // See the default `setup` above for why setup is the correct hook.
-        this.fileSnapshots.beginOwner(sessionId);
-      };
-      if (presets !== undefined) {
+      assertCurrent();
+      const resumeSetup = async (agentCtx, agent) => {
+        if (presets === undefined) return setup(agentCtx, agent);
+        assertCurrent();
+        const stored = this.storedAgentPreset(agent.session);
         const requested = this.pendingPresets.get(sessionId);
-        let resolvedId;
-        let fellBack = false;
-        if (requested !== undefined) {
-          resolvedId = await this.resolvePreset(sessionId, requested);
-        } else {
-          const stored = await this.storedAgentPreset(sessionId);
-          try {
-            resolvedId = await this.resolvePreset(sessionId, stored);
-          } catch (error) {
-            process.stderr.write(
-              `[bridge] session ${sessionId} records agent preset ${String(stored)} which this profile cannot compose `
-              + `(${error instanceof Error ? error.message : String(error)}); composing the default preset instead\n`,
-            );
-            resolvedId = await this.resolvePreset(sessionId, undefined);
-            fellBack = true;
-          }
+        agentPreset = requested === undefined
+          ? await this.resolvePreset(sessionId, stored ?? undefined, 'stored', assertCurrent)
+          : await this.resolvePreset(sessionId, requested, 'queued', assertCurrent);
+        await setup(agentCtx, agent);
+        assertCurrent();
+        if (stored !== agentPreset) {
+          agent.session.append('agent-preset/selected', { agentPreset });
         }
-        resumeSetup = async (agentCtx, agent) => {
-          installSelection(agentCtx, agent);
-          await presets.mount(agentCtx, resolvedId);
-          await mountMcp(agentCtx);
-          // Same reason as the default `resumeSetup` above.
-          this.fileSnapshots.beginOwner(sessionId);
-          // Record the composition that actually ran, so `paseo/presets.current`
-          // (which folds this event over the header) cannot keep naming the
-          // preset the fallback replaced. Log-only, same shape as the official
-          // controller's `reuseSetup`, and legal before publication.
-          if (fellBack && agent !== undefined) {
-            agent.session.append('agent-preset/selected', { agentPreset: resolvedId });
-          }
-        };
-      }
+      };
       handle = await this.ctx.agents.resume({
         resumeSessionId: brandString(sessionId),
         agentOptions,
         setup: resumeSetup,
       });
     }
-    // Both branches converge here — a freshly created session and a resumed one
-    // both need Paseo's agent name written as the DSH session title. Best-effort:
-    // a title never decides whether the conversation opens.
-    this.applySessionTitle(sessionId, handle.agent.session);
-    const rec = { handle, control };
+    try {
+      for (;;) {
+        assertCurrent();
+        const changing = this.presetChanges.get(sessionId);
+        if (changing !== undefined) {
+          await changing.tail;
+          continue;
+        }
+        const latest = this.pendingPresets.get(sessionId);
+        if (latest === undefined || latest === agentPreset) break;
+        await this.#selectPreset(handle.agent, latest);
+        agentPreset = latest;
+      }
+      for (;;) {
+        assertCurrent();
+        const pinned = this.sessionRoutes.get(sessionId);
+        const wanted = pinned === initialPin ? initial : selectionOf(this.routeFor(sessionId));
+        if (handle.agent.model !== undefined || pinned !== initialPin) applySelection(handle.agent, wanted);
+        if (this.sessionRoutes.get(sessionId) !== pinned) continue;
+        control.selection.current = wanted;
+        break;
+      }
+      this.applySessionTitle(sessionId, handle.agent.session);
+      this.#applyQueuedPlan(sessionId, handle.agent);
+      assertCurrent();
+      const rec = { handle, control };
+      this.controls.set(sessionId, control);
+      this.sessions.set(sessionId, rec);
+      return rec;
+    } catch (error) {
+      try {
+        control.dispose?.();
+      } catch (failure) {
+        process.stderr.write(`[bridge] disposing unpublished model selection for ${sessionId} failed: ${String(failure)}\n`);
+      }
+      try {
+        await handle.dispose?.();
+      } catch (failure) {
+        process.stderr.write(`[bridge] disposing unpublished agent for ${sessionId} failed: ${String(failure)}\n`);
+      }
+      throw error;
+    }
+  }
+
+  #applyQueuedPlan(sessionId, agent) {
     // Consume the queued plan intent and DELETE the key. Leaving it in place (or
     // resetting a single process-wide boolean) is what forced plan mode onto
     // every later session in the process after one session asked for it.
@@ -5852,39 +5800,11 @@ export class PaseoHarnessServer {
     // the record claims a live session whose requested mode was dropped.
     if (this.pendingPlanMode.has(sessionId)) {
       const wanted = this.pendingPlanMode.get(sessionId) === true;
-      const disposeUnpublished = async () => {
-        // The agent exists but was never published. Dispose it, or the retry
-        // meets its write lease ("already owned by an active write handle").
-        // The intent stays queued for that retry.
-        try {
-          control.dispose?.();
-        } catch (error) {
-          process.stderr.write(
-            `[bridge] disposing the model selection of a session whose queued plan intent failed `
-            + `to apply failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}\n`,
-          );
-        }
-        try {
-          await handle.dispose?.();
-        } catch (error) {
-          process.stderr.write(
-            `[bridge] disposing a session created for a queued plan intent that failed to apply `
-            + `failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}\n`,
-          );
-        }
-      };
       const planMode = this.ctx.get('planMode');
       if (planMode === undefined) {
-        await disposeUnpublished();
         throw new Error(`plan mode is not mounted in this profile (session ${sessionId})`);
       }
-      let outcome;
-      try {
-        outcome = planMode.set(handle.agent, wanted);
-      } catch (error) {
-        await disposeUnpublished();
-        throw error;
-      }
+      const outcome = planMode.set(agent, wanted);
       // DSH reports `committed` for an immediate log write, `noop` when the
       // state already matches, and `cancelled` when an opposite pending selection
       // was cleared — all leave the logged state equal to `wanted`. `queued`
@@ -5898,9 +5818,6 @@ export class PaseoHarnessServer {
       }
       this.pendingPlanMode.delete(sessionId);
     }
-    this.controls.set(sessionId, control);
-    this.sessions.set(sessionId, rec);
-    return rec;
   }
 
   hasAdapterFor(provider) {

@@ -68,6 +68,9 @@ const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8A
 
 /** Whether a delayed response was abandoned because the client disconnected. */
 let delayedClosedEarly = false;
+const writes = new Map();
+const notices = [];
+const started = new Map();
 
 /** Answer one JSON-RPC POST the way a streamable-HTTP MCP server does. */
 function respond(res, message) {
@@ -95,6 +98,7 @@ const server = createServer((req, res) => {
   req.on('end', () => {
     const message = JSON.parse(raw);
     if (message.method === 'initialize') {
+      res.setHeader('mcp-session-id', 'test-session');
       respond(res, {
         jsonrpc: '2.0',
         id: message.id,
@@ -107,12 +111,31 @@ const server = createServer((req, res) => {
       res.end();
       return;
     }
+    if (message.method === 'notifications/cancelled') {
+      const operation = writes.get(message.params.requestId);
+      if (operation) {
+        notices.push({ message, headers: req.headers });
+        if (operation.name === 'stop_write') operation.cancelled = true;
+      }
+      res.writeHead(operation?.name === 'reject_notice' ? 503 : 202).end();
+      return;
+    }
     if (message.method === 'tools/list') {
       respond(res, { jsonrpc: '2.0', id: message.id, result: { tools: TOOLS } });
       return;
     }
     if (message.method === 'tools/call') {
       const name = message.params?.name;
+      if (started.has(name)) {
+        const operation = { name, cancelled: false, id: message.id };
+        writes.set(message.id, operation);
+        operation.finished = new Promise(resolve => setTimeout(() => {
+          operation.written = !operation.cancelled;
+          resolve();
+        }, 250));
+        started.get(name)(operation);
+        return;
+      }
       // Delayed answers are how cancellation is observed as a client-side event:
       // if the request is actually aborted, the server sees the response socket
       // close before the timer fires.
@@ -228,6 +251,22 @@ const filesUnder = (dir) => {
 let imageDirForCleanup;
 try {
   const tools = mountTools(`${base}/rpc`);
+  for (const name of ['stop_write', 'ignore_notice', 'reject_notice']) {
+    const entered = new Promise(resolve => started.set(name, resolve));
+    const controller = new AbortController();
+    const result = run(tools, 'mcp_call_tool', { tool: name }, { signal: controller.signal });
+    const operation = await Promise.race([entered, result.then(() => undefined)]);
+    controller.abort();
+    const outcome = await result;
+    await operation?.finished;
+    const sent = notices.filter(entry => entry.message.params.requestId === operation?.id);
+    check(`${name} preserves cancellation and sends one notice for the original request and session`,
+      /canceled/.test(outcome.error) && operation?.written === (name !== 'stop_write')
+        && [...writes.values()].filter(entry => entry.name === name).length === 1
+        && sent.length === 1 && sent[0].message.id === undefined && sent[0].headers['mcp-session-id'] === 'test-session'
+        && sent[0].headers['mcp-protocol-version'] === '2025-06-18',
+      JSON.stringify({ operation, outcome, sent }));
+  }
 
   // ── structuredContent: the whole answer must survive ──────────────────────
   const schema = tools.get('mcp_call_tool').output?.schema;

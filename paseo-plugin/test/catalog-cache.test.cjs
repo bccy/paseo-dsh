@@ -44,6 +44,14 @@ const hasSwitch = bootSpec.startsWith("- id: demo");
 let enabled = bootSpec.includes("active: true");
 const [bootLabel, bootEffortsRaw] = (hasSwitch ? "Alpha|low" : bootSpec).split("|");
 const bootEfforts = (bootEffortsRaw || "low").split(",").filter(Boolean);
+const routeModel = process.env.FIXTURE_ROUTE_MODEL || "model";
+const portFile = path.join(process.env.DSH_HOME, "listen-port");
+if (fs.existsSync(portFile)) {
+  const listener = require("node:net").createServer();
+  listener.listen(Number(fs.readFileSync(portFile, "utf8")), "127.0.0.1", () => {
+    fs.writeFileSync(portFile, String(listener.address().port));
+  });
+}
 
 fs.appendFileSync(${JSON.stringify(activeLog)}, JSON.stringify({ event: "start", pid: process.pid }) + "\\n");
 const markExit = () => {
@@ -60,7 +68,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   if (!r.method) return;
   fs.appendFileSync(
     ${JSON.stringify(log)},
-    JSON.stringify({ pid: process.pid, cwd: process.cwd(), method: r.method, params: r.params }) + "\\n",
+    JSON.stringify({ pid: process.pid, cwd: process.cwd(), home: process.env.DSH_HOME, profile, method: r.method, params: r.params }) + "\\n",
   );
   const answer = (result) => send({ jsonrpc: "2.0", id: r.id, result });
   if (r.method === "paseo/catalog") {
@@ -68,7 +76,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     const delay = fs.existsSync(delayFile) ? Number(fs.readFileSync(delayFile, "utf8")) : 0;
     const model = {
       provider: "fixture",
-      id: "model",
+      id: routeModel,
       name: bootLabel,
       reasoning: {
         defaultEffort: bootEfforts[0] || "low",
@@ -77,9 +85,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     };
     const payload = {
       providers: [{ id: "fixture", name: "Fixture" }],
-      models: [model],
+      models: fs.existsSync(path.join(process.env.DSH_HOME, "not-ready")) ? [] : [model],
       defaultProvider: "fixture",
-      defaultModel: "model",
+      defaultModel: routeModel,
+      planMode: process.env.FIXTURE_PLAN !== "off",
     };
     if (delay > 0) return setTimeout(() => answer(payload), delay);
     return answer(payload);
@@ -92,6 +101,15 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     });
   }
   if (r.method === "paseo/commands") return answer({ available: true, commands: [] });
+  if (r.method === "session/close") return answer({ closed: true });
+  if (r.method === "paseo/sessions") return answer({ available: true, sessions: [{ sessionId: "same-id" }] });
+  if (r.method === "paseo/archive" || r.method === "paseo/unarchive") return answer({ available: true });
+  if (r.method === "paseo/subagents" && process.env.FIXTURE_CHILD) {
+    return answer({ available: true, subagents: [
+      { sessionId: "child-id", parentSessionId: r.params.sessionId, mode: "continuable", label: "Child" },
+    ] });
+  }
+  if (r.method === "paseo/history") return answer({ available: true, events: [] });
   if (r.method === "paseo/permission/get") return answer({ available: false });
   if (r.method === "paseo/presets") return answer({ available: false });
   if (r.method === "paseo/settings/list" && hasSwitch) {
@@ -108,7 +126,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     if (text.includes("# mismatch")) field.path = ["other"];
     return answer({ ok: true, ns: "demo", field });
   }
-  if (r.method === "paseo/settings/list") return answer({ available: false });
+  if (r.method === "paseo/settings/list") return answer({ available: false, items: [] });
   answer({});
   if (r.method === "shutdown") {
     markExit();
@@ -334,6 +352,366 @@ test("fingerprint covers home patch, bridge, profile, env without leaking secret
   assert.notEqual(afterCred, withSecret);
 });
 
+test("temporary profile locks leave both the catalog and resident intact", async (t) => {
+  const state = fixture(t);
+  const client = await state.connect();
+  const cwd = state.workspace("locked");
+  const dir = path.dirname(state.patch);
+  const stamp = () => catalogFingerprint({ home: state.home, profile: "paseo", binary: state.cli });
+  await readCatalog(client, "baseline", cwd);
+  const baseline = stamp();
+  const lock = path.join(dir, "package.json.lock");
+  fs.writeFileSync(lock, "held");
+  assert.equal(stamp(), baseline);
+  await readCatalog(client, "locked", cwd);
+  fs.unlinkSync(lock);
+  assert.equal(stamp(), baseline);
+  await readCatalog(client, "released", cwd);
+  assert.equal(state.catalogCalls().length, 1);
+  fs.writeFileSync(path.join(dir, "pnpm-lock.yaml"), "lockfileVersion: 9");
+  assert.notEqual(stamp(), baseline);
+  await readCatalog(client, "changed", cwd);
+  assert.equal(state.catalogCalls().length, 2);
+  assert.notEqual(state.catalogCalls()[0].pid, state.catalogCalls()[1].pid);
+});
+
+test("selected link bundle metadata and ordered patches invalidate the resident, unrelated files do not", async (t) => {
+  const state = fixture(t);
+  const cwd = state.workspace("linked");
+  const dir = path.dirname(state.patch);
+  const name = "fixture-linked-bundle";
+  const source = state.workspace("source");
+  const modules = path.join(dir, "node_modules");
+  fs.mkdirSync(modules, { recursive: true });
+  fs.symlinkSync(source, path.join(modules, name), "junction");
+  const manifest = path.join(source, "package.json");
+  const select = (patch) => fs.writeFileSync(manifest, JSON.stringify({ name, dsh: { bundle: { patch } } }));
+  select(["first.yml", "second.yml"]);
+  fs.writeFileSync(path.join(source, "first.yml"), "[]");
+  fs.writeFileSync(path.join(source, "second.yml"), "[]");
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ dsh: { profile: { bundles: [name] } } }));
+  const client = await state.connect();
+  await readCatalog(client, "initial", cwd);
+  const probe = async (id, expected) => {
+    await readCatalog(client, id, cwd);
+    assert.equal(state.catalogCalls().length, expected, id);
+    assert.equal(new Set(state.catalogCalls().map((frame) => frame.pid)).size, expected, id);
+  };
+  fs.writeFileSync(path.join(source, "unrelated.yml"), "[]");
+  await probe("ignored", 1);
+  fs.writeFileSync(path.join(source, "second.yml"), "[changed]");
+  await probe("second", 2);
+  select("first.yml");
+  await probe("manifest", 3);
+  fs.unlinkSync(path.join(source, "second.yml"));
+  await probe("deselected", 3);
+  fs.writeFileSync(path.join(source, "first.yml"), "[changed]");
+  await probe("first", 4);
+});
+
+test("an empty catalog is retried immediately and a ready catalog is cached", async (t) => {
+  const state = fixture(t);
+  const cwd = state.workspace("settling");
+  const marker = path.join(state.home, "not-ready");
+  fs.writeFileSync(marker, "pending");
+  const client = await state.connect();
+  assert.equal((await readCatalog(client, "pending", cwd)).models.length, 0);
+  const file = catalogCachePath({ home: state.home, profile: "paseo", cwd });
+  assert(!fs.existsSync(file));
+  fs.unlinkSync(marker);
+  assert.equal((await readCatalog(client, "ready", cwd)).models.length, 1);
+  assert(fs.existsSync(file));
+  fs.unlinkSync(file);
+  assert.equal((await readCatalog(client, "cached", cwd)).models.length, 1);
+  assert.equal(state.catalogCalls().length, 2);
+});
+
+test("a second connection cannot spawn on the owner's listener, even without a disk record", async (t) => {
+  const state = fixture(t);
+  const file = path.join(state.home, "listen-port");
+  fs.writeFileSync(file, "0");
+  const first = await state.connect();
+  await readCatalog(first, "first", state.workspace("one"));
+  await waitFor(() => Number(fs.readFileSync(file, "utf8")) > 0, 5000, "fixed port");
+  const pid = state.catalogCalls()[0].pid;
+  const { sharedDshRecordPath } = require("../server/shared-dsh-record.ts");
+  fs.rmSync(sharedDshRecordPath(state.home, "paseo"), { force: true });
+  const second = await state.connect();
+  await second.connection.send({ type: "catalog", requestId: "conflict", cwd: state.workspace("two") });
+  assert.match(second.events.find((event) => event.requestId === "conflict")?.error?.message ?? "", /another provider connection/);
+  await second.connection.close();
+  assert.equal(state.lifecycle().filter((entry) => entry.event === "start").length, 1);
+  await readCatalog(first, "again", state.workspace("three"));
+  assert.equal(state.catalogCalls().at(-1).pid, pid);
+  await first.connection.close();
+  const successor = await state.connect();
+  await readCatalog(successor, "successor", state.workspace("four"));
+  assert.notEqual(state.catalogCalls().at(-1).pid, pid);
+});
+
+test("session env controls catalog, route and modes, and cannot pollute the default home", async (t) => {
+  const state = fixture(t);
+  const cwd = state.workspace("common");
+  const home = state.workspace("alternate");
+  const profile = "另一 配置";
+  const dir = path.join(home, "profiles", profile);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "cordis.patch.yml"), "Beta|max");
+  const env = { DSH_HOME: home, DSH_PASEO_PROFILE: profile, FIXTURE_ROUTE_MODEL: "beta", FIXTURE_PLAN: "off" };
+  const client = await state.connect();
+  const open = async (sessionId, overrides) => {
+    await client.connection.send({ type: "session.open", requestId: `open-${sessionId}`, sessionId, history: "skip",
+      config: { cwd, env: overrides, persist: true, settings: {} } });
+    return client.events.findLast((event) => event.type === "session.config" && event.sessionId === sessionId)?.config;
+  };
+  assert.equal((await readCatalog(client, "default", cwd)).models[0].label, "Alpha");
+  const alternate = await open("alternate", env);
+  assert.equal(alternate.models[0].label, "Beta");
+  assert.deepEqual(alternate.models[0].thinkingOptions.map((option) => option.id), ["max"]);
+  assert(!alternate.modes.some((mode) => mode.id === "plan"));
+  const init = state.frames().find((frame) => frame.method === "initialize" && frame.params.sessionId === "alternate");
+  assert.deepEqual([init.home, init.profile, init.params.model, init.params.cwd], [home, profile, "beta", cwd]);
+  assert.equal(init.pid, state.catalogCalls().at(-1).pid);
+  assert(fs.existsSync(catalogCachePath({ home, profile, cwd })));
+  const uncached = state.workspace("new");
+  await client.connection.send({ type: "catalog", requestId: "wrong-runtime", cwd: uncached });
+  assert.equal(client.events.find((event) => event.requestId === "wrong-runtime").type, "request.failed");
+  assert(!fs.existsSync(catalogCachePath({ home: state.home, profile: "paseo", cwd: uncached })));
+  assert.equal(await open("incompatible", {}), undefined);
+  assert(client.events.some((event) => event.type === "request.failed" && event.requestId === "open-incompatible"));
+  assert(state.isPidAlive(init.pid));
+  await closeWithSwitch(client, "alternate");
+  const normal = await open("normal", {});
+  assert.equal(normal.models[0].label, "Alpha");
+  assert(normal.modes.some((mode) => mode.id === "plan"));
+  assert.equal(state.frames().find((frame) => frame.method === "initialize" && frame.params.sessionId === "normal").params.model, "model");
+  assert.equal((await readCatalog(client, "new-default", uncached)).models[0].label, "Alpha");
+});
+
+async function openStored(client, sessionId, cwd, env, persistence) {
+  const requestId = `open-${sessionId}`;
+  await client.connection.send({ type: "session.open", requestId, sessionId, history: "skip", persistence,
+    config: { cwd, env, persist: true, settings: {} } });
+  return client.events.find((event) => event.requestId === requestId);
+}
+
+async function sendRequest(client, type, requestId, persistence) {
+  await client.connection.send({ type, requestId, persistence });
+  const reply = client.events.find((event) => event.requestId === requestId);
+  assert(reply, `missing reply for ${requestId}`);
+  return reply;
+}
+
+test("sessions probe rejects a claimed alternate home and replaces it immediately after last close", async (t) => {
+  const state = fixture(t);
+  const client = await state.connect();
+  const cwd = state.workspace("workspace");
+  const env = { DSH_HOME: state.workspace("alternate") };
+  const opened = await openStored(client, "same-id", cwd, env);
+  assert.equal(opened.type, "session.opened");
+  const alternatePid = state.frames().find((frame) => frame.method === "initialize").pid;
+  assert.equal((await sendRequest(client, "sessions", "busy")).type, "request.failed");
+  assert(state.isPidAlive(alternatePid));
+  assert(!state.frames().some((frame) => frame.method === "paseo/sessions"));
+  await closeWithSwitch(client, "same-id");
+  const listed = await sendRequest(client, "sessions", "idle");
+  assert.equal(listed.type, "sessions", listed.error?.message);
+  assert(!state.isPidAlive(alternatePid));
+  assert.equal((await sendRequest(client, "sessions", "repeat")).type, "sessions");
+  const probes = state.frames().filter((frame) => frame.method === "paseo/sessions");
+  assert.deepEqual(probes.map((frame) => frame.home), [state.home, state.home]);
+  assert.equal(probes[0].pid, probes[1].pid);
+  const imported = listed.sessions[0].persistence;
+  assert.equal((await openStored(client, "wrong", cwd, env, imported)).type, "request.failed");
+  const restored = await openStored(client, "right", cwd, {}, imported);
+  assert.equal(restored.type, "session.opened");
+  assert.deepEqual(restored.persistence, imported);
+  assert.notDeepEqual(imported, opened.persistence);
+});
+
+test("archive and reopen reject a handle from another store with the same native id", async (t) => {
+  const state = fixture(t);
+  const client = await state.connect();
+  const cwd = state.workspace("workspace");
+  const env = { DSH_HOME: state.workspace("alternate"), FIXTURE_CHILD: "yes" };
+  const alternate = await openStored(client, "same-id", cwd, env);
+  assert.equal(alternate.type, "session.opened");
+  const handle = JSON.parse(JSON.stringify(alternate.persistence));
+  assert.equal((await sendRequest(client, "session.archive", "matching", handle)).type, "request.completed");
+  await closeWithSwitch(client, "same-id");
+  assert.equal((await sendRequest(client, "session.unarchive", "idle-matching", handle)).type, "request.completed");
+  const legacy = { version: 1, data: { sessionId: "same-id" } };
+  const normal = await openStored(client, "normal", cwd, {}, legacy);
+  assert.equal(normal.type, "session.opened");
+  const writes = () => state.frames().filter((frame) => /^paseo\/(un)?archive$/.test(frame.method));
+  for (const type of ["session.archive", "session.unarchive"]) {
+    const reply = await sendRequest(client, type, `wrong-${type}`, handle);
+    assert.equal(reply.type, "request.failed");
+    assert.match(reply.error.message, /source|origin/i);
+    assert(!reply.error.message.includes(env.DSH_HOME));
+  }
+  assert.deepEqual(writes().map((frame) => frame.home), [env.DSH_HOME, env.DSH_HOME]);
+  assert.equal((await openStored(client, "cross", cwd, {}, handle)).type, "request.failed");
+  assert(!client.events.some((event) => event.type === "session.closed" && event.sessionId === "normal"));
+  for (const type of ["session.archive", "session.unarchive"]) {
+    const reply = await sendRequest(client, type, `legacy-${type}`, legacy);
+    assert.equal(reply.type, "request.failed");
+    assert.match(reply.error.message, /source.*reopen/i);
+  }
+  assert.equal(writes().length, 2);
+  assert.equal((await sendRequest(client, "session.archive", "migrated", normal.persistence)).type, "request.completed");
+  assert.equal(writes().at(-1).home, state.home);
+  assert.equal(writes().at(-1).params.sessionId, "same-id");
+  assert.match(handle.data.sourceDigest, /^[a-f0-9]{64}$/);
+  assert(!JSON.stringify(handle).includes(env.DSH_HOME));
+  assert.notEqual(normal.persistence.data.sourceDigest, handle.data.sourceDigest);
+  const child = client.events.find((event) => event.type === "session.opened" && event.restoration === "parent");
+  assert.equal(child.persistence.data.sourceDigest, handle.data.sourceDigest);
+  assert.equal((await sendRequest(client, "session.archive", "wrong-child", child.persistence)).type, "request.failed");
+  await closeWithSwitch(client, "normal");
+  assert.equal((await sendRequest(client, "session.archive", "wrong-idle", handle)).type, "request.failed");
+  assert.equal(writes().length, 3);
+  const resumed = await openStored(client, "resumed", cwd, { ...env, PASEO_AGENT_ID: "another" }, handle);
+  assert.deepEqual(resumed.persistence, handle);
+});
+
+test("legacy handles never authorize archive writes, even after the same native id reopens", async (t) => {
+  const state = fixture(t);
+  const client = await state.connect();
+  const cwd = state.workspace("workspace");
+  const env = { DSH_HOME: state.workspace("alternate") };
+  const legacy = { version: 1, data: { sessionId: "same-id" } };
+  const writes = () => state.frames().filter((frame) => /^paseo\/(un)?archive$/.test(frame.method));
+  const rejectLegacy = async (phase) => {
+    for (const type of ["session.archive", "session.unarchive"]) {
+      const reply = await sendRequest(client, type, `${phase}-${type}`, legacy);
+      assert.equal(reply.type, "request.failed");
+      assert.match(reply.error.message, /source.*reopen/i);
+    }
+    assert.deepEqual(writes(), []);
+  };
+  await rejectLegacy("default");
+  const opened = await openStored(client, "alternate", cwd, env, legacy);
+  assert.equal(opened.type, "session.opened");
+  assert.equal(opened.persistence.data.sessionId, legacy.data.sessionId);
+  assert.match(opened.persistence.data.sourceDigest, /^[a-f0-9]{64}$/);
+  await rejectLegacy("active");
+  await closeWithSwitch(client, "alternate");
+  await rejectLegacy("idle");
+  for (const type of ["session.archive", "session.unarchive"]) {
+    assert.equal((await sendRequest(client, type, `bound-${type}`, opened.persistence)).type, "request.completed");
+  }
+  assert.deepEqual(writes().map((frame) => [frame.home, frame.params.sessionId]), [
+    [env.DSH_HOME, "same-id"], [env.DSH_HOME, "same-id"],
+  ]);
+  const reopened = await openStored(client, "bound", cwd, env, opened.persistence);
+  assert.deepEqual(reopened.persistence, opened.persistence);
+  const migrations = client.events.filter((event) => event.type === "session.notice"
+    && event.notice.id.startsWith("dsh-persistence-migration-"));
+  assert.deepEqual(migrations.map((event) => event.sessionId), ["alternate"]);
+  assert(client.events.indexOf(migrations[0]) < client.events.findIndex((event) =>
+    event.type === "session.ready" && event.sessionId === "alternate"));
+});
+
+test("Paseo refreshes legacy persistence before an immediate archive without a turn", {
+  skip: !process.env.PASEO_CLI_ROOT && "requires a local Paseo CLI installation",
+}, async (t) => {
+  const host = path.join(process.env.PASEO_CLI_ROOT, "node_modules/@getpaseo/server/dist/server/server/agent");
+  const loadHost = (file) => import(require("node:url").pathToFileURL(path.join(host, file)).href);
+  const { PluginAgentClientRegistry } = await loadHost("plugin-provider.js");
+  const { AgentManager } = await loadHost("agent-manager.js");
+  const { toStoredAgentRecord } = await loadHost("agent-projections.js");
+  const logger = { child() { return this; }, trace() {}, debug() {}, info() {}, warn() {}, error() {} };
+  const registry = new PluginAgentClientRegistry(logger);
+  const provider = createDshProvider();
+  registry.replace([provider]);
+  t.after(() => registry.shutdown());
+  const state = fixture(t);
+  const cwd = state.workspace("workspace");
+  const legacy = { version: 1, data: { sessionId: "same-id" } };
+  const handle = { provider: provider.id, sessionId: `plugin:${JSON.stringify(legacy)}`,
+    metadata: { cwd, pluginProviderPersistence: legacy } };
+  const home = state.workspace("alternate");
+  const id = require("node:crypto").randomUUID();
+  let stored = { id, cwd, provider: provider.id, persistence: handle, launchEnv: { DSH_HOME: home }, metadata: {} };
+  const storage = {
+    async get() { return stored ?? null; },
+    async list() { return stored ? [stored] : []; },
+    async listActive() { return stored && !stored.archivedAt ? [stored] : []; },
+    async upsert(record) { stored = record; },
+    async applySnapshot(agent, options) { stored = toStoredAgentRecord(agent, options); },
+  };
+  const clients = registry.clients();
+  const manager = new AgentManager({ logger, clients, providerDefinitions: registry.definitions(), registry: storage });
+  const agent = await manager.resumeAgentFromPersistence(handle, { cwd }, id);
+  const updated = stored.persistence.metadata.pluginProviderPersistence;
+  assert.equal(updated.data.sessionId, legacy.data.sessionId);
+  assert.match(updated.data.sourceDigest, /^[a-f0-9]{64}$/);
+  assert.equal(stored.persistence.sessionId, `plugin:${JSON.stringify(updated)}`);
+  await manager.archiveAgent(agent.id);
+  const client = clients[provider.id];
+  await assert.rejects(client.archiveNativeSession({ ...stored.persistence, metadata: handle.metadata }), /source.*reopen/i);
+  await assert.rejects(client.unarchiveNativeSession({ ...handle, metadata: undefined }), /source.*reopen/i);
+  await client.unarchiveNativeSession({ ...stored.persistence, metadata: undefined });
+  assert.deepEqual(state.frames().filter((frame) => /^paseo\/(un)?archive$/.test(frame.method))
+    .map((frame) => [frame.method, frame.params.sessionId, frame.home]), [
+      ["paseo/archive", "same-id", home], ["paseo/unarchive", "same-id", home],
+    ]);
+});
+
+test("profile provenance follows the store across connections and rejects malformed digests", async (t) => {
+  const state = fixture(t);
+  const client = await state.connect();
+  const cwd = state.workspace("workspace");
+  const env = { DSH_PASEO_PROFILE: "alternate" };
+  const alternate = await openStored(client, "same-id", cwd, env);
+  await client.connection.close();
+  const next = await state.connect();
+  const handle = alternate.persistence;
+  assert.equal((await sendRequest(next, "session.archive", "wrong-profile", handle)).type, "request.failed");
+  assert.equal((await openStored(next, "wrong-profile", cwd, {}, handle)).type, "request.failed");
+  const invalid = { version: 1, data: { sessionId: "same-id", sourceDigest: null } };
+  assert.equal((await sendRequest(next, "session.archive", "invalid", invalid)).type, "request.failed");
+  assert.equal((await openStored(next, "invalid", cwd, {}, invalid)).type, "request.failed");
+  assert(!state.frames().some((frame) => frame.method === "paseo/archive"));
+  const restored = await openStored(next, "restored", cwd, env, handle);
+  assert.deepEqual(restored.persistence, handle);
+});
+
+test("archive probe replaces only an idle foreign resident for an imported default handle", async (t) => {
+  const state = fixture(t);
+  const client = await state.connect();
+  const listed = await sendRequest(client, "sessions", "list-default");
+  const handle = listed.sessions[0].persistence;
+  const cwd = state.workspace("workspace");
+  const env = { DSH_HOME: state.workspace("alternate") };
+  const opened = await openStored(client, "same-id", cwd, env);
+  assert.equal(opened.type, "session.opened");
+  const alternatePid = state.frames().find((frame) => frame.method === "initialize").pid;
+  const writes = () => state.frames().filter((frame) => frame.method === "paseo/archive");
+  assert.equal((await sendRequest(client, "session.archive", "busy", handle)).type, "request.failed");
+  assert.equal(writes().length, 0);
+  assert(state.isPidAlive(alternatePid));
+  await closeWithSwitch(client, "same-id");
+  const archived = await sendRequest(client, "session.archive", "idle", handle);
+  assert.equal(archived.type, "request.completed", archived.error?.message);
+  assert.deepEqual(writes().map((frame) => frame.home), [state.home]);
+  assert(!state.isPidAlive(alternatePid));
+});
+
+test("A → B → A reuses the non-empty catalog in memory on one resident", async (t) => {
+  const state = fixture(t);
+  const first = state.workspace("first");
+  const second = state.workspace("second");
+  const client = await state.connect();
+  await readCatalog(client, "first", first);
+  await readCatalog(client, "second", second);
+  fs.unlinkSync(catalogCachePath({ home: state.home, profile: "paseo", cwd: first }));
+  assert.equal((await readCatalog(client, "again", first)).models[0].label, "Alpha");
+  assert.equal(state.catalogCalls().length, 2);
+  assert.equal(state.catalogCalls()[0].pid, state.catalogCalls()[1].pid);
+});
+
 test("cached reads across connections and session open do not re-probe", async (t) => {
   const f = fixture(t);
   const cwd = f.workspace("ws");
@@ -344,6 +722,7 @@ test("cached reads across connections and session open do not re-probe", async (
 
   // Same connection, a second connection, and a session open all hit cache.
   await readCatalog(first, "c2", cwd);
+  await first.connection.close();
   const second = await f.connect();
   await readCatalog(second, "c3", cwd);
   await second.connection.send({
@@ -488,6 +867,14 @@ test("profile edit retires idle shared child, reaches next catalog and session o
     undefined,
     "stale catalog from an active shared child must not be cached under the new fingerprint",
   );
+  const sibling = f.workspace("sibling");
+  const pathOnDisk = catalogCachePath({ home: f.home, profile: "paseo", cwd: sibling });
+  assert(writeCatalogCache({ path: pathOnDisk, fingerprint: gammaFingerprint,
+    catalog: { models: [{ id: "fixture/model", label: "Gamma" }], thinkingOptions: [],
+      fallbackRoute: { provider: "fixture", model: "model" }, defaults: { models: [{ id: "fixture/model", label: "Gamma" }], modes: [] } },
+  }));
+  assert.equal((await readCatalog(c, "active-cache", sibling)).models[0].label, "Beta");
+  assert.equal(readCatalogCache({ path: pathOnDisk, fingerprint: gammaFingerprint }).models[0].label, "Gamma");
 
   // Close the active session so claims drop to 0; next catalog retires the old
   // shared child and probes the updated profile cleanly.

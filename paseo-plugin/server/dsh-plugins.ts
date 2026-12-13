@@ -55,7 +55,7 @@
  * @module dsh-paseo/server/dsh-plugins
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -70,6 +70,8 @@ import {
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { stripVTControlCharacters } from "node:util";
 import type {
   BundleInfo,
   BundleRow,
@@ -87,6 +89,7 @@ import type {
   UpdateTarget,
 } from "../shared/dsh-plugins-api";
 import { dshHome, profileDir, profileName } from "./bootstrap";
+import { redactSecrets } from "./diagnostics";
 import { resolveDshCommand } from "./dsh-command.mjs";
 import { resolveDshBinary } from "./dsh-process";
 
@@ -98,13 +101,7 @@ const OUTPUT_LIMIT = 16 * 1024;
 const CAPTURE_LIMIT = 2 * 1024 * 1024;
 const VIEW_TIMEOUT_MS = 20_000;
 const INSTALL_TIMEOUT_MS = 15 * 60_000;
-/**
- * DSH's own `dsh plugin` path waits 120 s for the profile writer lock
- * (`@deepseek-ai/dsh-plugin-manager` passes `waitMs: 12e4`). Matching it means
- * one page action can queue behind a DSH-side install instead of failing a
- * fraction of a second before that install finishes.
- */
-export const LOCK_WAIT_MS = 120_000;
+export const LOCK_WAIT_MS = 20_000;
 const MAX_RETAINED_JOBS = 20;
 
 interface ProfileManifest {
@@ -120,7 +117,6 @@ interface RunResult {
   code: number;
   timedOut: boolean;
   stdout: string;
-  stderr: string;
   output: string;
 }
 
@@ -147,7 +143,7 @@ export class ManagerError extends Error {
     super(code);
     this.name = "ManagerError";
     this.code = code;
-    this.detail = detail;
+    this.detail = detail === undefined ? undefined : redactPackageText(detail);
   }
 }
 
@@ -158,7 +154,7 @@ export function failureOf(error: unknown): { errorCode: FailureCode; errorDetail
       ...(error.detail === undefined ? {} : { errorDetail: error.detail }),
     };
   }
-  const detail = errorMessage(error);
+  const detail = redactPackageText(errorMessage(error));
   return {
     errorCode: "command-failed",
     ...(detail === "" ? {} : { errorDetail: detail }),
@@ -207,8 +203,6 @@ export interface SpawnDshOptions {
   detached: boolean;
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -219,6 +213,38 @@ function stringValue(value: unknown): string | undefined {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function redactPackageText(value: string): string {
+  const text = stripVTControlCharacters(value)
+    .replace(/\b(?:https?:\/\/|npm_)[^\s"'<>]+/gi, "<redacted>")
+    .replace(/\b((?:Basic|Bearer)\s+)\S+/gi, "$1<redacted>")
+    .replace(/((?:_auth(?:token)?|_password|token|password|secret|api[_-]?key)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,]+)/gi, "$1<redacted>")
+    .replace(/[a-z0-9+.-]{512,}/gi, "<redacted>");
+  return redactSecrets(text).slice(0, OUTPUT_LIMIT);
+}
+
+function outputReader(emit: (clean: string) => void) {
+  let pending = "";
+  let oversized = false;
+  const flush = () => {
+    emit(oversized ? "<oversized output omitted>\n" : `${redactPackageText(pending)}\n`);
+    pending = "";
+    oversized = false;
+  };
+  return {
+    push(chunk: string) {
+      const lines = chunk.split("\n");
+      for (const [index, part] of lines.entries()) {
+        if (index > 0) flush();
+        if (pending.length + part.length > OUTPUT_LIMIT) oversized = true;
+        if (!oversized) pending += part;
+      }
+    },
+    finish() {
+      if (pending || oversized) flush();
+    },
+  };
 }
 
 function shortDir(dir: string): string {
@@ -275,11 +301,13 @@ export function readProfileManifestIfPresent(dir: string): ProfileManifest | und
   return parseProfileManifest(path, text);
 }
 
-function writeProfileManifest(dir: string, manifest: ProfileManifest): void {
+function writeProfileManifest(dir: string, manifest: ProfileManifest, assertCurrent: () => void): void {
   const path = join(dir, "package.json");
   const temporary = join(dir, `.package.json.${process.pid}.${randomUUID()}.tmp`);
   try {
-    writeFileSync(temporary, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+    assertCurrent();
+    writeFileSync(temporary, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    assertCurrent();
     renameSync(temporary, path);
   } finally {
     rmSync(temporary, { force: true });
@@ -800,21 +828,57 @@ function lastLines(text: string, count: number): string {
   return lines.slice(-count).join("\n").trim();
 }
 
-function isProcessAlive(pid: number): boolean {
+function holderExited(record: string): boolean {
+  if (!/^\d+\n$/.test(record)) return false;
+  const pid = Number(record);
+  if (pid === 0 || pid > 2_147_483_647 || pid === process.pid) return false;
   try {
     process.kill(pid, 0);
-    return true;
+    return false;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
   }
 }
 
-function readLockPid(lockPath: string): number | undefined {
+function readLockRecord(lockPath: string): string | undefined {
   try {
-    const pid = Number.parseInt(readFileSync(lockPath, "utf8").trim(), 10);
-    return Number.isFinite(pid) && pid > 0 ? pid : undefined;
+    return readFileSync(lockPath, "utf8");
   } catch {
     return undefined;
+  }
+}
+
+function createLock(path: string): boolean {
+  let descriptor: number;
+  try {
+    descriptor = openSync(path, "wx", 0o600);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST" || (code === "EPERM" && existsSync(path))) return false;
+    throw error;
+  }
+  try {
+    writeFileSync(descriptor, `${process.pid}\n`);
+    return true;
+  } catch (error) {
+    rmSync(path, { force: true });
+    throw error;
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+function takeOverExitedLock(lockPath: string): boolean {
+  const record = readLockRecord(lockPath);
+  if (record === undefined || !holderExited(record)) return false;
+  const claim = `${lockPath}.takeover-${createHash("sha256").update(record).digest("hex").slice(0, 16)}`;
+  if (!createLock(claim)) return false;
+  try {
+    if (readLockRecord(lockPath) !== record || !holderExited(record)) return false;
+    rmSync(lockPath, { force: true });
+    return true;
+  } finally {
+    rmSync(claim, { force: true });
   }
 }
 
@@ -823,20 +887,7 @@ function readLockPid(lockPath: string): number | undefined {
  *
  * The lock is DSH's own (`<profile>/package.json.lock`, a `wx`-created sibling
  * recording `<pid>\n`), so this page serializes with DSH's plugin manager
- * instead of inventing a second protocol. Two deliberate differences from
- * `@deepseek-ai/dsh-atomic-write`'s helper, both about ownership:
- *
- * 1. A dead holder's lock is reclaimed directly (DSH does the same through a
- *    claim file; this module has one writer, the page, so the extra file buys
- *    nothing here). Such a lock only appears when the holder was **killed**
- *    mid-operation (e.g. SIGKILL); a normal `dsh plugin` run releases it in
- *    `finally`, so the normal path never leaves one. A lock whose holder is
- *    alive or unreadable is waited for.
- * 2. Release checks the recorded pid first. DSH's own `finally` unlinks
- *    unconditionally, which is safe only because its holders never outlive the
- *    lock. This module's holder can be killed mid-write while a successor —
- *    DSH itself — has already reclaimed the lock; an unconditional unlink would
- *    then delete the new owner's lock and let two writers into the manifest.
+ * instead of inventing a second protocol.
  *
  * Exported for `paseo-plugin/test/dsh-plugins.test.cjs`, which asserts both the
  * timeout and the "only release what you still hold" rule; `waitMs` exists for
@@ -846,42 +897,47 @@ function readLockPid(lockPath: string): number | undefined {
  */
 export async function withPackageLock<T>(
   dir: string,
-  action: () => Promise<T> | T,
+  action: (assertCurrent: () => void) => Promise<T> | T,
   waitMs: number = LOCK_WAIT_MS,
+  signal?: AbortSignal,
 ): Promise<T> {
   const lockPath = join(dir, "package.json.lock");
   const deadline = Date.now() + waitMs;
-  let acquired = false;
-  while (!acquired) {
-    let fd: number | undefined;
-    try {
-      fd = openSync(lockPath, "wx", 0o600);
-      writeFileSync(fd, `${process.pid}\n`);
-      acquired = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const holder = readLockPid(lockPath);
-      if (holder !== undefined && holder !== process.pid && !isProcessAlive(holder)) {
-        rmSync(lockPath, { force: true });
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new ManagerError("lock-timeout", `package.json.lock (${Math.round(waitMs / 1000)}s)`);
-      }
-      await sleep(100);
-    } finally {
-      if (fd !== undefined) closeSync(fd);
+  const owner = `${process.pid}\n`;
+  const checkActive = (waiting: boolean) => {
+    if (signal?.aborted) throw new ManagerError("disposed");
+    if ((waiting || waitMs > 0) && Date.now() >= deadline) {
+      throw new ManagerError("lock-timeout", `package.json.lock (${Math.round(waitMs / 1000)}s)`);
     }
+  };
+  const assertCurrent = () => {
+    if (readLockRecord(lockPath) !== owner) {
+      throw new ManagerError("command-failed", "package.json.lock ownership changed");
+    }
+    checkActive(false);
+  };
+  checkActive(false);
+  while (!createLock(lockPath)) {
+    if (!takeOverExitedLock(lockPath)) {
+      checkActive(true);
+      try {
+        await sleep(Math.min(100, deadline - Date.now()), undefined, { signal });
+      } catch (error) {
+        checkActive(true);
+        throw error;
+      }
+    }
+    checkActive(true);
   }
 
   try {
-    return await action();
+    assertCurrent();
+    return await action(assertCurrent);
   } finally {
     // Release only a lock this process still holds. DSH takes a dead holder's
     // lock over, so an unconditional unlink could delete the lock its new
     // owner had just created and let two writers into the manifest.
-    const holder = readLockPid(lockPath);
-    if (holder === undefined || holder === process.pid) rmSync(lockPath, { force: true });
+    if (readLockRecord(lockPath) === owner) rmSync(lockPath, { force: true });
   }
 }
 
@@ -963,7 +1019,7 @@ export class DshPlugins {
   #updates = new Map<string, string>();
   #dshVersionPromise: Promise<string | undefined> | undefined;
   #children = new Set<ChildProcess>();
-  #disposed = false;
+  readonly #lifetime = new AbortController();
 
   constructor(options: DshPluginsOptions = {}) {
     this.profile = options.profile ?? profileName();
@@ -1097,7 +1153,7 @@ export class DshPlugins {
       throw new ManagerError("protected", bundleName);
     }
 
-    return withPackageLock(this.dir, () => {
+    return withPackageLock(this.dir, (assertCurrent) => {
       const manifest = readProfileManifest(this.dir);
       const current = selectedBundles(manifest);
       if (enabled) {
@@ -1128,9 +1184,9 @@ export class DshPlugins {
       const dsh = isRecord(manifest.dsh) ? manifest.dsh : {};
       const profile = isRecord(dsh.profile) ? dsh.profile : {};
       manifest.dsh = { ...dsh, profile: { ...profile, bundles: current } };
-      writeProfileManifest(this.dir, manifest);
+      writeProfileManifest(this.dir, manifest, assertCurrent);
       return { ok: true, changed: true, enabled };
-    });
+    }, LOCK_WAIT_MS, this.#lifetime.signal);
   }
 
   /** Inspect an npm registry spec before the user commits to installing it. */
@@ -1164,18 +1220,23 @@ export class DshPlugins {
       return { ok: false, client: false, errorCode: "not-a-bundle" };
     }
 
+    const name = stringValue(manifest.name) ?? registryName(value);
+    const version = stringValue(manifest.version);
+    if (redactPackageText(name) !== name || (version && redactPackageText(version) !== version)) {
+      return { ok: false, client: false, errorCode: "registry-invalid" };
+    }
     return {
       ok: true,
-      name: stringValue(manifest.name) ?? registryName(value),
-      version: stringValue(manifest.version),
-      description: stringValue(manifest.description) ?? "",
+      name,
+      version,
+      description: redactPackageText(stringValue(manifest.description) ?? ""),
       client: hasClientUi(manifest),
     };
   }
 
   /** Start one package operation. At most one may run at a time. */
   startJob(input: StartJobInput): StartJobOutput {
-    if (this.#disposed) throw new ManagerError("disposed");
+    if (this.#lifetime.signal.aborted) throw new ManagerError("disposed");
     if (this.#activeJobId !== undefined) {
       throw new ManagerError("busy", this.#activeJobId);
     }
@@ -1211,12 +1272,12 @@ export class DshPlugins {
       .finally(() => {
         job.finishedAt = Date.now();
         if (this.#activeJobId === job.id) this.#activeJobId = undefined;
-        if (!this.#disposed && job.kind !== "check") {
+        if (!this.#lifetime.signal.aborted && job.kind !== "check") {
           this.#onJobFinished?.({
             id: job.id,
             kind: job.kind,
             ok: job.state === "succeeded",
-            ...(target === undefined ? {} : { target }),
+            ...(target === undefined ? {} : { target: redactPackageText(target) }),
             ...(job.errorCode === undefined ? {} : { errorCode: job.errorCode }),
             ...(job.errorDetail === undefined ? {} : { errorDetail: job.errorDetail }),
           });
@@ -1246,7 +1307,7 @@ export class DshPlugins {
 
   /** Kill running children when Paseo unloads the plugin. */
   dispose(): void {
-    this.#disposed = true;
+    this.#lifetime.abort();
     for (const child of this.#children) killTree(child);
     this.#children.clear();
     if (this.#activeJobId !== undefined) {
@@ -1475,14 +1536,14 @@ export class DshPlugins {
     for (const target of selected) {
       const name = target.name.trim();
       const version = target.version.trim();
+      const display = { name: redactPackageText(name), version: redactPackageText(version) };
       try {
         await this.#updateOne(name, version, job);
-        job.updateResults.push({ name, version, ok: true });
+        job.updateResults.push({ ...display, ok: true });
       } catch (error) {
         const failure = failureOf(error);
         job.updateResults.push({
-          name,
-          version,
+          ...display,
           ok: false,
           errorCode: failure.errorCode,
           ...(failure.errorDetail === undefined ? {} : { errorDetail: failure.errorDetail }),
@@ -1530,7 +1591,7 @@ export class DshPlugins {
       } catch {
         latest = undefined;
       }
-      if (latest === undefined) {
+      if (latest === undefined || redactPackageText(latest) !== latest) {
         failures.push(`${bundle.name}: unreadable version`);
         continue;
       }
@@ -1562,7 +1623,7 @@ export class DshPlugins {
     try {
       const result = await this.#runDsh(["--version"], 5_000);
       const match = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(`${result.stdout}\n${result.output}`);
-      return match?.[1];
+      return match && redactPackageText(match[1]) === match[1] ? match[1] : undefined;
     } catch {
       return undefined;
     }
@@ -1573,7 +1634,7 @@ export class DshPlugins {
   }
 
   #runDsh(args: string[], timeoutMs: number, job?: Job): Promise<RunResult> {
-    if (this.#disposed) {
+    if (this.#lifetime.signal.aborted) {
       return Promise.reject(new ManagerError("disposed"));
     }
     return new Promise((resolve, reject) => {
@@ -1596,8 +1657,7 @@ export class DshPlugins {
       this.#children.add(child);
       if (job !== undefined) job.child = child;
 
-      let stdout = "";
-      let stderr = "";
+      let stdout: string | undefined = "";
       let output = "";
       let timedOut = false;
       let settled = false;
@@ -1605,56 +1665,48 @@ export class DshPlugins {
         timedOut = true;
         killTree(child);
         const fallback = setTimeout(() => {
-          finish({ code: 124, timedOut: true, stdout, stderr, output });
+          finish(124);
         }, 5_000);
         fallback.unref();
       }, timeoutMs);
       timer.unref();
 
-      const push = (chunk: string): void => {
-        output = (output + chunk).slice(-OUTPUT_LIMIT);
+      const push = (clean: string): void => {
+        output = (output + clean).slice(-OUTPUT_LIMIT);
         if (job !== undefined) {
-          job.output = `${job.output}${chunk}`.slice(-OUTPUT_LIMIT);
+          job.output = `${job.output}${clean}`.slice(-OUTPUT_LIMIT);
         }
       };
-      const finish = (result: RunResult): void => {
+      const out = outputReader(push);
+      const err = outputReader(push);
+      const finish = (code: number, failure?: Error): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        out.finish();
+        err.finish();
         if (job !== undefined && job.child === child) job.child = undefined;
-        resolve(result);
-      };
-      const fail = (error: Error): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (job !== undefined && job.child === child) job.child = undefined;
-        reject(error);
+        if (failure) reject(failure);
+        else resolve({ code, timedOut, stdout: stdout ?? "", output });
       };
 
       child.stdout?.setEncoding("utf8");
       child.stderr?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
-        stdout = (stdout + chunk).slice(-CAPTURE_LIMIT);
-        push(chunk);
+        if (settled) return;
+        if (stdout !== undefined) stdout = stdout.length + chunk.length <= CAPTURE_LIMIT ? stdout + chunk : undefined;
+        out.push(chunk);
       });
       child.stderr?.on("data", (chunk: string) => {
-        stderr = (stderr + chunk).slice(-CAPTURE_LIMIT);
-        push(chunk);
+        if (!settled) err.push(chunk);
       });
       child.on("error", (error) => {
         this.#children.delete(child);
-        fail(new ManagerError("spawn-failed", `${dshCommandLabel()}: ${error.message}`));
+        finish(1, new ManagerError("spawn-failed", `${dshCommandLabel()}: ${error.message}`));
       });
       child.on("close", (code) => {
         this.#children.delete(child);
-        finish({
-          code: code ?? (timedOut ? 124 : 1),
-          timedOut,
-          stdout,
-          stderr,
-          output,
-        });
+        finish(code ?? (timedOut ? 124 : 1));
       });
     });
   }

@@ -63,6 +63,7 @@ import {
 } from "../shared/goal";
 import { GOAL_SEEN_METADATA_KEY } from "../shared/pill-metadata";
 import { createAgentSubscriptions, createPillObserver, type PillObserver } from "./agent-subscriptions";
+import { observeAgentDirectory } from "./agent-directory";
 import { CornerRingIcon } from "./corner-ring";
 import { GoalPopoverBody } from "./goal-popover";
 import {
@@ -241,10 +242,6 @@ export function makeGoalPopover(
         gate.unmounted(shown.current);
       };
     }, []);
-    const [busy, setBusy] = useState<GoalAction | null>(null);
-    const [error, setError] = useState<string | undefined>(undefined);
-    const [mode, setMode] = useState<"view" | "confirm">("view");
-
     useEffect(() => {
       const current = store.get(agentId);
       setEntry(current);
@@ -277,16 +274,44 @@ export function makeGoalPopover(
       );
     }
 
+    return (
+      <GoalPanel
+        key={goalSeenKey(goal)}
+        goal={goal}
+        running={entry?.running ?? false}
+        theme={theme}
+        layout={layout}
+        close={close}
+      />
+    );
+  }
+
+  function GoalPanel({ goal, running, theme, layout, close }: Pick<PluginButtonContentProps, "theme" | "layout" | "close"> & {
+    goal: GoalState;
+    running: boolean;
+  }) {
+    const text = localeText().goal;
+    const [busy, setBusy] = useState<GoalAction | null>(null);
+    const [error, setError] = useState<string | undefined>(undefined);
+    const [mode, setMode] = useState<"view" | "confirm">("view");
     const busyNow = busy !== null;
 
     const run = async (action: GoalAction, objective?: string): Promise<void> => {
       if (busyNow) return;
+      if (action === "clear") {
+        const current = store.get(agentId)?.goal;
+        if (mode !== "confirm" || current?.id !== goal.id || current.revision !== goal.revision) {
+          setMode("view");
+          return;
+        }
+      }
       setBusy(action);
       setError(undefined);
       try {
         const result = await client.rpc(goalControl, {
           agentId,
           action,
+          ...(action === "clear" ? { expected: { id: goal.id, revision: goal.revision } } : {}),
           ...(objective === undefined ? {} : { objective }),
         });
         if (!result.ok) {
@@ -309,10 +334,6 @@ export function makeGoalPopover(
       }
     };
 
-    // The trigger icon and the panel's whale read the **same** stored flag: the
-    // controller owns the truth table and the 1.5s hold, so the two surfaces
-    // cannot drift (F-01).
-    const running = entry?.running ?? false;
     const resumable = goal.phase !== "active" || goal.activation === "disarmed";
 
     const onToggleRunning = (): void => {
@@ -379,9 +400,6 @@ export function makeGoalPopover(
   }
   return GoalPopover;
 }
-
-/** The daemon's page limit for the agent directory; also the max its schema accepts. */
-const AGENT_DIRECTORY_PAGE_SIZE = 200;
 
 /**
  * Register one goal pill per agent of this provider and keep it current.
@@ -587,18 +605,6 @@ export function contributeGoalPill(client: PluginClientContext, observer?: PillO
         onEnd(error instanceof Error ? error : new Error(String(error)));
       });
     },
-    /**
-     * The snapshot is only the directory's first page (the daemon defaults to
-     * 200 entries); the controller walks `pageInfo.nextCursor` through this.
-     */
-    listAgentPage: async (cursor) => {
-      const page = await client.paseo.agents.list({
-        filter: { includeBackground: true },
-        page: { limit: AGENT_DIRECTORY_PAGE_SIZE, cursor },
-        signal: lifetime.signal,
-      });
-      return { entries: page.entries, pageInfo: page.pageInfo };
-    },
     addAgent: (agent) => {
       const text = localeText().goal;
       // The durable "seen" value arrives with the agent; taking it before the
@@ -740,45 +746,11 @@ export function contributeGoalPill(client: PluginClientContext, observer?: PillO
     publishOnTransientError: false,
   });
 
-  // An owned list subscription delivers the existing agents, then every update,
-  // and a fresh snapshot after a reconnect — which is what keeps the pills
-  // correct across a daemon restart without a reload of this bundle.
-  // Background agents contribute running workspace badges through these streams.
-  void client.paseo.agents
-    .list({ filter: { includeBackground: true }, subscribe: {}, signal: lifetime.signal })
-    .then(({ subscription }) => {
-      subscription.subscribe({
-        snapshot: (page) => {
-          void subscriptions.applySnapshot(page);
-        },
-        update: (message) => {
-          if (message.type !== "agent_update") return;
-          const update = message.payload;
-          if (update.kind === "upsert") {
-            // Also the channel the "seen" key arrives on: `updateAgent` re-presents
-            // the pill when the metadata says something changed.
-            subscriptions.upsert(update.agent);
-            return;
-          }
-          subscriptions.drop(update.agentId);
-        },
-      });
-      return undefined;
-    })
-    .catch((error) => {
-      // Without the agent list there is no pill at all; the console is the only
-      // place that can say why, because a pill that was never registered has no
-      // surface to report on.
-      if (!lifetime.signal.aborted) {
-        console.error(
-          `[dsh-paseo] goal pill could not observe agents: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    });
+  const release = observeAgentDirectory(client.paseo, subscriptions);
 
   return () => {
     lifetime.abort();
-    subscriptions.dispose();
+    release();
     seen.dispose();
     for (const timer of holdTimers.values()) clearTimeout(timer);
     holdTimers.clear();

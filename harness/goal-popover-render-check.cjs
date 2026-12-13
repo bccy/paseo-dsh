@@ -43,9 +43,8 @@ if (hostApp === undefined || hostApp.trim() === "") {
   process.exit(2);
 }
 const hostModules = path.join(hostApp, "node_modules");
-const work = path.join(repoRoot, "paseo-plugin", ".dbg-popover-render");
-fs.rmSync(work, { recursive: true, force: true });
-fs.mkdirSync(work, { recursive: true });
+const work = fs.mkdtempSync(path.join(pluginRoot, ".dbg-goal-render-"));
+process.on("exit", () => fs.rmSync(work, { recursive: true, force: true }));
 
 // The host's own icon seam, reproduced: `name` is a Lucide glyph (the host does
 // `createElement(LucideIcons[name], { size, color })`), `{ svg }` is an inline
@@ -370,6 +369,32 @@ console.log("\nthe clear page holds the view page's row in place (UI-v9 directio
   }
 }
 
+{
+  const original = window.matchMedia;
+  try {
+    for (const coarse of [true, false]) {
+      window.matchMedia = query => ({ matches: coarse && query === "(pointer: coarse)" });
+      const device = coarse ? "wide touch" : "wide mouse";
+      for (const phase of ["active", "paused", "complete"]) {
+        const { container } = render({ goal: { ...baseGoal, phase } });
+        const buttons = [...container.querySelectorAll('[role="button"]')].filter(button => button.querySelector('[data-icon="svg"]') === null);
+        check(`${device} ${phase} actions`, buttons.length, phase === "complete" ? 1 : 2);
+        for (const button of buttons) {
+          check(`${device} ${phase} action width`, button.style.width, coarse ? "32px" : "20px");
+          check(`${device} ${phase} action height`, button.style.height, coarse ? "32px" : "20px");
+        }
+      }
+      const confirm = render({ mode: "confirm" }).container;
+      for (const label of ["取消", "清除目标"]) {
+        check(`${device} ${label} height`, byLabel(confirm, label)?.style.height, coarse ? "32px" : "24px");
+      }
+    }
+  } finally {
+    if (original === undefined) delete window.matchMedia;
+    else window.matchMedia = original;
+  }
+}
+
 console.log("\nthe red button ignores a press for the first 400ms (double-click guard)");
 const armChecks = (async () => {
   const { container, calls } = render({ mode: "confirm" });
@@ -584,7 +609,12 @@ function mountContainer(answer, goal = baseGoal, options = {}) {
   flushSync(() => {
     root.render(React.createElement(Popover, containerProps(spies)));
   });
-  return { container, root, spies, Popover };
+  function push(next) {
+    const current = store.get("agent-1");
+    store.set("agent-1", { ...current, goal: next });
+    flushSync(() => current.listeners.forEach(listener => listener()));
+  }
+  return { container, root, spies, Popover, push };
 }
 
 /**
@@ -679,6 +709,44 @@ async function containerChecks() {
     await sleep(SEEN_CLOSE_CONFIRM_MS + 80);
     check("a real close reports the goal it showed, exactly once", first.spies.closed.length, 1);
     check("…with the completed goal", first.spies.closed[0]?.phase, "complete");
+  }
+
+  for (const replacement of [{ ...baseGoal, id: "goal-2" }, { ...baseGoal, revision: 2 }]) {
+    const { container, spies, push } = mountContainer({ ok: true, message: "Goal cleared." });
+    click(byLabel(container, "清除目标"));
+    await sleep(450);
+    const previous = byLabel(container, "清除目标");
+    push(replacement);
+    assert("a different id or revision returns to view", byLabel(container, "取消") === undefined);
+    click(previous);
+    check("the old armed button cannot submit", spies.rpc.length, 0);
+    click(byLabel(container, "清除目标"));
+    check("confirmation for the replacement starts unarmed", byLabel(container, "清除目标")?.getAttribute("aria-disabled"), "true");
+    await sleep(450);
+    push({ ...replacement, currentTask: "updated task", roundsStarted: 4 });
+    click(byLabel(container, "清除目标"));
+    check("non-revision updates preserve the fresh confirmation", spies.rpc.length, 1);
+    check("clear sends the confirmed id", spies.rpc[0]?.expected?.id, replacement.id);
+    check("clear sends the confirmed revision", spies.rpc[0]?.expected?.revision, replacement.revision);
+  }
+
+  {
+    let finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const { container, spies, push } = mountContainer(pending);
+    click(byLabel(container, "清除目标"));
+    await sleep(450);
+    click(byLabel(container, "清除目标"));
+    check("the pending clear belongs to A", spies.rpc[0]?.expected?.id, baseGoal.id);
+    push({ ...baseGoal, id: "goal-b" });
+    click(byLabel(container, "清除目标"));
+    finish({ ok: false, error: "stale goal A" });
+    await settle();
+    assert("A's late refusal cannot enter B's confirmation", !container.textContent.includes("stale goal A"));
+    assert("B can open its own confirmation while A was pending", byLabel(container, "取消") !== undefined);
+    push(null);
+    push({ ...baseGoal, id: "goal-b" });
+    assert("a missing goal also discards confirmation", byLabel(container, "取消") === undefined);
   }
 
   {
@@ -1165,8 +1233,15 @@ function iconChecks() {
     // than the glyph, moves the glyph off the box centre.
     {
       const hostView = fs.readFileSync(path.join(hostApp, "packages/app/src/plugins/buttons/view.tsx"), "utf8");
-      const box = /icon:\s*\{\s*width:\s*(\d+),\s*height:\s*\d+,\s*alignItems:\s*"center",\s*justifyContent:\s*"center"/.exec(hostView);
-      const composerSize = /placement === "composer" \? (\d+) : \d+/.exec(hostView);
+      const usesPill = /<ButtonGlyph\b[^>]*\bsize=\{PILL_ICON_SIZE\}/.test(hostView)
+        && /\bicon:\s*pillIcon\b/.test(hostView);
+      const source = usesPill
+        ? fs.readFileSync(path.join(hostApp, "packages/app/src/components/ui/pill.tsx"), "utf8")
+        : hostView;
+      const box = /icon:\s*\{\s*width:\s*(\d+),\s*height:\s*\d+,\s*alignItems:\s*"center",\s*justifyContent:\s*"center"/.exec(source);
+      const composerSize = usesPill
+        ? /export const PILL_ICON_SIZE\s*=\s*(\d+)\s*;/.exec(source)
+        : /placement === "composer" \? (\d+) : \d+/.exec(source);
       assert("host: the plugin icon box is a centring box of fixed width", box !== null);
       assert("host: composer icons are drawn at a fixed size", composerSize !== null);
       const boxW = Number(box?.[1] ?? NaN);

@@ -72,8 +72,9 @@ export function isRewindMarker(event) {
 export function visibleEvents(events) {
   /** @type {number[]} */
   const nodes = [];
-  const dropped = new Set();
-  for (const event of events) {
+  const spans = [];
+  for (let index = 0; index < events.length; index++) {
+    const event = events[index];
     const seq = event?.seq;
     if (typeof seq !== 'number') continue;
     if (!SURFACE_EVENT_TYPES.has(event.type)) continue; // log-only event: never a node
@@ -89,12 +90,33 @@ export function visibleEvents(events) {
     const from = nodes.indexOf(start);
     const to = nodes.indexOf(end);
     if (from === -1 || to === -1 || to < from) continue; // cannot honour; leave nodes alone
-    nodes.splice(from, to - from + 1, seq);
+    if (to === nodes.length - 1) {
+      nodes.length = from + 1;
+      nodes[from] = seq;
+    } else {
+      nodes.splice(from, to - from + 1, seq);
+    }
     if (!isRewindMarker(event)) continue; // compaction / system maintenance / another plugin
     // Drop the whole span the rewind replaced, including the log-only tail that
     // sits between the last shadowed node and the marker itself.
-    for (let droppedSeq = start; droppedSeq <= seq - 1; droppedSeq += 1) dropped.add(droppedSeq);
+    if (Number.isSafeInteger(start) && Number.isSafeInteger(seq) && start < seq) {
+      spans.push({ start, end: seq });
+    }
   }
-  if (dropped.size === 0) return [...events];
-  return events.filter((event) => !dropped.has(event?.seq));
+  if (spans.length === 0) return [...events];
+  spans.sort((left, right) => left.start - right.start);
+  const merged = [];
+  for (const span of spans) {
+    const last = merged.at(-1);
+    if (last && span.start <= last.end) last.end = Math.max(last.end, span.end);
+    else merged.push(span);
+  }
+  let cursor = 0;
+  return events.filter((event) => {
+    const seq = event?.seq;
+    if (!Number.isSafeInteger(seq)) return true;
+    while (cursor > 0 && seq < merged[cursor - 1].end) cursor--;
+    while (cursor < merged.length && seq >= merged[cursor].end) cursor++;
+    return cursor === merged.length || seq < merged[cursor].start;
+  });
 }

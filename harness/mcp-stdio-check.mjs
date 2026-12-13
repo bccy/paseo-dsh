@@ -28,10 +28,10 @@
  *
  * Usage: node harness/mcp-stdio-check.mjs
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 /**
  * The client imports the harness's child-environment policy by bare specifier
@@ -78,6 +78,11 @@ const logPath = process.argv[2];
 const mode = process.argv[3];
 const log = (entry) => appendFileSync(logPath, JSON.stringify(entry) + '\\n');
 const write = (frame) => process.stdout.write(JSON.stringify(frame) + '\\n');
+const oversized = (prefix, suffix) => {
+  process.stdout.write(prefix);
+  process.stdout.write('x'.repeat(16 * 1024 * 1024));
+  process.stdout.write(suffix + '\\n');
+};
 const noise = () => {
   log({ noise: true });
   process.stdout.write('hello from fake\\n');
@@ -89,6 +94,11 @@ const NEXT = { '': 'p2', p2: 'p3' };
 // Only the first tools/list on the malformed path is illegal; the second behaves,
 // so "threw" and "recovered" are distinguishable in one process.
 let malformedServed = false;
+let listId;
+let receivedPing = false;
+let unsupported = false;
+let reads = 0;
+let initializedOnce = false;
 
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
 lines.on('line', (line) => {
@@ -107,6 +117,10 @@ lines.on('line', (line) => {
   log(message);
   noise();
   if (message.method === 'initialize') {
+    if (mode === 'timeout' && !initializedOnce) {
+      initializedOnce = true;
+      return;
+    }
     const answer = () => write({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1' } } });
     // A handshake slow enough for a caller to cancel while it is in flight.
     if (mode === 'slow-init') {
@@ -117,7 +131,29 @@ lines.on('line', (line) => {
     return;
   }
   if (message.method === 'notifications/initialized') return;
+  if (message.method === 'notifications/cancelled') {
+    write({ jsonrpc: '2.0', id: message.params.requestId, result: { content: [] } });
+    return;
+  }
+  if (message.method === undefined && mode === 'server-request') {
+    if (message.id === listId && JSON.stringify(message.result) === '{}') receivedPing = true;
+    if (message.id === 9001 && message.error?.code === -32601) unsupported = true;
+    if (receivedPing && unsupported) write({ jsonrpc: '2.0', id: listId, result: { tools } });
+    return;
+  }
   if (message.method === 'tools/list') {
+    reads++;
+    if (mode === 'timeout' && reads === 1) return;
+    if (mode === 'size' && reads <= 2) {
+      const frame = JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools: [{ name: '边界' }] } });
+      process.stdout.write(frame + ' '.repeat(16 * 1024 * 1024 - Buffer.byteLength(frame) + reads - 1) + '\\n');
+      return;
+    }
+    if (mode === 'dynamic') {
+      const current = reads;
+      setTimeout(() => write({ jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'tool' + current }] } }), current === 3 ? 120 : 10);
+      return;
+    }
     const args = message.params && message.params.arguments;
     // Per-behaviour selection comes from the command line so one script covers
     // every case and each client still gets a clean process of its own.
@@ -138,9 +174,9 @@ lines.on('line', (line) => {
       // listing in flight (both sides number from 1); a later one carries an id
       // nobody is waiting on. Both must be answered, neither may be mistaken for
       // the answer.
+      listId = message.id;
       write({ jsonrpc: '2.0', id: message.id, method: 'ping' });
       write({ jsonrpc: '2.0', id: 9001, method: 'roots/list' });
-      write({ jsonrpc: '2.0', id: message.id, result: { tools } });
       return;
     }
     write({ jsonrpc: '2.0', id: message.id, result: { tools } });
@@ -148,6 +184,30 @@ lines.on('line', (line) => {
   }
   if (message.method === 'tools/call') {
     const name = message.params && message.params.name;
+    if (name === 'oversized') {
+      oversized('{"jsonrpc":"2.0","result":{"id":' + (message.id + 1) + ',"text":"', '"},"id":' + message.id + '}');
+      return;
+    }
+    if (name === 'large-string') {
+      oversized('{"id":' + message.id + ',"jsonrpc":"2.0","result":"', '"}');
+      return;
+    }
+    if (name === 'notice') {
+      oversized('{"jsonrpc":"2.0","params":{"id":' + message.id + ',"data":"', '"},"method":"notifications/message"}');
+    }
+    if (name === 'collision') {
+      oversized('{"jsonrpc":"2.0","id":' + message.id + ',"params":{"text":"', '"},"method":"ping"}');
+    }
+    if (name === 'ambiguous') {
+      oversized('{"jsonrpc":"2.0","id":' + message.id + ',"result":{"text":"', '"},"id":' + (message.id + 1) + '}');
+      return;
+    }
+    if (name === 'unterminated') {
+      process.stdout.write('{"jsonrpc":"2.0","result":"');
+      process.stdout.write('x'.repeat(17 * 1024 * 1024));
+      return;
+    }
+    if (name === 'change') write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
     if (name === 'boom') {
       write({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'boom' } });
       return;
@@ -191,12 +251,11 @@ lines.on('line', (line) => {
 lines.on('close', () => process.exit(0));
 `;
 
-const tmpDir = join(dirname(fileURLToPath(import.meta.url)), `.tmp-stdio-check-${process.pid}`);
+const tmpDir = mkdtempSync(join(tmpdir(), 'stdio-'));
 const logPath = join(tmpDir, 'fake-server.log');
 const fakeServerPath = join(tmpDir, 'fake-server.mjs');
 const envDumpPath = join(tmpDir, 'env.json');
 const envServerPath = join(tmpDir, 'env-server.mjs');
-mkdirSync(tmpDir, { recursive: true });
 writeFileSync(logPath, '');
 writeFileSync(fakeServerPath, FAKE_SERVER);
 writeFileSync(envServerPath, ENV_SERVER);
@@ -240,9 +299,9 @@ const isAlive = (pid) => {
 
 const clients = [];
 const makeClient = (options = {}, mode) => {
-  const args = [fakeServerPath, logPath];
+  const args = ['fake-server.mjs', 'fake-server.log'];
   if (mode !== undefined) args.push(mode);
-  const client = new McpStdioClient({ command: process.execPath, args, ...options });
+  const client = new McpStdioClient({ command: process.execPath, cwd: tmpDir, args, ...options });
   clients.push(client);
   return client;
 };
@@ -335,13 +394,50 @@ try {
   );
 
   // ── a request that is never answered ──────────────────────────────────────
-  const hangClient = makeClient({ timeoutMs: 200 });
-  const hung = await outcomeOf(hangClient.callTool('hang'));
+  const hangClient = makeClient({ timeoutMs: 200 }, 'timeout');
+  const timeoutStart = readLog().length;
+  const initTimeout = await outcomeOf(hangClient.ensureInitialized());
+  hangClient.timeoutMs = 2000;
+  await hangClient.ensureInitialized();
+  hangClient.timeoutMs = 200;
+  const lateAbort = new AbortController();
+  const [hung, listTimeout, peer] = await Promise.all([
+    outcomeOf(hangClient.callTool('hang', {}, { signal: lateAbort.signal })),
+    outcomeOf(hangClient.listTools()),
+    outcomeOf(hangClient.callTool('echo', { text: 'peer' })),
+  ]);
+  lateAbort.abort();
+  hangClient.timeoutMs = 2000;
+  const retryTools = await hangClient.listTools();
+  const traffic = readLog().slice(timeoutStart);
+  const timeoutNotices = traffic.filter(entry => entry.method === 'notifications/cancelled');
+  const expired = [traffic.find(entry => entry.params?.name === 'hang'), traffic.find(entry => entry.method === 'tools/list')];
   check(
     'an unanswered request times out with the budget named',
-    hung.status === 'rejected' && /timed out after 200ms/.test(hung.error?.message ?? ''),
+    hung.status === 'rejected' && /tools\/call timed out after 200ms/.test(hung.error?.message ?? '')
+      && /tools\/list timed out after 200ms/.test(listTimeout.error?.message ?? '')
+      && !/cancel/i.test(hung.error?.message + listTimeout.error?.message),
     hung.status === 'hung' ? 'the call never settled' : (hung.error?.message ?? ''),
   );
+  check('timeouts notify once per sent tool request, excluding initialize and completed calls',
+    /initialize timed out/.test(initTimeout.error?.message) && timeoutNotices.length === 2
+      && expired.every(request => request && timeoutNotices.some(notice => notice.id === undefined && notice.params?.requestId === request.id)),
+    JSON.stringify(timeoutNotices));
+  check('late replies after timeout leave concurrent calls and the retried catalog usable',
+    peer.value?.content?.[0]?.text === 'echo:peer' && retryTools[0]?.name === 'a'
+      && traffic.filter(entry => entry.params?.name === 'hang').length === 1);
+  const beforeWrite = new AbortController();
+  const serializationStart = readLog().length;
+  const unsent = await outcomeOf(hangClient.callTool('never-sent', {
+    toJSON() {
+      beforeWrite.abort();
+      return {};
+    },
+  }, { signal: beforeWrite.signal }));
+  await hangClient.callTool('echo');
+  check('abort during serialization writes neither the tool call nor a cancellation',
+    /canceled/.test(unsent.error?.message) && !readLog().slice(serializationStart).some(entry =>
+      entry.params?.name === 'never-sent' || entry.method === 'notifications/cancelled'));
 
   // ── caller cancellation ───────────────────────────────────────────────────
   // DSH requires asynchronous tool work to observe or forward `exec.signal`; the
@@ -494,17 +590,14 @@ try {
   // `undefined` — an empty catalog, or a tool call reporting success with no
   // content. The other half is that JSON-RPC *requires* a reply: silently
   // dropping the request leaves a server handler waiting to its own timeout.
-  //
-  // stdio is full-duplex, so unlike the HTTP transport this side can and must
-  // answer — with `-32601`, because this client implements none of those methods
-  // and a fabricated answer would be worse than a refusal.
-  const requestClient = makeClient({}, 'server-request');
+  const requestClient = makeClient({ timeoutMs: 1500 }, 'server-request');
+  const replyStart = readLog().length;
   const requestTools = await outcomeOf(requestClient.listTools());
   // The replies are written as the request frames arrive, but the fake server logs
   // them only when it reads its stdin — which can lag the client's resolve by a
   // few milliseconds. Wait for the expected count rather than sleeping a fixed
   // amount, so a slow machine does not turn a correct client red.
-  const requestResponses = () => readLog().filter((entry) => entry.id !== undefined && entry.error !== undefined && entry.method === undefined);
+  const requestResponses = () => readLog().slice(replyStart).filter((entry) => entry.id !== undefined && entry.method === undefined);
   for (let waited = 0; waited < 2_000 && requestResponses().length < 2; waited += 20) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
@@ -522,13 +615,75 @@ try {
   check(
     'every server request is answered, colliding id included',
     answered.length === 2
-      && answered.some((entry) => entry.id === 9001)
-      && answered.every((entry) => entry.error.code === -32601)
-      && answered.every((entry) => /unsupported/.test(String(entry.error.message))),
+      && answered.some((entry) => entry.id === 9001 && entry.error?.code === -32601 && /unsupported/.test(entry.error.message))
+      && answered.some((entry) => entry.id === 2 && JSON.stringify(entry.result) === '{}'),
     answered.length === 0
       ? 'no response frame was written: a server awaiting this reply hangs to its own timeout'
       : `responses=${JSON.stringify(answered.map((entry) => ({ id: entry.id, code: entry.error?.code, message: entry.error?.message })))}`,
   );
+
+  const dynamic = makeClient({}, 'dynamic');
+  const beforeDynamic = countOf('tools/list');
+  const firstReads = await Promise.all(Array.from({ length: 8 }, () => dynamic.listTools()));
+  check('eight concurrent cold stdio readers share a single request',
+    countOf('tools/list') === beforeDynamic + 1 && firstReads.every(tools => tools[0].name === 'tool1'));
+  await dynamic.callTool('change');
+  check('stdio list_changed invalidates the cached tools', (await dynamic.listTools())[0].name === 'tool2');
+  const stale = dynamic.listTools({ refresh: true });
+  await dynamic.callTool('change');
+  const fresh = await dynamic.listTools();
+  await stale;
+  check('list_changed during a pending stdio refresh prevents a late overwrite',
+    fresh[0].name === 'tool4' && (await dynamic.listTools())[0].name === 'tool4');
+  const abandoned = new AbortController();
+  const withdrawn = outcomeOf(dynamic.listTools({ signal: abandoned.signal, refresh: true }));
+  const survivor = dynamic.listTools();
+  await new Promise(resolve => setImmediate(resolve));
+  abandoned.abort();
+  const canceledRead = await withdrawn;
+  const remainingRead = await survivor;
+  check('one canceled stdio reader leaves its peer and the shared catalog intact',
+    /canceled/.test(canceledRead.error?.message) && remainingRead[0].name === 'tool5'
+      && (await dynamic.listTools())[0].name === 'tool5' && countOf('tools/list') === beforeDynamic + 5);
+
+  const sizeClient = makeClient({}, 'size');
+  const atLimit = await sizeClient.listTools();
+  const tooLarge = await outcomeOf(sizeClient.listTools({ refresh: true }));
+  const recoveredSize = await sizeClient.listTools();
+  check('stdio accepts a 16 MiB UTF-8 frame, refuses one byte more and resumes at the next line',
+    atLimit[0].name === '边界' && /exceed/.test(tooLarge.error?.message) && recoveredSize[0].name === 'a', tooLarge.error?.message);
+
+  const pair = name => Promise.all([
+    outcomeOf(sizeClient.callTool(name, { text: name })),
+    outcomeOf(sizeClient.callTool('echo', { text: 'survivor' })),
+  ]);
+  for (const name of ['oversized', 'large-string']) {
+    const [large, survivorCall] = await pair(name);
+    check(`a ${name} response rejects only its owner regardless of field order`,
+      /exceed/.test(large.error?.message) && !/timed out/.test(large.error?.message)
+        && survivorCall.value?.content?.[0]?.text === 'echo:survivor', `${large.error} / ${survivorCall.error}`);
+  }
+  for (const name of ['notice', 'collision']) {
+    const [original, concurrent] = await pair(name);
+    check(`an oversized ${name} cannot settle either pending call`,
+      original.value?.content?.[0]?.text === 'echo:' + name && concurrent.value?.content?.[0]?.text === 'echo:survivor',
+      `${original.error} / ${concurrent.error}`);
+  }
+  sizeClient.timeoutMs = 1000;
+  const [unknown, valid] = await pair('ambiguous');
+  check('ambiguous ids leave valid responses intact and report unknown outcome at the original deadline',
+    /timed out/.test(unknown.error?.message) && /exceed/.test(unknown.error?.message)
+      && /unknown/.test(unknown.error?.message) && valid.value?.content?.[0]?.text === 'echo:survivor',
+    `${unknown.error} / ${valid.error}`);
+  sizeClient.timeoutMs = 200;
+  const independent = await outcomeOf(sizeClient.callTool('hang'));
+  check('later timeouts do not inherit uncertainty from a discarded line',
+    /timed out/.test(independent.error?.message) && !/exceed|unknown/.test(independent.error?.message), independent.error?.message);
+  sizeClient.timeoutMs = 1000;
+  const incomplete = await outcomeOf(sizeClient.callTool('unterminated'));
+  check('an unfinished oversized line cannot extend the deadline or hide the unknown result',
+    /timed out/.test(incomplete.error?.message) && /exceed/.test(incomplete.error?.message)
+      && /unknown/.test(incomplete.error?.message), incomplete.error?.message);
 
   // ── tools/list pagination ─────────────────────────────────────────────────
   // `tools/list` is the one MCP method with standard cursor pagination. Page one

@@ -201,6 +201,28 @@ console.log('an empty system replacement is not a rewind seam any more');
   check('the empty system replacement folds nothing', kept.length === events.length, `${kept.length}/${events.length}`);
 }
 
+{
+  const events = [
+    userMessage(0), assistantMessage(1), compactionCheckpoint(2, 0, 1, [0, 1]),
+    userMessage(3), userMessage(4), logOnly(5, 'turn/end'), rewindSeam(6, 4, 4, [4]),
+    rewindSeam(7, 6, 6, [6]), userMessage(8), logOnly(9, 'step/end'),
+    rewindSeam(10, 3, 8, [3, 7, 8]), userMessage(11), userMessage(12),
+    logOnly(13, 'turn/end'), rewindSeam(14, 12, 12, [12]), rewindSeam(15, 3, 14, []),
+  ];
+  const sameEvents = (input, expected) => {
+    const actual = visibleEvents(input);
+    return actual.length === expected.length && actual.every((event, index) => event === expected[index]);
+  };
+  check('adjacent rewinds drop a previous marker and preserve the new one',
+    sameEvents(events.slice(0, 8), [...events.slice(0, 4), events[7]]));
+  check('overlapping and disjoint seams retain every compaction event, gap and unresolved marker',
+    sameEvents(events, [events[0], events[1], events[2], events[10], events[11], events[14], events[15]]));
+  const irregular = [null, {}, logOnly('4', 'string'), logOnly(NaN, 'unknown'), logOnly(5.5, 'fraction')];
+  check('missing, nonnumeric and fractional seqs survive while out-of-order covered integers still drop',
+    sameEvents([...events, ...irregular, logOnly(4, 'late'), logOnly(12, 'late')],
+      [events[0], events[1], events[2], events[10], events[11], events[14], events[15], ...irregular]));
+}
+
 const failed = results.filter((result) => !result.pass);
 console.log(`\n${results.length - failed.length} passed, ${failed.length} failed`);
 if (failed.length > 0) process.exitCode = 1;

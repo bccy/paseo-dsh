@@ -92,7 +92,7 @@ What you get that the ACP boundary can't carry:
 Full documentation, the adoption guide, and 70+ real defects with their fixes
 live in the main repository: **https://github.com/bccy/paseo-dsh**
 
-Requires Paseo ≥ 0.16.0 stable on the host and app, **DSH ≥ 0.2.1**, **Node.js ≥ 20.4** (the bridge uses
+Requires a Paseo host ≥ 0.19.0 stable, **DSH ≥ 0.2.1**, **Node.js ≥ 20.4** (the bridge uses
 `AbortSignal.any` and `Symbol.dispose`) and the official `dsh` on the daemon's
 `PATH`. The bridge imports nine DSH-internal packages (`dsh-cmdline`,
 `dsh-brand`, `dsh-llm`, `dsh-attachment`, `dsh-agent`, `dsh-tools`,
@@ -176,7 +176,7 @@ ACP 承载不了、而这里都有：
 完整文档、改造指南、以及 70+ 个真实缺陷的修复记录都在主仓库：
 **https://github.com/bccy/paseo-dsh**
 
-需要 App 和宿主 Paseo ≥ 0.16.0 正式版、**DSH ≥ 0.2.1**、**Node.js ≥ 20.4**（桥用了 `AbortSignal.any` 与
+需要 Paseo 宿主 ≥ 0.19.0 正式版、**DSH ≥ 0.2.1**、**Node.js ≥ 20.4**（桥用了 `AbortSignal.any` 与
 `Symbol.dispose`），且 daemon 的 `PATH` 上有官方 `dsh`。桥直接 import
 九个 DSH 内部包（`dsh-cmdline` / `dsh-brand` / `dsh-llm` / `dsh-attachment` / `dsh-agent` /
 `dsh-tools` / `dsh-subprocess` / `dsh-host-plugin-inventory` / `schemastery`）；本轮适配以 `0.2.2-rc.3` 验证，0.2.0 及

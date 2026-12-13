@@ -197,7 +197,8 @@ async function waitForRewindNotice(sinceIndex, sessionId) {
     sinceIndex,
     (e) => e.type === "session.notice"
       && e.sessionId === sessionId
-      && (isRewindSuccessTitle(String(e.notice?.title ?? "")) || e.notice?.title === "文件回退未完成"),
+      && (isRewindSuccessTitle(String(e.notice?.title ?? "")) || e.notice?.title === "文件回退未完成"
+        || e.notice?.title === "文件已回退，快照维护未完成"),
     "rewind notice",
   );
 }
@@ -846,6 +847,21 @@ const check = (name, pass, detail) => {
     successNoticesSince(beforePlanFailedRevert).length === 0,
     JSON.stringify(successNoticesSince(beforePlanFailedRevert).map((e) => e.notice?.title ?? null)),
   );
+
+  for (const [messageId, title] of [
+    ["revert-maintenance", "文件已回退，快照维护未完成"],
+    ["revert-conflict", "文件回退未完成"],
+  ]) {
+    const mark = events.length;
+    await conn.send({ type: "session.revert", requestId: messageId, sessionId, token: { messageId }, scope: "both" });
+    const report = await waitForRewindNotice(mark, sessionId);
+    const body = String(report.notice?.description);
+    check(`${messageId} distinguishes the completed restore from maintenance and conflicts`,
+      report.notice?.title === title && report.notice.severity === "warning" && body.includes("已恢复 1 个文件")
+        && body.includes("/work/rescue") && !body.includes("路径已变化")
+        && (messageId !== "revert-conflict" || body.split("/work/kept").length === 2)
+        && successNoticesSince(mark).length === 0, JSON.stringify(report.notice));
+  }
 
   // ---- 8. a skipped-only file outcome is loud (BF-03) ----
   //

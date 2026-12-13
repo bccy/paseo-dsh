@@ -209,6 +209,7 @@ export class AccountService {
   >();
   private readonly epochs = new Map<string, number>();
   private readonly authOperations = new Map<string, Promise<unknown>>();
+  private readonly backgroundTasks = new Map<string, Map<Promise<unknown>, AbortController>>();
   private readonly probeSeq = new Map<string, number>();
   private readonly appliedProbeSeq = new Map<string, number>();
   private readonly statusWaiters = new Map<string, Set<() => void>>();
@@ -231,6 +232,9 @@ export class AccountService {
   private activeSingleRefreshes = 0;
   private activeProbeSlots = 0;
   private readonly probeSlotQueue: Array<() => void> = [];
+  private readonly shutdown = new AbortController();
+  private readonly auxiliaryTasks = new Set<Promise<unknown>>();
+  private closing?: Promise<void>;
   private disposed = false;
   private cooldownProvider: (accountId: string) => AccountCooldown[] = () => [];
   private modelProvider: (accountId: string) => string[] | null = () => null;
@@ -249,6 +253,11 @@ export class AccountService {
   private pendingFlushAttempts = 0;
   private statusWriting: Promise<void> = Promise.resolve();
   private statusWriteSeq = 0;
+
+  private trackAuxiliary<Result>(task: Promise<Result>): Promise<Result> {
+    this.auxiliaryTasks.add(task);
+    return task.finally(() => this.auxiliaryTasks.delete(task));
+  }
 
   private async withProbeSlot<T>(fn: () => Promise<T>): Promise<T> {
     if (this.activeProbeSlots >= REFRESH_CONCURRENCY) {
@@ -351,6 +360,7 @@ export class AccountService {
     let anySucceeded = false;
 
     for (const accountId of dirtyIds) {
+      if (this.disposed) return;
       await this.changeProfileAuth(accountId, async () => {
         if (this.disposed || this.store.readOnlyReason()) return;
         if (!this.memoryCredentials.has(accountId) && !this.pendingPersistenceErrors.has(accountId)) return;
@@ -454,8 +464,8 @@ export class AccountService {
   private async probeSystemIdentity(): Promise<AccountIdentityProbe> {
     if (this.disposed) return { status: "error", email: null };
     const agy = await this.agy();
-    if (!agy) return { status: "error", email: null };
-    return probeAccountIdentity(agy, SYSTEM_ACCOUNT_ID, 12_000);
+    if (!agy || this.disposed) return { status: "error", email: null };
+    return probeAccountIdentity(agy, SYSTEM_ACCOUNT_ID, 12_000, undefined, this.shutdown.signal);
   }
 
   /**
@@ -545,19 +555,20 @@ export class AccountService {
 
   /** Sample at the turn/refresh boundary; a delayed hook still resolves its original timestamp. */
   async syncUsageIdentity(at = Date.now()): Promise<void> {
-    if (!this.usageHistory) return;
+    if (this.disposed || !this.usageHistory) return;
     await this.init();
+    if (this.disposed) return;
     const history = this.usageHistory;
     const previous = history.emailAt(at);
     history.refresh();
-    const active = await this.activeEmail.observe(at);
+    const active = await this.trackAuxiliary(this.activeEmail.observe(at));
     if (this.disposed) return;
     if (active.email) {
       this.credentialSeenAt = Math.max(this.credentialSeenAt, active.sinceMs);
       history.record(SYSTEM_ACCOUNT_ID, active.email, active.sinceMs);
     } else if (this.runtime.get(SYSTEM_ACCOUNT_ID)?.status !== "signed-out") {
       if (this.usageLog?.at !== active.sinceMs) {
-        this.usageLog = { at: active.sinceMs, result: readAccountEmailObservation(SYSTEM_ACCOUNT_ID) };
+        this.usageLog = { at: active.sinceMs, result: this.trackAuxiliary(readAccountEmailObservation(SYSTEM_ACCOUNT_ID)) };
       }
       const log = await this.usageLog.result;
       if (this.disposed) return;
@@ -594,12 +605,40 @@ export class AccountService {
     return accountId === SYSTEM_ACCOUNT_ID || Boolean(this.store.get(accountId));
   }
 
+  backgroundAccess(accountId: string) {
+    const epoch = this.epochOf(accountId);
+    const current = () =>
+      !this.disposed && this.exists(accountId) && !this.isUnsafeAccount(accountId) &&
+      !this.authOperations.has(accountId) && this.epochOf(accountId) === epoch &&
+      this.knownStatus(accountId) !== "signed-out";
+    const run = async <Result>(work: (signal: AbortSignal) => Promise<Result>): Promise<Result | null> => {
+      if (!current()) return null;
+      const tasks = this.backgroundTasks.get(accountId) ?? new Map<Promise<unknown>, AbortController>();
+      this.backgroundTasks.set(accountId, tasks);
+      const controller = new AbortController();
+      const task = Promise.resolve().then(() => current() ? work(controller.signal) : null);
+      tasks.set(task, controller);
+      try {
+        return await task;
+      } finally {
+        tasks.delete(task);
+        if (!tasks.size) this.backgroundTasks.delete(accountId);
+      }
+    };
+    return { current, run };
+  }
+
   /** Serialize authorization and removal, including authorizations opened by another client. */
   private changeProfileAuth<T>(accountId: string, change: () => Promise<T>): Promise<T> {
+    if (this.disposed) return Promise.reject(new Error("Account service has been disposed."));
     const previous = this.authOperations.get(accountId) ?? Promise.resolve();
     const operation = previous.catch(() => undefined).then(async () => {
-      // A quota probe can refresh a token on disk. Finish any existing probe before changing it.
-      await this.probing.get(accountId)?.task;
+      const background = this.backgroundTasks.get(accountId);
+      for (const controller of background?.values() ?? []) controller.abort();
+      await Promise.allSettled([
+        this.probing.get(accountId)?.task,
+        ...(background?.keys() ?? []),
+      ]);
       return change();
     });
     this.authOperations.set(accountId, operation);
@@ -640,7 +679,6 @@ export class AccountService {
     const temp = `${file}.${process.pid}.${Date.now()}.${seq}.tmp`;
     this.statusWriting = this.statusWriting
       .then(async () => {
-        if (this.disposed && !allowDuringDispose) return;
         await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
         await fs.writeFile(temp, body, { mode: 0o600 });
         await fs.rename(temp, file);
@@ -710,12 +748,14 @@ export class AccountService {
   }
 
   async agy(force = false): Promise<string | null> {
+    if (this.disposed) return null;
     if (!this.agyChecked || force || !this.agyPath) {
       const previous = this.agyPath;
       this.agyPath = await resolveAgy();
+      if (this.disposed) return null;
       this.agyChecked = true;
       if (this.agyPath && (this.agyPath !== previous || !this.agyVersionValue)) {
-        this.agyVersionValue = await agyVersion(this.agyPath).catch(() => null);
+        this.agyVersionValue = await this.trackAuxiliary(agyVersion(this.agyPath, this.shutdown.signal)).catch(() => null);
       }
     }
     return this.agyPath;
@@ -822,6 +862,7 @@ export class AccountService {
     const current = () =>
       !this.disposed &&
       this.exists(accountId) &&
+      (options?.allowUnsafe || (!this.authOperations.has(accountId) && !this.isUnsafeAccount(accountId))) &&
       this.epochOf(accountId) === epoch &&
       this.probeSeq.get(accountId) === seq &&
       seq >= (this.appliedProbeSeq.get(accountId) ?? 0);
@@ -861,6 +902,7 @@ export class AccountService {
         if (!current()) return;
         await this.ensureAccountProfile(accountId);
       }
+      const verifyIdentity = accountId === SYSTEM_ACCOUNT_ID && Boolean(this.usageHistory);
       let probeStartedAt = Date.now();
       let beforeEmail: string | null = null;
       const result =
@@ -868,46 +910,47 @@ export class AccountService {
           ? ({ kind: "signed-out", detail: "No independent sign-in was found for this account." } as const)
           : await this.withProbeSlot(async () => {
               probeStartedAt = Date.now();
-              if (this.usageHistory && accountId === SYSTEM_ACCOUNT_ID) beforeEmail = (await this.activeEmail.observe(probeStartedAt)).email;
-              return probeAccount(agy, accountId, options?.timeoutMs);
+              if (!current()) return { kind: "error", detail: "Account changed" } as const;
+              if (verifyIdentity) beforeEmail = (await this.activeEmail.observe(probeStartedAt, { fresh: true })).email;
+              return probeAccount(agy, accountId, options?.timeoutMs, { current, signal: this.shutdown.signal });
             });
       if (!current()) return;
+      const usageCheckedAt = new Date().toISOString();
+      const active = result.kind === "signed-in" && verifyIdentity
+        ? await this.activeEmail.observe(Date.now(), { fresh: true }) : null;
+      if (!current()) return;
+      const probeEmail = result.kind === "signed-in" ? normalizeEmail(result.email) : null;
+      const email = probeEmail ?? active?.email ?? null;
+      const quotaEmail = probeEmail ?? (active?.email === beforeEmail ? beforeEmail : null);
+      const uncertainQuota = active !== null && !quotaEmail;
+      const knownIdentity = previous.quotaEmail ?? normalizeEmail(this.store.readonlyData().systemEmail);
+      const resetPlan = verifyIdentity && (uncertainQuota || quotaEmail !== knownIdentity ||
+        (active?.email && active.email !== quotaEmail));
       const nextStatus = {
         ...previous,
+        ...(resetPlan ? { plan: null, planCheckedAt: null } : {}),
         status: result.kind,
         statusDetail: result.kind === "signed-in" ? null : result.detail,
-        checkedAt: new Date().toISOString(),
-        quota: result.kind === "signed-in" ? result.quota : null,
-        quotaEmail: null,
+        checkedAt: usageCheckedAt,
+        quota: result.kind === "signed-in" && !uncertainQuota ? result.quota : null,
+        quotaEmail,
       };
       apply(nextStatus);
-      if (result.kind === "signed-in") {
+      if (result.kind === "signed-in" && !uncertainQuota) {
         this.trackQuotaRecovery(accountId, nextStatus.quota);
       }
       finishUsage();
-      const active = result.kind === "signed-in" && this.usageHistory && accountId === SYSTEM_ACCOUNT_ID
-        ? await this.activeEmail.observe() : null;
-      const probeEmail = result.kind === "signed-in" ? normalizeEmail(result.email) : null;
-      const log = result.kind === "signed-in" && !probeEmail && !active?.email
-        ? await readAccountEmailObservation(accountId) : null;
       this.usageHistory?.refresh();
-      if (log && current()) this.usageHistory?.record(accountId, log.email, log.sinceMs);
-      const email = result.kind === "signed-in"
-        ? probeEmail ?? active?.email ?? this.usageHistory?.forSlot(accountId, Date.now()) ?? normalizeEmail(log?.email) : null;
-      // A keyring change during a probe cannot move the first login's quota onto the second.
-      const atStart = beforeEmail ?? this.usageHistory?.forSlot(accountId, probeStartedAt);
-      const uncertainQuota = (active?.email && active.email !== beforeEmail) || (atStart && atStart !== email);
-      const quotaEmail = probeEmail ?? (uncertainQuota ? null : email);
       // A prior probe may already be inside the store's atomic rename.
       // Compare with the committed email before deciding this probe has nothing to update.
       await this.emailWrites.get(accountId)?.catch(() => undefined);
       if (!current()) return;
       const knownEmail =
         accountId === SYSTEM_ACCOUNT_ID ? this.store.readonlyData().systemEmail : (this.store.get(accountId)?.email ?? null);
-      let { plan, planCheckedAt } = previous;
+      let { plan, planCheckedAt } = nextStatus;
       const previousEmail = previous.quotaEmail ?? normalizeEmail(knownEmail);
       const otherAccount = email !== null && previousEmail !== null && email !== previousEmail;
-      const canReadPlan = !probeEmail || !active?.email || probeEmail === active.email;
+      const canReadPlan = !uncertainQuota && (!probeEmail || !active?.email || probeEmail === active.email);
       if (otherAccount || !canReadPlan) { plan = null; planCheckedAt = null; }
       if (result.kind === "signed-out") {
         plan = null;
@@ -920,7 +963,7 @@ export class AccountService {
           state.forcePlanRequested ||
           age > (plan ? PLAN_MAX_AGE_MS : PLAN_RETRY_MS);
         if (shouldCheckPlan) {
-          const read = await this.withProbeSlot(() => readPlan(agy, accountId)).catch(() => null);
+          const read = await this.withProbeSlot(() => readPlan(agy, accountId, current, this.shutdown.signal)).catch(() => null);
           if (!current()) return;
           if (read) {
             plan = read;
@@ -934,7 +977,7 @@ export class AccountService {
       }
       if (!current()) return;
       if (this.runtime.get(accountId) !== nextStatus) return;
-      apply({ ...nextStatus, plan, planCheckedAt, quotaEmail });
+      apply({ ...nextStatus, plan, planCheckedAt });
       if (this.usageHistory && result.kind === "signed-in") {
         const quotaAt = Date.parse(nextStatus.checkedAt);
         if (quotaEmail) this.usageHistory.record(accountId, quotaEmail, probeStartedAt,
@@ -1113,7 +1156,7 @@ export class AccountService {
       kind: "system",
       isDefaultForNewAgents: defaultAccountId === SYSTEM_ACCOUNT_ID,
       status: system.status,
-      email: data.systemEmail,
+      email: system.quotaEmail ?? data.systemEmail,
       plan: system.plan?.name ?? null,
       statusDetail: system.statusDetail,
       checkedAt: system.checkedAt,
@@ -1489,7 +1532,7 @@ export class AccountService {
           }
         }
         this.bumpEpoch(accountId);
-        this.signIns.cancelForAccount(accountId);
+        await this.signIns.cancelForAccount(accountId);
         const preserved = await removeProfile(accountId, account.label, this.effectiveCredentialFiles(accountId));
         await this.store.update((data) => {
           data.accounts = data.accounts.filter((entry) => entry.id !== accountId);
@@ -1525,7 +1568,7 @@ export class AccountService {
       const account = this.requireProfileAccount(accountId);
       this.bumpEpoch(accountId);
       this.probing.delete(accountId);
-      this.signIns.cancelForAccount(accountId);
+      await this.signIns.cancelForAccount(accountId);
       await deleteSignIn(accountId, this.effectiveCredentialFiles(accountId));
       await this.store.update((data) => {
         const entry = data.accounts.find((candidate) => candidate.id === accountId);
@@ -1893,12 +1936,12 @@ export class AccountService {
       this.recordSignInStatus({ loginId, accountId, phase: "cancelled", error: null, retryable: false });
       // When runSignInVerification is already running, it owns the post-submit isolation scan & catch-isolation;
       // only run a fallback scan here if a submit was active without verification owning it.
-      if (wasActive && !hasVerificationRunning) {
+      if (wasActive && !hasVerificationRunning && !this.disposed) {
         const since = startedAt ? startedAt - 5000 : Date.now() - 10 * 60_000;
         const savedBaseline = this.signInBaselines.get(loginId);
         this.signInBaselines.delete(loginId);
         let discoveredOwn: string[] = [];
-        void scanAfterSignIn(accountId, since)
+        void this.trackAuxiliary(scanAfterSignIn(accountId, since)
           .then(async (scan) => {
             if (this.disposed) return;
             discoveredOwn = scan.own;
@@ -1949,21 +1992,45 @@ export class AccountService {
                 discoveredOwn,
               );
             }
-          });
+          }));
       }
     }
   }
 
-  async dispose(): Promise<void> {
+  dispose(): Promise<void> {
+    return this.closing ??= this.drain();
+  }
+
+  private async drain(): Promise<void> {
     this.disposed = true;
+    this.shutdown.abort();
+    const stopping: Promise<unknown>[] = [
+      ...this.auxiliaryTasks,
+      ...this.authOperations.values(),
+      ...this.emailWrites.values(),
+    ];
+    if (this.initialized) stopping.push(this.initialized);
+    if (this.activeRefreshAll) stopping.push(this.activeRefreshAll);
+    for (const probe of this.probing.values()) stopping.push(probe.task);
+    for (const tasks of this.backgroundTasks.values()) {
+      for (const [task, controller] of tasks) {
+        stopping.push(task);
+        controller.abort();
+      }
+    }
     if (this.pendingFlushTimer) {
       clearTimeout(this.pendingFlushTimer);
       this.pendingFlushTimer = null;
     }
-    if (this.saveTimer || this.statusDirty) this.flushStatuses(true);
-    this.signIns.cancelAll();
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
     this.listeners.clear();
     this.statusListeners.clear();
+    await Promise.all([this.signIns.cancelAll(), Promise.allSettled(stopping)]);
+    this.usageHistory?.dispose();
+    this.flushStatuses(true);
     await this.statusWriting;
   }
 }

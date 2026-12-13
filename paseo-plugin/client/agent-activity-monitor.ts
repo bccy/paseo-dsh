@@ -18,7 +18,6 @@
  * @module dsh-paseo/client/agent-activity-monitor
  */
 import type {
-  PaseoAgentListResult,
   PaseoAgentTimelineEvent,
   PaseoAgentTimelineSubscription,
   PaseoApi,
@@ -29,15 +28,13 @@ import {
   getAgentRunningState,
   isAgentLifecycleRunning,
   pulseDemandedAgentIds,
-  replaceAgentRunningSnapshot,
   setAgentRunningState,
   subscribePulseDemand,
   yieldRowPulse,
 } from "./newest";
 import { markAgentLiveActivity } from "./row-cascade";
+import { observeAgentDirectory } from "./agent-directory";
 
-/** Upper bound on paginated directory pages pulled per snapshot. */
-const MAX_DIRECTORY_PAGES = 20;
 /** Cap on concurrent live timeline watches for visible running agents. */
 const MAX_WATCHED_RUNNING_AGENTS = 24;
 /** Backoff before retrying an initial directory observation failure. */
@@ -119,13 +116,11 @@ export function startAgentActivityMonitor(
   const onError = options.onError ?? (() => {});
   const retryDelayMs = options.retryDelayMs ?? RETRY_DELAY_MS;
   const unwatchGraceMs = options.unwatchGraceMs ?? DEFAULT_UNWATCH_GRACE_MS;
-  const controller = typeof AbortController === "function" ? new AbortController() : undefined;
   const watches = new Map<string, () => void>();
   const pendingUnwatch = new Map<string, ReturnType<typeof setTimeout>>();
   const demanded = new Set<string>(pulseDemandedAgentIds());
-  let directorySubscription: PaseoAgentListResult["subscription"] | undefined;
-  let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  let snapshotGen = 0;
+  const activity = new Map<string, boolean>();
+  const observedTurns = new Set<string>();
   let disposed = false;
 
   const cancelPendingUnwatch = (agentId: string): void => {
@@ -185,6 +180,11 @@ export function startAgentActivityMonitor(
       if (typeof handle?.timeline?.subscribe !== "function") return;
       subscription = handle.timeline.subscribe((event) => {
         if (disposed) return;
+        const type = event.event.type;
+        if (type === "turn_started" || type === "turn_completed" || type === "turn_canceled" || type === "turn_failed") {
+          observedTurns.add(agentId);
+          activity.set(agentId, type === "turn_started");
+        }
         handleLiveTimelineEvent(agentId, event);
       });
     } catch (error) {
@@ -211,6 +211,8 @@ export function startAgentActivityMonitor(
     if (active) {
       demanded.add(agentId);
       cancelPendingUnwatch(agentId);
+      const activeState = activity.get(agentId);
+      if (activeState !== undefined) setAgentRunningState(agentId, activeState);
       if (getAgentRunningState(agentId) === true) {
         watch(agentId);
       }
@@ -221,133 +223,46 @@ export function startAgentActivityMonitor(
   });
 
   const syncAgent = (agent: MonitorEntry): void => {
-    const running = isAgentLifecycleRunning(agent.status);
-    setAgentRunningState(agent.id, running);
-    if (running && demanded.has(agent.id)) {
+    const active = isAgentLifecycleRunning(agent.status);
+    activity.set(agent.id, active);
+    setAgentRunningState(agent.id, active);
+    if (active && demanded.has(agent.id)) {
       watch(agent.id);
     } else {
       unwatch(agent.id);
     }
   };
 
-  const syncSnapshotEntries = (entries: readonly MonitorEntry[]): void => {
-    replaceAgentRunningSnapshot(entries);
-    const activeWatchIds = new Set<string>();
-    for (const entry of entries) {
-      if (isAgentLifecycleRunning(entry.status) && demanded.has(entry.id)) {
-        activeWatchIds.add(entry.id);
-      }
-    }
-    for (const watchedId of Array.from(watches.keys())) {
-      if (!activeWatchIds.has(watchedId)) unwatch(watchedId);
-    }
-    for (const activeId of activeWatchIds) {
-      watch(activeId);
-    }
-  };
-
-  const applySnapshotPage = async (page: PaseoAgentListResult): Promise<void> => {
-    const gen = ++snapshotGen;
-    const collected: MonitorEntry[] = page.entries.map(({ agent }) => ({
-      id: agent.id,
-      status: agent.status,
-    }));
-    syncSnapshotEntries(collected);
-
-    let cursor = page.pageInfo?.hasMore ? page.pageInfo.nextCursor : null;
-    let pages = 1;
-    while (!disposed && gen === snapshotGen && cursor && pages < MAX_DIRECTORY_PAGES) {
-      pages += 1;
-      try {
-        const next = await paseo.agents.list({
-          filter: { includeBackground: true },
-          page: { limit: 200, cursor },
-          ...(controller ? { signal: controller.signal } : {}),
-        });
-        if (disposed || gen !== snapshotGen) return;
-        for (const { agent } of next.entries) {
-          collected.push({ id: agent.id, status: agent.status });
-        }
-        syncSnapshotEntries(collected);
-        cursor = next.pageInfo?.hasMore ? next.pageInfo.nextCursor : null;
-      } catch {
-        break;
-      }
-    }
-  };
-
-  const scheduleRetry = (): void => {
-    if (disposed || retryTimer !== undefined || typeof setTimeout !== "function") return;
-    retryTimer = setTimeout(() => {
-      retryTimer = undefined;
-      void connect();
-    }, retryDelayMs);
-  };
-
-  const connect = async (): Promise<void> => {
-    if (disposed) return;
-    try {
-      const result = await paseo.agents.list({
-        filter: { includeBackground: true },
-        page: { limit: 200 },
-        subscribe: {},
-        ...(controller ? { signal: controller.signal } : {}),
-      });
-      if (disposed) {
-        void result.subscription?.release().catch(() => undefined);
-        return;
-      }
-      directorySubscription = result.subscription;
-      void applySnapshotPage(result);
-      result.subscription?.subscribe({
-        snapshot: (snapshot) => {
-          if (disposed) return;
-          void applySnapshotPage(snapshot);
-        },
-        update: (message) => {
-          if (disposed || message.type !== "agent_update") return;
-          const payload = message.payload;
-          if (payload.kind === "remove") {
-            clearAgentRunningState(payload.agentId);
-            unwatch(payload.agentId);
-            return;
-          }
-          syncAgent({ id: payload.agent.id, status: payload.agent.status });
-        },
-        error: (error) => {
-          if (disposed) return;
-          onError("agent activity directory subscription failed", error);
-          unwatchAll();
-          clearAllAgentRunningStates();
-          const stale = directorySubscription;
-          directorySubscription = undefined;
-          void stale?.release().catch(() => undefined);
-          scheduleRetry();
-        },
-      });
-    } catch (error) {
-      if (disposed) return;
-      onError("could not observe agents for timeline activity", error);
-      scheduleRetry();
-    }
-  };
-
-  void connect();
-
-  return () => {
-    disposed = true;
-    snapshotGen += 1;
-    unsubscribeDemand();
-    demanded.clear();
-    if (retryTimer !== undefined && typeof clearTimeout === "function") {
-      clearTimeout(retryTimer);
-      retryTimer = undefined;
-    }
-    controller?.abort();
+  const reset = () => {
+    activity.clear();
+    observedTurns.clear();
     unwatchAll();
     clearAllAgentRunningStates();
-    const sub = directorySubscription;
-    directorySubscription = undefined;
-    void sub?.release().catch(() => undefined);
   };
+  return observeAgentDirectory(paseo, {
+    beginSnapshot() { observedTurns.clear(); },
+    pageApplied() {
+      for (const agentId of demanded) {
+        const active = activity.get(agentId);
+        if (active !== undefined) setAgentRunningState(agentId, active);
+      }
+    },
+    snapshotAgent(agent, changed) {
+      if (!changed && !observedTurns.has(agent.id)) syncAgent(agent);
+    },
+    upsert: syncAgent,
+    drop(agentId) {
+      activity.delete(agentId);
+      observedTurns.delete(agentId);
+      clearAgentRunningState(agentId);
+      unwatch(agentId);
+    },
+    disconnected: reset,
+    dispose() {
+      disposed = true;
+      unsubscribeDemand();
+      demanded.clear();
+      reset();
+    },
+  }, onError, retryDelayMs);
 }

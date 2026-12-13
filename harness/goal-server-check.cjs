@@ -22,11 +22,8 @@
  *      composes no goal service) are terminal; a not-yet-created session and a
  *      transport failure are transient. The terminal codes are what make the
  *      pill hide instead of retrying forever.
- *   4. **Control goes through the command registry.** `pause`/`resume`/`clear`/
- *      `edit <objective>` reach the bridge as `paseo/command/run` with
- *      `name: "goal"` and DSH's own argument grammar — the path the P3 probe
- *      proved works while a turn is running, unlike a hand-typed `/goal` which
- *      the host steers into the model as text.
+ *   4. **Control goes through the bridge.** `pause`/`resume`/`edit <objective>`
+ *      use the goal command. `clear` carries the confirmed ref to DSH's CAS.
  *   5. **A refusal is not a success.** DSH's `{kind: "error", text}` becomes
  *      `ok: false` carrying that sentence verbatim; an empty `edit` objective is
  *      refused before any frame is sent.
@@ -523,10 +520,36 @@ const VIEW = {
   check("resume reaches the bridge as /goal resume", frame?.params?.arguments === "resume", JSON.stringify(frame?.params));
 
   script(COMMAND_FILE, { kind: "success", text: "Goal cleared." });
-  const clearedControl = await control({ agentId, action: "clear" });
+  const expected = { id: VIEW.id, revision: VIEW.revision };
+  const clear = { agentId, action: "clear", expected };
+  const beforeClear = commandFrames().length;
+  script(GOAL_FILE, { goal: VIEW });
+  const unconfirmed = await control({ agentId, action: "clear" });
+  check("clear without a confirmation fails even outside Zod", unconfirmed.ok === false);
+  for (const [scenario, scripted] of [
+    ["changed id", { goal: { ...VIEW, id: "goal-2" } }],
+    ["changed revision", { goal: { ...VIEW, revision: VIEW.revision + 1 } }],
+    ["gone", { goal: null }],
+    ["read failed", { throw: "read unavailable" }],
+  ]) {
+    script(GOAL_FILE, scripted);
+    const before = goalFrames().length;
+    const result = await control(clear);
+    check(`clear re-reads the live goal (${scenario})`, goalFrames().length > before);
+    check(`clear fails loudly (${scenario})`, result.ok === false && !!result.error, JSON.stringify(result));
+  }
+  check("no unconfirmed or stale clear reached the command path", commandFrames().length === beforeClear);
+  script(GOAL_FILE, { goal: VIEW });
+  const clearedControl = await control(clear);
   check("clear succeeds", clearedControl.ok === true, JSON.stringify(clearedControl));
   frame = commandFrames().at(-1);
-  check("clear reaches the bridge as /goal clear", frame?.params?.arguments === "clear", JSON.stringify(frame?.params));
+  check("clear sends the confirmed ref through a distinct bridge operation",
+    frame?.params?.name === "paseo/goal/clear" && frame.params.sessionId === sessionId &&
+    frame.params.arguments === JSON.stringify(expected), JSON.stringify(frame?.params));
+  script(COMMAND_FILE, { kind: "error", text: "stale revision" });
+  const raced = await control(clear);
+  check("a CAS refusal is never retried with an unconditional command",
+    raced.ok === false && raced.error === "stale revision" && commandFrames().length === beforeClear + 2);
 
   script(COMMAND_FILE, { kind: "success", text: "Goal updated" });
   const edited = await control({ agentId, action: "edit", objective: "  make it faster  " });

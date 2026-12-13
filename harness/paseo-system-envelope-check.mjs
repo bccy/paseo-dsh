@@ -365,6 +365,35 @@ check(
   'defensive for untyped JSON-RPC input',
 );
 
+{
+  const marked = (body, attributes) =>
+    `${body}\n\n<paseo-message ${attributes} message-id="m" length="${body.length}"/>`;
+  const schedule = marked('定时🧭\n', 'kind="schedule"');
+  const peer = marked(`x < y & z\n${schedule}`, 'kind="agent-message" source-agent-id="a&amp;b"');
+  const notice = marked('done', 'kind="agent-notification" source-agent-id="a" event="finished"');
+  const update = marked('', 'kind="change-request-update" source-url="https://example.org/change"');
+  const quoted = marked(schedule, 'kind="user-message"');
+  const parsed = parsePaseoSystemEnvelope(peer);
+  check('UTF-16 lengths protect raw markup and marker syntax in the body',
+    parsed?.body === `x < y & z\n${schedule}` && parsed.sourceAgentId === 'a&b');
+  check('four host source kinds in one batch, with final newlines',
+    promptSource(text(`${schedule}\n${peer}\n\n${notice}\n${update}\n\n`)).kind === 'paseo');
+  check('images between marked text blocks do not swallow either source',
+    promptSource([...text(peer), { type: 'image' }, ...text(notice)]).kind === 'paseo'
+      && promptSource([...text(quoted), { type: 'image' }, ...text(peer)]).kind === 'user');
+  check('quoted and mixed human inputs remain human in both orders',
+    [quoted, `${schedule}\n${quoted}`, `${quoted}\n${peer}`, `human\n${schedule}`, `${peer}\nhuman`]
+      .every((input) => promptSource(text(input)).kind === 'user'));
+  check('malformed markers never override user provenance', [
+    `${peer}${notice}`, `${peer}\n${notice.replace('finished', 'bogus')}`,
+    schedule.replace(/length="\d+"/, 'length="9999"'), schedule.replace(/length="\d+"/, 'length="0"'),
+    schedule.replace(/length="\d+"/, 'length="1e0"'), schedule.replace('message-id="m"', 'message-id=""'),
+    schedule.replace('kind=', 'kind="schedule" kind='), schedule.replace('schedule', 'mystery'),
+    peer.replace('a&amp;b', 'a&b'), peer.replace('a&amp;b', ''), peer.replace('kind=', 'source-server-id="" kind='),
+    update.replace('https:', 'file:'), update.replace('https://example.org/change', 'https:example.org'),
+  ].every((input) => parsePaseoSystemEnvelope(input) === null && promptSource(text(input)).kind === 'user'));
+}
+
 const failed = results.filter((result) => !result.pass);
 for (const result of results) {
   console.log(`${result.pass ? 'ok  ' : 'FAIL'} ${result.name}${result.pass ? '' : ` — ${result.detail}`}`);

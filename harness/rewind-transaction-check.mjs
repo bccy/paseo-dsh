@@ -78,8 +78,9 @@
  * `finishFileMutation` / `ownsFileMutation`，或 `file-mutation-gate.js` 必跑。**
  */
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createRequire, register } from 'node:module';
+import fs from 'node:fs';
+import { chmod, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { createRequire, register, syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -332,13 +333,12 @@ async function fixture(onFlush, options = {}) {
  * state at message 10/20/30/40 is v0/v1/v2/v3 (each capture's backup is the
  * state immediately before that message's first edit).
  */
-async function sequenceFixture() {
+async function sequenceFixture(anchors = [10, 20, 30, 40], nodes = [0, ...anchors]) {
   const id = `seq-${String(++serial)}`;
   const file = join(root, `${id}-file`);
   const snapshots = new FileSnapshots({ rootDir: join(root, id), warn() {} });
-  const anchors = [10, 20, 30, 40];
   const events = new Map(
-    [0, ...anchors].map((seq) => [seq, { type: 'user/message', data: { id: `m-${String(seq)}`, source: { kind: 'user' } } }]),
+    nodes.map((seq) => [seq, { type: 'user/message', data: { id: `m-${String(seq)}`, source: { kind: 'user' } } }]),
   );
   await writeFile(file, 'v0');
   for (const [index, anchor] of anchors.entries()) {
@@ -352,7 +352,7 @@ async function sequenceFixture() {
   const session = {
     id,
     header: { id, origin: 'new' },
-    surface: { nodes: [0, ...anchors] },
+    surface: { nodes },
     eventAt: (seq) => events.get(seq),
     append(_type, _data, options) {
       appends += 1;
@@ -386,14 +386,20 @@ async function sequenceFixture() {
       return undefined;
     },
   };
-  const server = new PaseoHarnessServer(ctx, { notify() {}, request() { throw new Error('unexpected request'); } });
-  server.fileSnapshots = snapshots;
-  server.sessions.set(id, { handle: { agent }, control: {} });
+  function openServer(store) {
+    const server = new PaseoHarnessServer(ctx, { notify() {}, request() { throw new Error('unexpected request'); } });
+    server.fileSnapshots = store;
+    server.sessions.set(id, { handle: { agent }, control: {} });
+    return server;
+  }
+  let server = openServer(snapshots);
   return {
     id,
     file,
     snapshots,
-    server,
+    reopen() {
+      server = openServer(new FileSnapshots({ rootDir: snapshots.rootDir, warn() {} }));
+    },
     get appends() {
       return appends;
     },
@@ -404,7 +410,191 @@ async function sequenceFixture() {
   };
 }
 
+async function checkMaintenance(fault) {
+  const sequence = await sequenceFixture([10, 20, 30], [10, 20, 30]);
+  const journal = sequence.snapshots.journalPath(sequence.id);
+  const objects = sequence.snapshots.objectsDir(sequence.id);
+  const names = (await readdir(objects)).sort();
+  assert.equal(names.length, 3);
+  const old = new Date(Date.now() - 600_000);
+  for (const name of names) await utimes(join(objects, name), old, old);
+  if (fault === 'damaged') {
+    const lines = (await readFile(journal, 'utf8')).trimEnd().split('\n');
+    lines[2] = `${lines[2]}!`;
+    await writeFile(journal, `${lines.join('\n')}\n`);
+  }
+  const original = await readFile(journal);
+  const { writeFile: write, rename } = fs.promises;
+  let attempts = 0;
+  fs.promises.writeFile = async (path, data, ...args) => {
+    if (!String(path).startsWith(journal)) return write(path, data, ...args);
+    attempts += 1;
+    if (fault === 'short' || fault === 'ENOSPC') {
+      await write(path, Buffer.from(data).subarray(0, 5), ...args);
+      if (fault === 'ENOSPC') throw new Error('injected ENOSPC');
+      return;
+    }
+    return write(path, data, ...args);
+  };
+  fs.promises.rename = async (from, to) => {
+    if (to === journal && fault === 'rename') throw new Error('injected rename failure');
+    return rename(from, to);
+  };
+  syncBuiltinESMExports();
+  let result;
+  try {
+    result = (await captureStderr(() => sequence.revert('both', 'm-20'))).value;
+  } finally {
+    Object.assign(fs.promises, { writeFile: write, rename });
+    syncBuiltinESMExports();
+  }
+  assert.equal(result.kind, 'success');
+  assert.deepEqual(result.files.restored, [sequence.file]);
+  assert.equal(await readFile(sequence.file, 'utf8'), 'v1');
+  assert.equal(attempts, fault === 'damaged' ? 0 : 1);
+  assert.deepEqual((await readdir(sequence.snapshots.sessionDir(sequence.id))).sort(), ['journal.jsonl', 'objects', 'rescue']);
+  if (fault === 'clean') {
+    assert.equal(result.files.error, undefined);
+    assert.equal(result.files.maintenanceFailed, undefined);
+    assert.equal((await readdir(objects)).length, 2);
+    assert.deepEqual((await sequence.snapshots.readJournal(sequence.id)).entries.map(entry => entry.anchorSeq), [10, 20]);
+  } else {
+    assert.equal((await readFile(journal)).equals(original), true, `${fault} must preserve the original index`);
+    assert.deepEqual((await readdir(objects)).sort(), names);
+    assert.match(result.files.error, /已恢复.*维护/);
+    assert.equal(result.files.maintenanceFailed, fault === 'damaged' ? undefined : true);
+    assert.ok(result.files.error.includes(journal));
+  }
+  sequence.reopen();
+  const first = await sequence.revert('files', 'm-10');
+  assert.deepEqual(first.files.restored, [sequence.file]);
+  assert.equal(await readFile(sequence.file, 'utf8'), 'v0');
+  pass(`journal maintenance preserves earlier recovery across reopen (${fault})`);
+}
+
 try {
+  for (const fault of ['short', 'ENOSPC', 'rename', 'damaged', 'clean']) await checkMaintenance(fault);
+
+  for (const closing of ['creating', 'live']) {
+    const { server, snapshots, id, childFile } = await fixture();
+    const other = `${id}-other`;
+    const otherFile = `${childFile}-other`;
+    const existing = `${childFile}-existing`;
+    await writeFile(existing, 'original bytes');
+    await snapshots.capture({ sessionId: id, path: existing, anchorSeq: 20, callId: 'delayed' });
+    await writeFile(otherFile, 'before');
+    await snapshots.capture({ sessionId: other, path: otherFile, anchorSeq: 20, callId: 'child-edit' });
+    await writeFile(otherFile, 'after');
+    if (closing === 'creating') server.sessionCreations.set(other, Promise.resolve());
+    else server.sessions.set(other, { handle: { dispose() {} } });
+    const gate = Promise.withResolvers();
+    server.sessions.get(id).handle.dispose = async () => {
+      await gate.promise;
+      await writeFile(childFile, 'late write');
+      await writeFile(existing, 'delayed overwrite');
+    };
+    const slow = server.closeSession({ sessionId: id });
+    try {
+      assert.ok(!snapshots.pending.has(`${id}:child-edit`));
+      await server.closeSession({ sessionId: other });
+      assert.deepEqual((await snapshots.readJournal(other)).entries.map(entry => entry.path), [otherFile]);
+      assert.equal((await snapshots.readJournal(id)).entries.length, 1);
+    } finally {
+      gate.resolve();
+      await slow;
+    }
+    const reopened = new FileSnapshots({ rootDir: snapshots.rootDir });
+    const plan = await reopened.planRestore(id, 20);
+    assert.deepEqual(plan.actions.map(entry => entry.path).sort(), [childFile, existing]);
+    const restored = await reopened.restore(id, plan.actions);
+    assert.deepEqual(restored.deleted, [childFile]);
+    assert.deepEqual(restored.restored, [existing]);
+    assert.equal(await readFile(existing, 'utf8'), 'original bytes');
+    const rescued = await Promise.all(restored.rescue.map(path => readFile(path, 'utf8')));
+    assert.deepEqual(rescued.sort(), ['delayed overwrite', 'late write']);
+    assert.equal(await readFile(otherFile, 'utf8'), 'after');
+    pass(`closing a ${closing} root leaves the other root's delayed write recoverable after reopen`);
+  }
+
+  for (const scope of ['files', 'both']) {
+    for (const scenario of ['reversed', 'failed', 'reversed-failed', 'overlap', 'serial']) {
+      const edits = await sequenceFixture([], [10, 20]);
+      const { snapshots, id, file } = edits;
+      const kept = { sessionId: id, anchorSeq: 10, path: file, callId: 'kept', pendingKey: 'child:kept' };
+      const target = { sessionId: id, anchorSeq: 20, path: file, callId: 'target' };
+      if (scenario === 'failed') await rm(file);
+      if (scenario !== 'failed') await snapshots.capture(kept);
+      const finishKept = async () => {
+        await writeFile(file, 'retained');
+        const { appendFile } = fs.promises;
+        try {
+          if (scenario.endsWith('failed')) {
+            fs.promises.appendFile = async () => { throw new Error('injected kept append failure'); };
+            syncBuiltinESMExports();
+          }
+          await snapshots.commit(kept, {});
+        } finally {
+          fs.promises.appendFile = appendFile;
+          syncBuiltinESMExports();
+        }
+      };
+      if (scenario === 'serial') await finishKept();
+      await snapshots.capture(target);
+      if (scenario === 'overlap') await finishKept();
+      await writeFile(file, 'withdrawn');
+      await snapshots.commit(target, {});
+      if (scenario === 'failed') await snapshots.capture(kept);
+      if (!['serial', 'overlap'].includes(scenario)) await finishKept();
+      const before = await readFile(file);
+      const journal = await readFile(snapshots.journalPath(id));
+      const live = await snapshots.planRestore(id, 20);
+      const conflict = scenario !== 'serial';
+      assert.deepEqual(live.conflicts, conflict ? [file] : []);
+      assert.equal(live.actions.length, conflict ? 0 : 1);
+      edits.reopen();
+      const { value } = await captureStderr(() => edits.revert(scope, 'm-20'));
+      assert.equal(edits.appends, scope === 'both' ? 1 : 0);
+      if (conflict) {
+        assert.deepEqual(value.files.conflicts, [file]);
+        assert.deepEqual(value.files.skipped, [file]);
+        assert.match(value.files.error, /冲突/);
+        assert.deepEqual(value.files.rescue, []);
+        assert.deepEqual(await readFile(file), before);
+        assert.deepEqual(await readFile(snapshots.journalPath(id)), journal);
+      } else {
+        assert.deepEqual(value.files.restored, [file]);
+        assert.equal(await readFile(file, 'utf8'), 'retained');
+      }
+      pass(`${scope} preserves kept edits across reopen (${scenario})`);
+    }
+  }
+
+  for (const scope of ['files', 'both']) {
+    const edits = await sequenceFixture([10, 20], [10, 20]);
+    const other = `${edits.file}-other`;
+    await writeFile(other, 'other original');
+    for (const [anchorSeq, path, content] of [[20, other, 'other change'], [10, edits.file, 'kept child']]) {
+      const input = { sessionId: edits.id, anchorSeq, path, callId: `edit-${anchorSeq}`, pendingKey: `child:${anchorSeq}` };
+      await edits.snapshots.capture(input);
+      await writeFile(path, content);
+      await edits.snapshots.commit(input, {});
+    }
+    const index = edits.snapshots.journalPath(edits.id);
+    const original = await readFile(index);
+    edits.reopen();
+    const { value } = await captureStderr(() => edits.revert(scope, 'm-20'));
+    assert.equal(await readFile(edits.file, 'utf8'), 'kept child');
+    assert.equal(await readFile(other, 'utf8'), 'other original');
+    assert.deepEqual(value.files.skipped, [edits.file]);
+    assert.deepEqual(value.files.restored, [other]);
+    assert.match(value.files.error, /冲突/);
+    assert.deepEqual(value.files.conflicts, [edits.file]);
+    assert.ok(value.files.error.includes(edits.file));
+    assert.deepEqual(await readFile(index), original);
+    assert.equal(edits.appends, scope === 'both' ? 1 : 0);
+    pass(`${scope} reports a later edit from a kept anchor and restores only the independent file`);
+  }
+
   // -------------------------------------------------------------------------
   // 1/2/6. A child commit during the flush must be included.
   // -------------------------------------------------------------------------
@@ -431,7 +621,7 @@ try {
 
   assert.equal(late.server.fileMutationGate.size, 0, 'the gate must be released after a successful rewind');
   assert.equal(late.server.fileMutationTickets.size, 0, 'no ticket may outlive the rewind');
-  assert.equal((await late.snapshots.readJournal(late.id)).entries.length, 0, 'the journal is pruned after success');
+  assert.deepEqual((await late.snapshots.readJournal(late.id)).entries.map((entry) => entry.anchorSeq), [10], 'only the later child entry is pruned');
   pass('the gate and the ticket table are empty after a successful rewind');
 
   // -------------------------------------------------------------------------
@@ -839,11 +1029,26 @@ try {
   const seqBothEarlier = await sequence.revert('both', 'm-10');
   assert.equal(seqBothEarlier.kind, 'success', JSON.stringify(seqBothEarlier));
   assert.equal(await readFile(sequence.file, 'utf8'), 'v0', 'both to an earlier message restores the state at m-10');
-  // The replacement removed every later row, so no visible message is
-  // rewindable any more: the post-rewind trim drops the whole journal by design
-  // (`minRewindableAnchor` is Infinity). The restore itself already used e1.
-  assert.equal(await seqJournal(), 0, 'trim drops entries once no visible message can anchor a future rewind');
+  assert.deepEqual((await sequence.snapshots.readJournal(sequence.id)).entries.map((entry) => entry.anchorSeq), [10]);
   pass('files-only leaves the journal intact; a later both still restores the target message\'s pre-image');
+
+  for (const anchors of [[10, 20], [10, 20, 30]]) {
+    for (const reopen of [false, true]) {
+      const edits = await sequenceFixture(anchors, anchors);
+      const both = await edits.revert('both', `m-${anchors.at(-1)}`);
+      assert.deepEqual(both.files.restored, [edits.file]);
+      assert.equal(await readFile(edits.file, 'utf8'), `v${anchors.length - 1}`);
+      if (reopen) edits.reopen();
+      for (const scope of ['conversation', 'both']) {
+        await assert.rejects(edits.revert(scope, 'm-10'), /首条消息禁止撤回/);
+      }
+      const first = await edits.revert('files', 'm-10');
+      assert.deepEqual(first.files.restored, [edits.file]);
+      assert.deepEqual(await readFile(edits.file), Buffer.from('v0'));
+      assert.equal(edits.appends, 1);
+      pass(`both(last) then files(first) restores original bytes (${anchors.length} messages, reopen=${reopen})`);
+    }
+  }
 
   // -------------------------------------------------------------------------
   // 15. Files-only under the first human message: no conversation is withdrawn,

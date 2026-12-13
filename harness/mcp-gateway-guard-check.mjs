@@ -70,6 +70,11 @@ const seen = [];
 const calls = [];
 /** Whether the `browser_tabs` probe answers as if a host were attached. */
 let probeSucceeds = false;
+const reads = new Map();
+let active = 0;
+let peak = 0;
+let onListing;
+let firstWave;
 
 /**
  * A one-pixel PNG, base64. Real image content, so the write path runs exactly as
@@ -86,7 +91,7 @@ function respond(res, message) {
 const server = createServer((req, res) => {
   let raw = '';
   req.on('data', (chunk) => { raw += chunk; });
-  req.on('end', () => {
+  req.on('end', async () => {
     const message = JSON.parse(raw);
     seen.push(message.method);
     if (message.method === 'initialize') {
@@ -103,6 +108,29 @@ const server = createServer((req, res) => {
       return;
     }
     if (message.method === 'tools/list') {
+      if (req.url.startsWith('/catalog/')) {
+        const name = req.url.split('/').at(-1);
+        const count = (reads.get(name) ?? 0) + 1;
+        reads.set(name, count);
+        peak = Math.max(peak, ++active);
+        if (firstWave) {
+          if (active === firstWave.expected) firstWave.resolve();
+          await firstWave.promise;
+        }
+        const timer = setTimeout(() => {
+          active--;
+          const answer = name.startsWith('bad') ? { error: { code: -32000, message: name } }
+            : { result: { tools: [{ name: `${name}_${count}` }] } };
+          respond(res, { jsonrpc: '2.0', id: message.id, ...answer });
+        }, name.endsWith('0') ? 80 : 40);
+        res.once('close', () => {
+          if (res.writableEnded) return;
+          clearTimeout(timer);
+          active--;
+        });
+        onListing?.();
+        return;
+      }
       respond(res, {
         jsonrpc: '2.0',
         id: message.id,
@@ -649,6 +677,48 @@ try {
     allBrokenList.error !== undefined && /failed for all configured servers/.test(allBrokenList.error),
     allBrokenList.error ?? JSON.stringify(allBrokenList.value),
   );
+  const catalogs = names => {
+    const registered = new Map();
+    const servers = Object.fromEntries(names.map(name => [name, { url: `${base}/catalog/${name}` }]));
+    apply({ effect() {}, get: () => undefined, tools: { register(tool) { registered.set(tool.name, tool); } } },
+      { servers, timeoutMs: 2000 });
+    return registered;
+  };
+  for (const count of [2, 7]) {
+    const names = Array.from({ length: count }, (_, index) => `ok${index}`);
+    const registered = catalogs(names);
+    const listing = registered.get('mcp_list_tools');
+    reads.clear();
+    peak = 0;
+    firstWave = { ...Promise.withResolvers(), expected: Math.min(4, count) };
+    const release = setTimeout(firstWave.resolve, 1000);
+    const combined = await listing.execute({});
+    clearTimeout(release);
+    firstWave = undefined;
+    check(`bounded concurrent listing of ${count} servers preserves configuration order`,
+      peak === Math.min(4, count) && combined.total === count && combined.tools.map(tool => tool.server).join() === names.join(),
+      JSON.stringify({ peak, combined }));
+    await listing.execute({ server: 'ok0', refresh: true });
+    const cached = await listing.execute({});
+    const schema = await run(registered, 'mcp_tool_schema', { server: 'ok0', tool: 'ok0_2' });
+    check(`explicit refresh of one of ${count} servers updates schema and leaves peers cached`,
+      cached.tools[0].name === 'ok0_2' && schema.value?.name === 'ok0_2' && names.slice(1).every(name => reads.get(name) === 1),
+      JSON.stringify(cached));
+  }
+  const mixedCatalogs = await run(catalogs(['bad0', 'ok0', 'bad1', 'ok1']), 'mcp_list_tools', {});
+  check('tools and errors each retain configured order despite reversed completion',
+    mixedCatalogs.value?.errors?.map(entry => entry.server).join() === 'bad0,bad1'
+      && mixedCatalogs.value.tools.map(entry => entry.server).join() === 'ok0,ok1', JSON.stringify(mixedCatalogs));
+  const failures = await run(catalogs(['bad0', 'bad1']), 'mcp_list_tools', {});
+  check('all-failed listing reports every error in configuration order', /failed for all.*bad0:.*bad1:/.test(failures.error), failures.error);
+  reads.clear();
+  const control = new AbortController();
+  onListing = () => control.abort();
+  const stopped = await catalogs(['ok0', 'ok1', 'ok2', 'ok3', 'ok4']).get('mcp_list_tools')
+    .execute({}, { signal: control.signal }).catch(error => error);
+  onListing = undefined;
+  check('caller cancellation stops queued listings and rejects the aggregate',
+    /canceled/.test(stopped.message) && !reads.has('ok4'), stopped.message);
   probeSucceeds = false;
 } finally {
   server.close();

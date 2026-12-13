@@ -70,7 +70,22 @@ process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-mcp-check-"));
 // `server_browser` whenever it can find the browser plugin's data directory, and
 // a machine-dependent extra entry would make every count below unstable.
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-mcp-check-"));
-process.env.PASEO_SERVER_BROWSER_DATA = path.join(scratch, "no-browser-plugin");
+const browserTree = path.join(scratch, "browser-plugin");
+const browserHome = path.join(scratch, "browser-paseo-home");
+const browserBridge = path.join(browserTree, "mcp-bridge.mjs");
+process.env.PASEO_SERVER_BROWSER_DATA = browserTree;
+process.env.PASEO_HOME = browserHome;
+fs.mkdirSync(path.join(browserHome, "projects"), { recursive: true });
+fs.mkdirSync(browserTree);
+
+function stageBrowser(workspaceId, cwd) {
+  fs.mkdirSync(path.join(browserTree, workspaceId), { recursive: true });
+  fs.writeFileSync(browserBridge, "// stand-in bridge\n");
+  fs.writeFileSync(
+    path.join(browserHome, "projects", "workspaces.json"),
+    JSON.stringify([{ workspaceId, cwd, archivedAt: null }]),
+  );
+}
 
 // The fake bridge appends every frame it receives (method + params + pid) to
 // `DSH_FAKE_LOG`. That is now the only place the injection is observable: no argv
@@ -88,16 +103,12 @@ process.env.DSH_FAKE_LOG = frameLog;
 // the plugin.
 //
 // `DSH_FAKE_MODE_FILE` is the fake bridge's escape hatch: it re-reads the mode from
-// this file on every access, so writing it retargets the running child. The env var
-// stays set for the case where a *new* child is spawned (a fresh connection), and
-// both channels are kept in agreement by `setMode` below.
+// this file on every access, so writing it retargets the running child.
 const MODE_FILE = path.join(scratch, "fake-dsh-mode");
 process.env.DSH_FAKE_MODE_FILE = MODE_FILE;
 fs.writeFileSync(MODE_FILE, "live\n");
 
-/** Point the long-lived fake child at a new scenario, on both channels. */
 function setMode(value) {
-  process.env.DSH_FAKE_MODE = value;
   fs.writeFileSync(MODE_FILE, `${value}\n`);
 }
 
@@ -272,7 +283,14 @@ function gatewayServers(entries) {
         ...(mcpServers === undefined ? {} : { mcpServers }),
       },
     });
-    await until((e) => e.type === "session.ready" && e.sessionId === sessionId, `${sessionId} ready`);
+    const outcome = await until(
+      (event) => (event.type === "session.ready" && event.sessionId === sessionId)
+        || (event.type === "request.failed" && event.requestId === `open-${sessionId}`),
+      `${sessionId} ready`,
+    );
+    if (outcome.type === "request.failed") {
+      throw new Error(`open-${sessionId} failed: ${outcome.error?.message ?? "unknown error"}`);
+    }
     // The frame is sent during the open, but the fake bridge appends it
     // asynchronously; give the write a moment before reading the log.
     await sleep(150);
@@ -381,31 +399,9 @@ function gatewayServers(entries) {
   // the three things it looks for — the bridge script, a Paseo workspace registry
   // that maps this cwd to one live workspace, and the workspace's data directory —
   // so this exercises the real resolution rather than a stubbed answer.
-  const browserTree = path.join(scratch, "browser-plugin");
-  const browserHome = path.join(scratch, "browser-paseo-home");
-  const workspaceId = "ws-check-1";
-  fs.mkdirSync(path.join(browserTree, workspaceId), { recursive: true });
-  fs.writeFileSync(path.join(browserTree, "mcp-bridge.mjs"), "// stand-in bridge\n");
-  fs.mkdirSync(path.join(browserHome, "projects"), { recursive: true });
-  fs.writeFileSync(
-    path.join(browserHome, "projects", "workspaces.json"),
-    JSON.stringify([{ workspaceId, cwd: process.cwd(), archivedAt: null }]),
-  );
-  const savedBrowserEnv = {
-    data: process.env.PASEO_SERVER_BROWSER_DATA,
-    home: process.env.PASEO_HOME,
-  };
-  process.env.PASEO_SERVER_BROWSER_DATA = browserTree;
-  process.env.PASEO_HOME = browserHome;
-  let ownBrowserEntries;
-  try {
-    ownBrowserEntries = await open(`mcp-own-browser-${Date.now()}`, undefined);
-  } finally {
-    if (savedBrowserEnv.data === undefined) delete process.env.PASEO_SERVER_BROWSER_DATA;
-    else process.env.PASEO_SERVER_BROWSER_DATA = savedBrowserEnv.data;
-    if (savedBrowserEnv.home === undefined) delete process.env.PASEO_HOME;
-    else process.env.PASEO_HOME = savedBrowserEnv.home;
-  }
+  stageBrowser("ws-check-1", process.cwd());
+  const ownBrowserEntries = await open(`mcp-own-browser-${Date.now()}`, undefined);
+  fs.unlinkSync(browserBridge);
   const ownBrowserServers = gatewayServers(ownBrowserEntries);
   const ownBrowserServer = ownBrowserServers.server_browser;
   check(
@@ -758,22 +754,17 @@ function gatewayServers(entries) {
   const browserNoticeOf = (list) => list.filter((event) => /浏览器/.test(event.notice?.title ?? ""));
   {
     // (1) No plugin at all → stderr only, no timeline warning.
-    const gapData = path.join(scratch, "definitely-not-a-browser-plugin");
-    const saved = process.env.PASEO_SERVER_BROWSER_DATA;
-    process.env.PASEO_SERVER_BROWSER_DATA = gapData;
-    let gapNotices;
-    try {
-      const gapSession = `mcp-browser-gap-${Date.now()}`;
+    const browserSession = async (label, waitMs = 300) => {
+      const sessionId = `mcp-browser-${label}-${Date.now()}`;
       const mark = events.length;
-      await open(gapSession, undefined);
-      await sleep(300);
-      gapNotices = events
+      const entries = await open(sessionId, undefined);
+      await sleep(waitMs);
+      const notices = events
         .slice(mark)
-        .filter((event) => event.type === "session.notice" && event.sessionId === gapSession);
-    } finally {
-      if (saved === undefined) delete process.env.PASEO_SERVER_BROWSER_DATA;
-      else process.env.PASEO_SERVER_BROWSER_DATA = saved;
-    }
+        .filter((event) => event.type === "session.notice" && event.sessionId === sessionId);
+      return { servers: gatewayServers(entries), notices };
+    };
+    const { notices: gapNotices } = await browserSession("gap");
     check(
       "no browser plugin at all produces NO timeline warning (it would be noise on every open)",
       browserNoticeOf(gapNotices).length === 0,
@@ -786,33 +777,8 @@ function gatewayServers(entries) {
     // that maps a *different* directory, so the bridge exists and the mapping
     // fails. This is the case the warning is for: the capability should be there
     // and is not.
-    const unmappedTree = path.join(scratch, "browser-unmapped");
-    const unmappedHome = path.join(scratch, "browser-unmapped-home");
-    fs.mkdirSync(path.join(unmappedTree, "ws-other"), { recursive: true });
-    fs.writeFileSync(path.join(unmappedTree, "mcp-bridge.mjs"), "// stand-in bridge\n");
-    fs.mkdirSync(path.join(unmappedHome, "projects"), { recursive: true });
-    fs.writeFileSync(
-      path.join(unmappedHome, "projects", "workspaces.json"),
-      JSON.stringify([{ workspaceId: "ws-other", cwd: path.join(scratch, "somewhere-else"), archivedAt: null }]),
-    );
-    const savedUnmapped = { data: process.env.PASEO_SERVER_BROWSER_DATA, home: process.env.PASEO_HOME };
-    process.env.PASEO_SERVER_BROWSER_DATA = unmappedTree;
-    process.env.PASEO_HOME = unmappedHome;
-    let unmappedNotices;
-    try {
-      const unmappedSession = `mcp-browser-unmapped-${Date.now()}`;
-      const mark = events.length;
-      await open(unmappedSession, undefined);
-      await sleep(300);
-      unmappedNotices = events
-        .slice(mark)
-        .filter((event) => event.type === "session.notice" && event.sessionId === unmappedSession);
-    } finally {
-      if (savedUnmapped.data === undefined) delete process.env.PASEO_SERVER_BROWSER_DATA;
-      else process.env.PASEO_SERVER_BROWSER_DATA = savedUnmapped.data;
-      if (savedUnmapped.home === undefined) delete process.env.PASEO_HOME;
-      else process.env.PASEO_HOME = savedUnmapped.home;
-    }
+    stageBrowser("ws-other", path.join(scratch, "somewhere-else"));
+    const { notices: unmappedNotices } = await browserSession("unmapped");
     const unmappedNotice = browserNoticeOf(unmappedNotices)[0];
     check(
       "an installed-but-unusable browser bridge DOES warn, and names the reason",
@@ -826,37 +792,8 @@ function gatewayServers(entries) {
 
     // The control: with a working bridge the warning must be absent. Without this,
     // an unconditional warning would satisfy the assertion above.
-    const workingTree = path.join(scratch, "browser-working");
-    const workingHome = path.join(scratch, "browser-working-home");
-    const workingId = "ws-working-1";
-    fs.mkdirSync(path.join(workingTree, workingId), { recursive: true });
-    fs.writeFileSync(path.join(workingTree, "mcp-bridge.mjs"), "// stand-in bridge\n");
-    fs.mkdirSync(path.join(workingHome, "projects"), { recursive: true });
-    fs.writeFileSync(
-      path.join(workingHome, "projects", "workspaces.json"),
-      JSON.stringify([{ workspaceId: workingId, cwd: process.cwd(), archivedAt: null }]),
-    );
-    const savedEnv = {
-      data: process.env.PASEO_SERVER_BROWSER_DATA,
-      home: process.env.PASEO_HOME,
-    };
-    process.env.PASEO_SERVER_BROWSER_DATA = workingTree;
-    process.env.PASEO_HOME = workingHome;
-    let workingNotices;
-    try {
-      const workingSession = `mcp-browser-ok-${Date.now()}`;
-      const mark = events.length;
-      await open(workingSession, undefined);
-      await sleep(300);
-      workingNotices = events
-        .slice(mark)
-        .filter((event) => event.type === "session.notice" && event.sessionId === workingSession);
-    } finally {
-      if (savedEnv.data === undefined) delete process.env.PASEO_SERVER_BROWSER_DATA;
-      else process.env.PASEO_SERVER_BROWSER_DATA = savedEnv.data;
-      if (savedEnv.home === undefined) delete process.env.PASEO_HOME;
-      else process.env.PASEO_HOME = savedEnv.home;
-    }
+    stageBrowser("ws-working-1", process.cwd());
+    const { notices: workingNotices } = await browserSession("ok");
     check(
       "…and a fully working browser bridge produces no warning either (control)",
       browserNoticeOf(workingNotices).length === 0,
@@ -866,27 +803,11 @@ function gatewayServers(entries) {
     // (3) Leftover `mcp-bridge.mjs` on disk after `server-browser` is uninstalled
     // or disabled in `$PASEO_HOME/config.json` must NOT inject a zombie server
     // and must NOT emit a browser timeline warning.
-    const configFile = path.join(workingHome, "config.json");
+    const configFile = path.join(browserHome, "config.json");
     const runWithConfig = async (label, configObj) => {
       fs.writeFileSync(configFile, JSON.stringify(configObj));
-      const savedCfg = { data: process.env.PASEO_SERVER_BROWSER_DATA, home: process.env.PASEO_HOME };
-      process.env.PASEO_SERVER_BROWSER_DATA = workingTree;
-      process.env.PASEO_HOME = workingHome;
-      try {
-        const sid = `mcp-browser-cfg-${label}-${Date.now()}`;
-        const mark = events.length;
-        const ents = await open(sid, undefined);
-        await sleep(200);
-        const notices = events
-          .slice(mark)
-          .filter((event) => event.type === "session.notice" && event.sessionId === sid);
-        return { servers: gatewayServers(ents), notices: browserNoticeOf(notices) };
-      } finally {
-        if (savedCfg.data === undefined) delete process.env.PASEO_SERVER_BROWSER_DATA;
-        else process.env.PASEO_SERVER_BROWSER_DATA = savedCfg.data;
-        if (savedCfg.home === undefined) delete process.env.PASEO_HOME;
-        else process.env.PASEO_HOME = savedCfg.home;
-      }
+      const { servers, notices } = await browserSession(`cfg-${label}`, 200);
+      return { servers, notices: browserNoticeOf(notices) };
     };
 
     const uninstalled = await runWithConfig("uninstalled", {
@@ -928,6 +849,8 @@ function gatewayServers(entries) {
       enabledPlugin.servers.server_browser !== undefined && enabledPlugin.notices.length === 0,
       `servers=${JSON.stringify(Object.keys(enabledPlugin.servers))} notices=${enabledPlugin.notices.length}`,
     );
+    fs.unlinkSync(browserBridge);
+    fs.unlinkSync(configFile);
   }
 
   // ---- a late `paseo/mcp/set` is a failed session preparation ------------

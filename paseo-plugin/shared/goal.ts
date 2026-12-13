@@ -112,12 +112,10 @@ export type GoalBlockedReason = z.infer<typeof goalBlockedReasonSchema>;
  * One goal as the pill draws it.
  *
  * Deliberately **not** DSH's whole `GoalView`: `createdAt`/`updatedAt` are
- * never rendered and stay behind. `id` and `revision` are carried for one
- * reason only (UI-v7): a completed goal is shown until the user has seen it,
+ * never rendered and stay behind. A completed goal is shown until the user has seen it,
  * and "seen" is remembered per `id:revision` — the objective text cannot be the
  * key, because the same sentence can be completed twice (clear, then create it
- * again). The client never sends them back; control actions still go through
- * `/goal`, which needs no compare-and-set token.
+ * again).
  *
  * `.strip()` is the Zod default: Paseo parses both sides, so an undeclared key
  * would be dropped on the client — the silent-loss shape this repo keeps
@@ -174,12 +172,16 @@ export const GOAL_ACTIONS = ["pause", "resume", "clear", "edit"] as const;
 export type GoalAction = (typeof GOAL_ACTIONS)[number];
 
 /** The input of one control action, as the popover sends it. */
-export interface GoalControlInput {
-  agentId: string;
-  action: GoalAction;
-  /** Required by `edit`, ignored by the other three. */
-  objective?: string;
-}
+const goalControlInput = z.object({
+  agentId: z.string().min(1),
+  action: z.enum(GOAL_ACTIONS),
+  objective: z.string().optional(),
+  expected: z.object({ id: z.string().min(1), revision: z.number().int().positive() }).optional(),
+}).refine(input => input.action !== "clear" || input.expected !== undefined, {
+  message: "Clearing a goal requires its confirmed id and revision.",
+});
+
+export type GoalControlInput = z.infer<typeof goalControlInput>;
 
 /**
  * Build the argument string one action passes to DSH's `/goal` command.
@@ -276,9 +278,8 @@ export const goalSnapshot = defineSubscription({
 /**
  * Run one control action against the agent's current goal.
  *
- * The server half turns it into a `/goal <action>` command through the existing
- * command path (bridge `paseo/command/run`), which DSH accepts whether or not a
- * turn is running. The result is DSH's own answer, verbatim:
+ * The bridge uses DSH's goal CAS for a confirmed clear and the `/goal` command
+ * for the other actions. A refusal must reach the caller:
  *
  * - `ok: true` with the command's output text;
  * - `ok: false` with DSH's failure sentence (for example "The goal command is
@@ -289,12 +290,7 @@ export const goalSnapshot = defineSubscription({
  */
 export const goalControl = defineRpc({
   name: "goal.control",
-  input: z.object({
-    agentId: z.string().min(1),
-    action: z.enum(GOAL_ACTIONS),
-    /** Required by `edit`; the server refuses an empty replacement. */
-    objective: z.string().optional(),
-  }),
+  input: goalControlInput,
   output: z.object({
     ok: z.boolean(),
     /** The command's own output text on success. */

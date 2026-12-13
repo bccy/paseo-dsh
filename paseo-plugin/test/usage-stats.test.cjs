@@ -671,6 +671,280 @@ test("engine parses zstd + jsonl, caches incrementally, invalidates on edit, pru
   }
 });
 
+test("invalid cached token counts and TTFT invalidate only the affected sessions before aggregation", async (context) => {
+  const root = makeTempDir();
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const options = { dshHome: root, now: () => now };
+  const fields = ["input", "cached", "cacheWrite", "output", "firstTokenSec", "generationSec"];
+  for (const [index, field] of [...fields, "normal"].entries()) {
+    writeSessionFile(path.join(root, "sessions"), `${field}.jsonl`, [
+      sessionHeader(),
+      ...makeCallLines({
+        eventMs: now - 1000, stepStartMs: now - 4000, firstTokenMs: now - 3000,
+        cacheWriteTokens: 2, inputTokens: 1000 + index,
+      }),
+    ]);
+  }
+  const baseline = new UsageStatsEngine(options);
+  const expectedStats = await baseline.stats({ range: "7d" });
+  const expectedDaily = await baseline.daily();
+  baseline.dispose();
+  const cache = JSON.parse(fs.readFileSync(baseline.cachePath));
+  for (const field of fields) cache.files[`${field}.jsonl`].calls[0][field] = -1;
+  fs.writeFileSync(baseline.cachePath, JSON.stringify(cache));
+  const reader = new UsageStatsEngine(options);
+  context.after(() => reader.dispose());
+  const report = await reader.refresh();
+  assert.equal(report.parsed, fields.length);
+  assert.deepEqual(await reader.stats({ range: "7d" }), expectedStats);
+  assert.deepEqual(await reader.daily(), expectedDaily);
+  assert.equal((await reader.refresh()).parsed, 0);
+});
+
+test("failed subtree and file discovery retain only affected entries until deletion is confirmed", async (context) => {
+  const root = makeTempDir();
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sessions = path.join(root, "sessions");
+  const now = Date.now();
+  const lines = [sessionHeader(), ...makeCallLines({ eventMs: now - 1000 })];
+  const nested = writeSessionFile(sessions, "branch/nested/session.jsonl", lines);
+  const single = writeSessionFile(sessions, "single.jsonl", lines);
+  const sibling = writeSessionFile(sessions, "branch-other/session.jsonl", lines);
+  const engine = new UsageStatsEngine({ dshHome: root, now: () => now });
+  context.after(() => engine.dispose());
+  assert.equal((await engine.refresh()).parsed, 3);
+  const failures = new Set([path.join(sessions, "branch"), single]);
+  for (const method of ["readdir", "stat"]) {
+    const original = fs.promises[method];
+    context.mock.method(fs.promises, method, async (target, ...args) => {
+      if (failures.has(target)) throw Object.assign(new Error("unavailable"), { code: "EACCES" });
+      return original(target, ...args);
+    });
+  }
+  fs.unlinkSync(sibling);
+  assert.equal((await engine.refresh()).pruned, 1);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(engine.cachePath)).files).sort(),
+    ["branch/nested/session.jsonl", "single.jsonl"]);
+  const stats = usageStatsSchema.parse(await engine.stats({ range: "7d" }));
+  assert.equal(stats.totals.requests, 2);
+  assert.deepEqual(stats.indexing.incomplete, { directories: 1, staleFiles: 2, missingFiles: 0 });
+  failures.add(sessions);
+  const restarted = new UsageStatsEngine({ dshHome: root, now: () => now });
+  context.after(() => restarted.dispose());
+  const daily = usageDailySchema.parse(await restarted.daily());
+  assert.equal(daily.summary.totalRequests, 2);
+  assert.deepEqual(daily.indexing.incomplete, stats.indexing.incomplete);
+  failures.clear();
+  assert.equal((await restarted.refresh()).parsed, 0);
+  assert.equal(restarted.getIndexingStatus().incomplete, undefined);
+  fs.unlinkSync(nested);
+  fs.unlinkSync(single);
+  assert.equal((await restarted.refresh()).pruned, 2);
+  assert.deepEqual(JSON.parse(fs.readFileSync(engine.cachePath)).files, {});
+});
+
+test("transient file read errors retry without a metadata change and malformed JSONL is reported", async (context) => {
+  const root = makeTempDir();
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const sessions = path.join(root, "sessions");
+  const options = { mtimeMs: now - 60_000 };
+  const lines = [sessionHeader(), ...makeCallLines({ eventMs: now - 1000 })];
+  const first = writeSessionFile(sessions, "existing.jsonl", lines, options);
+  const engine = new UsageStatsEngine({ dshHome: root, now: () => now });
+  context.after(() => engine.dispose());
+  assert.equal((await engine.daily()).summary.totalRequests, 1);
+  writeSessionFile(sessions, "existing.jsonl", [...lines, ...makeCallLines({ eventMs: now, step: 2 })], options);
+  const second = writeSessionFile(sessions, "new.jsonl", lines, options);
+  writeSessionFile(sessions, "bad.jsonl", ["not json"], options);
+  const readFile = fs.promises.readFile;
+  const failing = context.mock.method(fs.promises, "readFile", async (target, ...args) => {
+    if (target === first || target === second) throw Object.assign(new Error("read error"), { code: "EIO" });
+    return readFile(target, ...args);
+  });
+  const partial = await engine.daily();
+  assert.equal(partial.summary.totalRequests, 1);
+  assert.deepEqual(partial.indexing.incomplete, { directories: 0, staleFiles: 1, missingFiles: 2 });
+  failing.mock.restore();
+  const restored = await engine.daily();
+  assert.equal(restored.summary.totalRequests, 3);
+  assert.deepEqual(restored.indexing.incomplete, { directories: 0, staleFiles: 0, missingFiles: 1 });
+  writeSessionFile(sessions, "bad.jsonl", [sessionHeader()], options);
+  assert.equal((await engine.daily()).indexing.incomplete, undefined);
+});
+
+test("truncated assistant messages after a valid header preserve good cache entries until repair", async (context) => {
+  const root = makeTempDir();
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const sessions = path.join(root, "sessions");
+  const options = { mtimeMs: now - 60_000 };
+  const settings = { dshHome: root, now: () => now };
+  const valid = [sessionHeader(), ...makeCallLines({ eventMs: now - 1000 })];
+  writeSessionFile(sessions, "existing.jsonl", valid, options);
+  writeSessionFile(sessions, "zero.jsonl", [sessionHeader()], options);
+  const engine = new UsageStatsEngine(settings);
+  context.after(() => engine.dispose());
+  const initial = await engine.stats({ range: "7d" });
+  assert.equal(initial.totals.requests, 1);
+  assert.equal(initial.indexing.incomplete, undefined);
+  const original = JSON.stringify(valid[1]);
+  const truncated = original.slice(0, -1).padEnd(original.length);
+  const existing = writeSessionFile(sessions, "existing.jsonl", [sessionHeader(), truncated], options);
+  const stat = fs.statSync(existing);
+  const cached = JSON.parse(fs.readFileSync(engine.cachePath)).files["existing.jsonl"];
+  assert.equal(stat.size, cached.size);
+  assert.equal(stat.mtimeMs, cached.mtimeMs);
+  writeSessionFile(sessions, "new.v4.jsonl.zstd", [sessionHeader(), '{"type":"assistant/message","data":{"usage":'],
+    { ...options, zstd: true });
+  const partial = await engine.stats({ range: "7d" });
+  assert.deepEqual(partial.totals, initial.totals);
+  assert.deepEqual(partial.indexing.incomplete, { directories: 0, staleFiles: 1, missingFiles: 1 });
+  const restarted = new UsageStatsEngine(settings);
+  context.after(() => restarted.dispose());
+  const warm = await restarted.daily();
+  assert.equal(warm.summary.totalRequests, 1);
+  assert.deepEqual(warm.indexing.incomplete, partial.indexing.incomplete);
+  writeSessionFile(sessions, "existing.jsonl", [...valid, ...makeCallLines({ eventMs: now, step: 2 })], options);
+  writeSessionFile(sessions, "new.v4.jsonl.zstd", valid, { ...options, zstd: true });
+  const restored = await restarted.daily();
+  assert.equal(restored.summary.totalRequests, 3);
+  assert.equal(restored.indexing.incomplete, undefined);
+  assert.equal((await restarted.refresh()).parsed, 0);
+});
+
+for (const compressed of [false, true]) {
+  test(`same-stat rewrites preserve valid usage through damage and recover after reopen (${compressed ? "zstd" : "jsonl"})`, async context => {
+    const root = makeTempDir();
+    context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const sessions = path.join(root, "sessions");
+    const now = Date.now();
+    const settings = { dshHome: root, now: () => now };
+    const filename = compressed ? "same.v4.jsonl.zstd" : "same.jsonl";
+    const samples = new Map();
+    let before;
+    let after;
+    for (let input = 1000; input < 1100; input++) {
+      const rows = [sessionHeader(), ...makeCallLines({ eventMs: now - 1000, inputTokens: input })];
+      const text = rows.map(row => JSON.stringify(row)).join("\n") + "\n";
+      const bytes = compressed ? encodeZstd(text) : Buffer.from(text);
+      before = samples.get(bytes.length);
+      after = { input, bytes };
+      if (before) break;
+      samples.set(bytes.length, after);
+    }
+    assert.ok(before);
+    assert.notEqual(before.input, after.input);
+    fs.mkdirSync(sessions);
+    const file = path.join(sessions, filename);
+    fs.writeFileSync(file, before.bytes);
+    const stat = fs.promises.stat;
+    const frozen = await stat(file);
+    let wallClock = Math.ceil(frozen.ctimeMs);
+    context.mock.method(Date, "now", () => wallClock);
+    context.mock.method(fs.promises, "stat", async (target, ...args) => {
+      if (target !== file) return stat(target, ...args);
+      assert.equal(fs.statSync(file).size, frozen.size);
+      return frozen;
+    });
+    const engine = new UsageStatsEngine(settings);
+    context.after(() => engine.dispose());
+    const first = await engine.stats({ range: "7d" });
+    assert.equal(first.totals.input, before.input);
+    assert.equal((await engine.refresh()).parsed, 0);
+    const broken = Buffer.from(before.bytes);
+    broken[compressed ? 0 : broken.length - 2] = 32;
+    fs.writeFileSync(file, broken);
+    const partial = await engine.stats({ range: "7d" });
+    assert.deepEqual(partial.totals, first.totals);
+    assert.deepEqual(partial.indexing.incomplete, { directories: 0, staleFiles: 1, missingFiles: 0 });
+    const restarted = new UsageStatsEngine(settings);
+    context.after(() => restarted.dispose());
+    const warm = await restarted.daily();
+    assert.deepEqual(warm.indexing.incomplete, partial.indexing.incomplete);
+    assert.equal(warm.summary.totalRequests, 1);
+    fs.writeFileSync(file, after.bytes);
+    const repaired = await restarted.stats({ range: "7d" });
+    assert.equal(repaired.totals.input, after.input);
+    assert.equal(repaired.indexing.incomplete, undefined);
+    const readFile = fs.promises.readFile;
+    let reads = 0;
+    context.mock.method(fs.promises, "readFile", async (target, ...args) => {
+      if (target === file) reads++;
+      return readFile(target, ...args);
+    });
+    wallClock += 60_000;
+    assert.equal((await restarted.refresh()).parsed, 0);
+    assert.equal(reads, 1);
+    assert.equal((await restarted.refresh()).parsed, 0);
+    const settled = new UsageStatsEngine(settings);
+    context.after(() => settled.dispose());
+    assert.equal((await settled.stats({ range: "7d" })).totals.input, after.input);
+    assert.equal(reads, 1);
+  });
+}
+
+test("legacy empty cache entries are rechecked for partial messages before reporting zero usage", async (context) => {
+  const root = makeTempDir();
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const sessions = path.join(root, "sessions");
+  const pathToLog = writeSessionFile(sessions, "legacy.jsonl", [sessionHeader(), '{"type":"assistant/mes'],
+    { mtimeMs: now - 60_000 });
+  const { mtimeMs, size } = fs.statSync(pathToLog);
+  const engine = new UsageStatsEngine({ dshHome: root, now: () => now });
+  context.after(() => engine.dispose());
+  fs.mkdirSync(path.dirname(engine.cachePath), { recursive: true });
+  fs.writeFileSync(engine.cachePath, JSON.stringify({
+    version: 2, files: { "legacy.jsonl": { mtimeMs, size, isSubagent: false, calls: [] } },
+  }));
+  const partial = await engine.daily();
+  assert.deepEqual(partial.indexing.incomplete, { directories: 0, staleFiles: 1, missingFiles: 0 });
+  writeSessionFile(sessions, "legacy.jsonl", [sessionHeader(), "  ", '{"type":"assistant/message","data":{}}  ']);
+  const restored = await engine.daily();
+  assert.equal(restored.indexing.incomplete, undefined);
+  assert.equal(restored.summary.totalRequests, 0);
+});
+
+test("unreadable logs distinguish stale, missing and zero usage through warm RPC reads and repair", async (context) => {
+  const root = makeTempDir();
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const sessions = path.join(root, "sessions");
+  const options = { zstd: true, mtimeMs: now - 60_000 };
+  const valid = [sessionHeader(), ...makeCallLines({ eventMs: now - 1000 })];
+  const first = writeSessionFile(sessions, "first.v4.jsonl.zstd", valid, options);
+  writeSessionFile(sessions, "zero.v4.jsonl.zstd", [sessionHeader()], options);
+  const engine = new UsageStatsEngine({ dshHome: root, now: () => now, rpcWaitMs: 5000 });
+  const handlers = new Map();
+  context.after(registerUsageStatsRpc({ handle: (rpc, handler) => handlers.set(rpc, handler) }, engine, { startPrewarm: false }));
+  const stats = async () => usageStatsSchema.parse(await handlers.get(usageStatsRpc)({ range: "7d" }));
+  const daily = async () => usageDailySchema.parse(await handlers.get(usageDailyRpc)({}));
+  assert.equal((await stats()).indexing.incomplete, undefined);
+  for (const file of [first, path.join(sessions, "missing.v4.jsonl.zstd")]) {
+    fs.writeFileSync(file, "bad-zstd");
+    fs.utimesSync(file, options.mtimeMs / 1000, options.mtimeMs / 1000);
+  }
+  const partial = await stats();
+  assert.equal(partial.totals.requests, 1);
+  assert.deepEqual(partial.indexing.incomplete, { directories: 0, staleFiles: 1, missingFiles: 1 });
+  assert.deepEqual((await daily()).indexing.incomplete, partial.indexing.incomplete);
+  assert.equal((await engine.refresh()).corrupt, 2);
+  const restarted = new UsageStatsEngine({ dshHome: root, now: () => now });
+  context.after(() => restarted.dispose());
+  const warm = await restarted.daily();
+  assert.equal(warm.summary.totalRequests, 1);
+  assert.deepEqual(warm.indexing.incomplete, partial.indexing.incomplete);
+  writeSessionFile(sessions, "first.v4.jsonl.zstd", [sessionHeader()], options);
+  writeSessionFile(sessions, "missing.v4.jsonl.zstd", [sessionHeader()], options);
+  const zero = await stats();
+  assert.equal(zero.totals.requests, 0);
+  assert.equal(zero.indexing.incomplete, undefined);
+  writeSessionFile(sessions, "missing.v4.jsonl.zstd", valid, options);
+  assert.equal((await daily()).summary.totalRequests, 1);
+});
+
 test("mixed-currency pricer aggregation, unpriced exclusion, scope/provider/model filtering, and schema validation", async () => {
   const dir = makeTempDir();
   try {
@@ -1414,6 +1688,255 @@ function makeFakeAgAdapter({ records, calls, weekly, activeEmail, labels }) {
 function makeAgAdapterCalls() {
   return { records: 0, weekly: [], activeEmail: 0 };
 }
+
+test("stats and daily share call prices across filters and refresh only changed data or pricing", async (context) => {
+  const { PricingStore } = require("../server/pricing.ts");
+  const root = makeTempDir();
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let now = new Date(2026, 4, 6, 12).getTime();
+  const sessions = path.join(root, "sessions");
+  const writeCall = (inputTokens) => writeSessionFile(sessions, "main.jsonl", [sessionHeader(), ...makeCallLines({
+    eventMs: now - 1000, provider: "fixture", model: "fixture-rate", inputTokens, outputTokens: 0,
+  })], { mtimeMs: now - inputTokens });
+  writeCall(100);
+  writeSessionFile(sessions, "child.jsonl", [sessionHeader({ delegationDepth: 1 }), ...makeCallLines({
+    eventMs: now - 2000, provider: "other", model: "fixture-unpriced", inputTokens: 50,
+  })]);
+  const record = makeAgUsageRecord({
+    at: now - 1000, conversationId: "conversation", accountId: "first", pricingKey: "fixture-rate",
+    modelId: "fixture-rate", label: "Fixture", input: 101, output: 0,
+  });
+  const store = new PricingStore({ dshHome: root });
+  context.after(() => store.dispose());
+  const rates = { currency: "USD", input: 2, cached: 0, output: 0, longContextThreshold: 100, longInput: 4 };
+  await store.update({ key: "fixture-rate", rates, usdToCnyRate: 7, displayCurrency: "USD" });
+  let count = 0;
+  const create = store.createResolver.bind(store);
+  context.mock.method(store, "createResolver", () => {
+    const resolver = create();
+    return { ...resolver, priceCall(input) { count += 1; return resolver.priceCall(input); } };
+  });
+  const options = { dshHome: root, now: () => now, antigravityStats: { async allRecords() { return [{ ...record }]; } } };
+  const engine = new UsageStatsEngine({ ...options, pricer: store });
+  context.after(() => engine.dispose());
+  const query = async (target, filters = {}, range = "7d") => Promise.all([
+    target.stats({ range, ...filters }), target.daily(filters),
+  ]);
+  const [stats, daily] = await query(engine);
+  assert.equal(stats.totals.pricedRequests, 2);
+  assert.ok(Math.abs(stats.totals.cost - 604 / 1e6) < 1e-12);
+  assert.equal(daily.summary.totalCost, stats.totals.cost);
+  assert.equal(count, 3);
+  for (const filters of [{}, { source: "dsh" }, { source: "antigravity", account: "first" },
+    { scope: "subagent" }, { scope: "main", provider: "fixture" }, { model: "fixture-rate" },
+    { source: "all", provider: "antigravity", model: "fixture-rate", account: "first" }]) {
+    const reference = new UsageStatsEngine({ ...options, pricer: () => create() });
+    assert.deepEqual(await query(engine, filters), await query(reference, filters));
+    reference.dispose();
+  }
+  assert.equal(count, 3);
+  record.accountId = "second";
+  const [moved] = await query(engine, { account: "first" });
+  assert.equal(moved.totals.requests, 0);
+  assert.equal(count, 4);
+  writeCall(102);
+  const [edited] = await query(engine);
+  assert.ok(Math.abs(edited.totals.cost - 812 / 1e6) < 1e-12);
+  assert.equal(count, 5);
+  await store.update({ key: "fixture-rate", rates: { ...rates, longInput: 8 } });
+  const [, converted] = await query(engine, { currency: "CNY" });
+  assert.ok(Math.abs(converted.summary.totalCost - 203 * 8 * 7 / 1e6) < 1e-12);
+  assert.equal(count, 8);
+  await store.update({ usdToCnyRate: 8 });
+  const [updated] = await query(engine, { currency: "CNY" });
+  assert.ok(Math.abs(updated.totals.cost - 203 * 8 * 8 / 1e6) < 1e-12);
+  assert.equal(count, 11);
+  now += 86_400_000;
+  const [tomorrow, history] = await query(engine, { currency: "CNY" }, "today");
+  assert.equal(tomorrow.totals.requests, 0);
+  assert.equal(history.summary.totalCost, updated.totals.cost);
+  assert.equal(count, 14);
+});
+
+test("same-ID regional prices stay distinct in usage rows, filters and locally seen pricing keys", async (context) => {
+  const { createPricingResolver, OFFICIAL_PROVIDER_PRIORITY, parseModelsDevCatalog } = require("../shared/pricing.ts");
+  const providers = OFFICIAL_PROVIDER_PRIORITY.slice(0, 2);
+  const model = "fixture-2.1";
+  const keys = providers.map((provider) => `${provider}/${model}`);
+  const catalog = parseModelsDevCatalog(Object.fromEntries(providers.map((provider, index) => [provider, {
+    models: { [model]: { cost: { input: index + 1, output: 1 } } },
+  }])));
+  const root = makeTempDir();
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  writeSessionFile(path.join(root, "sessions"), "regions.jsonl", [sessionHeader(),
+    ...providers.flatMap((provider, index) => makeCallLines({
+      provider, model, step: index + 1, eventMs: now - 1000, inputTokens: 1_000_000, outputTokens: 0,
+    })),
+  ]);
+  const engine = new UsageStatsEngine({
+    dshHome: root, now: () => now, pricer: createPricingResolver({ displayCurrency: "USD" }, catalog),
+  });
+  context.after(() => engine.dispose());
+  const stats = await engine.stats({ range: "7d" });
+  assert.equal(stats.totals.cost, 3);
+  assert.equal(stats.models.length, 2);
+  assert.deepEqual(new Set((await engine.seenPricingModels()).keys()), new Set(keys));
+  for (const [index, key] of keys.entries()) {
+    const row = stats.models.find((item) => item.id === key);
+    assert.equal(row.pricingKey, key);
+    assert.equal(row.cost, index + 1);
+    assert.equal((await engine.daily({ model: key })).summary.totalCost, row.cost);
+  }
+});
+
+test("Antigravity pricing keeps distinct variants separate from effort and worker aliases", () => {
+  const { resolvePricingKey } = require("../shared/antigravity/pricing-defaults.ts");
+  const { createPricingResolver } = require("../shared/pricing.ts");
+  const resolver = createPricingResolver({ displayCurrency: "USD" });
+  const base = "gemini-4-hydrogen";
+  for (const suffix of ["audio", "realtime", "pro", "v2"]) {
+    const model = `${base}-${suffix}`;
+    assert.equal(resolvePricingKey(model, "Gemini 4 Hydrogen"), model);
+    assert.equal(resolver.resolveRates(model, "antigravity"), null);
+  }
+  assert.notEqual(resolvePricingKey(null, "Gemini 4 Hydrogen (Audio)"), base);
+  for (const alias of [`antigravity/${base}-xhigh`, "Gemini 4 Hydrogen (High)", "gemini-flash-worker-agy"]) {
+    assert.equal(resolvePricingKey(alias), base);
+    assert.equal(resolver.resolveRates(alias, "antigravity")?.pricingKey, base);
+  }
+  assert.equal(resolvePricingKey("gemini-pro-orchestrator-neon"), "gemini-4-neon");
+  assert.equal(resolvePricingKey(null, "Orchestrator (Argon)"), "gemini-4-argon");
+});
+
+test("Antigravity stats, daily and seen models price the raw ID even with a collapsed pricing key", async (context) => {
+  const { createPricingResolver } = require("../shared/pricing.ts");
+  const root = makeTempDir();
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const base = "gemini-4-hydrogen";
+  const audio = `${base}-audio`;
+  const record = makeAgUsageRecord({
+    conversationId: "fixture", at: now - 1000, modelId: `${base}-high`, label: "Gemini 4 Hydrogen",
+    pricingKey: base, input: 1_000_000, output: 0,
+  });
+  const engine = new UsageStatsEngine({
+    dshHome: root, now: () => now, pricer: createPricingResolver({ displayCurrency: "USD" }),
+    antigravityStats: { async allRecords() { return [record]; } },
+  });
+  context.after(() => engine.dispose());
+  assert.equal((await engine.stats({ range: "7d" })).totals.pricedRequests, 1);
+  record.modelId = audio;
+  assert.equal((await engine.daily()).summary.totalCost, null);
+  const stats = await engine.stats({ range: "7d" });
+  assert.equal(stats.totals.requests, 1);
+  assert.equal(stats.totals.pricedRequests, 0);
+  assert.equal(stats.models[0].pricingKey, audio);
+  assert.deepEqual([...(await engine.seenPricingModels()).keys()], [audio]);
+  engine.setPricer(createPricingResolver({ displayCurrency: "USD", overrides: {
+    [audio]: { currency: "USD", input: 17, cached: 0, output: 0 },
+  } }));
+  assert.equal((await engine.daily()).summary.totalCost, 17);
+  record.modelId = "gemini-flash-worker-agy";
+  assert.equal((await engine.stats({ range: "7d" })).models[0].pricingKey, base);
+});
+
+test("Antigravity rows split identical labels by price and merge aliases in either input order", async (context) => {
+  const { createPricingResolver } = require("../shared/pricing.ts");
+  const root = makeTempDir();
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const base = "gemini-4-hydrogen";
+  const audio = `${base}-audio`;
+  const label = "Gemini 4 Hydrogen";
+  const records = [`${base}-high`, "gemini-flash-worker-agy", audio].map((modelId, index) => makeAgUsageRecord({
+    conversationId: `fixture-${index}`, at: now - 1000, modelId, label, pricingKey: base,
+    input: 1_000_000, output: 0,
+  }));
+  const engine = new UsageStatsEngine({
+    dshHome: root, now: () => now, pricer: createPricingResolver({ displayCurrency: "USD" }),
+    antigravityStats: { async allRecords() { return records; } },
+  });
+  context.after(() => engine.dispose());
+  const stats = async (model) => usageStatsSchema.parse(await engine.stats({ range: "7d", model }));
+  const checkFilter = async (model, requests, cost) => {
+    const filtered = await stats(model);
+    const daily = await engine.daily({ model });
+    assert.equal(filtered.totals.requests, requests, model);
+    assert.equal(filtered.totals.cost, cost ?? 0, model);
+    assert.equal(daily.summary.totalRequests, requests, model);
+    assert.equal(daily.summary.totalCost, cost, model);
+  };
+  const initial = await stats();
+  assert.equal(initial.totals.requests, 3);
+  assert.equal(initial.totals.pricedRequests, 2);
+  assert.equal(initial.models.length, 2);
+  const [effortRow, audioRow] = initial.models;
+  assert.notEqual(effortRow.id, audioRow.id);
+  assert.equal(effortRow.pricingKey, base);
+  assert.equal(effortRow.priced, "full");
+  assert.equal(effortRow.requests, 2);
+  assert.equal(audioRow.pricingKey, audio);
+  assert.equal(audioRow.priced, "none");
+  assert.equal(audioRow.requests, 1);
+  await checkFilter(effortRow.id, 2, 3);
+  await checkFilter(audioRow.id, 1, null);
+  records.reverse();
+  assert.deepEqual((await stats()).models, initial.models);
+  engine.setPricer(createPricingResolver({ displayCurrency: "USD", overrides: {
+    [audio]: { currency: "USD", input: 17, cached: 0, output: 0 },
+  } }));
+  const priced = await stats();
+  assert.equal(priced.totals.cost, 20);
+  assert.deepEqual(priced.models.map(row => [row.id, row.pricingKey, row.cost]), [
+    [effortRow.id, base, 3], [audioRow.id, audio, 17],
+  ]);
+  await checkFilter(effortRow.id, 2, 3);
+  await checkFilter(audioRow.id, 1, 17);
+  await checkFilter(label, 3, 20);
+  await checkFilter(`antigravity/${label}`, 3, 20);
+  await checkFilter(`${base}-high`, 1, 1.5);
+  await checkFilter(`antigravity/${audio}`, 1, 17);
+  records[1].label = "Worker";
+  assert.deepEqual((await stats()).models, priced.models);
+  records.reverse();
+  assert.deepEqual((await stats()).models, priced.models);
+});
+
+test("scheduled rates use each call timestamp when a step crosses the effective boundary", async (context) => {
+  const { createPricingResolver } = require("../shared/pricing.ts");
+  const { ANTIGRAVITY_DEFAULT_PRICING } = require("../shared/antigravity/pricing-defaults.ts");
+  const scheduled = ANTIGRAVITY_DEFAULT_PRICING.find((entry) => entry.scheduled?.length);
+  const change = scheduled.scheduled[0];
+  const boundary = Date.parse(change.effectiveFrom);
+  const records = [boundary - 1, boundary].map((at, index) => makeAgUsageRecord({
+    conversationId: `fixture-${index}`, at, modelId: scheduled.key, pricingKey: scheduled.key, input: 1_000_000, output: 0,
+  }));
+  const root = makeTempDir();
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const estimates = [];
+  const engine = new UsageStatsEngine({
+    dshHome: root, now: () => boundary + 1000, pricer: createPricingResolver({ displayCurrency: "USD" }),
+    antigravityStats: {
+      async allRecords() { return records; },
+      weeklyEstimates(account, price) {
+        for (const record of records) {
+          estimates.push(price(record.pricingKey, record.input, record.cached, record.output, record.at));
+        }
+        return [];
+      },
+    },
+  });
+  context.after(() => engine.dispose());
+  assert.equal((await engine.stats({ range: "7d" })).totals.cost, scheduled.rates.input + change.rates.input);
+  assert.equal((await engine.stats({ range: "weekly" })).totals.cost, scheduled.rates.input + change.rates.input);
+  assert.deepEqual(estimates, [
+    { cost: scheduled.rates.input, priced: true },
+    { cost: change.rates.input, priced: true },
+  ]);
+  records[0].at = boundary;
+  assert.equal((await engine.daily()).summary.totalCost, 2 * change.rates.input);
+});
 
 test("[v0.4.2] usage contracts accept the weekly range and email-length account identities", () => {
   assert.equal(usageRangeSchema.parse("weekly"), "weekly");

@@ -74,8 +74,8 @@ export class ActiveEmailReader {
 
   constructor(private readonly read = readActiveEmail) {}
 
-  async observe(at = Date.now()) {
-    if (!this.sample || at - this.sample.at >= 3000) {
+  async observe(at = Date.now(), options?: { fresh?: boolean }) {
+    if (options?.fresh || !this.sample || at - this.sample.at >= 3000) {
       this.sample = { at, result: this.read().then(normalizeEmail).catch(() => null) };
     }
     const sample = this.sample;

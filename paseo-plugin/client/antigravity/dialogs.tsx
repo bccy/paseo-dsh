@@ -553,17 +553,23 @@ export function AccountAgentsDialog({
   );
   const [targetId, setTargetId] = useState<string>(targets[0]?.id ?? "");
   const [mode, setMode] = useState<"after-turn" | "idle-only" | "now">("after-turn");
+  const [confirmedPair, setConfirmedPair] = useState<string | null>(null);
+  const pair = JSON.stringify([account.id, targetId]);
+  const confirmInterrupt = mode === "now" && confirmedPair === pair;
+  const canMigrate = targets.some(entry => entry.id === targetId) && (mode !== "now" || confirmInterrupt);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
     if (!targets.some((entry) => entry.id === targetId)) {
+      setConfirmedPair(null);
       setTargetId(targets[0]?.id ?? "");
     }
   }, [targets, targetId]);
 
   async function onMigrate() {
-    if (!targetId || busy) return;
+    if (!canMigrate || busy) return;
+    setConfirmedPair(null);
     setBusy(true);
     setError("");
     try {
@@ -571,6 +577,7 @@ export function AccountAgentsDialog({
         fromAccountId: account.id,
         toAccountId: targetId,
         mode,
+        ...(confirmInterrupt ? { confirmInterrupt: true } : {}),
       });
       const targetAccount = targets.find((entry) => entry.id === targetId);
       const summary = t("dialog.migrateDone", {
@@ -666,7 +673,10 @@ export function AccountAgentsDialog({
                     value: entry.id,
                     label: [displayLabel(entry.label, t, entry.kind), entry.plan].filter(Boolean).join(" · "),
                   }))}
-                  onValueChange={setTargetId}
+                  onValueChange={value => {
+                    setConfirmedPair(null);
+                    setTargetId(value);
+                  }}
                   disabled={busy}
                 />
                 <SettingsSelect
@@ -678,9 +688,24 @@ export function AccountAgentsDialog({
                     { value: "idle-only", label: t("dialog.migrateModeIdleOnly") },
                     { value: "now", label: t("dialog.migrateModeNow") },
                   ]}
-                  onValueChange={(value) => setMode(value as "after-turn" | "idle-only" | "now")}
+                  onValueChange={(value) => {
+                    setConfirmedPair(null);
+                    setMode(value as "after-turn" | "idle-only" | "now");
+                  }}
                   disabled={busy}
                 />
+                {mode === "now" ? (
+                  <Pressable
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked: confirmInterrupt }}
+                    disabled={busy}
+                    onPress={() => setConfirmedPair(confirmInterrupt ? null : pair)}
+                    style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.xs }}
+                  >
+                    <Icon name={confirmInterrupt ? "CheckSquare" : "Square"} size={16} color={colors.statusDanger} />
+                    <Text style={{ ...font.small, color: colors.foreground, flex: 1 }}>{t("dialog.migrateInterruptAck")}</Text>
+                  </Pressable>
+                ) : null}
               </View>
             )}
           </>
@@ -693,10 +718,11 @@ export function AccountAgentsDialog({
           {agents.length > 0 && targets.length > 0 ? (
             <Button
               colors={colors}
-              variant="primary"
+              variant={mode === "now" ? "danger" : "primary"}
               icon="ArrowLeftRight"
               label={t("dialog.migrateAction")}
               loading={busy}
+              disabled={!canMigrate}
               onPress={() => void onMigrate()}
             />
           ) : null}

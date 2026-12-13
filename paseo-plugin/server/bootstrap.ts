@@ -186,7 +186,14 @@ function retireLegacyBridge(profileDir: string): void {
  * @returns the configured profile name, or `paseo` when unset.
  */
 export function profileName(env: Readonly<Record<string, string | undefined>> = process.env): string {
-  return env["DSH_PASEO_PROFILE"] ?? "paseo";
+  return validateProfileName(env["DSH_PASEO_PROFILE"] ?? "paseo");
+}
+
+export function validateProfileName(name: string): string {
+  if (name === "" || name === "." || name === ".." || name === "node_modules" || /[/\\\0]/.test(name)) {
+    throw new Error(`dsh: invalid profile name ${JSON.stringify(name)} in DSH_PASEO_PROFILE`);
+  }
+  return name;
 }
 
 /**
@@ -205,7 +212,7 @@ export function profileDir(
   profile: string = profileName(),
   home: string = dshHome(),
 ): string {
-  return join(home, "profiles", profile);
+  return join(home, "profiles", validateProfileName(profile));
 }
 
 /**

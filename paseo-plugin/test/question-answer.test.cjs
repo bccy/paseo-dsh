@@ -151,6 +151,14 @@ test("a multi-select answer keeps what no label accounts for as custom text", ()
   });
 });
 
+test("Other keeps an already selected label at the front, including comma labels", () => {
+  const question = { id: "choice", question: "Pick", multiSelect: true, options: [{ label: "A" }, { label: "B, C" }] };
+  for (const custom of ["A", "A, explanation", "A, A,  more"]) {
+    assert.deepEqual(answer(question, `A, ${custom}`), { selected: ["A"], custom });
+  }
+  assert.deepEqual(answer(question, "A, B, C, B, C"), { selected: ["A", "B, C"], custom: "B, C" });
+});
+
 test("a question with no options always answers as typed text", () => {
   const question = { id: "free", question: "Anything else?", header: "Free", options: [] };
   assert.deepEqual(answer(question, "ship it"), { selected: [], custom: "ship it" });
@@ -291,8 +299,11 @@ test("a plain denial answers only its card; deny-and-stop on a child card cancel
   // The two cards share tool-call id "Q1" in the fake scenario; they must still
   // be distinct because each is scoped to the session that asked.
   assert.notEqual(rootCard.request.id, childCard.request.id);
-  assert.equal(rootCard.request.id, `${root}:Q1`);
-  assert.equal(childCard.request.id, `${childScoped}:Q1`);
+  for (const [card, owner] of [[rootCard, root], [childCard, childScoped]]) {
+    const [scope, nonce] = card.request.id.split(":question-card:");
+    assert.equal(scope, `${owner}:Q1`);
+    assert.match(nonce, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  }
 
   // A plain denial carries no interrupt: the card is answered, nothing is canceled.
   await conn.send({

@@ -967,26 +967,10 @@ function todoItems(input: Record<string, unknown>): TodoItem[] | null {
 
 export class TimelineBuilder {
   #activity = new ActivityTimeline();
-  #items = new Map<string, ProviderTimelineItem>();
+  #activityErrorId = 0;
+  #subagentItems = new Map<string, Extract<ProviderTimelineItem, { type: "tool_call" }>>();
   #toolNames = new Map<string, string>();
-  #toolInputs = new Map<string, Record<string, unknown>>();
-  /**
-   * `callId -> jobTitle` for the `job_output` rows that arrived with one.
-   *
-   * Kept beside `#toolInputs`, with the same lifetime and for the same reason:
-   * `tool/result` rebuilds the row's metadata, and the title exists only on the
-   * `tool/call` event the bridge stamped. Without remembering it here the
-   * completed row (the one the user actually sits in front of) would fall back
-   * to the id.
-   *
-   * Deliberately **not** cleared at `turn/end` (unlike `#toolNames`): a
-   * compaction or prune replacement can rewrite a durable `tool/result` node
-   * outside the turn that announced the call, and that replacement rebuilds the
-   * row from the remembered input — it must keep the title for the same reason
-   * it keeps the command. Entries are one per `job_output` call of a live
-   * session and die with the builder.
-   */
-  #toolTitles = new Map<string, string>();
+  #toolCalls = new Map<string, { name: string; input: Record<string, unknown>; jobTitle?: string }>();
   /**
    * The session's current team roster (`name → description`), learned from the
    * `spawn_teammate` / `list_agents` events this builder consumed. A replay
@@ -1018,8 +1002,6 @@ export class TimelineBuilder {
   #subagentAgentMessages = new Map<string, string>();
   /** Last emitted `DshSubagentMetadata` JSON signature per callId (covers replayed calls too). */
   #lastSubagentMetaSignature = new Map<string, string>();
-  /** Earliest observed durable `event.time` per tool callId (for sync duration measurement). */
-  #toolCallTimes = new Map<string, number>();
   /**
    * `turn:step` -> the attempt identities this step has streamed, in order.
    *
@@ -1027,7 +1009,7 @@ export class TimelineBuilder {
    * the same turn/step), and each attempt restarts the snapshot from empty. The
    * position in this list is what suffixes the item id so attempt 2's text does
    * not get appended to attempt 1's row — see {@link #assistantDelta}. Bounded
-   * by the retry policy of one step and dropped with the builder.
+   * by the retry policy of one step and dropped when the turn ends.
    */
   #attempts = new Map<string, string[]>();
   /** commandId -> the command that ran, so `command/done` can title its own row. */
@@ -1047,7 +1029,7 @@ export class TimelineBuilder {
    * forever, and the client pulses a running row without any window, so it
    * blinks for the rest of the session's life and on every replay.
    */
-  #runningTools = new Set<string>();
+  #runningTools = new Map<string, Extract<ProviderTimelineItem, { type: "tool_call" }>>();
   /**
    * `compactionId`s whose completed marker is already out.
    *
@@ -1597,8 +1579,8 @@ export class TimelineBuilder {
 
     const nextMeta = this.#buildSubagentMetadata(tracked);
     const nextSignature = JSON.stringify(nextMeta);
-    const existing = this.#items.get(`tool:${callId}`);
-    if (existing !== undefined && existing.type === "tool_call") {
+    const existing = this.#subagentItems.get(callId);
+    if (existing !== undefined) {
       const existingMeta = isRecord(existing.metadata) ? existing.metadata : {};
       const prevSubagent = existingMeta[DSH_SUBAGENT_METADATA_KEY];
       if (JSON.stringify(prevSubagent) === nextSignature) {
@@ -1612,7 +1594,8 @@ export class TimelineBuilder {
           [DSH_SUBAGENT_METADATA_KEY]: nextMeta as unknown as JsonValue,
         },
       };
-      this.#items.set(updated.id, updated);
+      this.#subagentItems.set(callId, updated);
+      if (updated.status === "running") this.#runningTools.set(callId, updated);
       this.#lastSubagentMetaSignature.set(callId, nextSignature);
       return { callId, metadata: nextMeta, item: updated };
     }
@@ -1714,7 +1697,7 @@ export class TimelineBuilder {
     } catch (error) {
       const message = `${event.type}: ${error instanceof Error ? error.message : String(error)}`;
       this.#warn(message);
-      return this.#put({ type: "error", id: `activity-error:${event.type}:${event.seq ?? this.#items.size}`, message });
+      return this.#put({ type: "error", id: `activity-error:${event.type}:${event.seq ?? `local-${++this.#activityErrorId}`}`, message });
     }
     const eventTime = finiteTime(event.time);
     switch (event.type) {
@@ -1757,7 +1740,7 @@ export class TimelineBuilder {
 
   /** Read the parsed arguments remembered for `callId`, if any. */
   toolInputFor(callId: string): Record<string, unknown> | undefined {
-    return this.#toolInputs.get(callId);
+    return this.#toolCalls.get(callId)?.input;
   }
 
   /**
@@ -1770,6 +1753,10 @@ export class TimelineBuilder {
    * closed row leaves the running set.
    */
   settleRunningTools(): ProviderTimelineItem[] {
+    this.#toolNames.clear();
+    this.#attempts.clear();
+    this.#commands.clear();
+    this.#compactionCommands.clear();
     // A log that stops inside a `/command` bracket never reaches its
     // `command/done`; the goal state row it held is still the goal's state.
     const held = this.#heldGoalRows.splice(0).flatMap((row) => this.#put(row));
@@ -1794,6 +1781,7 @@ export class TimelineBuilder {
    * in flight in this process has not emitted its start yet at replay time.
    */
   settleLoadingCompactions(): ProviderTimelineItem[] {
+    this.#summarizedCompactions.clear();
     const out: ProviderTimelineItem[] = [];
     for (const [compactionId, trigger] of [...this.#loadingCompactions]) {
       this.#loadingCompactions.delete(compactionId);
@@ -1811,11 +1799,11 @@ export class TimelineBuilder {
     // Workflow activity rows are owned by workflow/run-end, not by the tool
     // invocation's turn: a background workflow can outlive that turn. The
     // reserved callId prefix belongs only to ActivityTimeline's synthetic rows.
-    if (item.type === "tool_call" && !item.callId.startsWith("workflow:")) {
-      if (item.status === "running") this.#runningTools.add(item.callId);
+    if (item.type === "tool_call" && item.id === `tool:${item.callId}` && !item.callId.startsWith("workflow:")) {
+      if (item.status === "running") this.#runningTools.set(item.callId, item);
       else this.#runningTools.delete(item.callId);
+      if (isSubagentToolName(item.name)) this.#subagentItems.set(item.callId, item);
     }
-    this.#items.set(item.id, item);
     return [item];
   }
 
@@ -1875,11 +1863,6 @@ export class TimelineBuilder {
         continue;
       }
       const input = parseArguments(block.arguments);
-      this.#toolNames.set(callId, name);
-      this.#toolInputs.set(callId, input);
-      if (eventTime !== undefined && !this.#toolCallTimes.has(callId)) {
-        this.#toolCallTimes.set(callId, eventTime);
-      }
       out.push(...this.#emitToolCall(callId, name, input, undefined, eventTime));
     }
     return out;
@@ -1983,15 +1966,9 @@ export class TimelineBuilder {
       return [];
     }
     const input = parseArguments(data.arguments);
-    this.#toolNames.set(callId, name);
-    this.#toolInputs.set(callId, input);
-    if (eventTime !== undefined && !this.#toolCallTimes.has(callId)) {
-      this.#toolCallTimes.set(callId, eventTime);
-    }
     // The bridge resolved this from DSH's job registry (see
     // {@link JOB_TITLE_METADATA_KEY}); it only ever exists on `tool/call`.
     const jobTitle = stringField(data, "jobTitle");
-    if (jobTitle !== undefined && jobTitle !== "") this.#toolTitles.set(callId, jobTitle);
     // The row only ever opens as running: `#emitToolCall` ignores a repeat for a
     // row that already reached a terminal state, so this cannot undo a finished
     // tool.
@@ -2012,18 +1989,8 @@ export class TimelineBuilder {
     for (const row of imageRows(callId, message?.content)) {
       out.push(...this.#put({ type: "assistant_message", id: row.id, messageId: row.id, text: row.text }));
     }
-    // Where a result learns its tool's name, in order:
-    // 1. the `tool/call` of this turn (`#toolNames`), or
-    // 2. the row already in the timeline.
-    // (2) is what DSH's compaction/prune replacements need. A replacement
-    // rewrites a durable `tool/result` node outside its original call, and this
-    // builder clears `#toolNames` at `turn/end` — but the row it belongs to is
-    // still here, so recovering the name lets the replacement update that row
-    // (its output/text) exactly as it did before names became turn-scoped,
-    // instead of warning about a phantom orphan and dropping the update.
-    const existing = this.#items.get(`tool:${callId}`);
-    const name = this.#toolNames.get(callId) ?? (existing?.type === "tool_call" ? existing.name : undefined);
-    if (name === undefined) {
+    const call = this.#toolCalls.get(callId);
+    if (call === undefined) {
       // Truly orphan: no call this turn *and* no row to complete — a replay
       // window that starts after the call, a compaction/prune replacement whose
       // row is gone, or a producer that never announced one. Creating a row here
@@ -2036,7 +2003,7 @@ export class TimelineBuilder {
       );
       return out;
     }
-    const input = this.#toolInputs.get(callId) ?? {};
+    const { name, input, jobTitle } = call;
     const output = message === undefined ? "" : textOf(message.content);
     const failed = message?.isError === true;
     // A completed team roster dump (or the member a spawn created) refines the
@@ -2064,7 +2031,7 @@ export class TimelineBuilder {
         callId,
         kind: name,
         input,
-        callTime: prev?.callTime ?? this.#toolCallTimes.get(callId),
+        callTime: prev?.callTime,
         resultTime: eventTime,
         output,
         resultMeta: isRecord(data.meta) ? data.meta : undefined,
@@ -2100,7 +2067,7 @@ export class TimelineBuilder {
             carriesTeamRoster(name) ? this.#teamRoster : undefined,
             // The title arrived on the `tool/call`; this snapshot is the one the
             // user reads after the tool finishes, so it must carry it too.
-            this.#toolTitles.get(callId),
+            jobTitle,
             dshSubagent,
           ),
           // DSH's structured failure identity (`HarnessError.code` /
@@ -2160,7 +2127,8 @@ export class TimelineBuilder {
     //
     // A failed one is *not* dropped: Paseo's marker has no failure state, so the
     // failed row is the only place the error can be read. Fail loud.
-    if (!failed && this.#compactionCommands.has(commandId)) return [];
+    const compacted = this.#compactionCommands.delete(commandId);
+    if (!failed && compacted) return [];
     const line = `/${name}`;
     return this.#put({
       type: "tool_call",
@@ -2265,7 +2233,9 @@ export class TimelineBuilder {
       );
     }
     const sourceCommandId = stringField(data, "sourceCommandId");
-    if (sourceCommandId !== undefined) this.#compactionCommands.add(sourceCommandId);
+    if (sourceCommandId !== undefined && (phase !== "end" || this.#commands.has(sourceCommandId))) {
+      this.#compactionCommands.add(sourceCommandId);
+    }
     // `turn === null` is DSH's structural marker for a manual transaction; a
     // missing `turn` is a malformed event, not a manual one.
     const trigger = sourceCommandId !== undefined || data.turn === null ? "manual" : "auto";
@@ -2303,18 +2273,8 @@ export class TimelineBuilder {
     // `reason.kind === "aborted"`, which used to fall through here and leave the
     // row `running` forever — the client pulses a running row unconditionally.
     const out = this.#cancelRunningTools();
-    // Names belong to the turn that taught them, so they cannot leak into a
-    // later turn whose own `tool/call` is outside a replay window. Rows stay:
-    // `#items` is what replays and de-duplicates them.
-    //
-    // Inputs deliberately stay too. They are only ever read together with a
-    // name, and a result that gets its name from its existing row (a
-    // compaction/prune replacement) needs that row's *original* arguments to
-    // rebuild its detail — otherwise the replacement would update the output but
-    // blank the command/path in the row's head. A `tool/call` always overwrites
-    // its own input before its own result, so a stale entry can never be used
-    // for a call this turn announced.
     this.#toolNames.clear();
+    this.#attempts.clear();
     const reason = isRecord(data.reason) ? data.reason : undefined;
     // `"error"` is the one failure reason that carries a message to show; the
     // other failure kinds (`max-tokens`, `blocked`, `interrupted`) have none and
@@ -2332,9 +2292,7 @@ export class TimelineBuilder {
   /** Close out tool calls whose result never arrived. */
   #cancelRunningTools(): ProviderTimelineItem[] {
     const out: ProviderTimelineItem[] = [];
-    for (const callId of [...this.#runningTools]) {
-      const previous = this.#items.get(`tool:${callId}`);
-      if (previous === undefined || previous.type !== "tool_call") continue;
+    for (const [callId, previous] of this.#runningTools) {
       const tracked = this.#subagentCalls.get(callId);
       if (tracked !== undefined) {
         tracked.canceled = true;
@@ -2373,12 +2331,10 @@ export class TimelineBuilder {
     jobTitle?: string,
     eventTime?: number,
   ): ProviderTimelineItem[] {
-    const previous = this.#items.get(`tool:${callId}`);
-    if (
-      previous !== undefined &&
-      previous.type === "tool_call" &&
-      previous.status !== "running"
-    ) {
+    const previous = this.#toolCalls.get(callId);
+    this.#toolNames.set(callId, name);
+    this.#toolCalls.set(callId, { name, input, jobTitle: jobTitle || previous?.jobTitle });
+    if (previous !== undefined && !this.#runningTools.has(callId)) {
       // A duplicate or replayed `tool/call` for a tool that already finished.
       // Rebuilding the row would reset it to running and, because the detail is
       // rebuilt from the input alone, drop the output it already carries.
@@ -2394,7 +2350,7 @@ export class TimelineBuilder {
         callId,
         kind: name,
         input,
-        callTime: prev?.callTime ?? eventTime ?? this.#toolCallTimes.get(callId),
+        callTime: prev?.callTime ?? eventTime,
         failed: false,
         canceled: false,
         completed: false,

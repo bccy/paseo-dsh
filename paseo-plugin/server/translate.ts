@@ -20,8 +20,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { paseoHome } from "./antigravity/paths";
-import { dshHome } from "./bootstrap";
+import { dshHome, profileName } from "./bootstrap";
 import { needsChineseTranslation, splitTranslationChunks } from "../shared/translate-text";
 
 const MAX_CACHE_ENTRIES = 600;
@@ -29,6 +30,7 @@ const MAX_CONCURRENT_REQUESTS = 8;
 const MAX_QUEUE_SIZE = 64;
 const QUEUE_WAIT_TIMEOUT_MS = 15_000;
 const DSH_TIMEOUT_MS = 12_000;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
 const DSH_SINGLE_SHOT_MAX_CHARS = 1_600;
 const DSH_CHUNK_MAX_CHARS = 1_100;
 const DSH_CHUNK_CONCURRENCY = 4;
@@ -54,12 +56,42 @@ const CJK_RE = /[\u3400-\u9fff]/u;
 export const TRANSLATION_AGENT_ID = "dsh-paseo-translate";
 const TRANSLATION_USER_AGENT = `${TRANSLATION_AGENT_ID}/1.0`;
 
-function defaultCacheFile(): string {
-  return path.join(paseoHome(), "plugin-data", "dsh-paseo", "thinking-translations.json");
+async function ensurePrivateDirectory(directory: string, managed: boolean): Promise<void> {
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  if (!managed || process.platform === "win32") return;
+  const handle = await fs.open(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    if (((await handle.stat()).mode & 0o777) !== 0o700) await handle.chmod(0o700);
+  } finally {
+    await handle.close();
+  }
 }
 
-function defaultToolLabelCacheFile(): string {
-  return path.join(paseoHome(), "plugin-data", "dsh-paseo", "mcp-tool-labels.json");
+async function readPrivateCache(file: string, managed: boolean): Promise<string> {
+  if (managed) await ensurePrivateDirectory(path.dirname(file), true);
+  const handle = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Invalid translation cache file");
+    if (process.platform !== "win32" && (stat.mode & 0o777) !== 0o600) await handle.chmod(0o600);
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+async function savePrivateCache(file: string, managed: boolean, entries: Map<string, string>): Promise<void> {
+  await ensurePrivateDirectory(path.dirname(file), managed);
+  const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+  let written = false;
+  try {
+    await fs.writeFile(tmp, JSON.stringify(Object.fromEntries(entries)), { mode: 0o600, flag: "wx" });
+    written = true;
+    await fs.rename(tmp, file);
+  } catch (error) {
+    if (written || (error as NodeJS.ErrnoException)?.code !== "EEXIST") await fs.unlink(tmp).catch(() => undefined);
+    throw error;
+  }
 }
 
 /** Validate and normalize a short Chinese tool-label translation from the model. */
@@ -304,7 +336,47 @@ interface QueuedTranslationWaiter {
   priority: boolean;
 }
 
+interface DshTranslationChoice {
+  finish_reason?: unknown;
+  message?: { content?: unknown };
+}
+
+const NodeAbortSignal = AbortSignal as typeof AbortSignal & {
+  any(signals: AbortSignal[]): AbortSignal;
+};
+
+function checkActive(signal: AbortSignal): void {
+  if (signal.aborted) throw new Error("Translation cancelled");
+}
+
+async function readTranslationJson(response: Response, signal: AbortSignal): Promise<unknown> {
+  if (!response.body) return response.json();
+  const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener("abort", cancel, { once: true });
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      checkActive(signal);
+      if (done) break;
+      length += value.byteLength;
+      if (length > MAX_RESPONSE_BYTES) {
+        cancel();
+        throw new Error("Translation response too large");
+      }
+      chunks.push(value);
+    }
+    return JSON.parse(Buffer.concat(chunks, length).toString("utf8"));
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
+
 export class ThinkingTranslator {
+  private readonly cacheDir = path.join(paseoHome(), "plugin-data", "dsh-paseo");
   private readonly cacheFile: string;
   private readonly toolLabelCacheFile: string;
   private readonly fetchImpl: typeof fetch;
@@ -318,6 +390,7 @@ export class ThinkingTranslator {
   private activeRequests = 0;
   private readonly toolLabelQueue: QueuedTranslationWaiter[] = [];
   private activeToolLabelRequests = 0;
+  private flushChain: Promise<void> = Promise.resolve();
   private toolLabelFlushChain: Promise<void> = Promise.resolve();
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
@@ -325,16 +398,19 @@ export class ThinkingTranslator {
   private toolLabelLoadPromise: Promise<void> | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private toolLabelSaveTimer: ReturnType<typeof setTimeout> | null = null;
-  private flushSeq = 0;
   private endpointCache: { at: number; value: DshEndpoint | null } | null = null;
-  private disposed = false;
+  private readonly lifetime = new AbortController();
+
+  private get disposed(): boolean {
+    return this.lifetime.signal.aborted;
+  }
 
   constructor(options: ThinkingTranslatorOptions = {}) {
-    this.cacheFile = options.cacheFile ?? defaultCacheFile();
-    this.toolLabelCacheFile = options.toolLabelCacheFile ?? defaultToolLabelCacheFile();
+    this.cacheFile = options.cacheFile ?? path.join(this.cacheDir, "thinking-translations.json");
+    this.toolLabelCacheFile = options.toolLabelCacheFile ?? path.join(this.cacheDir, "mcp-tool-labels.json");
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.dshHomeDir = options.dshHomeDir === undefined ? dshHome() : options.dshHomeDir;
-    this.profile = options.profile ?? (process.env.DSH_PROFILE?.trim() || "paseo");
+    this.profile = options.profile ?? profileName();
     this.allowPublicFallback =
       options.allowPublicFallback ?? process.env.PASEO_DSH_ALLOW_PUBLIC_TRANSLATE === "1";
   }
@@ -342,8 +418,7 @@ export class ThinkingTranslator {
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return;
     if (!this.loadPromise) {
-      this.loadPromise = fs
-        .readFile(this.cacheFile, "utf8")
+      this.loadPromise = readPrivateCache(this.cacheFile, path.dirname(this.cacheFile) === this.cacheDir)
         .then((raw) => {
           const parsed = JSON.parse(raw) as unknown;
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -389,14 +464,11 @@ export class ThinkingTranslator {
     this.saveTimer.unref?.();
   }
 
-  async flushCache(): Promise<void> {
-    const dir = path.dirname(this.cacheFile);
-    await fs.mkdir(dir, { recursive: true });
-    const payload = JSON.stringify(Object.fromEntries(this.cache.entries()));
-    this.flushSeq += 1;
-    const tmp = `${this.cacheFile}.${process.pid}.${Date.now()}.${this.flushSeq}.tmp`;
-    await fs.writeFile(tmp, payload, "utf8");
-    await fs.rename(tmp, this.cacheFile);
+  flushCache(): Promise<void> {
+    const next = this.flushChain.then(() =>
+      savePrivateCache(this.cacheFile, path.dirname(this.cacheFile) === this.cacheDir, this.cache));
+    this.flushChain = next.catch(() => undefined);
+    return next;
   }
 
   private async runWithSlot<T>(task: () => Promise<T>, priority = false): Promise<T> {
@@ -449,16 +521,19 @@ export class ThinkingTranslator {
           this.queue.push(waiter);
         }
       });
+    } else {
+      this.activeRequests += 1;
     }
-    this.activeRequests += 1;
     try {
+      checkActive(this.lifetime.signal);
       return await task();
     } finally {
-      this.activeRequests -= 1;
       const next = this.queue.shift();
       if (next) {
         clearTimeout(next.timer);
         next.resolve();
+      } else {
+        this.activeRequests -= 1;
       }
     }
   }
@@ -474,20 +549,83 @@ export class ThinkingTranslator {
     return value;
   }
 
-  private async fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  private async fetchJsonWithTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+    operation: string,
+    parent: AbortSignal = this.lifetime.signal,
+  ): Promise<{ status: number; ok: boolean; payload?: unknown }> {
+    checkActive(parent);
     const controller = new AbortController();
+    const signal = NodeAbortSignal.any([parent, controller.signal]);
+    const deadline = Date.now() + timeoutMs;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
+    let receivedHeaders = false;
     try {
-      return await this.fetchImpl(url, { ...init, signal: controller.signal });
+      const response = await this.fetchImpl(url, { ...init, signal });
+      receivedHeaders = true;
+      checkActive(signal);
+      const status = Number.isInteger(response.status) ? response.status : 0;
+      if (!response.ok) {
+        await response.body?.cancel?.();
+        checkActive(signal);
+        return { ok: false, status };
+      }
+      const payload = await readTranslationJson(response, signal);
+      if (Date.now() >= deadline) controller.abort();
+      checkActive(signal);
+      return { ok: true, status, payload };
+    } catch {
+      checkActive(parent);
+      if (controller.signal.aborted) throw new Error(`${operation} timed out`);
+      throw new Error(`${operation} ${receivedHeaders ? "invalid response" : "request failed"}`);
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  private async requestDshTranslation(
+    endpoint: DshEndpoint,
+    body: string,
+    timeoutMs: number,
+    operation: string,
+    signal: AbortSignal = this.lifetime.signal,
+  ): Promise<DshTranslationChoice | undefined> {
+    for (let attempt = 0; ; attempt += 1) {
+      const response = await this.fetchJsonWithTimeout(
+        `${endpoint.baseURL}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${endpoint.apiKey}`,
+            "User-Agent": TRANSLATION_USER_AGENT,
+            "X-Session-Id": TRANSLATION_AGENT_ID,
+            "X-Magpie-Session": TRANSLATION_AGENT_ID,
+          },
+          body,
+        },
+        timeoutMs,
+        operation,
+        signal,
+      );
+      if (response.ok) {
+        const payload = response.payload as { choices?: DshTranslationChoice[] };
+        return payload?.choices?.[0];
+      }
+      if (attempt > 0 || !DSH_TRANSIENT_STATUSES.has(response.status)) {
+        throw new Error(`${operation} HTTP ${response.status}`);
+      }
+      await delay(DSH_TRANSIENT_RETRY_DELAY_MS, undefined, { signal });
     }
   }
 
   private async translateChunkWithDsh(
     endpoint: DshEndpoint,
     text: string,
+    signal?: AbortSignal,
   ): Promise<{ translated: string; truncated: boolean }> {
     const requestBody = JSON.stringify({
       model: endpoint.model,
@@ -502,38 +640,7 @@ export class ThinkingTranslator {
       ],
     });
 
-    let response: Response | null = null;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      response = await this.fetchWithTimeout(
-        `${endpoint.baseURL}/chat/completions`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${endpoint.apiKey}`,
-            "User-Agent": TRANSLATION_USER_AGENT,
-            "X-Session-Id": TRANSLATION_AGENT_ID,
-            "X-Magpie-Session": TRANSLATION_AGENT_ID,
-          },
-          body: requestBody,
-        },
-        DSH_TIMEOUT_MS,
-      );
-      if (response.ok || attempt === 1 || !DSH_TRANSIENT_STATUSES.has(response.status)) {
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, DSH_TRANSIENT_RETRY_DELAY_MS));
-    }
-    if (!response || !response.ok) {
-      throw new Error(`DSH translation HTTP ${response?.status ?? "unknown"}`);
-    }
-    const payload = (await response.json()) as {
-      choices?: Array<{
-        finish_reason?: unknown;
-        message?: { content?: unknown };
-      }>;
-    };
-    const choice = payload?.choices?.[0];
+    const choice = await this.requestDshTranslation(endpoint, requestBody, DSH_TIMEOUT_MS, "DSH translation", signal);
     const content = choice?.message?.content;
     if (typeof content !== "string" || !content.trim()) {
       throw new Error("DSH translation returned empty content");
@@ -562,19 +669,29 @@ export class ThinkingTranslator {
 
     if (pendingIndices.length > 0) {
       let cursor = 0;
+      const batch = new AbortController();
+      const signal = NodeAbortSignal.any([this.lifetime.signal, batch.signal]);
+      let failure: unknown;
       const workerCount = Math.min(DSH_CHUNK_CONCURRENCY, pendingIndices.length);
       const workers = Array.from({ length: workerCount }, async () => {
-        while (cursor < pendingIndices.length) {
-          const idx = pendingIndices[cursor]!;
-          cursor += 1;
-          const chunkResult = await this.translateChunkWithDsh(endpoint, pieces[idx]!);
-          if (chunkResult.truncated) {
-            throw new Error("DSH translation output truncated");
+        try {
+          while (!signal.aborted && cursor < pendingIndices.length) {
+            const idx = pendingIndices[cursor]!;
+            cursor += 1;
+            const chunkResult = await this.translateChunkWithDsh(endpoint, pieces[idx]!, signal);
+            if (chunkResult.truncated) throw new Error("DSH translation output truncated");
+            translatedPieces[idx] = chunkResult.translated;
           }
-          translatedPieces[idx] = chunkResult.translated;
+        } catch (error) {
+          if (!batch.signal.aborted) {
+            failure = error;
+            batch.abort();
+          }
         }
       });
       await Promise.all(workers);
+      if (batch.signal.aborted) throw failure;
+      checkActive(signal);
     }
 
     let combined = "";
@@ -617,22 +734,23 @@ export class ThinkingTranslator {
     timeoutMs: number = MYMEMORY_TIMEOUT_MS,
   ): Promise<string> {
     const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(chunk)}&langpair=en|${encodeURIComponent(target)}`;
-    const response = await this.fetchWithTimeout(
+    const response = await this.fetchJsonWithTimeout(
       url,
       { headers: { Accept: "application/json" } },
       timeoutMs,
+      "MyMemory",
     );
     if (!response.ok) {
       throw new Error(`MyMemory HTTP ${response.status}`);
     }
-    const payload = (await response.json()) as {
+    const payload = response.payload as {
       responseStatus?: unknown;
       responseData?: { translatedText?: unknown };
     };
     const status = Number(payload?.responseStatus);
     const raw = payload?.responseData?.translatedText;
     if (status !== 200 || typeof raw !== "string") {
-      throw new Error(`MyMemory status ${String(payload?.responseStatus ?? "unknown")}`);
+      throw new Error(`MyMemory status ${Number.isInteger(status) ? status : "unknown"}`);
     }
     const decoded = decodeHtmlEntities(raw).trim();
     if (!decoded || MYMEMORY_WARNING_RE.test(decoded)) {
@@ -655,7 +773,7 @@ export class ThinkingTranslator {
       if (remaining <= 0) {
         throw new Error("MyMemory translation budget exceeded");
       }
-      const chunkTimeout = Math.max(100, Math.min(MYMEMORY_TIMEOUT_MS, remaining));
+      const chunkTimeout = Math.min(MYMEMORY_TIMEOUT_MS, remaining);
       translatedPieces.push(await this.translateChunkMyMemory(piece, target, chunkTimeout));
     }
     let combined = "";
@@ -690,7 +808,7 @@ export class ThinkingTranslator {
           this.remember(entryHash, translated);
           return { translated, cached: false, provider: "dsh" };
         } catch (error) {
-          if (!this.allowPublicFallback) {
+          if (this.disposed || !this.allowPublicFallback) {
             throw error instanceof Error ? error : new Error("DSH translation failed");
           }
           // Explicitly opted-in fallback to MyMemory when the DSH endpoint fails.
@@ -712,8 +830,7 @@ export class ThinkingTranslator {
   private async ensureToolLabelsLoaded(): Promise<void> {
     if (this.toolLabelLoaded) return;
     if (!this.toolLabelLoadPromise) {
-      this.toolLabelLoadPromise = fs
-        .readFile(this.toolLabelCacheFile, "utf8")
+      this.toolLabelLoadPromise = readPrivateCache(this.toolLabelCacheFile, path.dirname(this.toolLabelCacheFile) === this.cacheDir)
         .then((raw) => {
           const parsed = JSON.parse(raw) as unknown;
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -755,19 +872,11 @@ export class ThinkingTranslator {
     this.toolLabelSaveTimer.unref?.();
   }
 
-  async flushToolLabelCache(): Promise<void> {
-    const run = async (): Promise<void> => {
-      const dir = path.dirname(this.toolLabelCacheFile);
-      await fs.mkdir(dir, { recursive: true });
-      const payload = JSON.stringify(Object.fromEntries(this.toolLabelCache.entries()));
-      this.flushSeq += 1;
-      const tmp = `${this.toolLabelCacheFile}.${process.pid}.${Date.now()}.${this.flushSeq}.tmp`;
-      await fs.writeFile(tmp, payload, "utf8");
-      await fs.rename(tmp, this.toolLabelCacheFile);
-    };
-    const next = this.toolLabelFlushChain.then(run, run);
+  flushToolLabelCache(): Promise<void> {
+    const next = this.toolLabelFlushChain.then(() =>
+      savePrivateCache(this.toolLabelCacheFile, path.dirname(this.toolLabelCacheFile) === this.cacheDir, this.toolLabelCache));
     this.toolLabelFlushChain = next.catch(() => undefined);
-    await next;
+    return next;
   }
 
   private async runWithToolLabelSlot<T>(task: () => Promise<T>): Promise<T> {
@@ -792,16 +901,19 @@ export class ThinkingTranslator {
         waiter.timer.unref?.();
         this.toolLabelQueue.push(waiter);
       });
+    } else {
+      this.activeToolLabelRequests += 1;
     }
-    this.activeToolLabelRequests += 1;
     try {
+      checkActive(this.lifetime.signal);
       return await task();
     } finally {
-      this.activeToolLabelRequests -= 1;
       const next = this.toolLabelQueue.shift();
       if (next) {
         clearTimeout(next.timer);
         next.resolve();
+      } else {
+        this.activeToolLabelRequests -= 1;
       }
     }
   }
@@ -821,35 +933,9 @@ export class ThinkingTranslator {
         { role: "user", content: promptInput },
       ],
     });
-    let response: Response | null = null;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      response = await this.fetchWithTimeout(
-        `${endpoint.baseURL}/chat/completions`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${endpoint.apiKey}`,
-            "User-Agent": TRANSLATION_USER_AGENT,
-            "X-Session-Id": TRANSLATION_AGENT_ID,
-            "X-Magpie-Session": TRANSLATION_AGENT_ID,
-          },
-          body: requestBody,
-        },
-        TOOL_LABEL_TIMEOUT_MS,
-      );
-      if (response.ok || attempt === 1 || !DSH_TRANSIENT_STATUSES.has(response.status)) {
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, DSH_TRANSIENT_RETRY_DELAY_MS));
-    }
-    if (!response || !response.ok) {
-      throw new Error(`DSH tool-label translation HTTP ${response?.status ?? "unknown"}`);
-    }
-    const payload = (await response.json()) as {
-      choices?: Array<{ finish_reason?: unknown; message?: { content?: unknown } }>;
-    };
-    const choice = payload?.choices?.[0];
+    const choice = await this.requestDshTranslation(
+      endpoint, requestBody, TOOL_LABEL_TIMEOUT_MS, "DSH tool-label translation",
+    );
     if (choice?.finish_reason === "length") {
       throw new Error("DSH tool-label translation truncated by max_tokens");
     }
@@ -859,7 +945,7 @@ export class ThinkingTranslator {
     }
     const clean = sanitizeTranslatedToolLabel(content);
     if (clean === null) {
-      throw new Error(`Invalid translated tool label: ${content.slice(0, 40)}`);
+      throw new Error("Invalid translated tool label");
     }
     return clean;
   }
@@ -899,8 +985,8 @@ export class ThinkingTranslator {
     return promise;
   }
 
-  dispose(): void {
-    this.disposed = true;
+  async dispose(): Promise<void> {
+    this.lifetime.abort();
     while (this.queue.length > 0) {
       const waiter = this.queue.shift();
       if (waiter) {
@@ -925,5 +1011,6 @@ export class ThinkingTranslator {
       this.toolLabelSaveTimer = null;
       void this.flushToolLabelCache().catch(() => undefined);
     }
+    await Promise.allSettled([...this.inflight.values(), this.flushChain, this.toolLabelFlushChain]);
   }
 }

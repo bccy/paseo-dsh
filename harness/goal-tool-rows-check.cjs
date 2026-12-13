@@ -39,6 +39,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { createRequire } = require("node:module");
 const build = require("./plugin-build.cjs").resolvePluginBuild(undefined, ".dbg-goal-tool-rows");
+process.env.DSH_PASEO_LANG = "zh-CN";
 const { TimelineBuilder } = require(join(build, "server/timeline.js"));
 const req = createRequire(join(build, "index.server.js"));
 const { ProviderEventSchema } = req("@getpaseo/plugin/server/provider");

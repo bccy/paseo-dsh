@@ -397,10 +397,7 @@ export function jobStopAnswer(
   text: JobStopText,
 ): JobStopStates {
   const current = states[jobId];
-  if (current === undefined) return states;
-  if (result.ok) {
-    return current.pending ? states : { ...states, [jobId]: { pending: true } };
-  }
+  if (!current?.pending || result.ok) return states;
   const note = jobStopRefusalNote(result.error, text);
   return { ...states, [jobId]: { pending: false, ...(note === undefined ? {} : { note }) } };
 }

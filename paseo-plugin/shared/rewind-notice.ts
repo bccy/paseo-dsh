@@ -120,6 +120,7 @@ export interface RewindCopy {
   filesNoCounts: string;
   /** Title of the existing partial-failure notice row. */
   failureTitle: string;
+  maintenanceTitle: string;
   /** The profile composes no `sessions` service: the marker cannot be logged. */
   persistenceNoStore: string;
   /**
@@ -213,6 +214,7 @@ export const REWIND_COPY: Readonly<Record<RewindLocale, RewindCopy>> = Object.fr
     filesNoFiles: "No files changed after this message; nothing to restore",
     filesNoCounts: "Files restored",
     failureTitle: "File rollback incomplete",
+    maintenanceTitle: "Files restored with a snapshot maintenance error",
     persistenceNoStore:
       "Rewind needs a durable session store, and this profile composes none (no `sessions` service); this rewind was not written to disk, and no files or delegated turns were touched.",
     persistenceFlushFailed: (detail: string) =>
@@ -233,6 +235,7 @@ export const REWIND_COPY: Readonly<Record<RewindLocale, RewindCopy>> = Object.fr
     filesNoFiles: "这条消息之后没有改动文件，无需恢复",
     filesNoCounts: "文件已恢复",
     failureTitle: "文件回退未完成",
+    maintenanceTitle: "文件已回退，快照维护未完成",
     persistenceNoStore:
       "撤回需要持久化的会话存储，但当前 profile 没有会话服务（sessions）；本次撤回没有落盘，文件与子代理均未改动。",
     persistenceFlushFailed: (detail: string) =>
@@ -315,7 +318,7 @@ export function rewindNoticeTone(message: string): RewindTone | undefined {
   const title = message.split("\n", 1)[0] ?? "";
   for (const locale of Object.keys(REWIND_COPY) as RewindLocale[]) {
     const copy = REWIND_COPY[locale];
-    if (title === copy.failureTitle) return "warning";
+    if (title === copy.failureTitle || title === copy.maintenanceTitle) return "warning";
     if (title === copy.conversation) return "success";
     if (title === copy.bothNoFiles || title === copy.filesNoFiles) return "success";
     if (title === copy.bothNoCounts || title === copy.filesNoCounts) return "success";

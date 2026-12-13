@@ -153,8 +153,6 @@ export interface AgentSubscriptionHost<D, Answer> {
     onEnd: (error?: Error) => void,
     signal: AbortSignal,
   ): void;
-  /** One more directory page, only when the first snapshot said there is one. */
-  listAgentPage(cursor: string): Promise<PillAgentPage>;
   addAgent(agent: PillAgent): void;
   /** An agent the pill already serves changed (status, metadata, title…). */
   updateAgent(agent: PillAgent): void;
@@ -170,6 +168,7 @@ export interface AgentSubscriptionHost<D, Answer> {
    * half-published.
    */
   project(agentId: string, answer: Answer): PillReadResult<D>;
+  forget?(agentId: string): void;
   /**
    * Which error codes mean "waiting cannot help".
    *
@@ -214,8 +213,10 @@ export interface AgentSubscriptionHost<D, Answer> {
 
 /** The controller a pill drives from its agent subscription. */
 export interface AgentSubscriptions {
-  /** The first page of an agent-directory snapshot; fetches the rest itself. */
-  applySnapshot(page: PillAgentPage): Promise<void>;
+  snapshotAgent(agent: PillAgent, changed: boolean): void;
+  beginSnapshot?(): void;
+  pageApplied?(): void;
+  disconnected?(): void;
   upsert(agent: PillAgent): void;
   drop(agentId: string): void;
   dispose(): void;
@@ -273,23 +274,7 @@ export function createAgentSubscriptions<D, Answer>(
       try { host.onError(`${host.pillLabel} observer failed`, error); } catch { /* isolated observer */ }
     }
   };
-  /**
-   * Agent ids changed by a live update while a snapshot is still paginating.
-   * Later pages describe an older directory: they must neither undo a removal
-   * nor overwrite a live metadata/workspace change. Live upserts reconcile on
-   * their own and join `inflightListed`; a new snapshot clears this exclusion.
-   */
-  const tombstones = new Set<string>();
-  let generation = 0;
   let disposed = false;
-
-  /**
-   * The agent ids the **in-flight** directory snapshot has listed so far, if
-   * any. `upsert` adds to it (see `applySnapshot`'s removal diff): an agent the
-   * host pushes while the snapshot is still paginating is newer than the pages
-   * already read, so it must not be mistaken for one the snapshot dropped.
-   */
-  let inflightListed: Set<string> | undefined;
 
   /** Hand one answer to the host, unless it is the same answer it already has. */
   const publishIfChanged = (entry: Entry<D, Answer>, state: PillViewState<D>): void => {
@@ -341,6 +326,7 @@ export function createAgentSubscriptions<D, Answer>(
     entry.live = false;
     entry.controller.abort();
     if (current) {
+      host.forget?.(entry.agentId);
       observe(observer => observer.remove(entry.agentId));
       host.removeAgent(entry.agentId, reason, error);
     }
@@ -485,95 +471,18 @@ export function createAgentSubscriptions<D, Answer>(
   };
 
   return {
-    async applySnapshot(page: PillAgentPage): Promise<void> {
+    snapshotAgent(agent, changed) {
       if (disposed) return;
-      const mine = ++generation;
-      tombstones.clear();
-      /**
-       * Every agent the snapshot lists, across all of its pages. It is also the
-       * retention set the diff at the end reads.
-       *
-       * A snapshot is a **refresh of the directory, not a teardown of every
-       * pill**: an entry survives while the snapshot still lists it, so its host
-       * registration, its subscription and its remembered state all survive too.
-       * Removal is a diff — the old teardown path made a reconnect show a
-       * completed pill the user had already closed (docs/GOAL.md, 2026-11-09).
-       */
-      const listed = new Set<string>();
-      inflightListed = listed;
-      const registerPage = (one: PillAgentPage): void => {
-        for (const { agent } of one.entries) {
-          if (!tombstones.has(agent.id)) {
-            listed.add(agent.id);
-            reviveTerminal(agent.id);
-            register(agent);
-          }
-          // A snapshot is also how an interrupted subscription comes back: the
-          // host has just re-described the world, so reopening is a fresh
-          // attempt, not a retry timer. A live upsert wins over this page's
-          // metadata, but must not suppress recovery of its current entry.
-          // Removed/ineligible agents have no entry; terminal entries stay stopped.
-          const entry = agents.get(agent.id);
-          if (entry !== undefined && entry.ended) open(entry);
-        }
-      };
-      try {
-        registerPage(page);
-        let hasMore = page.pageInfo?.hasMore === true;
-        let cursor = page.pageInfo?.nextCursor ?? null;
-        let pages = 0;
-        while (hasMore && cursor !== null) {
-          if (disposed || mine !== generation) return;
-          if (pages >= MAX_AGENT_DIRECTORY_PAGES) {
-            host.onError(`agent directory pagination did not terminate; the ${host.pillLabel} sees only the first pages`);
-            return;
-          }
-          let nextPage: PillAgentPage;
-          try {
-            nextPage = await host.listAgentPage(cursor);
-          } catch (error) {
-            if (!disposed && mine === generation) host.onError("could not read the next page of agents", error);
-            return;
-          }
-          if (disposed || mine !== generation) return;
-          registerPage(nextPage);
-          hasMore = nextPage.pageInfo?.hasMore === true;
-          cursor = nextPage.pageInfo?.nextCursor ?? null;
-          pages += 1;
-        }
-        if (disposed || mine !== generation) return;
-        if (hasMore && cursor === null) {
-          // An incomplete snapshot is not evidence that any agent left: the rest
-          // of the directory was never read. Keep every pill and say so.
-          host.onError("agent directory reported more pages without a next cursor");
-          return;
-        }
-      } finally {
-        // Only this snapshot may close its own window: a newer one already
-        // installed its own set, and the `upsert`s it is collecting belong to
-        // that one.
-        if (inflightListed === listed) inflightListed = undefined;
+      if (!changed) {
+        reviveTerminal(agent.id);
+        register(agent);
       }
-      // Only now, with the whole directory in hand, is "not listed" a removal.
-      for (const agentId of [...agents.keys()]) {
-        if (listed.has(agentId)) continue;
-        const entry = agents.get(agentId);
-        if (entry !== undefined) remove(entry, "gone");
-      }
+      const entry = agents.get(agent.id);
+      if (entry?.ended) open(entry);
     },
-
-    upsert(agent: PillAgent): void {
-      // A host push can land while a snapshot is still paginating. That agent is
-      // newer than the pages already read, so it joins the retention set; without
-      // this the diff at the end of the snapshot would remove a pill the host
-      // just told us about, for an agent that is still there.
-      inflightListed?.add(agent.id);
-      if (inflightListed !== undefined) tombstones.add(agent.id);
-      register(agent);
-    },
+    upsert: register,
 
     drop(agentId: string): void {
-      tombstones.add(agentId);
       const entry = agents.get(agentId);
       if (entry === undefined) return;
       remove(entry, "gone");
@@ -582,6 +491,143 @@ export function createAgentSubscriptions<D, Answer>(
     dispose(): void {
       disposed = true;
       removeAll();
+    },
+  };
+}
+
+export function canRetryDirectoryError(error: unknown): boolean {
+  return !isPermissionDeniedError(error)
+    && !(error instanceof Error && error.message === "Update the host to use background workspaces.");
+}
+
+export function createAgentDirectory(host: {
+  listAgentPage(cursor: string, signal: AbortSignal): Promise<PillAgentPage>;
+  retryDelayMs?: number;
+  onError(message: string, error?: unknown): void;
+  pillLabel: string;
+}) {
+  const consumers = new Set<AgentSubscriptions>();
+  const current = new Map<string, PillAgent>();
+  let pending: { changed: Set<string>; controller: AbortController } | undefined;
+  let disposed = false;
+
+  const cancelSnapshot = () => {
+    const previous = pending;
+    pending = undefined;
+    previous?.controller.abort();
+  };
+
+  const readPage = async (cursor: string, signal: AbortSignal) => {
+    let delay = host.retryDelayMs ?? 1000;
+    while (!signal.aborted) {
+      try {
+        return await host.listAgentPage(cursor, signal);
+      } catch (error) {
+        if (signal.aborted) return;
+        host.onError("could not read the next page of agents", error);
+        if (signal.aborted || !canRetryDirectoryError(error)) return;
+        await new Promise<void>(resolve => {
+          const resume = () => {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", resume);
+            resolve();
+          };
+          const timer = setTimeout(resume, delay);
+          signal.addEventListener("abort", resume, { once: true });
+        });
+        delay = Math.min(delay * 2, 30_000);
+      }
+    }
+  };
+
+  const send = (consumer: AgentSubscriptions, deliver: (target: AgentSubscriptions) => void) => {
+    try { deliver(consumer); } catch (error) { host.onError("agent directory consumer failed", error); }
+  };
+  const broadcast = (deliver: (target: AgentSubscriptions) => void) => {
+    for (const consumer of consumers) send(consumer, deliver);
+  };
+  const drop = (agentId: string) => {
+    pending?.changed.add(agentId);
+    current.delete(agentId);
+    broadcast(target => target.drop(agentId));
+  };
+
+  return {
+    subscribe(consumer: AgentSubscriptions) {
+      consumers.add(consumer);
+      for (const agent of current.values()) send(consumer, target => target.snapshotAgent(agent, false));
+      consumer.pageApplied?.();
+      return () => {
+        if (consumers.delete(consumer)) consumer.dispose();
+      };
+    },
+    async applySnapshot(first: PillAgentPage): Promise<void> {
+      if (disposed) return;
+      cancelSnapshot();
+      const changed = new Set<string>();
+      const controller = new AbortController();
+      const { signal } = controller;
+      pending = { changed, controller };
+      broadcast(target => target.beginSnapshot?.());
+      const listed = new Set<string>();
+      const cursors = new Set<string>();
+      let page = first;
+      try {
+        while (!signal.aborted) {
+          for (const { agent } of page.entries) {
+            if (signal.aborted) return;
+            listed.add(agent.id);
+            const stale = changed.has(agent.id);
+            if (!stale) current.set(agent.id, agent);
+            broadcast(target => target.snapshotAgent(agent, stale));
+          }
+          if (signal.aborted) return;
+          broadcast(target => target.pageApplied?.());
+          if (signal.aborted) return;
+          if (!page.pageInfo?.hasMore) {
+            for (const agentId of current.keys()) {
+              if (signal.aborted) return;
+              if (!listed.has(agentId) && !changed.has(agentId)) drop(agentId);
+            }
+            return;
+          }
+          const cursor = page.pageInfo.nextCursor;
+          if (!cursor) {
+            host.onError("agent directory reported more pages without a next cursor");
+            return;
+          }
+          if (cursors.has(cursor) || cursors.size >= MAX_AGENT_DIRECTORY_PAGES) {
+            host.onError(`agent directory pagination did not terminate; the ${host.pillLabel} sees only the first pages`);
+            return;
+          }
+          cursors.add(cursor);
+          const next = await readPage(cursor, signal);
+          if (!next) return;
+          page = next;
+        }
+      } catch (error) {
+        if (!signal.aborted) host.onError("could not apply the agent directory snapshot", error);
+      } finally {
+        if (!signal.aborted) pending = undefined;
+      }
+    },
+    upsert(agent: PillAgent) {
+      if (disposed) return;
+      pending?.changed.add(agent.id);
+      current.set(agent.id, agent);
+      broadcast(target => target.upsert(agent));
+    },
+    drop,
+    invalidate() {
+      cancelSnapshot();
+      broadcast(target => target.disconnected?.());
+    },
+    dispose() {
+      disposed = true;
+      cancelSnapshot();
+      current.clear();
+      broadcast(target => target.dispose());
+      consumers.clear();
     },
   };
 }

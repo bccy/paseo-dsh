@@ -190,7 +190,7 @@ function readStamp(outDir) {
   }
 }
 
-/** Compiled `.js` files present under `outDir` (posix, relative, sorted). */
+/** Compiled scripts and server runtime assets (posix, relative, sorted). */
 function compiledOutputs(outDir) {
   const found = [];
   const walk = (dir) => {
@@ -204,7 +204,9 @@ function compiledOutputs(outDir) {
       if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
       const abs = join(dir, entry.name);
       if (entry.isDirectory()) walk(abs);
-      else if (/\.jsx?$/.test(entry.name)) found.push(relative(outDir, abs).split(sep).join("/"));
+      else if (/\.jsx?$/.test(entry.name) || (dir === join(outDir, "server") && entry.name.endsWith(".mjs"))) {
+        found.push(relative(outDir, abs).split(sep).join("/"));
+      }
     }
   };
   walk(outDir);
@@ -241,6 +243,7 @@ function freshness(outDir, sources = sourceFiles()) {
   }
 
   const reasons = [];
+  const inputs = new Map(configInputs().map((file) => [relSource(file), file]));
   const stamp = readStamp(outDir);
   if (stamp === undefined) {
     reasons.push(`no ${STAMP_NAME} (build predates the stamp, or the compile was interrupted)`);
@@ -272,9 +275,8 @@ function freshness(outDir, sources = sourceFiles()) {
     if (recordedConfig === undefined) {
       reasons.push(`no compiler inputs recorded in ${STAMP_NAME} (build predates config tracking)`);
     } else {
-      const changedConfig = configInputs()
-        .map((file) => {
-          const rel = relSource(file);
+      const changedConfig = [...inputs]
+        .map(([rel, file]) => {
           let mtime;
           try {
             mtime = statSync(file).mtimeMs;
@@ -285,6 +287,9 @@ function freshness(outDir, sources = sourceFiles()) {
           return recordedConfig[rel] === mtime ? undefined : rel;
         })
         .filter((rel) => rel !== undefined);
+      for (const rel of Object.keys(recordedConfig)) {
+        if (!inputs.has(rel)) changedConfig.push(`${rel} (removed)`);
+      }
       if (changedConfig.length > 0) {
         reasons.push(`compiler input changed since build: ${changedConfig.join(", ")}`);
       }
@@ -299,9 +304,9 @@ function freshness(outDir, sources = sourceFiles()) {
   const expected = new Map(sources.map((file) => [compiledPath(relSource(file)), relSource(file)]));
   const missing = [...expected.keys()].filter((rel) => !existsSync(join(outDir, rel)));
   if (missing.length > 0) reasons.push(`missing compiled output: ${missing.join(", ")}`);
-  const missingAssets = runtimeAssets()
-    .map((file) => relSource(file))
-    .filter((rel) => !existsSync(join(outDir, rel)));
+  const assets = [...inputs.keys()].filter((rel) => rel.endsWith(".mjs"));
+  for (const rel of assets) expected.set(rel, rel);
+  const missingAssets = assets.filter((rel) => !existsSync(join(outDir, rel)));
   if (missingAssets.length > 0) reasons.push(`missing runtime asset: ${missingAssets.join(", ")}`);
   if (!existsSync(join(outDir, "package.json"))) {
     reasons.push("missing package.json marker (node would load the tree as ESM)");

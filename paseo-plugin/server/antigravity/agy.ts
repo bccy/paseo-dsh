@@ -199,9 +199,13 @@ export interface RunResult {
 export function runAgy(
   agyPath: string,
   args: readonly string[],
-  options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number; stopWhen?: RegExp },
+  options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number; stopWhen?: RegExp; signal?: AbortSignal },
 ): Promise<RunResult> {
   return new Promise((resolve) => {
+    if (options.signal?.aborted) {
+      resolve({ code: null, stdout: "", stderr: "Cancelled", stopped: true, timedOut: false });
+      return;
+    }
     const child = spawn(agyPath, [...args], {
       cwd: options.cwd,
       env: options.env,
@@ -241,12 +245,10 @@ export function runAgy(
       timedOut = true;
       terminate();
     }, options.timeoutMs);
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
-      resolve({ code: null, stdout, stderr: `${stderr}${error.message}`, timedOut, stopped });
-    });
+    options.signal?.addEventListener("abort", terminate, { once: true });
+    child.on("error", (error) => { stderr += error.message; });
     child.on("close", (code) => {
+      options.signal?.removeEventListener("abort", terminate);
       clearTimeout(timer);
       clearTimeout(killTimer);
       resolve({ code, stdout, stderr, timedOut, stopped });
@@ -254,11 +256,12 @@ export function runAgy(
   });
 }
 
-export async function agyVersion(agyPath: string): Promise<string | null> {
+export async function agyVersion(agyPath: string, signal?: AbortSignal): Promise<string | null> {
   const result = await runAgy(agyPath, ["--version"], {
     env: await probeCommandEnv(SYSTEM_ACCOUNT_ID),
     cwd: os.tmpdir(),
     timeoutMs: 8000,
+    signal,
   });
   return /\b\d+\.\d+\.\d+\S*/.exec(result.stdout)?.[0] ?? null;
 }
@@ -301,14 +304,32 @@ const SIGN_IN_TEXT =
 /** agy prints this and then waits up to 60 s for a code; there is no point waiting. */
 export const NEEDS_SIGN_IN = /Authentication required|Waiting for authentication|paste the authorization code/i;
 
+const SENSITIVE_NAME = "(?:(?:access|refresh|id)[_-]?)?token|client[_-]?secret|api[_-]?key|code|authorization";
+const SENSITIVE_FIELD = new RegExp(`^(?:${SENSITIVE_NAME})$`, "i");
+const ESCAPED_FIELD = new RegExp(String.raw`\\["'](${SENSITIVE_NAME})\\["']\s*[:=]\s*[^\r\n]*`, "gi");
+const SENSITIVE_VALUE = new RegExp(
+  String.raw`\b(${SENSITIVE_NAME})["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\s&,;)}\]]+)`, "gi",
+);
+
+function redactText(text: string): string {
+  return text
+    .replace(ESCAPED_FIELD, "$1=<redacted>")
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "<url>")
+    .replace(/\b(Bearer\s+)[^\s"'&,;)}\]]+/gi, "$1<redacted>")
+    .replace(SENSITIVE_VALUE, "$1=<redacted>")
+    .replace(/[\w./~+%=-]{32,}/g, "<redacted>");
+}
+
 /** Strips URLs, auth headers, OAuth parameters, and long token-like strings so secrets never enter statusDetail. */
 export function redactDetail(text: string): string {
-  return text
-    .replace(/https?:\/\/\S+/g, "<url>")
-    .replace(/(Bearer\s+)\S+/gi, "$1<redacted>")
-    .replace(/\b((?:access|refresh|id)_token|client_secret|api_key|code)\s*[:=]\s*[^\s&,"']+/gi, "$1=<redacted>")
-    .replace(/\b[\w./~-]{40,}\b/g, "<redacted>")
-    .trim();
+  const trimmed = text.trim();
+  if (/^[\[{]/.test(trimmed)) {
+    try {
+      return JSON.stringify(JSON.parse(trimmed, (key, value: unknown) =>
+        SENSITIVE_FIELD.test(key) ? "<redacted>" : typeof value === "string" ? redactText(value) : value));
+    } catch {}
+  }
+  return redactText(trimmed);
 }
 
 function firstMeaningfulLine(text: string): string {
@@ -405,40 +426,31 @@ function parseProbeResult(
 }
 
 /** Reads an account's quota with `agy -p /usage`, which also tells whether it is signed in. */
-export async function probeAccount(agyPath: string, accountId: string, timeoutMs = 25_000): Promise<ProbeResult> {
-  const env = await requireProbeCommandEnv(accountId);
+export async function probeAccount(
+  agyPath: string,
+  accountId: string,
+  timeoutMs = 25_000,
+  options: { baseDir?: string; current?: () => boolean; signal?: AbortSignal } = {},
+): Promise<ProbeResult> {
+  const env = await requireProbeCommandEnv(accountId, options.baseDir);
   if (!env) return { kind: "error", detail: "Could not prepare non-interactive probe environment" };
-  const logFile = await probeLogFile(accountId);
-  const before = logFile ? await fs.stat(logFile).catch(() => null) : null;
-  const args = ["-p", "/usage", "--output-format", "json", ...(logFile ? ["--log-file", logFile] : [])];
-  const result = await runAgy(agyPath, args, {
-    env,
-    cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
-    timeoutMs,
-    stopWhen: NEEDS_SIGN_IN,
-  });
-  const parsed = parseProbeResult(result, timeoutMs);
-  if (parsed.kind === "signed-in" && logFile) {
-    // Match the quota to this invocation, even if the system switches accounts while agy runs.
-    const handle = await fs.open(logFile, "r").catch(() => null);
-    if (handle) {
-      try {
-        const stat = await handle.stat();
-        const offset = before?.ino === stat.ino && stat.size >= before.size ? before.size : 0;
-        const length = Math.min(LOG_CHUNK_BYTES, stat.size - offset);
-        if (length > 0) {
-          const bytes = Buffer.alloc(length);
-          const { bytesRead } = await handle.read(bytes, 0, length, stat.size - length);
-          parsed.email = lastLogEmail(bytes.toString("utf8", 0, bytesRead));
-        }
-      } catch {
-        // Fall back to the active identity reader.
-      } finally {
-        await handle.close();
-      }
-    }
+  const logFile = await createExclusiveProbeLogFile(options.baseDir);
+  if (!logFile) return { kind: "error", detail: "Could not prepare private quota probe log" };
+  try {
+    if (options.current && !options.current()) return { kind: "error", detail: "Account changed" };
+    const result = await runAgy(agyPath, ["-p", "/usage", "--output-format", "json", "--log-file", logFile], {
+      env,
+      cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
+      timeoutMs,
+      stopWhen: NEEDS_SIGN_IN,
+      signal: options.signal,
+    });
+    const parsed = parseProbeResult(result, timeoutMs);
+    if (parsed.kind === "signed-in") parsed.email = await readEmailFromSingleLog(logFile);
+    return parsed;
+  } finally {
+    await fs.rm(logFile, { force: true }).catch(() => undefined);
   }
-  return parsed;
 }
 
 const keepalivePingResponse = z.object({
@@ -518,7 +530,7 @@ export async function sendKeepalivePing(
   agyPath: string,
   accountId: string,
   model: string,
-  options: { timeoutMs?: number; prompt?: string; baseDir?: string } = {},
+  options: { timeoutMs?: number; prompt?: string; baseDir?: string; current?: () => boolean; signal?: AbortSignal } = {},
 ): Promise<KeepalivePingResult> {
   const timeoutMs = options.timeoutMs ?? 45_000;
   const prompt = options.prompt ?? "hi";
@@ -546,9 +558,11 @@ export async function sendKeepalivePing(
       conversationId: null,
     };
   }
+  if (options.current && !options.current()) return { kind: "error", detail: "Account changed", conversationId: null };
   const result = await runAgy(agyPath, args, {
     env,
     cwd,
+    signal: options.signal,
     timeoutMs: timeoutMs + 5_000,
     stopWhen: NEEDS_SIGN_IN,
   });
@@ -560,7 +574,7 @@ export async function cleanKeepaliveConversation(
   agyPath: string,
   accountId: string,
   conversationId: string,
-  options: { timeoutMs?: number; baseDir?: string } = {},
+  options: { timeoutMs?: number; baseDir?: string; current?: () => boolean; signal?: AbortSignal } = {},
 ): Promise<{ cleaned: boolean; detail?: string }> {
   const id = conversationId.trim();
   if (!SAFE_CONVERSATION_ID.test(id)) {
@@ -572,8 +586,10 @@ export async function cleanKeepaliveConversation(
   }
   const timeoutMs = options.timeoutMs ?? 15_000;
   const cwd = await ensureKeepaliveCwd(options.baseDir);
+  if (options.current && !options.current()) return { cleaned: false, detail: "Account changed" };
   const result = await runAgy(agyPath, ["conversations", "clean", "--yes", id], {
     env,
+    signal: options.signal,
     cwd,
     timeoutMs,
     stopWhen: NEEDS_SIGN_IN,
@@ -646,31 +662,10 @@ export async function probeAccountIdentity(
   accountId: string,
   timeoutMs = 12_000,
   baseDir?: string,
+  signal?: AbortSignal,
 ): Promise<AccountIdentityProbe> {
-  const env = await requireProbeCommandEnv(accountId, baseDir);
-  if (!env) return { status: "error", email: null };
-  const logFile = await createExclusiveProbeLogFile(baseDir);
-  if (!logFile) return { status: "error", email: null };
-  try {
-    const result = await runAgy(
-      agyPath,
-      ["-p", "/usage", "--output-format", "json", "--log-file", logFile],
-      {
-        env,
-        cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
-        timeoutMs,
-        stopWhen: NEEDS_SIGN_IN,
-      },
-    );
-    const parsed = parseProbeResult(result, timeoutMs);
-    if (parsed.kind !== "signed-in") {
-      return { status: parsed.kind, email: null };
-    }
-    const email = await readEmailFromSingleLog(logFile);
-    return { status: "signed-in", email };
-  } finally {
-    await fs.rm(logFile, { force: true }).catch(() => undefined);
-  }
+  const result = await probeAccount(agyPath, accountId, timeoutMs, { baseDir, signal });
+  return { status: result.kind, email: result.kind === "signed-in" ? result.email ?? null : null };
 }
 
 export interface AccountPlan {
@@ -704,10 +699,16 @@ const acpAuthenticate = z.object({
  * start a sign-in instead, so call this only after the quota probe found the account signed in.
  * Returns null when agy does not report a plan.
  */
-export async function readPlan(agyPath: string, accountId: string): Promise<AccountPlan | null> {
+export async function readPlan(
+  agyPath: string,
+  accountId: string,
+  current?: () => boolean,
+  signal?: AbortSignal,
+): Promise<AccountPlan | null> {
   const env = await requireProbeCommandEnv(accountId);
   if (!env) return null;
   const logFile = await probeLogFile(accountId);
+  if (signal?.aborted || (current && !current())) return null;
   const args = ["acp", "--disable-telemetry", ...(logFile ? ["--log-file", logFile] : [])];
   return new Promise((resolve) => {
     const child = spawn(agyPath, args, {
@@ -718,7 +719,7 @@ export async function readPlan(agyPath: string, accountId: string): Promise<Acco
       windowsHide: true,
     });
     let settled = false;
-    let exited = false;
+    let answerPlan: AccountPlan | null = null;
     let stdout = "";
     let stderr = "";
     let killTimer: NodeJS.Timeout | undefined;
@@ -728,14 +729,14 @@ export async function readPlan(agyPath: string, accountId: string): Promise<Acco
       settled = true;
       clearTimeout(timer);
       child.stdin.destroy();
-      if (!exited) {
+      answerPlan = plan;
+      if (child.exitCode === null && child.signalCode === null) {
         child.kill("SIGTERM");
         if (!killTimer) {
           killTimer = setTimeout(() => child.kill("SIGKILL"), 2000);
           killTimer.unref();
         }
       }
-      resolve(plan);
     }
     function send(id: number, method: string, params: unknown) {
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
@@ -753,15 +754,14 @@ export async function readPlan(agyPath: string, accountId: string): Promise<Acco
         finish(auth.success ? auth.data._meta.antigravity.tier : null);
       }
     }
-    child.on("error", () => {
-      exited = true;
-      clearTimeout(killTimer);
-      finish(null);
-    });
+    const abort = () => finish(null);
+    signal?.addEventListener("abort", abort, { once: true });
+    child.on("error", () => finish(null));
     child.on("close", () => {
-      exited = true;
+      signal?.removeEventListener("abort", abort);
+      clearTimeout(timer);
       clearTimeout(killTimer);
-      finish(null);
+      resolve(answerPlan);
     });
     child.stdin.on("error", () => finish(null));
     child.stderr.on("data", (chunk: Buffer) => {

@@ -2,7 +2,6 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import {
   ACCOUNT_METADATA_KEY,
   FALLBACK_TIMELINE_KIND,
-  PENDING_ACCOUNT_METADATA_KEY,
   SYSTEM_ACCOUNT_ID,
   accountIdFromMetadata,
   groupForPool,
@@ -383,8 +382,7 @@ export class FallbackController {
   /** Serialized background failure-processing queues per agent so turn.after returns immediately. */
   private readonly backgroundWork = new Map<string, Promise<void>>();
   /** Deferred timeline records for opens redirected by the preemptive low-quota switch. */
-  private readonly redirectTimers = new Map<string, NodeJS.Timeout>();
-  private readonly redirectInflight = new Set<string>();
+  private readonly redirects = new Map<string, { timer?: NodeJS.Timeout }>();
   private sequence = 0;
   private fallbackEpoch = 0;
   private disposed = false;
@@ -609,13 +607,22 @@ export class FallbackController {
 
   /** Cancels any pending automatic retry and resets the failure chain for an agent (e.g. manual switch). */
   cancelAgent(agentId: string): void {
+    this.cancelRedirect(agentId);
     this.invalidatePreemptive(agentId);
     this.dropChain(agentId);
+  }
+
+  private forgetAgent(agentId: string): void {
+    this.cancelAgent(agentId);
+    this.activeTurns.delete(agentId);
+    this.turnGen.delete(agentId);
+    this.latestTurn.delete(agentId);
   }
 
   /** Cancels all pending automatic retries, active failure chains, and in-flight handlers (e.g. fallback turned off). */
   cancelAllRetries(): void {
     this.fallbackEpoch += 1;
+    for (const agentId of this.redirects.keys()) this.cancelRedirect(agentId);
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
     for (const chain of this.chains.values()) this.clearTentativeCooldown(chain.tentative);
@@ -729,7 +736,7 @@ export class FallbackController {
       }),
       server.addHook("agent.turn.before", async ({ agent, turnId }, ctx) => {
         options?.onContext?.(ctx);
-        if (!isAntigravityProvider(agent.provider)) return;
+        if (!isAntigravityProvider(agent.provider)) return this.forgetAgent(agent.id);
         this.invalidatePreemptive(agent.id);
         this.activeTurns.add(agent.id);
         if (turnId) this.latestTurn.set(agent.id, turnId);
@@ -746,16 +753,15 @@ export class FallbackController {
       }),
       server.addHook("agent.archive.after", async ({ agent }, ctx) => {
         options?.onContext?.(ctx);
-        this.cancelRetry(agent.id);
-        this.activeTurns.delete(agent.id);
-        this.turnGen.delete(agent.id);
-        this.latestTurn.delete(agent.id);
-        this.dropChain(agent.id);
+        this.forgetAgent(agent.id);
       }),
       server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, ctx) => {
         options?.onContext?.(ctx);
         const { paseo } = ctx;
-        if (!isAntigravityProvider(agent.provider)) return;
+        const provider = agent.provider;
+        if (!isAntigravityProvider(provider)) return this.forgetAgent(agent.id);
+        const turnModel = "model" in agent && (typeof agent.model === "string" || agent.model === null)
+          ? agent.model : undefined;
         const latestTurn = this.latestTurn.get(agent.id);
         if (turnId && latestTurn && turnId !== latestTurn) return;
         const resumeInFlight = this.chains.get(agent.id)?.resumeState;
@@ -828,7 +834,7 @@ export class FallbackController {
               .ref(agent.id)
               .timeline.refetch({ direction: "tail", limit: 6 })
               .catch(() => null);
-            if (this.disposed) return;
+            if (failedTurnStale()) return;
             const soft = extractSoftTurnFailure(page?.entries, softTurnId);
             if (!soft) {
               // A completed turn confirms any tentative cooldown.
@@ -837,9 +843,8 @@ export class FallbackController {
             }
             const settings = this.service.fallbackSettings();
             if (!settings.enabled || failedTurnStale()) return;
-            const metadata = page?.agent?.metadata ?? agent.metadata;
-            const model = page?.agent?.model ?? ("model" in agent && typeof agent.model === "string" ? agent.model : null);
-            const accountId = this.pendingEffectiveAccountId(agent.id, metadata, paseo);
+            const model = turnModel === undefined ? page?.agent?.model ?? null : turnModel;
+            const accountId = this.pendingEffectiveAccountId(agent.id, agent.metadata, paseo);
             await this.handleFailure(
               paseo,
               agent.id,
@@ -849,7 +854,7 @@ export class FallbackController {
               settings.retries,
               settings.strategy,
               null,
-              page?.agent?.model ?? null,
+              provider,
               failedTurnStale, softTurnId, false, false, ownerGen,
             );
           };
@@ -871,7 +876,7 @@ export class FallbackController {
           const accountId = forcedAccountId ?? this.pendingEffectiveAccountId(agent.id, agent.metadata, paseo);
           const snapshot = await paseo.agents.ref(agent.id).refresh().catch(() => null);
           if (this.disposed || !this.service.fallbackSettings().enabled || (!deferred && failedTurnStale())) return;
-          const model = snapshot?.agent.model ?? ("model" in agent && typeof agent.model === "string" ? agent.model : null);
+          const model = turnModel === undefined ? snapshot?.agent.model ?? null : turnModel;
           const metadata = snapshot?.agent.metadata ?? agent.metadata;
           const queued = pendingSwitchFromMetadata(metadata);
           await this.handleFailure(
@@ -883,7 +888,7 @@ export class FallbackController {
             settings.retries,
             settings.strategy,
             queued?.requestId === runtimeAccountFromMetadata(metadata)?.consumedRequestId ? null : queued,
-            snapshot?.agent.model ?? null,
+            provider,
             failedTurnStale, failedTurnId, deferred, historical, ownerGen,
           );
         };
@@ -1242,7 +1247,7 @@ export class FallbackController {
     retries: number,
     strategy: FallbackStrategy,
     userPending: ReturnType<typeof pendingSwitchFromMetadata>,
-    expectedModel: string | null,
+    provider: string,
     failedTurnStale: () => boolean,
     failedTurnId: string | null,
     deferred: boolean,
@@ -1299,7 +1304,8 @@ export class FallbackController {
         this.releaseChain(agentId, chain, ownerGen);
         return;
       }
-      this.scheduleRetry(agentId, attempt * 5000, () => this.resume(paseo, agentId, stale, chain, ownerGen));
+      this.scheduleRetry(agentId, attempt * 5000, () =>
+        this.resume(paseo, agentId, stale, chain, ownerGen, { provider, model, accountId: current }));
       return;
     }
 
@@ -1403,13 +1409,10 @@ export class FallbackController {
           attempt: 0, retries, message,
           ...(lastDecision ? { decision: lastDecision } : {}),
         });
-        if (!obsolete()) await this.resume(paseo, agentId, obsolete, chain, ownerGen);
+        if (!obsolete()) await this.resume(paseo, agentId, obsolete, chain, ownerGen, { provider, model, accountId: next });
         else abortTentative();
       };
       try {
-        // The local hooks build takes (manual + expectedCurrentAccountId); upstream v0.4.0 takes
-        // (source + expectedFrom/expectedModel + shouldAbort). Send one object carrying both shapes
-        // and rely on each implementation reading only the fields it knows.
         const outcome = await switchAgentAccount(
           paseo,
           this.service,
@@ -1420,12 +1423,10 @@ export class FallbackController {
             when: "now",
             manual: true,
             expectedCurrentAccountId: current,
-            source: "fallback",
-            expectedFrom: current,
-            expectedModel,
+            expectedModel: model,
             shouldAbort: stale,
             requireNotRunning: true,
-          } as unknown as Parameters<typeof switchAgentAccount>[3],
+          },
         );
         if (stale() || (outcome.result !== "switched" && outcome.result !== "scheduled")) {
           abortTentative();
@@ -2167,38 +2168,42 @@ export class FallbackController {
     model?: string | null,
     explicitTarget?: string | null,
   ): Promise<string | null> {
-    const next = explicitTarget ?? (await this.pickNext(accountId, new Set([accountId]), model));
-    if (!next || !record) return next;
-    const from = this.labelOf(accountId);
-    const to = this.labelOf(next);
-    // The open waits for this hook; touching the agent before it returns could deadlock.
-    this.laterRedirect(agentId, 1500, async () => {
-      if (this.redirectInflight.has(agentId)) return;
-      this.redirectInflight.add(agentId);
-      try {
-        const handle = paseo.agents.ref(agentId);
-        const snapshot = await handle.refresh().catch(() => null);
-        if (!snapshot || snapshot.agent.archivedAt) return;
-        // Only commit the redirect if the user did not manually switch the agent meanwhile.
-        if (accountIdFromMetadata(snapshot.agent.metadata) !== accountId) return;
-        await handle.setMetadata({
-          [ACCOUNT_METADATA_KEY]: next,
-          [PENDING_ACCOUNT_METADATA_KEY]: null,
-        });
-        await this.note(paseo, agentId, {
-          event: "switch",
-          reason,
-          from,
-          to,
-          attempt: 0,
-          retries: this.service.fallbackSettings().retries,
-          message: "",
-        });
-      } finally {
-        this.redirectInflight.delete(agentId);
-      }
-    });
-    return next;
+    const pick = () => this.pickNext(accountId, new Set([accountId]), model);
+    if (!record) return explicitTarget ?? pick();
+    this.cancelRedirect(agentId);
+    const redirect: { timer?: NodeJS.Timeout } = {};
+    this.redirects.set(agentId, redirect);
+    const obsolete = () => this.redirects.get(agentId) !== redirect || this.disposed ||
+      !this.service.fallbackSettings().enabled || this.shouldYieldToPendingSwitch(agentId);
+    const finish = () => {
+      if (this.redirects.get(agentId) === redirect) this.redirects.delete(agentId);
+    };
+    try {
+      const next = explicitTarget ?? (await pick());
+      if (!next || obsolete()) return next;
+      // The open waits for this hook; touching the agent before it returns could deadlock.
+      redirect.timer = setTimeout(() => {
+        void this.pending.withAgentLock(agentId, async () => {
+          if (obsolete()) return false;
+          const handle = paseo.agents.ref(agentId);
+          const snapshot = await handle.refresh().catch(() => null);
+          const agent = snapshot?.agent;
+          if (obsolete() || !agent || agent.archivedAt ||
+              (agent.provider !== undefined && !isAntigravityProvider(agent.provider)) ||
+              (model != null && agent.model !== undefined && agent.model !== model) ||
+              pendingSwitchFromMetadata(agent.metadata) || accountIdFromMetadata(agent.metadata) !== accountId) {
+            return false;
+          }
+          await handle.setMetadata({ [ACCOUNT_METADATA_KEY]: next });
+          return true;
+        }).then(async (written) => {
+          if (written && !obsolete()) await this.noteOpen(paseo, agentId, accountId, next, reason);
+        }).catch((error: unknown) => console.error("dsh-paseo/antigravity: redirect record failed", error)).finally(finish);
+      }, 1500);
+      return next;
+    } finally {
+      if (!redirect.timer) finish();
+    }
   }
 
   /** Sends the resume prompt unless the agent is already busy, archived, or fallback was turned off. */
@@ -2208,42 +2213,35 @@ export class FallbackController {
     stale: () => boolean,
     chain: Chain,
     ownerGen: number,
+    expected: { provider: string; model: string | null; accountId: string },
   ): Promise<void> {
     const release = () => this.releaseChain(agentId, chain, ownerGen);
-    if (stale() || !this.service.fallbackSettings().enabled) {
-      release();
-      return;
-    }
-    const handle = paseo.agents.ref(agentId);
-    const snapshot = await handle.refresh().catch(() => null);
-    if (
-      stale() ||
-      !this.service.fallbackSettings().enabled ||
-      !snapshot ||
-      snapshot.agent.archivedAt ||
-      snapshot.agent.activeTurn ||
-      snapshot.agent.status === "running" ||
-      snapshot.agent.status === "initializing"
-    ) {
-      release();
-      return;
-    }
-    chain.resumeState = "sending";
-    try {
-      if (stale() || !this.service.fallbackSettings().enabled) {
-        chain.resumeState = "idle";
-        release();
-        return;
+    const obsolete = () => stale() || this.chains.get(agentId) !== chain || chain.ownerGen !== ownerGen ||
+      this.shouldYieldToPendingSwitch(agentId, this.latestTurn.get(agentId));
+    await this.pending.withAgentLock(agentId, async () => {
+      if (obsolete()) return release();
+      const handle = paseo.agents.ref(agentId);
+      const snapshot = await handle.refresh().catch(() => null);
+      const agent = snapshot?.agent;
+      if (
+        obsolete() || !agent || agent.archivedAt || agent.activeTurn || agent.nextTurnPending ||
+        agent.status === "running" || agent.status === "initializing" ||
+        agent.provider !== expected.provider || (agent.model ?? null) !== expected.model ||
+        this.pendingEffectiveAccountId(agentId, agent.metadata ?? {}, paseo) !== expected.accountId ||
+        pendingSwitchFromMetadata(agent.metadata)
+      ) return release();
+      chain.resumeState = "sending";
+      try {
+        await handle.send(RESUME_PROMPT);
+        if (chain.resumeState === "sending") chain.resumeState = "sent";
+      } catch (error) {
+        if (chain.resumeState === "sending") {
+          chain.resumeState = "idle";
+          release();
+        }
+        throw error;
       }
-      await handle.send(RESUME_PROMPT);
-      if (chain.resumeState === "sending") chain.resumeState = "sent";
-    } catch (error) {
-      if (chain.resumeState === "sending") {
-        chain.resumeState = "idle";
-        release();
-      }
-      throw error;
-    }
+    });
   }
 
   private async note(paseo: PaseoApi, agentId: string, event: FallbackEvent): Promise<void> {
@@ -2283,16 +2281,9 @@ export class FallbackController {
     this.retryTimers.set(agentId, timer);
   }
 
-  private laterRedirect(agentId: string, ms: number, task: () => Promise<void>): void {
-    const existing = this.redirectTimers.get(agentId);
-    if (existing) clearTimeout(existing);
-    const timer = setTimeout(() => {
-      if (this.redirectTimers.get(agentId) === timer) {
-        this.redirectTimers.delete(agentId);
-      }
-      void task().catch((error: unknown) => console.error("dsh-paseo/antigravity: redirect record failed", error));
-    }, ms);
-    this.redirectTimers.set(agentId, timer);
+  private cancelRedirect(agentId: string): void {
+    clearTimeout(this.redirects.get(agentId)?.timer);
+    this.redirects.delete(agentId);
   }
 
   dispose(): void {
@@ -2302,9 +2293,7 @@ export class FallbackController {
     this.activeTurns.clear();
     this.turnGen.clear();
     this.latestTurn.clear();
-    for (const timer of this.redirectTimers.values()) clearTimeout(timer);
-    this.redirectTimers.clear();
-    this.redirectInflight.clear();
+    for (const agentId of this.redirects.keys()) this.cancelRedirect(agentId);
     this.chains.clear();
   }
 }

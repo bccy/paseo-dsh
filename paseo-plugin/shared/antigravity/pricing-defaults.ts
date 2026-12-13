@@ -231,54 +231,19 @@ export function resolvePricingKey(
   modelId: string | null | undefined,
   label?: string | null | undefined,
 ): string {
-  const candidates = [modelId, label]
-    .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
-    .map((value) => value.trim().toLowerCase().replace(/^antigravity\//, ""));
-
-  for (const raw of candidates) {
-    // Exact canonical match first.
-    if (BY_KEY.has(raw)) return raw;
-
-    // Orchestrator & worker aliases.
-    if (raw === "gemini-flash-worker-agy" || raw.includes("hydrogen")) return "gemini-4-hydrogen";
-    if (raw.includes("orchestrator-neon") || (raw.includes("orchestrator") && raw.includes("neon"))) {
-      return "gemini-4-neon";
-    }
-    if (raw.includes("orchestrator-argon") || (raw.includes("orchestrator") && raw.includes("argon"))) {
-      return "gemini-4-argon";
-    }
-    if (raw === "gemini-pro-orchestrator" || (raw.includes("orchestrator") && raw.includes("carbon"))) {
-      return "gemini-4-carbon";
-    }
-
-    // Known Gemini / 3P families by id or display label.
-    if (/gemini[- ]4[- ]neon/.test(raw)) return "gemini-4-neon";
-    if (/gemini[- ]4[- ]carbon/.test(raw)) return "gemini-4-carbon";
-    if (/gemini[- ]4[- ]argon/.test(raw)) return "gemini-4-argon";
-    if (/gemini[- ]4[- ]hydrogen/.test(raw)) return "gemini-4-hydrogen";
-    if (/gemini[- ]3\.8[- ]flash/.test(raw)) return "gemini-3.8-flash";
-    if (/gemini[- ]3\.6[- ]flash/.test(raw)) return "gemini-3.6-flash";
-    if (/gemini[- ]3\.5[- ]flash[- ]lite/.test(raw)) return "gemini-3.5-flash-lite";
-    if (/gemini[- ]3\.1[- ]pro/.test(raw)) return "gemini-3.1-pro";
-    if (/gemini[- ]3\.1[- ]flash[- ]lite/.test(raw)) return "gemini-3.1-flash-lite";
-    if (/gemini[- ]3[- ]flash/.test(raw)) return "gemini-3-flash";
-    if (/gemini[- ]2\.5[- ]pro/.test(raw)) return "gemini-2.5-pro";
-    if (/gemini[- ]2\.5[- ]flash[- ]lite/.test(raw)) return "gemini-2.5-flash-lite";
-    if (/gemini[- ]2\.5[- ]flash/.test(raw)) return "gemini-2.5-flash";
-    if (/claude[- ]opus[- ]5[.-]5/.test(raw)) return "claude-opus-5-5";
-    if (/claude[- ]sonnet[- ]5[.-]5/.test(raw)) return "claude-sonnet-5-5";
-    if (/gpt[- ]oss[- ]120b/.test(raw)) return "gpt-oss-120b";
-  }
-
-  // Fallback for unknown models: strip effort suffix so all efforts share one pricing key.
-  const base = candidates[0] ?? "unknown";
-  return (
-    base
-      .replace(/\s*\([^()]+\)\s*$/, "")
-      .replace(/-(low|medium|high|xhigh|max)$/, "")
-      .replace(/\s+/g, "-")
-      .trim() || "unknown"
-  );
+  const raw = modelId?.trim() || label?.trim() || "unknown";
+  const key = raw.toLowerCase()
+    .replace(/^antigravity\//, "")
+    .replace(/(?:[-\s]+(?:minimal|none|low|medium|high|xhigh|max)|\s*\((?:minimal|none|low|medium|high|xhigh|max)\))$/, "")
+    .replace(/\s*\(([^()]+)\)$/, "-$1")
+    .replace(/\s+/g, "-");
+  if (BY_KEY.has(key)) return key;
+  if (key === "gemini-flash-worker-agy") return "gemini-4-hydrogen";
+  if (key === "gemini-pro-orchestrator") return "gemini-4-carbon";
+  const orchestrator = /^(?:gemini-pro-)?orchestrator-(neon|argon|carbon)$/.exec(key);
+  if (orchestrator) return `gemini-4-${orchestrator[1]}`;
+  const dotted = key.replace(/\./g, "-");
+  return BY_KEY.has(dotted) ? dotted : key || "unknown";
 }
 
 /** Returns the official rate applicable at timestamp `at` (ms since epoch, defaults to now). */

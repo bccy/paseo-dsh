@@ -123,7 +123,7 @@ Paseo 撤回按钮
 - **已跟踪文件的人类消息边界重扫（方案 B）**：每条人类 `user/message` 到达时，桥对 journal
   里已存在的路径重扫磁盘（`FileSnapshots.reconcileTracked`，接线是 `dsh-bridge/lib/index.js`
   的 `ctx.on('session/event')` → `server.reconcileFileBoundary`）：先 `lstat`（符号链接/非普通
-  文件记 `skip`、不读目标），普通文件直接 `readFile`（`O_NOFOLLOW` 防 lstat→read 竞态），与
+  文件记 `skip`、不读目标），读取普通文件时在支持的平台使用 `O_NOFOLLOW`，与
   最新一条 journal 记录（`captureSeq` 最大，旧行按文件序）比较内容；不同就记一条 `origin: "boundary"`、
   `anchorSeq = 该消息 seq` 的 pre-image（非普通文件 / 超过 8 MiB / 读取失败记 `skip`，撤回时
   报 `unrecoverable`）。因此 bash 或外部进程对**已跟踪**文件的改动会保留在后续撤回的
@@ -140,6 +140,15 @@ Paseo 撤回按钮
   文件，`planRestore` 会选错 pre-image。恢复时按 `captureSeq` 取「目标之后最早一次捕获前的
   状态」，不再被 commit 顺序误导（旧行没有该字段，按旧文件序；旧行之间出现歧义时 fail-closed
   拒绝恢复）。
+- 同一路径有较早锚点的保留编辑时，`commitThrough` 记录提交时已经发出的捕获序号上限，
+  `overlapAnchor` 记录读文件期间发生的提交。冲突判断也检查追加失败的台账。
+  无法证明保留编辑先于要撤销的捕获时，跳过该路径并报告冲突。
+- 跟踪工具执行前先持久化待结算标记。独立标记无法保存时尝试写入失败台账，两处都无法记录则拒绝这次写入。
+  工具完成后先写 journal 或台账，再删除标记。两者都写失败时，重开仍可从待结算标记识别存在风险的路径。
+  正常条目带同一 `intentId`，可识别已结算但没有清理干净的旧标记。重写 journal 前，先核对标记的
+  `intentId`、路径和锚点。已结算的独立标记或备用台账无法清理时，保留原 journal 并报告维护失败。
+- 工具报错或关闭时，即使文件内容与捕获时一致，也检查同一路径的跨锚点写入。比较内容摘要前后复核
+  文件标识、大小、权限和文件时间。无法确认写入是否生效时保留记录，避免撤回误删保留任务的成果。
 - **锚点 = 派发/续接该子代理回合的直接父级当前回合锚**：子会话每次 `turn/start` 时继承
   **直接派发者**的当前回合锚（`dsh-bridge/lib/child-anchors.js`）；只有直接父就是根会话时，
   才读根会话当时最新人类消息 seq。派发者不可观察（父会话不 live、header 缺 `parentSession`）
@@ -152,19 +161,26 @@ Paseo 撤回按钮
   `rescue/`（恢复前当前内容的备份）。
 - 撤回 `both` 或 `files` 时：读 journal，取每个路径「目标消息及之后最早一次**捕获**前的状态」——
   新建的文件删除，被改的写回，未被编辑工具动过的不碰；覆盖前把当前内容存入 rescue。
-- **恢复失败不清理**：只要 `failed` / `skipped` / `unrecoverable` 任一非空，就不做 prune/trim/GC——
-  失败路径的撤回前备份和 journal 行是唯一重试材料，删掉会让下一次撤回静默漏恢复。回执区分
-  三类：`files.failed` 逐文件恢复失败、`files.skipped` 路径已变化而跳过、`files.unrecoverable`
-  捕获期就无法快照（带原因）；另有 `files.error` 表示**恢复计划本身**失败（与逐文件失败分开，
-  避免把「计划没生成」说成「内容已另存」）。`alreadyAbsent` 表示要删的文件本就不存在，是良性
-  no-op，不计入 skipped/failed。失败路径与 rescue 目录写 stderr / 回执，插件在新时间线里提示
-  （提示文字明确 rescue 是当前内容、备份仍在 journal）。
+- **保留失败路径的恢复材料**。逐文件写入失败记入 `files.failed`，身份不符或保留任务随后改写同一路径时记入
+  `files.skipped`。冲突另列在 `files.conflicts`，撤回跳过该路径，其他文件仍可恢复。
+  捕获失败归入 `files.unrecoverable`。`alreadyAbsent` 表示待删除的文件已不存在。
+  `files.error` 携带计划、冲突或维护诊断。成功恢复后若维护失败，`maintenanceFailed` 为真，
+  界面分别报告已恢复的文件数量和维护错误。仅实际生成救援副本时提示其目录。
+- **按根会话串行维护**。读取、筛选、同目录临时写入和原子替换在同一队列内执行。
+  遇到损坏行、短写、空间不足或替换失败会停止清理。再次追加前先隔离末尾残行。
+  未落盘事实按路径和锚点保存。关闭多个根会话时，各会话在释放自己的代理后单独结算暂存快照。
+  第一条可见的人类消息仍能单独恢复文件，其快照不会因为对话撤回受限而被丢弃。
+  文件边界扫描是异步观察，外部程序在扫描前的写入可能影响观察值。
 - **journal 是本地状态，但恢复会按它写/删路径**：`readJournal` 只接受绝对路径与 64 位十六
   进制内容哈希（或显式 `null`）；`restore` 先复核捕获时记录的**父目录 canonical 身份**
   （`dirPath` / `dirReal`：最深的已存在祖先目录，逐段 lstat 必须是真实目录），再对目标做
   `lstat`——符号链接、目录、socket 一律跳过、绝不跟随。**旧 journal 没有目录身份，仍只查
   末端组件**，这是升级前的边界（不破坏已有撤回数据），新写入的行才有完整校验。
-  `backup` 不再能 `..` 穿越 objects 目录。
+  现有普通文件用同一文件句柄核对身份、保留救援副本并写回。平台缺少 `O_NOFOLLOW`
+  时，在打开前后复核路径、父目录和句柄身份。无法取得可靠文件标识时报告失败。
+  救援期间复核文件大小、修改时间、状态变更时间和内容摘要，发现并发修改会跳过。
+  删除操作还需按路径执行，
+  外部进程在末次检查和实际删除之间更换路径仍有竞态。`backup` 限定为内容哈希。
 - **撤回范围内的子代理被中断**：`targetSeq` 及其之后被撤回，锚 `>= targetSeq` 的子代理
   （派发回合被撤）通过 DSH `subagents.interrupt(childId, {kind:'ancestor', agent})` 中止；
   锚更早的继续运行。`interrupt` 是 fire-and-return：调用后最多等 3s（`waitForChildren`，
@@ -291,13 +307,11 @@ completion 报告。它**不是** provider notice：宿主在整段撤回期间�
 conversation 撤回重建时间线时不会像旧 notice 那样被重新带出来、越积越多。实现在
 `server/rewind-notice-append.ts`。
 
-**什么时候落行**：conversation / `both` 撤回会在宿主里重建时间线（`hydrateTimelineFromProvider`
-→ `forceHydrateTimelineFromLegacyProviderHistory`：先 `timelineStore.delete` 再按 provider history
-重录），重建**之前**追加的行会被抹掉。宿主在重建之后、释放 run lock 之前派发
-`agent.timeline.replacement`，所以 provider 在**发撤回请求之前**就订阅该 agent 的 live 时间线，
-收到 replacement 之后再 append；`files` 不重建对话，回执后直接 append。订阅的 `ready` 在发撤回
-请求前等待（有上限），replacement 的等待也有上限：超时就先 append 并在短延迟后
-`timeline.refetch` 复核，行被更晚的重建吃掉时补发一次并记日志——降级是显式且有界的，不猜。
+**报告写入时机**。`conversation` 和 `both` 发起撤回前先订阅该代理的时间线。
+Paseo 0.21.2 宿主提交 `timeline_retirement` 后，当前客户端收到 `rewind`，兼容客户端收到
+`replacement`。两种事件都能触发报告写入。`files` 收到回执后直接写入。
+订阅或事件超时会触发有次数上限的 `timeline.refetch` 复核，报告被重建清除时复用原 `noticeId`
+补发。每个代理只允许最新报告继续复核，已发出的写请求按代理串行完成，旧报告不会覆盖新警告。
 
 **插件进程怎么拿到 `paseo` 句柄**：provider 连接的 `connect()` 拿不到它（只有 launch 配置、
 协议版本与能力位），句柄只出现在 hook / RPC 回调的 `PluginHandlerContext` 里。所以
@@ -306,8 +320,8 @@ conversation 撤回重建时间线时不会像旧 notice 那样被重新带出�
 `team.snapshot` 三个订阅回调（`server/pill-feed.ts` 的 `capture(context)`）里捕获它
 （**绝不注册 `before("agent.session.open")`**，那会让宿主在插件起停时 invalidate 所有 agent 会话）。
 daemon 重启后、第一次 hook 之前就可能发生撤回，所以客户端 bundle 加载时会调一次
-`rewind.notice.arm` RPC 把句柄送进服务端；真拿不到句柄时报告会排队，等下一次捕获后补发
-（排队与补发都写日志），并退回 provider notice 作为响亮兜底。
+`rewind.notice.arm` RPC 把句柄送进服务端。没有句柄的报告会排队，捕获后使用同一套订阅和复核流程。
+写入失败时记录日志，并尝试通过 provider notice 提示用户。
 
 文案在 `shared/rewind-notice.ts` 的两种 locale 表里，服务端按 `server/locale.ts` 的 `UI.rewind`
 选取；计数取桥回执 `files.restored` / `files.deleted` 的数组长度（不是猜的 `count` 字段）：

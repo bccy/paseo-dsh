@@ -101,6 +101,7 @@ export function runtimeAccountFromMetadata(
   const value = metadata?.[RUNTIME_ACCOUNT_METADATA_KEY];
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
+  if (record.unconfirmed === true) return null;
   if (typeof record.accountId !== "string" || !record.accountId) return null;
   if (typeof record.forAccount !== "string" || !record.forAccount) return null;
   const confirmedAt = typeof record.confirmedAt === "number" && Number.isFinite(record.confirmedAt) ? record.confirmedAt : 0;
@@ -109,13 +110,25 @@ export function runtimeAccountFromMetadata(
   return { accountId: record.accountId, forAccount: record.forAccount, consumedRequestId, confirmedAt };
 }
 
+export function unconfirmedSwitchFromMetadata(metadata: Readonly<Record<string, unknown>> | null | undefined) {
+  const value = metadata?.[RUNTIME_ACCOUNT_METADATA_KEY];
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const targetAccountId = configuredAccountIdFromMetadata(metadata);
+  if (record.unconfirmed !== true || typeof record.writeId !== "string" || !record.writeId ||
+      typeof record.sourceAccountId !== "string" || !record.sourceAccountId ||
+      record.targetAccountId !== targetAccountId) return null;
+  return { writeId: record.writeId, sourceAccountId: record.sourceAccountId, targetAccountId };
+}
+
 /**
  * Reads the effective account id for an agent from metadata.
- * Uses the confirmed runtime account when it matches the current configured `ACCOUNT_METADATA_KEY`,
- * falling back to the raw configured value otherwise.
+ * A staged switch keeps its previous runtime identity until the new session is confirmed.
  */
 export function accountIdFromMetadata(metadata: Readonly<Record<string, unknown>> | null | undefined): string {
   const configured = configuredAccountIdFromMetadata(metadata);
+  const unconfirmed = unconfirmedSwitchFromMetadata(metadata);
+  if (unconfirmed) return unconfirmed.sourceAccountId;
   const runtime = runtimeAccountFromMetadata(metadata);
   if (runtime && runtime.forAccount === configured) return runtime.accountId;
   return configured;
@@ -690,7 +703,7 @@ export const cancelSignInRpc = defineRpc({
 
 /**
  * Moves an Antigravity agent to another account and keeps its conversation.
- * "now" reloads the session immediately (interrupts a running turn).
+ * "now" with confirmInterrupt permits interrupting a running turn.
  * "after-turn" stores the pending choice so it takes effect on the next session open (or fallback).
  */
 export const switchAgentAccountRpc = defineRpc({
@@ -699,7 +712,9 @@ export const switchAgentAccountRpc = defineRpc({
     .object({
       agentId: z.string().min(1),
       accountId: accountIdSchema,
-      when: z.enum(["now", "after-turn"]).default("now"),
+      when: z.enum(["now", "after-turn"]).default("after-turn"),
+      confirmInterrupt: z.boolean().optional(),
+      expectedTurnId: z.string().min(1).nullable().optional(),
     })
     .strict(),
   output: z.object({
@@ -723,6 +738,7 @@ export const migrateAccountAgentsRpc = defineRpc({
       fromAccountId: accountIdSchema,
       toAccountId: accountIdSchema,
       mode: z.enum(["idle-only", "after-turn", "now"]).default("after-turn"),
+      confirmInterrupt: z.boolean().optional(),
     })
     .strict(),
   output: z.object({

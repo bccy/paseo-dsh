@@ -304,7 +304,7 @@ try {
     );
     check(
       "…and the profile is in the file name",
-      /shared-dsh\.a\.json$/.test(pathA) && /shared-dsh\.b\.json$/.test(pathB),
+      /shared-dsh\.a~[a-f0-9]{64}\.json$/.test(pathA) && /shared-dsh\.b~[a-f0-9]{64}\.json$/.test(pathB),
       `${pathA} | ${pathB}`,
     );
     const conn = await connect();

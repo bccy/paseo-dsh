@@ -438,6 +438,76 @@ check('a surface without injections reports none', pluginInjectedUserTexts([
   { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'ALPHA' }] } } },
 ]).length === 0);
 
+console.log('\nTI-03 / TI-04 streaming snapshots and turn outcome');
+const streamPeer = join(scratch, 'stream-peer.mjs');
+writeFileSync(streamPeer, `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const mode = process.env.STREAM_CASE;
+const send = (frame) => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }));
+createInterface({ input: process.stdin }).on('line', async (line) => {
+  const { method, id, params: { sessionId } } = JSON.parse(line);
+  if (method !== 'session/prompt') return send({ id, result: {} });
+  const receipt = () => send({ id, result: mode === 'missing-id' ? {} : { messageId: 'target' } });
+  const delayed = mode === 'before-receipt' || mode === 'old-completed-first';
+  if (!delayed) receipt();
+  const notify = (type, data, target = sessionId) => send({ method: 'session.event', params: {
+    sessionId: target, event: { type, data: { turn: 2, ...data } },
+  } });
+  const delta = (data, target) => notify('paseo/assistant-delta', { step: 1, ...data }, target);
+  const end = (turn, kind) => notify('turn/end', { turn, reason: { kind } });
+  const user = (id) => send({ method: 'session.event', params: { sessionId, event: { type: 'user/message', data: { id } } } });
+  const durable = (turn, text) => notify('assistant/message', { turn, step: 1, message: { content: [{ type: 'text', text }] } });
+  if (mode === 'old-delta-first') delta({ turn: 1, text: 'stale' });
+  if (mode === 'old-completed-first') {
+    notify('turn/start', { turn: 1 });
+    user('previous');
+    delta({ turn: 1, reasoning: 'old' });
+    delta({ turn: 1, text: 'O' });
+    await new Promise(resolve => setTimeout(resolve, 620));
+    delta({ turn: 1, text: 'OLD' });
+    durable(1, 'OLD');
+    end(1, 'completed');
+  }
+  notify('turn/start', {});
+  user(mode === 'wrong-id' ? 'previous' : 'target');
+  if (mode === 'stale-before-clean') end(1, 'completed');
+  delta({ reasoning: 'thinking' });
+  delta({ text: 'A' });
+  setTimeout(() => {
+    const text = mode === 'prefix' ? 'AB' : mode === 'empty-delta' ? '' : 'ABCDEFGHIJK';
+    if (mode !== 'late') delta({ text, step: mode === 'wrong-step' ? 2 : 1, turn: mode === 'wrong-turn' ? 1 : 2 },
+      mode === 'wrong-session' ? 'child' : sessionId);
+    durable(2, mode === 'empty' ? '' : 'ABCDEFGHIJK');
+    if (mode === 'late') delta({ text });
+    if (mode === 'timeout') return;
+    if (mode === 'other-end') notify('turn/end', { reason: { kind: 'completed' } }, 'child');
+    else if (mode === 'old-end') end(1, 'completed');
+    else if (mode === 'old-completed-first') end(2, 'error');
+    else if (mode !== 'idle') end(2, ['error', 'canceled', 'aborted'].includes(mode) ? mode : 'completed');
+    if (delayed) receipt();
+    send({ method: 'session.status', params: { sessionId, status: 'idle' } });
+  }, 620);
+});
+`);
+chmodSync(streamPeer, 0o755);
+const cleanStreams = ['clean', 'stale-before-clean', 'old-delta-first', 'before-receipt'];
+const incompleteStreams = ['prefix', 'empty', 'empty-delta', 'wrong-step', 'wrong-turn', 'wrong-session', 'late'];
+for (const mode of [...cleanStreams, ...incompleteStreams,
+  'error', 'canceled', 'aborted', 'idle', 'old-end', 'other-end', 'timeout', 'old-completed-first', 'missing-id', 'wrong-id']) {
+  const home = mkdtempSync(join(scratch, 'stream-home-'));
+  const timeout = mode === 'old-completed-first' ? '3500' : '1800';
+  const run = spawnSync(process.execPath, [join(here, 'stream-probe.mjs')], {
+    env: { ...process.env, DSH_HOME: home, DSH_BINARY: streamPeer, STREAM_CASE: mode, DSH_STREAM_TIMEOUT_MS: timeout },
+    encoding: 'utf8', timeout: 6000,
+  });
+  const expected = cleanStreams.includes(mode) ? 0 : 1;
+  const unanchored = mode === 'missing-id' || mode === 'wrong-id';
+  const evidence = mode === 'old-completed-first' ? 'turn=2 error' :
+    incompleteStreams.includes(mode) ? 'FAIL  the durable message is covered' : 'FAIL  the target turn completed';
+  check(`stream-probe ${mode} exits ${expected}`, run.status === expected && run.stdout.includes('DURABLE') !== unanchored &&
+    (expected === 0 || run.stdout.includes(evidence)), `exit=${run.status} ${run.error?.message ?? run.stdout.trim().split('\n').at(-1)}`);
+}
+
 // --------------------------------------------------------------- HP-08 session-calls
 
 console.log('\nHP-08 session-calls fail-closed');
@@ -451,11 +521,12 @@ function makeSessionHome(label, events) {
   const home = mkdtempSync(join(scratch, `session-calls-${label}-`));
   const dir = join(home, 'sessions', label);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(`${events.map((event) => JSON.stringify(event)).join('\n')}\n`)));
+  const lines = events.map((event) => typeof event === 'string' ? event : JSON.stringify(event));
+  writeFileSync(join(dir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(`${lines.join('\n')}\n`)));
   return home;
 }
-function runSessionCalls(home) {
-  return spawnSync(process.execPath, [sessionCalls, '--latest'], {
+function runSessionCalls(home, ...args) {
+  return spawnSync(process.execPath, [sessionCalls, '--latest', ...args], {
     cwd: join(here, '..'),
     env: { ...process.env, DSH_HOME: home },
     encoding: 'utf8',
@@ -463,7 +534,7 @@ function runSessionCalls(home) {
   });
 }
 const noSchema = makeSessionHome('noschema', [
-  { type: 'tool/call', seq: 1, data: { name: 'tool_a', arguments: { text: 'hi', bogus: 1 } } },
+  { type: 'tool/call', seq: 0, data: { name: 'tool_a', arguments: { text: 'hi', bogus: 1 } } },
 ]);
 const cleanSchema = makeSessionHome('clean', [
   HEADER,
@@ -477,7 +548,7 @@ const badSchema = makeSessionHome('bad', [
 const noSchemaRun = runSessionCalls(noSchema);
 check(
   'session-calls exits 2 when no request/header schema exists (gate cannot pass unchecked)',
-  noSchemaRun.status === 2,
+  noSchemaRun.status === 2 && noSchemaRun.stdout.includes('[no schema]'),
   `exit=${noSchemaRun.status} ${(noSchemaRun.stderr ?? '').trim().split('\n').at(-1)}`,
 );
 const cleanRun = runSessionCalls(cleanSchema);
@@ -493,10 +564,38 @@ check(
   `exit=${badRun.status} ${(badRun.stderr ?? '').trim().split('\n').at(-1)}`,
 );
 
+const extended = { type: 'request/header', data: { header: { tools: [
+  { name: 'tool_a', parameters: { properties: { text: {}, bogus: {} } } },
+] } } };
+const callWith = (args) => ({ type: 'tool/call', data: { name: 'tool_a', arguments: JSON.stringify(args) } });
+const valid = callWith({ text: 'ok' });
+const extra = callWith({ text: 'ok', bogus: true });
+for (const [label, events, expected, evidence, args = []] of [
+  ['expanded', [HEADER, extra, extended, extra], 1, 'invalid=1'],
+  ['narrowed', [extended, extra, HEADER, valid], 0, 'shown=2 unchecked=0'],
+  ['removed', [HEADER, valid, { type: 'request/header', data: { header: { tools: [] } } }, valid], 2, 'unchecked=1'],
+  ['late-header', [valid, HEADER], 2, 'unchecked=1'],
+  ['corrupt', [HEADER, valid, '{"type":"tool/call"'], 2, 'unparsed=1'],
+  ['gap', [HEADER, { ...valid, seq: 2 }], 2, 'missing=1'],
+  ['empty', [HEADER], 2, 'shown=0'],
+  ['filtered', [HEADER, valid], 2, 'shown=0', ['--tool', 'other']],
+  ['null', [HEADER, callWith(null)], 1, 'expected object'],
+  ['array', [HEADER, callWith([])], 1, 'expected object'],
+  ['boolean', [HEADER, callWith(false)], 1, 'expected object'],
+  ['number', [HEADER, callWith(0)], 1, 'expected object'],
+  ['string', [HEADER, callWith('text')], 1, 'expected object'],
+  ['implicit-object', [extended, callWith([])], 1, 'expected object'],
+  ['empty-object', [HEADER, callWith({})], 0, '[ok]'],
+]) {
+  const run = runSessionCalls(makeSessionHome(label, events), ...args);
+  check(`session-calls ${label} exits ${expected}`, run.status === expected && run.stdout.includes(evidence), `exit=${run.status}`);
+}
+
 // --------------------------------------------------------------- profile isolation
 
 console.log('\nHP-05 throwaway DSH_HOME');
 const isolateHelper = join(here, 'isolated-dsh-home.cjs');
+const profileYaml = JSON.stringify(require.resolve('js-yaml', { paths: [join(here, '..', 'paseo-plugin')] }));
 const sourceHome = mkdtempSync(join(scratch, 'source-home-'));
 mkdirSync(join(sourceHome, 'profiles', 'paseo'), { recursive: true });
 writeFileSync(join(sourceHome, 'profiles', 'paseo', 'cordis.patch.yml'), '[]\n');
@@ -539,7 +638,8 @@ check(
 );
 check(
   'the cloned home carries the profile and links (not copies) the credentials',
-  isolate.profileCopied === true && isolate.credentialsLinked === true,
+  isolate.profileCopied === true && isolate.credentialsLinked === true &&
+    isolate.credentialsTarget === join(sourceHome, '.credentials.yaml'),
   `target=${isolate.credentialsTarget}`,
 );
 check('the throwaway home is removed by cleanup()', isolate.removedAfterCleanup === true);
@@ -585,7 +685,7 @@ const cloned = fs.readFileSync(path.join(mode.home, 'profiles', 'paseo', 'cordis
 const result = {
   sandboxed: mode.sandboxed,
   portZeroed: /^\\s+port:\\s*0\\s*$/m.test(cloned) && !/44209/.test(cloned),
-  memoryInsideClone: cloned.includes('dataDir: ' + path.join(mode.home, 'memory-paseo')),
+  memoryInsideClone: require(${profileYaml}).load(cloned).find(row => row.id === 'dsh-memory').config.dataDir === path.join(mode.home, 'memory-paseo'),
   unrelatedUntouched: cloned.includes('printUrl: true') && cloned.includes('host: 127.0.0.1'),
   sourceUnchanged: fs.readFileSync(path.join(source, 'profiles', 'paseo', 'cordis.patch.yml'), 'utf8') === before,
 };
@@ -626,12 +726,158 @@ check(
   JSON.stringify(sandbox.sandboxed ?? null),
 );
 
+const yamlCases = [
+  ['comments and quotes', [
+    '- id: "webserver" # listener',
+    '  config:',
+    '    port: "44209"  # keep port comment',
+    '    other: { port: 8123 }',
+    "- 'id': 'dsh-memory'",
+    '  config:',
+    '    "dataDir": SOURCE # keep path comment',
+    '    trace: { dataDir: elsewhere }',
+    '    enabled: !!js ctx.enabled',
+    '',
+  ].join('\r\n'), ['# keep port comment', '# keep path comment', 'other: { port: 8123 }',
+    'trace: { dataDir: elsewhere }', 'enabled: !!js ctx.enabled\r\n']],
+  ['flow and reordered keys', '[{config: {port: 44209}, id: webserver}, {id: dsh-memory, config: {dataDir: SOURCE}, disabled: false}]', [], true],
+  ['missing keys', '- id: webserver\n  config: {}\n- id: dsh-memory\n  config:\n    trace: true\n', ['trace: true']],
+  ['missing config', '- id: webserver\n- id: dsh-memory'],
+  ['empty config and disable', '- id: webserver\n  config: # empty\n- id: dsh-memory # off', ['# empty', '# off'], true],
+  ['multiple patches', '- id: webserver\n  config: {port: 9512}\n- id: dsh-memory\n  config: {dataDir: SOURCE}\n- id: dsh-memory\n  config: {trace: true}'],
+  ['inserted rows', '- insert: [{id: webserver, config: {port: 4231}}, {id: dsh-memory, config: {dataDir: SOURCE}}]'],
+  ['scalar alias', '- id: other\n  config: {dir: &store SOURCE}\n- id: webserver\n  config: {port: 44209}\n- id: dsh-memory\n  config: {dataDir: *store}', ['dir: &store SOURCE']],
+];
+const rejectedPatches = [
+  ['shared config', '- id: other\n  config: &shared {dataDir: SOURCE}\n- id: dsh-memory\n  config: *shared'],
+  ['merged row', '- &shared {id: dsh-memory, config: {dataDir: SOURCE}}\n- <<: *shared'],
+  ['dynamic config', '- id: dsh-memory\n  config: !!js ctx.config'],
+  ['serialized expression', '- id: dsh-memory\n  config: {__jsExpr: ctx.config}'],
+  ['ambiguous keys', '- id: dsh-memory\n  config: {dataDir: SOURCE, dataDir: elsewhere}'],
+  ['broken YAML', '- id: webserver\n  config: {port: 44209'],
+];
+for (const [label, fixture, preserved = [], disable = false] of [...yamlCases, ...rejectedPatches]) {
+  const root = mkdtempSync(join(scratch, 'yaml-source-'));
+  const temporary = mkdtempSync(join(scratch, 'yaml temp # '));
+  const store = join(root, 'original store');
+  const profile = join(root, 'profiles', 'paseo');
+  mkdirSync(profile, { recursive: true });
+  mkdirSync(store);
+  writeFileSync(join(store, 'marker'), 'source');
+  const original = fixture.replaceAll('SOURCE', JSON.stringify(store));
+  writeFileSync(join(profile, 'cordis.patch.yml'), original);
+  const probe = `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const { join } = require('node:path');
+    const { prepareDshHome } = require(${JSON.stringify(isolateHelper)});
+    const source = ${JSON.stringify(root)};
+    const clone = () => prepareDshHome({ script: 'yaml', argv: [], env: { DSH_HOME_SOURCE: source },
+      disable: ${JSON.stringify(disable ? ['dsh-memory'] : [])} });
+    if (${rejectedPatches.some(([name]) => name === label)}) {
+      assert.throws(clone, /could not isolate.*cordis\\.patch\\.yml/);
+      assert.equal(process.env.DSH_HOME, undefined);
+    } else {
+      const mode = clone();
+      const text = fs.readFileSync(join(mode.home, 'profiles', 'paseo', 'cordis.patch.yml'), 'utf8');
+      const yaml = require(${profileYaml});
+      const expression = new yaml.Type('tag:yaml.org,2002:js', { kind: 'scalar', construct: value => ({ __jsExpr: value }) });
+      const schema = yaml.JSON_SCHEMA.extend?.(expression) ?? yaml.Schema.create(yaml.JSON_SCHEMA, [expression]);
+      const patches = yaml.load(text, { schema });
+      const rows = patches.flatMap(row => row.insert ?? [row]);
+      const memories = rows.filter(row => row.id === 'dsh-memory');
+      assert.ok(memories.length > 0);
+      assert.equal(rows.find(row => row.id === 'webserver').config.port, 0);
+      for (const memory of memories) {
+        assert.equal(memory.config.dataDir, join(mode.home, 'memory-paseo'));
+        assert.equal(fs.realpathSync(memory.config.dataDir), join(fs.realpathSync(mode.home), 'memory-paseo'));
+        fs.writeFileSync(join(memory.config.dataDir, 'marker'), 'clone');
+        if (${disable}) assert.equal(memory.disabled, true);
+      }
+      for (const token of ${JSON.stringify(preserved.map(token => token.replaceAll('SOURCE', JSON.stringify(store))))}) {
+        assert.ok(text.includes(token), token);
+      }
+      mode.cleanup();
+    }
+  `;
+  const run = spawnSync(process.execPath, ['-e', probe], {
+    env: { ...isolationEnv, TMPDIR: temporary, TEMP: temporary, TMP: temporary }, encoding: 'utf8', timeout: 20000,
+  });
+  check(`profile YAML isolation: ${label}`, run.status === 0 &&
+    readFileSync(join(profile, 'cordis.patch.yml'), 'utf8') === original &&
+    readFileSync(join(store, 'marker'), 'utf8') === 'source' && require('node:fs').readdirSync(temporary).length === 0,
+    run.stderr || undefined);
+}
+
+for (const kind of ['file', 'directory', 'dangling']) {
+  const root = mkdtempSync(join(scratch, `linked-${kind}-`));
+  const probe = `
+    const { prepareDshHome } = require(${JSON.stringify(isolateHelper)});
+    const fs = require('node:fs');
+    const assert = require('node:assert/strict');
+    const { join } = require('node:path');
+    const source = ${JSON.stringify(root)};
+    const kind = ${JSON.stringify(kind)};
+    const original = ${JSON.stringify(pinningPatch)};
+    const profile = join(source, 'profiles', 'paseo');
+    const patch = join(profile, 'cordis.patch.yml');
+    const linked = kind === 'directory' ? profile : patch;
+    const target = join(source, 'dotfiles', kind === 'directory' ? 'profile' : 'patch.yml');
+    fs.mkdirSync(join(source, 'dotfiles'));
+    if (kind === 'directory') {
+      fs.mkdirSync(join(source, 'profiles'));
+      fs.mkdirSync(target);
+      fs.symlinkSync(target, profile, 'dir');
+      fs.writeFileSync(patch, original);
+    } else {
+      fs.mkdirSync(profile, { recursive: true });
+      if (kind === 'file') fs.writeFileSync(target, original);
+      fs.symlinkSync(target, patch, 'file');
+    }
+    const before = fs.readlinkSync(linked);
+    const clone = () => prepareDshHome({ script: 'linked', argv: [], env: { DSH_HOME_SOURCE: source }, disable: ['dsh-memory'] });
+    if (kind === 'dangling') {
+      assert.throws(clone, /could not isolate/);
+      assert.equal(fs.existsSync(target), false);
+    } else {
+      const mode = clone();
+      const copy = join(mode.home, 'profiles', 'paseo');
+      const clonedPatch = join(copy, 'cordis.patch.yml');
+      assert.ok(fs.lstatSync(copy).isDirectory());
+      assert.ok(fs.lstatSync(clonedPatch).isFile());
+      const text = fs.readFileSync(clonedPatch, 'utf8');
+      assert.ok(text.includes('port: 0') && !text.includes('44209'));
+      assert.equal(require(${profileYaml}).load(text).find(row => row.id === 'dsh-memory').config.dataDir, join(mode.home, 'memory-paseo'));
+      assert.ok(text.includes('disabled: true'));
+      mode.cleanup();
+      assert.equal(fs.readFileSync(patch, 'utf8'), original);
+    }
+    assert.equal(fs.readlinkSync(linked), before);
+  `;
+  const run = spawnSync(process.execPath, ['-e', probe], { env: isolationEnv, encoding: 'utf8', timeout: 20000 });
+  check(`profile clone protects the source of a ${kind} link`, run.status === 0, run.stderr || undefined);
+}
+
 // A profile that already listens on port 0 and has no memory plugin is left
 // byte-identical: this is a sandbox for the clone, not a rewrite of the user's
 // config, and inventing an entry would make the clone lie about the profile.
 const freePortHome = mkdtempSync(join(scratch, "source-home-freeport-"));
 mkdirSync(join(freePortHome, "profiles", "paseo"), { recursive: true });
-const freePortPatch = "- id: webserver\n  config:\n    port: 0\n";
+const freePortPatch = [
+  '- id: webserver',
+  '  config:',
+  '    port: 0',
+  '- id: other',
+  '  config: [one, two, !!js ctx.label]',
+  '- id: unrelated',
+  '  config:',
+  '    dataDir: elsewhere',
+  '    port: 44209',
+  '    example: |',
+  '      - id: dsh-memory',
+  '        config: {dataDir: example}',
+  '',
+].join('\n');
 writeFileSync(join(freePortHome, "profiles", "paseo", "cordis.patch.yml"), freePortPatch);
 const freePortProbe = `
 const helper = require(${JSON.stringify(isolateHelper)});
@@ -640,7 +886,8 @@ const path = require('node:path');
 const source = ${JSON.stringify(freePortHome)};
 const mode = helper.prepareDshHome({ script: 'probe', profile: 'paseo', argv: [], env: { DSH_HOME_SOURCE: source } });
 const cloned = fs.readFileSync(path.join(mode.home, 'profiles', 'paseo', 'cordis.patch.yml'), 'utf8');
-const result = { sandboxed: mode.sandboxed, unchanged: cloned === ${JSON.stringify(freePortPatch)} };
+const result = { sandboxed: mode.sandboxed, unchanged: cloned === ${JSON.stringify(freePortPatch)} &&
+  !fs.existsSync(path.join(mode.home, 'memory-paseo')) };
 mode.cleanup();
 process.stdout.write(JSON.stringify(result));
 `;

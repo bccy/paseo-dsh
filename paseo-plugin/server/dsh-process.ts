@@ -19,12 +19,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
 import { resolveDshCommand, windowsDshLookup } from "./dsh-command.mjs";
 import type { GoalErrorCode } from "../shared/goal";
 import { JOB_STOP_ERROR_CODES, type JobErrorCode, type JobStopErrorCode } from "../shared/jobs";
 import type { TeamErrorCode } from "../shared/team";
-import { profileName } from "./bootstrap";
+import { dshHome, profileName } from "./bootstrap";
 import { ensureIdentityBashEnvScript, type PaseoAgentIdentity } from "./identity-env";
 import { createFrameReader, splitFrames, type FrameReader } from "./frame-reader";
 
@@ -307,6 +307,10 @@ export interface DshRevertFiles {
   restored: string[];
   deleted: string[];
   skipped: string[];
+  conflicts?: string[];
+  maintenanceFailed?: boolean;
+  unrecoverable?: Array<{ path: string; reason: string }>;
+  error?: string;
   failed: Array<{ path: string; error: string }>;
   rescue: string[];
   rescueDir: string;
@@ -569,7 +573,8 @@ export interface DshProcessHandlers {
   onAssistantStream?(frame: DshAssistantFrame): void;
   /** `sessionId` is DSH's own id, so the caller can route by session. */
   onStatus(status: string, sessionId: string): void;
-  onQuestion(request: DshQuestionRequest, sessionId: string): Promise<DshAnswer>;
+  onOutputError?(message: string, sessionId: string): void;
+  onQuestion(request: DshQuestionRequest, sessionId: string, signal?: AbortSignal): Promise<DshAnswer>;
   onPermission?(request: DshApprovalRequest, sessionId: string, signal: AbortSignal): Promise<DshApprovalAnswer>;
   /** A native subagent child session was observed; Paseo may show it. */
   onChildOpened?(payload: DshChildOpened): void;
@@ -618,6 +623,7 @@ export type DshSessionHandlers = Omit<
 type OrphanFrame =
   | { kind: "event"; params: Record<string, unknown> }
   | { kind: "status"; params: Record<string, unknown> }
+  | { kind: "output-error"; message: string }
   | { kind: "child-opened"; params: Record<string, unknown> };
 
 /**
@@ -683,12 +689,6 @@ const ACTIVITY_TIMEOUT_MS = 8_000;
 /**
  * How long the next attach waits for a close that outlived
  * {@link SESSION_CLOSE_TIMEOUT_MS}.
- *
- * The bridge now waits for the same teardown on its side
- * (`#awaitTeardown`, bounded at 30 s there), so this is the plugin's own bound on
- * the same condition: after it, the attach proceeds and the session may lose its
- * first prompt — reported, never hidden. It is deliberately longer than the
- * bridge's bound so the bridge's diagnosis wins when both fire.
  */
 const CLOSE_PENDING_TIMEOUT_MS = 35_000;
 
@@ -1113,38 +1113,53 @@ export interface DshProcessOptions extends DshProcessHandlers {
  *
  * @throws when `DSH_BINARY` names a path that is missing or not executable.
  */
-export function resolveDshBinary(): string {
+export function resolveDshBinary(env: Readonly<NodeJS.ProcessEnv> = process.env): string {
   const configured = process.env.DSH_BINARY;
   if (configured !== undefined && configured !== "") {
     // Both separators: a Windows path arrives with `\`, and treating it as a
     // bare name would hand an unvalidated shim to `spawn`.
     if (!configured.includes("/") && !configured.includes("\\")) return configured;
-    assertExecutable(configured);
-    return configured;
+    const binary = resolve(configured);
+    assertExecutable(binary);
+    return binary;
   }
-  const candidates = [
-    "dsh",
-    `${process.env.HOME ?? ""}/.local/bin/dsh`,
-  ].filter((value): value is string => value.length > 0);
-  for (const candidate of candidates) {
-    if (candidate.includes("/") && existsSync(candidate)) return candidate;
-    if (!candidate.includes("/")) return candidate;
+  if (process.platform === "win32") return "dsh";
+  let relative = false;
+  for (const dir of (env.PATH ?? "/usr/bin:/bin").split(delimiter)) {
+    relative ||= !isAbsolute(dir);
+    const candidate = resolve(dir, "dsh");
+    if (executableFailure(candidate) === undefined) return relative ? candidate : "dsh";
+  }
+  if (env.HOME) {
+    const candidate = resolve(env.HOME, ".local/bin/dsh");
+    if (executableFailure(candidate) === undefined) return candidate;
   }
   return "dsh";
 }
 
+export function normalizeDshEnv(
+  overrides: Readonly<NodeJS.ProcessEnv> = {},
+): NodeJS.ProcessEnv & { DSH_HOME: string; DSH_PASEO_PROFILE: string } {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...overrides };
+  const profile = profileName(env);
+  if (process.env.DSH_BINARY) env.DSH_BINARY = resolveDshBinary(env);
+  else delete env.DSH_BINARY;
+  return { ...env, DSH_HOME: dshHome(env), DSH_PASEO_PROFILE: profile };
+}
+
+function executableFailure(path: string): string | undefined {
+  try {
+    if (!statSync(path).isFile()) return "it is not a regular file";
+    accessSync(path, constants.X_OK);
+    return undefined;
+  } catch (error) {
+    return toError(error, "it cannot be executed").message;
+  }
+}
+
 /** Throw with the reason when `path` cannot be spawned as an executable. */
 function assertExecutable(path: string): void {
-  let reason: string | undefined;
-  try {
-    if (!statSync(path).isFile()) {
-      reason = "it is not a regular file";
-    } else {
-      accessSync(path, constants.X_OK);
-    }
-  } catch (error) {
-    reason = toError(error, "it cannot be executed").message;
-  }
+  const reason = executableFailure(path);
   if (reason !== undefined) {
     throw new Error(
       `DSH_BINARY is set to "${path}", but it is not executable (${reason}); `
@@ -1277,8 +1292,22 @@ export function stableProcessCwd(home: string = homedir(), fallback: string = tm
 }
 
 interface Pending {
+  written: boolean;
+  deadline: number;
+  expire(): void;
   resolve(value: unknown): void;
   reject(error: Error): void;
+}
+
+function notSent(reason: unknown): Error {
+  return Object.assign(new Error(toError(reason, "failed to send to the bridge").message, { cause: reason }), {
+    delivery: "not_sent",
+  });
+}
+
+interface SessionClose {
+  waiters: Set<() => void>;
+  failure?: Error;
 }
 
 /** The DSH plugin each injected stdio MCP server is mounted through. */
@@ -1919,6 +1948,7 @@ export class DshProcess {
   /** Per-session cwd/route/MCP overrides; absent fields fall back to the process. */
   readonly #sessionOptions = new Map<string, DshSessionOptions>();
   readonly #approvalRequests = new Map<string, { sessionId: string; controller: AbortController }>();
+  readonly #questionRequests = new Map<string, { sessionId: string; owner: string; controller: AbortController }>();
   /** Sessions that have completed their own `initialize` in this child. */
   readonly #initializedSessions = new Set<string>();
 
@@ -1939,7 +1969,10 @@ export class DshProcess {
    * from there, so clearing it on detach would erase the very record the next
    * attach needs.
    */
-  readonly #closeTasks = new Map<string, Promise<void>>();
+  readonly #closeTasks = new Map<string, SessionClose>();
+  readonly #waitingAttachments = new Map<string, AbortController>();
+  readonly #deferredCloses = new Set<string>();
+  readonly #lateCloses = new Map<number, Pending>();
   /**
    * Child session id -> its direct parent, learned from `session.child-opened`.
    *
@@ -2004,7 +2037,7 @@ export class DshProcess {
    * old synchronous writes. Keeping it global also means a large frame from one
    * session cannot jump ahead of — or be reordered around — another's.
    */
-  #writeQueue: string[] = [];
+  readonly #writeQueue = new Map<number | symbol, string>();
   /** Characters retained in {@link #writeQueue}, maintained incrementally. */
   #writeQueueBytes = 0;
   /**
@@ -2133,7 +2166,8 @@ export class DshProcess {
     this.#sessionHandlers.set(options.sessionId, {
       onEvent: (payload) => options.onEvent(payload),
       onStatus: (status, sessionId) => options.onStatus(status, sessionId),
-      onQuestion: (request, sessionId) => options.onQuestion(request, sessionId),
+      onOutputError: options.onOutputError,
+      onQuestion: (request, sessionId, signal) => options.onQuestion(request, sessionId, signal),
       onPermission: options.onPermission,
       ...(options.onChildOpened === undefined
         ? {}
@@ -2185,7 +2219,8 @@ export class DshProcess {
     this.#sessionHandlers.set(this.#options.sessionId, {
       onEvent: (payload) => handlers.onEvent(payload),
       onStatus: (status, sessionId) => handlers.onStatus(status, sessionId),
-      onQuestion: (request, sessionId) => handlers.onQuestion(request, sessionId),
+      onOutputError: handlers.onOutputError,
+      onQuestion: (request, sessionId, signal) => handlers.onQuestion(request, sessionId, signal),
       onPermission: handlers.onPermission,
       ...(handlers.onChildOpened === undefined
         ? {}
@@ -2224,11 +2259,21 @@ export class DshProcess {
     // here, which is what keeps Paseo's refresh (close, then reopen with the same
     // persistence) working.
     const existing = this.#sessionHandlers.get(sessionId);
-    if (existing !== undefined) {
+    if (existing !== undefined || this.#waitingAttachments.has(sessionId)) {
       throw new Error(
         `session ${sessionId} is already attached to this process; `
           + "detach it before attaching it again",
       );
+    }
+    if (this.#closeTasks.has(sessionId)) {
+      const waiting = new AbortController();
+      this.#waitingAttachments.set(sessionId, waiting);
+      try {
+        await this.#awaitClose(sessionId, waiting.signal);
+        if (waiting.signal.aborted) throw new Error(`session ${sessionId} was closed during attach`);
+      } finally {
+        if (this.#waitingAttachments.get(sessionId) === waiting) this.#waitingAttachments.delete(sessionId);
+      }
     }
     this.#sessionHandlers.set(sessionId, handlers);
     const merged: DshSessionOptions = { ...(this.#sessionOptions.get(sessionId) ?? {}) };
@@ -2251,7 +2296,9 @@ export class DshProcess {
     // Attaching implies the session is usable, so the child must exist first.
     // `start()` is idempotent, so an already-running process pays nothing here.
     await this.start();
+    this.#assertStillAttached(sessionId, merged, "attach");
     await this.#ensureSessionReady(sessionId);
+    this.#assertStillAttached(sessionId, merged, "attach");
   }
 
   /**
@@ -2274,12 +2321,17 @@ export class DshProcess {
    * @param sessionId - the session to detach; unknown ids are ignored.
    */
   detachSession(sessionId: string): void {
+    this.#waitingAttachments.get(sessionId)?.abort();
+    this.#waitingAttachments.delete(sessionId);
     // The last known jobs answer belongs to this session's registry; a closed
     // session must not lend it to a tolerated timeout after a later open. Deleted
     // before the handler check below: a session can be polled for jobs without
     // this process ever holding a handler for it, and that poll still filled the
     // cache.
     this.#lastJobs.delete(sessionId);
+    for (const pending of this.#questionRequests.values()) {
+      if (pending.owner === sessionId || pending.sessionId === sessionId) pending.controller.abort();
+    }
     for (const pending of this.#approvalRequests.values()) {
       if (pending.sessionId === sessionId) pending.controller.abort();
     }
@@ -2315,17 +2367,17 @@ export class DshProcess {
    * @param sessionId - the session to close; unknown ids are ignored.
    */
   async closeSession(sessionId: string): Promise<void> {
-    if (!this.#sessionHandlers.has(sessionId)) return;
+    if (!this.#sessionHandlers.has(sessionId) && !this.#waitingAttachments.has(sessionId)) return;
     this.detachSession(sessionId);
-    if (this.#closed || this.#child === undefined) return;
-    const task = this.#sendClose(sessionId);
+    if (!this.running || this.#closeTasks.has(sessionId)) return;
+    const task: SessionClose = { waiters: new Set() };
     this.#closeTasks.set(sessionId, task);
-    try {
-      await task;
-    } finally {
-      // Only clear our own record: a newer close of the same id may already have
-      // replaced it, and that one's waiters must not be released early.
-      if (this.#closeTasks.get(sessionId) === task) this.#closeTasks.delete(sessionId);
+    const receipt = this.#waitForClose(task, SESSION_CLOSE_TIMEOUT_MS);
+    this.#deferredCloses.add(sessionId);
+    this.#resumeCloses();
+    await receipt;
+    if (this.#closeTasks.get(sessionId) === task && !task.failure) {
+      this.#processHandlers.onLog(`session/close still pending for ${sessionId}; deferring reuse until confirmed`);
     }
   }
 
@@ -2351,50 +2403,45 @@ export class DshProcess {
     return result.activity as DshActivity[];
   }
 
-  /**
-   * Send one `session/close` and log what came back; never throws.
-   *
-   * Separate from {@link closeSession} because the promise itself has to be
-   * retained: the public method awaits it with a bound that the *bridge's* dispose
-   * can outlive, and everything that reopens the same session needs to know the
-   * dispose is still running. See {@link #awaitClose}.
-   *
-   * @param sessionId - the session being closed.
-   */
-  async #sendClose(sessionId: string): Promise<void> {
+  #resumeCloses(): void {
+    for (const sessionId of this.#deferredCloses) {
+      if (!this.running || this.#awaitingDrain || this.#child?.stdin.writableLength || this.#pending.size >= this.#maxPendingRequests) return;
+      this.#deferredCloses.delete(sessionId);
+      const task = this.#closeTasks.get(sessionId);
+      if (task) void this.#sendClose(sessionId, task);
+    }
+  }
+
+  async #sendClose(sessionId: string, task: SessionClose): Promise<void> {
     try {
-      // A **bounded** wait, deliberately short. This runs on the teardown path
-      // (a Paseo close or refresh), and the bridge's `session/close`
-      // disposes the session's agent — which can take as long as the agent's own
-      // shutdown does, and has no deadline of its own. At the default 120 s a
-      // child that stopped answering held the caller for two minutes, and every
-      // session on this shared process waited behind it. The session's handlers
-      // are already detached above, so the local half of the close has happened;
-      // giving up on the receipt only means the bridge's tables shrink later or
-      // not at all, and that is reported rather than hidden.
-      //
-      // Giving up here does NOT mean nobody waits: the bridge records its own
-      // teardown (`server.js` `#trackTeardown`) and the next creation of this id
-      // waits for it, and this side records the promise so the next attach can
-      // wait too ({@link #awaitClose}). Without that pair, a slow dispose became
-      // "reopened before it finished", whose symptom is a session that opens and
-      // then fails its first prompt with "already owned by an active write
-      // handle".
       const result = (await this.#request("session/close", { sessionId }, SESSION_CLOSE_TIMEOUT_MS)) as
         | { closed?: unknown }
         | undefined;
-      // `{ closed: false }` means the bridge never knew the session, which is a
-      // legitimate outcome of closing something that was attached but never
-      // prompted. Anything else is worth a line, because a table that failed to
-      // shrink is how a long-lived process slowly leaks sessions.
-      if (result?.closed !== true) {
-        this.#processHandlers.onLog(`session/close for ${sessionId} reported nothing closed`);
-      }
+      if (typeof result?.closed !== "boolean") throw new Error("malformed session/close receipt");
+      if (this.#closeTasks.get(sessionId) !== task) return;
+      this.#dropOrphansOf(this.#forgetChildrenOf(sessionId));
+      this.#closeTasks.delete(sessionId);
     } catch (error) {
-      this.#processHandlers.onLog(
-        `session/close failed for ${sessionId}: ${toError(error, "close failed").message}`,
-      );
+      if (this.#closeTasks.get(sessionId) !== task) return;
+      task.failure = toError(error, "close failed");
+      this.#processHandlers.onLog(`session/close failed for ${sessionId}: ${task.failure.message}`);
     }
+    for (const release of task.waiters) release();
+  }
+
+  #waitForClose(task: SessionClose, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      const release = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", release);
+        task.waiters.delete(release);
+        resolve();
+      };
+      const timer = setTimeout(release, timeoutMs);
+      timer.unref?.();
+      task.waiters.add(release);
+      signal?.addEventListener("abort", release, { once: true });
+    });
   }
 
   /**
@@ -2413,27 +2460,16 @@ export class DshProcess {
    * session's `initialize`/`paseo/mcp/set`. Waiting only on one side still leaves
    * the other's frames queued behind an open write handle.
    *
-   * A timeout is logged, not thrown: the attach must still be attempted, because
-   * a close that never finishes must not become a session that can never open.
-   *
    * @param sessionId - the session about to be attached.
    */
-  async #awaitClose(sessionId: string): Promise<void> {
+  async #awaitClose(sessionId: string, signal?: AbortSignal): Promise<void> {
     const pending = this.#closeTasks.get(sessionId);
     if (pending === undefined) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const bounded = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, CLOSE_PENDING_TIMEOUT_MS);
-      timer.unref?.();
-    });
-    await Promise.race([pending, bounded]);
-    if (timer !== undefined) clearTimeout(timer);
-    if (this.#closeTasks.get(sessionId) !== pending) return;
-    this.#processHandlers.onLog(
-      `the previous close of ${sessionId} is still waiting for its receipt after `
-        + `${String(CLOSE_PENDING_TIMEOUT_MS)}ms; attaching anyway — the first turn may fail if the `
-        + "bridge is still disposing that agent",
-    );
+    if (!pending.failure) await this.#waitForClose(pending, CLOSE_PENDING_TIMEOUT_MS, signal);
+    if (signal?.aborted) throw new Error(`session ${sessionId} was closed during attach`);
+    if (!this.running || this.#closeTasks.has(sessionId)) {
+      throw new Error(`previous close of ${sessionId} unconfirmed: ${pending.failure?.message ?? "no receipt"}`);
+    }
   }
 
   /** Spawn the child and complete `initialize`. Idempotent. */
@@ -2477,7 +2513,7 @@ export class DshProcess {
     // CLI in a shell has no caller: `heartbeat` refuses to run, `agent send`
     // sends without a sender (interrupt instead of steer), and `agent run`
     // creates a top-level agent/workspace instead of acting as the first session.
-    const env = { ...process.env, ...this.#options.env };
+    const env = normalizeDshEnv(this.#options.env);
     for (const key of AGENT_IDENTITY_ENV_KEYS) delete env[key];
     // The bridge's own names have to go too: the `BASH_ENV` hook below maps them
     // back to `PASEO_*`, so keeping them would undo the removal on the next bash
@@ -2493,9 +2529,9 @@ export class DshProcess {
     // session may override `DSH_PASEO_PROFILE`, and asking DSH for a profile the
     // session did not provision is a failure with no local explanation.
     // `profileName` is the single definition of that lookup.
-    const args = ["--profile", profileName(env)];
+    const args = ["--profile", env.DSH_PASEO_PROFILE];
     // Same rule as the catalog fingerprint: the daemon process's DSH_BINARY.
-    const binary = resolveDshBinary();
+    const binary = env.DSH_BINARY ?? resolveDshBinary(env);
     // On Windows an npm-installed `dsh` is a `.cmd` shim that `spawn` cannot
     // execute; resolve it to its Node entrypoint instead of inserting a shell,
     // so stdio, argv and child termination keep their native behaviour. POSIX
@@ -2670,9 +2706,9 @@ export class DshProcess {
    * attached reach this, so every id written this way has a `closeSession`
    * counterpart. Idempotent.
    */
-  async #initializeSession(sessionId: string): Promise<void> {
+  async #initializeSession(sessionId: string, attachment: DshSessionOptions | undefined): Promise<void> {
     if (this.#initializedSessions.has(sessionId)) return;
-    const options = this.#sessionOptions.get(sessionId) ?? {};
+    const options = attachment ?? {};
     const cwd = options.cwd ?? this.#options.cwd;
     const route = options.route ?? this.#options.route;
     await this.#request("initialize", {
@@ -2690,6 +2726,7 @@ export class DshProcess {
       // Unlike the title an omitted identity is meaningful: it clears the row.
       ...(options.identity === undefined ? {} : { identity: options.identity }),
     });
+    this.#assertStillAttached(sessionId, attachment, "initialize");
     this.#initializedSessions.add(sessionId);
   }
 
@@ -2728,9 +2765,13 @@ export class DshProcess {
     // frames themselves, but the agent they prepare for is created by the prompt
     // right after them — and THAT is what fails with "already owned by an active
     // write handle". Waiting here is what closes the race; see {@link #awaitClose}.
+    const attachment = this.#sessionOptions.get(sessionId);
     await this.#awaitClose(sessionId);
-    await this.#initializeSession(sessionId);
-    await this.#sendSessionMcp(sessionId);
+    this.#assertStillAttached(sessionId, attachment, "initialize");
+    await this.#initializeSession(sessionId, attachment);
+    this.#assertStillAttached(sessionId, attachment, "MCP setup");
+    await this.#sendSessionMcp(sessionId, attachment);
+    this.#assertStillAttached(sessionId, attachment, "MCP setup");
   }
 
   /**
@@ -2747,12 +2788,13 @@ export class DshProcess {
    * session has none", so a re-attach that dropped servers cannot inherit the
    * previous ones.
    */
-  async #sendSessionMcp(sessionId: string): Promise<void> {
+  async #sendSessionMcp(sessionId: string, attachment: DshSessionOptions | undefined): Promise<void> {
     if (this.#mcpSent.has(sessionId)) return;
     const entries = this.#mcpEntriesFor(sessionId);
     const result = (await this.#request("paseo/mcp/set", { sessionId, entries })) as
       | { accepted?: unknown; entries?: unknown; mounted?: unknown }
       | undefined;
+    this.#assertStillAttached(sessionId, attachment, "MCP setup");
     this.#mcpSent.add(sessionId);
     // `mounted: false` is a legal reply, not an error: the bridge is saying the
     // session's agent already exists, so these entries will only take effect on
@@ -2858,6 +2900,8 @@ export class DshProcess {
    * `onExit` is the very same function.
    */
   #exitAll(code: number | null, signal: string | null): void {
+    for (const pending of this.#questionRequests.values()) pending.controller.abort();
+    this.#questionRequests.clear();
     for (const pending of this.#approvalRequests.values()) pending.controller.abort();
     // The child dying ends every conversation it served, so all of them hear it
     // — not just whichever handler happened to be assigned last.
@@ -3391,7 +3435,7 @@ export class DshProcess {
     //
     // Whether the session is attached is captured BEFORE the wait, because the
     // wait is where a close can land. See {@link #assertStillAttached}.
-    const attachedAtEntry = this.#sessionHandlers.has(sessionId);
+    const attachedAtEntry = this.#sessionOptions.get(sessionId);
     await this.#ensureSessionReady(sessionId);
     this.#assertStillAttached(sessionId, attachedAtEntry, "prompt");
     const params = {
@@ -3462,8 +3506,8 @@ export class DshProcess {
    * @param attachedAtEntry - whether it was attached when the operation started.
    * @param action - the request being prepared, for the message.
    */
-  #assertStillAttached(sessionId: string, attachedAtEntry: boolean, action: string): void {
-    if (!attachedAtEntry || this.#sessionHandlers.has(sessionId)) return;
+  #assertStillAttached(sessionId: string, attachedAtEntry: DshSessionOptions | undefined, action: string): void {
+    if (this.#sessionOptions.get(sessionId) === attachedAtEntry) return;
     throw new Error(
       `session ${sessionId} was closed while its ${action} was being prepared; `
         + `refusing to send a ${action} for a closed session`,
@@ -3546,9 +3590,27 @@ export class DshProcess {
    * @param sessionId - which session; required — there is no default.
    * @param timeoutMs - optional ack bound; omitted keeps the 120 s default.
    */
-  async cancel(sessionId: string, timeoutMs?: number): Promise<void> {
-    await this.#ensureSessionReady(sessionId);
-    await this.#request("session/cancel", { sessionId }, timeoutMs);
+  async cancel(sessionId: string, timeoutMs = 120000): Promise<void> {
+    const deadline = performance.now() + timeoutMs;
+    const attachment = this.#sessionOptions.get(sessionId);
+    const timeout = () => new Error(`${NO_ANSWER_PREFIX}session/cancel`);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.#ensureSessionReady(sessionId),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(timeout()), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      this.#assertStillAttached(sessionId, attachment, "cancel");
+      if (performance.now() >= deadline) throw timeout();
+    } catch (error) {
+      throw notSent(error);
+    } finally {
+      clearTimeout(timer);
+    }
+    await this.#request("session/cancel", { sessionId }, deadline - performance.now());
   }
 
   /**
@@ -3977,6 +4039,12 @@ export class DshProcess {
 
   /** Wake every {@link waitForExit} caller; idempotent. */
   #markExited(): void {
+    for (const task of this.#closeTasks.values()) {
+      for (const release of task.waiters) release();
+    }
+    this.#closeTasks.clear();
+    this.#deferredCloses.clear();
+    this.#lateCloses.clear();
     const resolve = this.#resolveExited;
     this.#resolveExited = undefined;
     resolve?.();
@@ -3984,7 +4052,7 @@ export class DshProcess {
 
   #request(method: string, params: unknown, timeoutMs = 120000): Promise<unknown> {
     if (this.#closed || this.#child === undefined) {
-      return Promise.reject(new Error("DeepSeek Harness process is not running"));
+      return Promise.reject(notSent(new Error("DeepSeek Harness process is not running")));
     }
     // A bridge that stops answering used to let callers pile up without bound:
     // every request shares the same default timeout, so each one costs a pending
@@ -3993,32 +4061,43 @@ export class DshProcess {
     // the log/UI says why it failed.
     if (this.#pending.size >= this.#maxPendingRequests) {
       return Promise.reject(
-        new Error(
+        notSent(new Error(
           `too many requests in flight to the DeepSeek Harness process `
             + `(${String(this.#pending.size)} pending, bound ${String(this.#maxPendingRequests)}); `
             + `refusing to send ${method}`,
-        ),
+        )),
       );
     }
     const id = this.#nextId++;
     return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (this.#pending.delete(id)) reject(new Error(`${NO_ANSWER_PREFIX}${method}`));
-      }, timeoutMs);
+      const expire = () => {
+        if (!this.#pending.delete(id)) return;
+        this.#dequeue(id);
+        if (entry.written && method === "session/close") {
+          this.#lateCloses.set(id, entry);
+        } else {
+          entry.reject(Object.assign(new Error(`${NO_ANSWER_PREFIX}${method}`), { delivery: "unknown" }));
+        }
+        if (this.#deferredCloses.size) queueMicrotask(() => this.#resumeCloses());
+      };
+      const timer = setTimeout(expire, timeoutMs);
       timer.unref?.();
       const entry: Pending = {
+        written: false,
+        deadline: performance.now() + timeoutMs,
+        expire,
         resolve: (value) => {
           clearTimeout(timer);
           resolve(value);
         },
         reject: (error) => {
           clearTimeout(timer);
-          reject(error);
+          reject(entry.written ? error : notSent(error));
         },
       };
       this.#pending.set(id, entry);
       try {
-        this.#writeFrame({ jsonrpc: "2.0", id, method, params });
+        this.#writeFrame({ jsonrpc: "2.0", id, method, params }, id);
       } catch (error) {
         // The frame never entered the pipe, so no answer can ever match this id:
         // drop the pending entry (its timeout would otherwise fire for a request
@@ -4046,7 +4125,7 @@ export class DshProcess {
    *   outbound budget is exhausted. Callers turn that into a rejection/report;
    *   nothing is dropped silently.
    */
-  #writeFrame(frame: unknown): void {
+  #writeFrame(frame: unknown, key: number | symbol = Symbol()): void {
     const child = this.#child;
     if (this.#closed || child === undefined) throw new Error("DeepSeek Harness process is not running");
     // A destroyed stream accepts `write()` with a `false` return and never emits
@@ -4063,9 +4142,17 @@ export class DshProcess {
           + `bound ${String(this.#maxOutboundQueueBytes)}); refusing to send`,
       );
     }
-    this.#writeQueue.push(text);
+    this.#writeQueue.set(key, text);
     this.#writeQueueBytes += text.length;
     this.#pumpWrites();
+  }
+
+  #dequeue(key: number | symbol): boolean {
+    const text = this.#writeQueue.get(key);
+    if (text === undefined) return false;
+    this.#writeQueue.delete(key);
+    this.#writeQueueBytes -= text.length;
+    return true;
   }
 
   /**
@@ -4105,20 +4192,26 @@ export class DshProcess {
       this.#failPipe(unusable);
       return;
     }
-    while (this.#writeQueue.length > 0) {
-      const text = this.#writeQueue.shift() as string;
-      this.#writeQueueBytes -= text.length;
+    for (const [key, text] of this.#writeQueue) {
+      if (typeof key === "number") {
+        const entry = this.#pending.get(key);
+        if (entry === undefined) {
+          this.#dequeue(key);
+          continue;
+        }
+        if (performance.now() >= entry.deadline) {
+          entry.expire();
+          continue;
+        }
+      }
+      this.#dequeue(key);
       let writable: boolean;
       try {
-        writable = child.stdin.write(text);
+        writable = child.stdin.write(text, this.#onWritten);
+        const entry = typeof key === "number" ? this.#pending.get(key) : undefined;
+        if (entry) entry.written = true;
       } catch (error) {
-        // A synchronous write failure means the surface is unusable; the frames
-        // queued behind it cannot be delivered either. Reported loudly, and the
-        // queue is dropped rather than retried forever. Pending requests are
-        // failed by the caller's own path (`#send`) or their timeouts, exactly
-        // as before this queue existed.
-        this.#clearOutbound();
-        this.#processHandlers.onProtocolError(toError(error, "failed to write to the bridge").message);
+        this.#failPipe(toError(error, "failed to write to the bridge").message);
         return;
       }
       if (!writable) {
@@ -4156,6 +4249,11 @@ export class DshProcess {
   #onDrain = (): void => {
     this.#awaitingDrain = false;
     this.#pumpWrites();
+    this.#resumeCloses();
+  };
+
+  #onWritten = (error?: Error | null): void => {
+    if (!error && this.#deferredCloses.size) this.#resumeCloses();
   };
 
   /**
@@ -4166,7 +4264,7 @@ export class DshProcess {
    * nobody will ever receive.
    */
   #clearOutbound(): void {
-    this.#writeQueue.length = 0;
+    this.#writeQueue.clear();
     this.#writeQueueBytes = 0;
     if (this.#awaitingDrain) {
       this.#awaitingDrain = false;
@@ -4269,6 +4367,30 @@ export class DshProcess {
     };
     const producer = typeof params.sessionId === "string" ? params.sessionId : undefined;
 
+    if (method === "paseo/output-error") {
+      const owner = producer === undefined ? undefined : this.#rootOf(producer);
+      const handlers = owner === undefined ? undefined : this.#sessionHandlers.get(owner);
+      const message = typeof params.message === "string" ? params.message : "bridge output incomplete";
+      if (producer && !handlers && this.#childParent.has(producer)) {
+        this.#holdOrphan(producer, method, { kind: "output-error", message });
+      } else if (producer && handlers?.onOutputError) {
+        this.#deliverLive(producer, "output-error", () => handlers.onOutputError?.(message, producer));
+      } else {
+        this.#processHandlers.onLog(`incomplete output for ${producer ?? "unknown session"}: ${message}`);
+      }
+      return;
+    }
+
+    if (method === "paseo/question-cancelled") {
+      if (typeof params.requestId !== "string") return;
+      const pending = this.#questionRequests.get(params.requestId);
+      if (pending && pending.sessionId === producer) {
+        this.#questionRequests.delete(params.requestId);
+        pending.controller.abort();
+      }
+      return;
+    }
+
     if (method === "paseo/permission-cancelled") {
       const pending = this.#approvalRequests.get(String(params.requestId));
       if (pending && pending.sessionId === producer) {
@@ -4346,7 +4468,8 @@ export class DshProcess {
 
     if (method === "paseo/question" && id !== undefined) {
       const owner = producer === undefined ? undefined : this.#rootOf(producer);
-      if (owner === undefined) {
+      const handlers = owner === undefined ? undefined : this.#sessionHandlers.get(owner);
+      if (owner === undefined || producer === undefined || !handlers) {
         this.#reportUnroutable(method, producer);
         // The bridge is blocked awaiting this answer. Failing the request is what
         // lets the model's question tool finish; silence would hang the turn.
@@ -4357,25 +4480,38 @@ export class DshProcess {
         });
         return;
       }
+      const requestId = String(id);
+      if ((params.requestId !== undefined && params.requestId !== requestId) || this.#questionRequests.has(requestId)) {
+        this.#send({ jsonrpc: "2.0", id, error: { code: -32000, message: "invalid or duplicate question request id" } });
+        return;
+      }
+      const controller = new AbortController();
+      const pending = { sessionId: producer, owner, controller };
+      this.#questionRequests.set(requestId, pending);
       try {
-        const handlers = this.#sessionHandlers.get(owner);
         const request = params as unknown as DshQuestionRequest;
-        const answer = await handlers?.onQuestion(
+        const answer = await handlers.onQuestion(
           {
             callId: request.callId ?? null,
             timed: request.timed === true,
             questions: request.questions ?? [],
             ...(typeof request.sessionId === "string" ? { sessionId: request.sessionId } : {}),
           },
-          typeof request.sessionId === "string" ? request.sessionId : "",
+          producer,
+          controller.signal,
         );
+        if (this.#questionRequests.get(requestId) !== pending) return;
+        if (controller.signal.aborted) throw new Error("question session closed");
         this.#send({ jsonrpc: "2.0", id, result: answer });
       } catch (error) {
+        if (this.#questionRequests.get(requestId) !== pending) return;
         this.#send({
           jsonrpc: "2.0",
           id,
           error: { code: -32000, message: toError(error, "question cancelled").message },
         });
+      } finally {
+        if (this.#questionRequests.get(requestId) === pending) this.#questionRequests.delete(requestId);
       }
       return;
     }
@@ -4466,12 +4602,25 @@ export class DshProcess {
     }
 
     if (id !== undefined && typeof id === "number") {
-      const entry = this.#pending.get(id);
+      const entry = this.#pending.get(id) ?? this.#lateCloses.get(id);
       if (entry === undefined) return;
+      const hasResult = Object.hasOwn(frame, "result");
+      const error = frame.error;
+      let failure: Error | undefined;
+      if (frame.jsonrpc !== "2.0" || hasResult === Object.hasOwn(frame, "error") || this.#writeQueue.has(id)) {
+        failure = new Error(`malformed bridge response for request ${id}`);
+      } else if (!hasResult) {
+        failure = error !== null && typeof error === "object" && "message" in error && typeof error.message === "string"
+          && "code" in error && Number.isInteger(error.code)
+          ? new Error(error.message)
+          : new Error(`malformed bridge error response for request ${id}`);
+      }
       this.#pending.delete(id);
-      const error = frame.error as { message?: string } | undefined;
-      if (error !== undefined) entry.reject(new Error(error.message ?? "bridge request failed"));
+      this.#lateCloses.delete(id);
+      this.#dequeue(id);
+      if (failure !== undefined) entry.reject(failure);
       else entry.resolve(frame.result);
+      this.#resumeCloses();
     }
   }
 
@@ -4603,6 +4752,9 @@ export class DshProcess {
                 typeof held.params["status"] === "string" ? held.params["status"] : "unknown",
                 producer,
               );
+            } else if (held.kind === "output-error") {
+              if (handlers.onOutputError) handlers.onOutputError(held.message, producer);
+              else this.#processHandlers.onLog(`incomplete output for ${producer}: ${held.message}`);
             } else {
               handlers.onChildOpened?.(held.params as unknown as DshChildOpened);
             }
@@ -4663,8 +4815,10 @@ export class DshProcess {
     // queued frame has nobody left to deliver it to, and holding the queue would
     // keep its bytes alive for the life of the object.
     this.#clearOutbound();
-    const entries = [...this.#pending.values()];
+    const entries = [...this.#pending.values(), ...this.#lateCloses.values()];
     this.#pending.clear();
-    for (const entry of entries) entry.reject(error);
+    this.#lateCloses.clear();
+    const failure = Object.assign(new Error(error.message, { cause: error }), { delivery: "unknown" });
+    for (const entry of entries) entry.reject(failure);
   }
 }

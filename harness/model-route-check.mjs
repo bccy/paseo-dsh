@@ -447,7 +447,12 @@ console.log('bridge server: live model-route switching (DSH 0.2.1/0.2.2 contract
 {
   const events = [];
   const listeners = new Map();
-  const agent = { id: 'agent-create-1', session: { id: 'create-1' }, model: { select() {}, current() {} } };
+  let mounted;
+  const agent = {
+    id: 'agent-create-1',
+    session: { id: 'create-1' },
+    model: { select(selection) { mounted = selection; }, current() { return mounted; } },
+  };
   const server = makeServer();
   server.sessionRoutes.set('create-1', {
     provider: 'provider-a',

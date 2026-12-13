@@ -1594,6 +1594,19 @@ async function handle(method, params, id) {
           },
         };
       }
+      if (messageId === "revert-maintenance" || messageId === "revert-conflict") {
+        const conflict = messageId === "revert-conflict";
+        return {
+          kind: "success",
+          text: "Withdrawn seq 3 and everything after it",
+          files: {
+            restored: ["/work/restored"], deleted: [], failed: [], rescue: ["/work/rescue/file"], rescueDir: "/work/rescue",
+            skipped: conflict ? ["/work/kept"] : [],
+            ...(conflict ? { conflicts: ["/work/kept"] } : { maintenanceFailed: true }),
+            error: conflict ? "已恢复 1 个文件。文件冲突，已跳过：/work/kept" : "已恢复 1 个文件。快照维护已停止",
+          },
+        };
+      }
       if (messageId === "revert-skipped-only") {
         // A restore-phase skip: the response is a success receipt whose only
         // unrestored path is in `skipped` (the target became a symlink/directory

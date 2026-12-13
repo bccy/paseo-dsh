@@ -273,6 +273,8 @@ export class AccountHistory {
   private loaded = false;
   private writable = true;
   private dirty = false;
+  private flushTimer: NodeJS.Timeout | null = null;
+  private disposed = false;
   private readonly slots = new Map<string, Point[]>();
   private readonly quotas = new Map<string, QuotaSnapshot>();
   private readonly cycles = new Map<string, QuotaCycleRecord>();
@@ -288,6 +290,7 @@ export class AccountHistory {
     private readonly externalDirs = ["antigravity", "antigravity-cli"].map(root => path.join(REAL_GEMINI, root, "plugin_data", "agy-powertools"))) {}
 
   refresh(): void {
+    if (this.disposed) return;
     let changed = !this.loaded;
     if (!this.loaded) {
       this.loaded = true;
@@ -334,7 +337,7 @@ export class AccountHistory {
       }
     }
     if (changed) this.rebuild();
-    this.flush();
+    if (!this.flushTimer) this.flush();
   }
 
   private rebuild() {
@@ -363,6 +366,10 @@ export class AccountHistory {
   }
 
   private flush() {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
     if (!this.dirty || !this.writable) return;
     const tmp = this.file + "." + randomUUID() + ".tmp";
     try {
@@ -380,12 +387,19 @@ export class AccountHistory {
     }
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.flush();
+  }
+
   record(slot: string, value: unknown, at: number, snapshot?: QuotaSnapshot): void {
+    if (this.disposed) return;
     const email = normalizeEmail(value);
     if (!email || !validTime(at)) return;
     if (!this.loaded) this.refresh();
     const points = this.slots.get(slot) ?? [];
-    if (lookup(points, at) !== email || this.observedForSlot(slot, at) !== email) {
+    const identityChanged = lookup(points, at) !== email || this.observedForSlot(slot, at) !== email;
+    if (identityChanged) {
       const existing = points.findIndex(p => p.sinceMs === at);
       if (existing >= 0) points.splice(existing, 1);
       points.push({ email, sinceMs: at });
@@ -436,7 +450,13 @@ export class AccountHistory {
         this.dirty = true;
       }
     }
-    if (this.dirty) { this.rebuild(); this.flush(); }
+    if (!this.dirty) return;
+    this.rebuild();
+    if (identityChanged) this.flush();
+    else if (this.writable && !this.flushTimer) {
+      this.flushTimer = setTimeout(() => this.flush(), 250);
+      this.flushTimer.unref();
+    }
   }
 
   knownEmails(): Iterable<string> { return this.emails; }

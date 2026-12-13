@@ -53,6 +53,8 @@ const expectedPureDshHooks = [
 (async () => {
   let cleanup;
   try {
+    let resolveHookCleanup;
+    const hookCleanup = new Promise(resolve => { resolveHookCleanup = resolve; });
     cleanup = require(path.join(build, 'index.server.js')).default({
       addHook(name, handler) {
         const entry = { name, handler };
@@ -61,6 +63,7 @@ const expectedPureDshHooks = [
           released.push(name);
           const idx = handlers.indexOf(entry);
           if (idx >= 0) handlers.splice(idx, 1);
+          if (name === expectedCaptureHooks[0]) return hookCleanup;
         };
       },
       registerProvider() {},
@@ -93,8 +96,13 @@ const expectedPureDshHooks = [
     }
     assert.equal(captured.length, expectedCaptureHooks.length);
     const totalRegistered = handlers.length;
-    cleanup();
+    let finished = false;
+    const stopped = cleanup().then(() => { finished = true; });
     cleanup = undefined;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(finished, false, 'the host can await asynchronous cleanup');
+    resolveHookCleanup();
+    await stopped;
     assert.equal(released.length, totalRegistered, 'cleanup releases every registered hook');
     assert.equal(handlers.length, 0);
     // Drive a mutation of the actual emitted entry: old compatibility hooks
@@ -111,7 +119,7 @@ const expectedPureDshHooks = [
     }), /server.on is not a function/);
     console.log('lifecycle hooks: capture hooks, pure-DSH open-hook gating, cleanup and legacy-hook mutation passed');
   } finally {
-    cleanup?.();
+    await cleanup?.();
     bootstrap.ensurePaseoProfile = provision;
     reports.capturePaseo = capture;
     agPaths.shouldRegisterAntigravityOpenHookSync = origOpenGate;

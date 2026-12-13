@@ -109,7 +109,7 @@ function stubPaseo() {
     path,
     [
       "#!/bin/sh",
-      'if [ "$1" = "--version" ]; then echo "0.14.0"; exit 0; fi',
+      'if [ "$1" = "--version" ]; then echo "0.21.2"; exit 0; fi',
       'if [ "$1" = "plugin" ] && [ "$2" = "ls" ]; then printf "dsh-paseo  0.2.16  running\\n"; exit 0; fi',
       "exit 1",
       "",
@@ -143,6 +143,7 @@ function doctor(home) {
     env: {
       ...process.env,
       DSH_HOME: home,
+      PASEO_CLI: join(STUB_BIN, "paseo"),
       DSH_PASEO_PROFILE: PROFILE,
       PATH: [STUB_BIN, process.env.PATH ?? ""].filter((entry) => entry !== "").join(delimiter),
     },
@@ -402,6 +403,31 @@ const check = (name, pass, detail) => {
     run.status === 1 && run.out.includes('credentials ref "MY.GATEWAY_KEY" is not a valid name'),
     run.out.trim().split("\n").find((line) => line.includes("not a valid name")) ?? `exit ${run.status}`,
   );
+}
+
+{
+  const credentials = await loadCredentialParser();
+  for (const [label, records, valid] of [
+    ["api-key and grant", "{scope/id: {kind: api-key, env: {KEY: RECORD_MARKER}}, scope/grant: {kind: grant, payload: [1, null]}}", true],
+    ["array", "[]", false],
+    ["invalid key", "{RECORD_MARKER: {kind: api-key}}", false],
+    ["invalid kind", "{scope/id: {kind: RECORD_MARKER}}", false],
+    ["invalid env", "{scope/id: {kind: api-key, env: {KEY: ''}}}", false],
+    ["non-finite payload", "{scope/id: {kind: grant, payload: [.inf]}}", false],
+  ]) {
+    const text = `${VALID_CREDENTIALS}records: ${records}\n`;
+    const home = makeHome({ credentials: text });
+    let accepted = true;
+    try {
+      credentials.parseCredentialsDocument(text, join(home, ".credentials.yaml"));
+    } catch {
+      accepted = false;
+    }
+    const run = doctor(home);
+    check(`records ${label}: doctor agrees with DSH and omits record data`,
+      accepted === valid && run.status === (valid ? 0 : 1) && (valid || run.out.includes("credentials records")) &&
+      !/RECORD_MARKER|scope\/id/.test(run.out + run.err));
+  }
 }
 
 rmSync(WORK, { recursive: true, force: true });

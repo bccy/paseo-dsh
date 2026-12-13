@@ -67,7 +67,7 @@ export interface DshSubagentMetadata {
   childSessionId?: string;
   /** Observed DSH subagent lifecycle mode (`"continuable"` | `"one-shot"`). */
   mode?: SubagentMode;
-  /** Observed child agent preset (`args.agent_preset` or `subagent/descriptor.agentPreset`). */
+  /** Observed child agent preset (`args.agent_preset` or `agent-preset/selected`). */
   preset?: string;
   /** Observed child model route (`provider/model` or `model`) when explicitly recorded. */
   model?: string;
@@ -193,6 +193,12 @@ function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   return trimmed === "" ? undefined : trimmed;
+}
+
+export function selectedSubagentPreset(event: Pick<SubagentLogEventLike, "type" | "data">): string | undefined {
+  return event.type === "agent-preset/selected" && isRecord(event.data)
+    ? nonEmptyString(event.data.agentPreset)
+    : undefined;
 }
 
 function rawNonEmptyString(value: unknown): string | undefined {
@@ -411,8 +417,6 @@ export function extractSubagentTelemetryFromEvents(
     // and describes the child itself rather than parent conversation history.
     if (event.type === "subagent/descriptor") {
       if (data.mode === "continuable" || data.mode === "one-shot") mode = data.mode;
-      const descPreset = nonEmptyString(data.agentPreset);
-      if (descPreset !== undefined) preset = descPreset;
       const descModel = formatSubagentModel(data.agentProvider, data.agentModel);
       if (descModel !== undefined) model = descModel;
       const descLabel = nonEmptyString(data.label);
@@ -421,6 +425,11 @@ export function extractSubagentTelemetryFromEvents(
     }
 
     if (seq < inheritedEventCount) continue;
+
+    if (event.type === "agent-preset/selected") {
+      preset = selectedSubagentPreset(event) ?? preset;
+      continue;
+    }
 
     if (event.type === "turn/start") {
       turnOpen = true;

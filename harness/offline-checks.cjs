@@ -21,7 +21,9 @@ const sourceChecks = [
   'frame-reader-check.mjs', 'transport-frame-check.mjs', 'replay-turn-check.cjs',
   'concurrent-open-check.mjs', 'bootstrap-check.mjs', 'bridge-entry-check.mjs',
   'catalog-cache-check.mjs', 'open-degrade-check.mjs', 'session-state-check.cjs',
-  'harness-gates-check.mjs', 'goal-timeline-check.cjs', 'rewind-notice-check.cjs',
+  'harness-gates-check.mjs', 'goal-timeline-check.cjs', 'goal-state-order-check.cjs',
+  'context-usage-check.cjs', 'p003-permission-check.cjs',
+  'goal-tool-rows-check.cjs', 'p003-timeline-check.cjs', 'rewind-notice-check.cjs',
   'subagent-history-check.cjs', 'pill-contribution-check.cjs',
   'lifecycle-hook-check.cjs', 'timeline-kind-check.cjs', 'workspace-badges-check.cjs', 'pool-prewarm-check.mjs', 'profile-child-gate-check.mjs',
   'multi-session-check.mjs', 'process-crash-check.mjs', 'child-crash-check.mjs',
@@ -37,6 +39,7 @@ const compiledChecks = [
   'jobs-stop-ui-check.cjs', 'session-request-check.cjs', 'subagent-check.cjs',
   'uploaded-file-check.cjs', 'assistant-stream-check.cjs', 'assistant-retry-check.cjs',
   'mcp-injection-check.cjs', 'image-check.cjs', 'steer-check.cjs',
+  'agent-message-check.cjs', 'jobs-timeout-check.cjs', 'sweep-check.cjs',
   'timeline-check.cjs', 'tool-call-check.cjs', 'locale-check.cjs',
   'newest-check.cjs', 'style-check.cjs', 'thinking-check.cjs',
   'code-highlight-check.cjs', 'row-status-icon-check.cjs',
@@ -58,7 +61,7 @@ if (pluginTests.length === 0) {
 const inventory = [
   'typecheck', 'bridge syntax', ...sourceChecks, ...compiledChecks,
   ...pluginTests.map((name) => `paseo-plugin/${name}`),
-  'plugin-check.cjs --self-test',
+  'p003-live-check.mjs --self-test', 'plugin-check.cjs --self-test',
 ];
 const args = process.argv.slice(2);
 if (args.includes('--list')) {
@@ -107,6 +110,7 @@ for (const name of pluginTests) {
   run(`paseo-plugin/${name}`, '--test', [path.join(PLUGIN_DIR, name)], env, PLUGIN_DIR);
 }
 assertFresh();
+run('p003-live-check.mjs --self-test', path.join(__dirname, 'p003-live-check.mjs'), ['--self-test'], env);
 run('plugin-check.cjs --self-test', path.join(build, 'plugin-check.cjs'), ['--self-test'], env, build);
 console.log(`\n[offline] ${inventory.length - failures.length}/${inventory.length} gates passed`);
 if (failures.length) console.error(`[offline] failed: ${failures.join(', ')}`);

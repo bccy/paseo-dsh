@@ -124,9 +124,13 @@ export function buildIdentityBashEnvScript(originalBashEnv: string | undefined):
     'if [ -n "${DSH_PASEO_THREAD_STORAGE-}" ]; then export PASEO_THREAD_STORAGE="$DSH_PASEO_THREAD_STORAGE"; fi',
   ];
   if (originalBashEnv !== undefined) {
+    if (/^~|[$`\\]/.test(originalBashEnv)) {
+      throw new Error("BASH_ENV requires shell expansion. Set BASH_ENV to the expanded absolute script path before starting Paseo.");
+    }
+    const hook = shellQuote(originalBashEnv.includes("/") ? originalBashEnv : `./${originalBashEnv}`);
     lines.push(
       "# The spawn env already had BASH_ENV; keep the user's behaviour by running it last.",
-      `[ -r ${shellQuote(originalBashEnv)} ] && . ${shellQuote(originalBashEnv)}`,
+      `[ -r ${hook} ] && . ${hook}`,
     );
   }
   lines.push(":");

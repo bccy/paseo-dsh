@@ -33,11 +33,8 @@ const path = require("node:path");
 
 const { DshProcess } = require("./server/dsh-process.js");
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jobs-timeout-check-"));
-const modeFile = path.join(dir, "mode");
-const fakeChild = path.join(dir, "fake-dsh.mjs");
-fs.writeFileSync(modeFile, "hang\n");
-fs.writeFileSync(fakeChild, `#!/usr/bin/env node
+function writeFakeChild(fakeChild) {
+  fs.writeFileSync(fakeChild, `#!/usr/bin/env node
 import { readFileSync } from "node:fs";
 const modeFile = process.env.JOBS_FAKE_MODE_FILE;
 let buffer = "";
@@ -79,36 +76,62 @@ process.stdin.on("data", (chunk) => {
   }
 });
 `);
-fs.chmodSync(fakeChild, 0o755);
-
-process.env.DSH_BINARY = fakeChild;
-process.env.JOBS_FAKE_MODE_FILE = modeFile;
-
-const logs = [];
-const proc = new DshProcess({
-  cwd: dir,
-  route: { provider: "fake", model: "fake" },
-  sessionId: "jobs-timeout-probe",
-  initializeRoute: false,
-  env: { JOBS_FAKE_MODE_FILE: modeFile },
-  onEvent() {},
-  onStatus() {},
-  onQuestion: async () => ({ answers: [] }),
-  onLog: (line) => logs.push(line),
-  onExit() {},
-  onProtocolError() {},
-});
+  fs.chmodSync(fakeChild, 0o755);
+}
 
 const results = [];
 function check(name, pass, detail) {
   results.push({ name, pass });
   console.log(`  ${pass ? "PASS" : "FAIL"}  ${name}${detail === undefined ? "" : `  — ${detail}`}`);
 }
-const setMode = (value) => fs.writeFileSync(modeFile, `${value}\n`);
 const TIMEOUT_MS = 60;
 
-(async () => {
-  await proc.start();
+async function run() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jobs-timeout-check-"));
+  const caller = process.env;
+  let proc;
+  try {
+    const modeFile = path.join(dir, "mode");
+    const fakeChild = path.join(dir, "fake-dsh.mjs");
+    process.env = {
+      ...caller,
+      DSH_BINARY: fakeChild,
+      DSH_HOME: path.join(dir, "dsh-home"),
+      DSH_PASEO_PROFILE: "jobs-timeout",
+      PASEO_SERVER_BROWSER_DATA: path.join(dir, "browser-data"),
+      BASH_ENV: "",
+    };
+    writeFakeChild(fakeChild);
+    const logs = [];
+    proc = new DshProcess({
+      cwd: dir,
+      route: { provider: "fake", model: "fake" },
+      sessionId: "jobs-timeout-probe",
+      initializeRoute: false,
+      env: { JOBS_FAKE_MODE_FILE: modeFile },
+      onEvent() {},
+      onStatus() {},
+      onQuestion: async () => ({ answers: [] }),
+      onLog: (line) => logs.push(line),
+      onExit() {},
+      onProtocolError() {},
+    });
+    await proc.start();
+    await checkTimeouts(proc, logs, modeFile);
+    await proc.shutdown();
+    if (!(await proc.waitForExit(5000))) throw new Error("fake DSH did not exit");
+  } catch (error) {
+    proc?.kill();
+    if (proc && !(await proc.waitForExit(5000))) throw new Error("fake DSH did not exit", { cause: error });
+    throw error;
+  } finally {
+    process.env = caller;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function checkTimeouts(proc, logs, modeFile) {
+  const setMode = (value) => fs.writeFileSync(modeFile, `${value}\n`);
 
   // The first eight consecutive timeouts are all quiet: empty answers, no log,
   // no terminal. A 2700+ step session's replay legitimately misses several 15 s
@@ -223,13 +246,13 @@ const TIMEOUT_MS = 60;
     afterDetach.available === true && afterDetach.jobs?.length === 0 && logs.length === 0,
     JSON.stringify({ afterDetach, logs: logs.length }),
   );
+}
 
-  await proc.shutdown().catch(() => undefined);
-  fs.rmSync(dir, { recursive: true, force: true });
+run().then(() => {
   const failed = results.filter((result) => !result.pass).length;
   console.log(`\n  ${results.length - failed}/${results.length} passed`);
-  process.exit(failed === 0 ? 0 : 1);
-})().catch((error) => {
+  if (failed) process.exitCode = 1;
+}).catch((error) => {
   console.error(`\n  threw: ${error.message}`);
-  process.exit(1);
+  process.exitCode = 1;
 });

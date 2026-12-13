@@ -45,6 +45,7 @@ import {
 } from "react-native";
 import { isLiveStatus, jobsSnapshot, jobsStop, splitJobs, type Job, type JobsAnswer } from "../shared/jobs";
 import { createAgentSubscriptions, createPillObserver, type PillObserver } from "./agent-subscriptions";
+import { observeAgentDirectory } from "./agent-directory";
 import { mono, tabular } from "./console-theme";
 import {
   JOB_STOP_BOX,
@@ -677,24 +678,30 @@ function makeJobsPopover(client: PluginClientContext, store: JobStore, agentId: 
       if (started === stopsRef.current) return;
       applyStops(started);
       clearStopTimer(job.id);
-      stopTimers.current.set(
-        job.id,
-        setTimeout(() => {
-          stopTimers.current.delete(job.id);
-          const current = store.get(agentId)?.jobs ?? [];
-          const row = current.find((candidate) => candidate.id === job.id);
-          // A row that left the list is passed as "not stoppable", which drops
-          // its state instead of reporting a verdict about a job nobody shows.
-          applyStops(jobStopTimedOut(stopsRef.current, row ?? { id: job.id, canStop: false }, text));
-        }, JOB_STOP_TIMEOUT_MS),
-      );
+      const deadline = Date.now() + JOB_STOP_TIMEOUT_MS;
+      const currentAttempt = () => stopsRef.current[job.id] === started[job.id] && stopTimers.current.has(job.id);
+      const timeout = () => {
+        if (!currentAttempt()) return;
+        clearStopTimer(job.id);
+        const row = store.get(agentId)?.jobs.find(candidate => candidate.id === job.id);
+        applyStops(jobStopTimedOut(stopsRef.current, row ?? { id: job.id, canStop: false }, text));
+      };
+      stopTimers.current.set(job.id, setTimeout(timeout, JOB_STOP_TIMEOUT_MS));
+      const canAnswer = () => {
+        if (!currentAttempt()) return false;
+        if (Date.now() < deadline) return true;
+        timeout();
+        return false;
+      };
       void client
         .rpc(jobsStop, { agentId, jobId: job.id })
         .then((result) => {
+          if (!canAnswer()) return;
           applyStops(jobStopAnswer(stopsRef.current, job.id, result, text));
           if (!jobStopPendingOf(stopsRef.current, job.id)) clearStopTimer(job.id);
         })
         .catch((error: unknown) => {
+          if (!canAnswer()) return;
           // A rejected request is a transport failure, not a refusal value from
           // the runtime: it has no code, so the message goes through as the
           // error-tone note (`jobStopRefusalNote`'s default branch).
@@ -828,9 +835,6 @@ function makeJobsPopover(client: PluginClientContext, store: JobStore, agentId: 
   return JobsPopover;
 }
 
-/** The daemon's page limit for the agent directory; also the max its schema accepts. */
-const AGENT_DIRECTORY_PAGE_SIZE = 200;
-
 /**
  * Register one pill per agent of this provider and keep it current.
  *
@@ -960,18 +964,6 @@ export function contributeJobsPill(client: PluginClientContext, observer?: PillO
         onEnd(error instanceof Error ? error : new Error(String(error)));
       });
     },
-    /**
-     * The snapshot is only the directory's first page (the daemon defaults to
-     * 200 entries); the controller walks `pageInfo.nextCursor` through this.
-     */
-    listAgentPage: async (cursor) => {
-      const page = await client.paseo.agents.list({
-        filter: { includeBackground: true },
-        page: { limit: AGENT_DIRECTORY_PAGE_SIZE, cursor },
-        signal: lifetime.signal,
-      });
-      return { entries: page.entries, pageInfo: page.pageInfo };
-    },
     addAgent: (agent) => {
       const text = localeText().jobs;
       const registration = client.addComposerPill({
@@ -1033,7 +1025,7 @@ export function contributeJobsPill(client: PluginClientContext, observer?: PillO
     // The controller carries the payload as `data`; `jobsPillViewState` names it
     // `jobs` for this pill's store row.
     publishState: (agentId, state) => publishState(agentId, jobsPillViewState(state)),
-    project: (agentId, answer) => projection.project(agentId, answer),
+    ...projection,
     onError,
     isTerminalErrorCode: isTerminalJobsErrorCode,
     initialData: [],
@@ -1044,43 +1036,10 @@ export function contributeJobsPill(client: PluginClientContext, observer?: PillO
     pillLabel: "jobs pill",
   });
 
-  // An owned list subscription delivers the existing agents, then every update,
-  // and a fresh snapshot after a reconnect — which is what keeps the pills
-  // correct across a daemon restart without a reload of this bundle.
-  // Background agents contribute running workspace badges through these streams.
-  void client.paseo.agents
-    .list({ filter: { includeBackground: true }, subscribe: {}, signal: lifetime.signal })
-    .then(({ subscription }) => {
-      subscription.subscribe({
-        snapshot: (page) => {
-          void subscriptions.applySnapshot(page);
-        },
-        update: (message) => {
-          if (message.type !== "agent_update") return;
-          const update = message.payload;
-          if (update.kind === "upsert") {
-            subscriptions.upsert(update.agent);
-            return;
-          }
-          subscriptions.drop(update.agentId);
-        },
-      });
-      return undefined;
-    })
-    .catch((error) => {
-      // Without the agent list there is no pill at all; the console is the only
-      // place that can say why, because a pill that was never registered has no
-      // surface to report on. `console`, not `process.stderr`: this module runs
-      // inside the app's client bundle, where there is no `process`.
-      if (!lifetime.signal.aborted) {
-        console.error(
-          `[dsh-paseo] jobs pill could not observe agents: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    });
+  const release = observeAgentDirectory(client.paseo, subscriptions);
 
   return () => {
     lifetime.abort();
-    subscriptions.dispose();
+    release();
   };
 }

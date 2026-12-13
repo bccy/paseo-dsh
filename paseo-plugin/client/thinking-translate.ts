@@ -337,7 +337,7 @@ export function useStreamingTranslatedThinking(
     translated: "",
   });
   const tailLastRunRef = useRef<number>(0);
-  const tailInflightRef = useRef<boolean>(false);
+  const tailInflightRef = useRef<symbol | null>(null);
   const tailTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tailDeadlineRef = useRef<number>(0);
   const prevTailIndexRef = useRef<number>(-1);
@@ -355,7 +355,7 @@ export function useStreamingTranslatedThinking(
     segFallbackRef.current.clear();
     lockedFirstMarqueeTailRef.current = { epoch: -1, translated: "" };
     tailLastRunRef.current = 0;
-    tailInflightRef.current = false;
+    tailInflightRef.current = null;
     prevTailIndexRef.current = -1;
   }
   prevRowKeyRef.current = rowKey;
@@ -495,6 +495,7 @@ export function useStreamingTranslatedThinking(
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      tailInflightRef.current = null;
       clearTailTimer();
     };
   }, []);
@@ -634,18 +635,20 @@ export function useStreamingTranslatedThinking(
       const targetText = current.text;
       const fn = current.translator;
 
-      tailInflightRef.current = true;
+      const request = Symbol();
+      tailInflightRef.current = request;
+      const ownsTail = () => mountedRef.current && targetEpoch === rowEpochRef.current && tailInflightRef.current === request;
       tailLastRunRef.current = Date.now();
 
       void fn(targetText, "zh-CN")
         .then((out) => {
+          if (!ownsTail()) return;
           const clean = typeof out === "string" ? out.trim() : "";
           if (!clean || clean === targetText) {
             rememberFailureCooldown(targetText);
             return;
           }
           failureCooldown.delete(targetText);
-          if (!mountedRef.current || targetEpoch !== rowEpochRef.current) return;
           const prevFallback = segFallbackRef.current.get(targetIndex);
           if (!prevFallback || targetText.length >= prevFallback.sourcePrefix.length) {
             segFallbackRef.current.set(targetIndex, {
@@ -671,14 +674,14 @@ export function useStreamingTranslatedThinking(
           });
         })
         .catch(() => {
-          rememberFailureCooldown(targetText);
+          if (ownsTail()) rememberFailureCooldown(targetText);
         })
         .finally(() => {
-          tailInflightRef.current = false;
+          if (!ownsTail()) return;
+          tailInflightRef.current = null;
           const after = latestTailRef.current;
           if (
-            mountedRef.current &&
-            after.epoch === rowEpochRef.current &&
+            after.epoch === targetEpoch &&
             after.eligible &&
             after.translator !== null &&
             after.text &&

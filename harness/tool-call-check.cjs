@@ -47,6 +47,18 @@ function resolveCompiledBase() {
 }
 
 const compiledBase = resolveCompiledBase();
+const { ProviderEventSchema } = Module.createRequire(path.join(compiledBase, "index.server.js"))(
+  "@getpaseo/plugin/server/provider",
+);
+
+function protocolTool(item) {
+  const parsed = ProviderEventSchema.parse({
+    type: "timeline.item",
+    sessionId: "test",
+    item: { type: "tool_call", id: "tool:test", callId: "test", status: "completed", error: null, ...item },
+  });
+  return toolCallData(parsed.item, "complete");
+}
 
 /**
  * Locate a repo source file from wherever this check runs. The documented
@@ -406,20 +418,35 @@ console.log("a failure carries its reason");
   );
   equal("the detail is not an error carrier", detailCarrier.error, "");
 
-  // Unreadable shapes fail closed — no made-up reason, no crash.
-  const malformed = [
-    ["a plain string", "just a message"],
-    ["a message that is not a string", { message: 42 }],
-    ["an empty object", {}],
-    ["null", null],
-  ];
-  for (const [shape, error] of malformed) {
-    const row = toolCallData(
-      { name: "bash", status: "failed", detail: { type: "shell", command: "x" }, error },
-      "complete",
-    );
-    equal(`an unreadable error (${shape}) yields no reason`, row.error, "");
+  for (const error of ["permission denied", { message: 42 }, { message: "", reason: "busy" }, {}, ["failed", { code: 4 }], false, 0, null]) {
+    const row = protocolTool({
+      name: "custom_tool", status: "failed", detail: { type: "unknown", input: {}, output: null }, error,
+    });
+    const expected = error === null ? "" : typeof error === "string" ? error : JSON.stringify(error, null, 2);
+    equal(`failed tool preserves ${JSON.stringify(error)}`, row.error, expected);
+    equal(`failure alone controls expansion for ${JSON.stringify(error)}`, row.hasDetail, expected !== "");
   }
+}
+
+console.log("numbered question answers");
+{
+  const question = { question: "Choose", options: ["One", "Two"] };
+  function answers(output, count) {
+    return protocolTool({
+      name: "ask_question",
+      detail: { type: "unknown", input: { questions: Array(count).fill(question) }, output },
+    });
+  }
+  for (const [output, count] of [
+    ["A1: One\nA2: extra", 1], ["A1: One\nA1: Two", 2], ["A0: zero", 1],
+    ["A2: missing first", 2], ["A1: \nA2: Two", 2], ["free text\nA1: detail\n", 1],
+    ["A1: One\n  A1: indented", 1],
+  ]) {
+    equal(`unmatched answers retain verbatim output ${JSON.stringify(output)}`, answers(output, count).body, output);
+  }
+  const valid = answers("A2: 1\nA1: 2", 2);
+  equal("complete numbered answers keep option labels in question order", valid.fields.result.map(entry => entry.value), ["Two", "One"]);
+  equal("complete answers keep their structured card", valid.body, "");
 }
 
 console.log("limits");
@@ -2969,6 +2996,44 @@ console.log("the hunk builder's own rules");
   );
 }
 
+console.log("diff display and copy share one edit script per pair");
+{
+  const filename = path.join(compiledBase, "client", "tool-call-data.js");
+  const counted = {};
+  const counts = { scripts: 0, hunks: 0 };
+  const instrument = require("node:vm").compileFunction(`${fs.readFileSync(filename, "utf8")}
+    const originalOps = diffOps, originalHunks = diffHunks;
+    diffOps = (...args) => { counts.scripts++; return originalOps(...args); };
+    diffHunks = (...args) => { counts.hunks++; return originalHunks(...args); };
+  `, ["require", "exports", "counts"], { filename });
+  instrument(Module.createRequire(filename), counted, counts);
+  const rewrite = Array.from({ length: 501 }, (_, index) => String(index));
+  const diffs = [
+    { path: "a", oldText: "one\n\nold\n", newText: "one\n\nnew" },
+    { path: "a", oldText: null, newText: "created\n" },
+    { path: "b", oldText: rewrite.join("\n"), newText: [...rewrite].reverse().join("\n") },
+  ];
+  const row = counted.toolCallData({
+    name: "edit", status: "completed", detail: { type: "edit", filePath: "a" }, metadata: { presentationMeta: { diffs } },
+  }, "complete");
+  equal("one script and one hunk pass per diff", counts, { scripts: diffs.length, hunks: diffs.length });
+  const removed = rewrite.map(text => ({ kind: "del", text }));
+  const added = [...rewrite].reverse().map(text => ({ kind: "add", text }));
+  equal("diff rows preserve paths, blank lines, gaps and over-budget replace-all", row.diffBlock.rows, [
+    { kind: "path", text: "a" }, { kind: "hunk", text: "@@ -1,3 +1,3 @@" },
+    { kind: "context", text: "one" }, { kind: "context", text: "" },
+    { kind: "del", text: "old" }, { kind: "add", text: "new" },
+    { kind: "gap", text: "⋯" }, { kind: "hunk", text: "@@ -0,0 +1 @@" }, { kind: "add", text: "created" },
+    { kind: "path", text: "b" }, { kind: "hunk", text: "@@ -1,501 +1,501 @@" }, ...removed, ...added,
+  ]);
+  equal("unified diff preserves every prefix and newline", row.diffBlock.body, [
+    "--- a", "+++ a", "@@ -1,3 +1,3 @@", " one", " ", "-old", "+new",
+    "--- a", "+++ a", "@@ -0,0 +1 @@", "+created",
+    "--- b", "+++ b", "@@ -1,501 +1,501 @@", ...removed.map(line => `-${line.text}`), ...added.map(line => `+${line.text}`),
+  ].join("\n"));
+  equal("diff statistics read the unified text", row.body, row.diffBlock.body);
+}
+
 console.log("the block copy is localized and complete");
 {
   equal("zh copy", blockCopy().copy, "复制");
@@ -3949,6 +4014,7 @@ console.log("runtime component checks (expandedMaxHeight, Read/HighlightedLine a
     };
     const capturedStreamRowKeys = [];
     const capturedPulseRowKeys = [];
+    const copiedTexts = [];
     const stateStore = new Map();
     const effectCleanups = new Map();
     const effectDeps = new Map();
@@ -4069,7 +4135,7 @@ console.log("runtime component checks (expandedMaxHeight, Read/HighlightedLine a
       "@getpaseo/plugin/client/react-native": () => ({
         Icon: "Icon",
         ScrollView: "ScrollView",
-        copyText: () => {},
+        copyText: async (text) => { copiedTexts.push(text); },
       }),
       "@getpaseo/plugin/client/ui": () => ({
         ExternalLink: "ExternalLink",
@@ -4231,6 +4297,72 @@ console.log("runtime component checks (expandedMaxHeight, Read/HighlightedLine a
       return expandedTree;
     }
 
+    function expandedCopies(tree) {
+      copiedTexts.length = 0;
+      for (const control of findAll(tree, node => node.type === "Pressable" && node.props.accessibilityLabel === blockCopy().copy)) {
+        control.props.onPress();
+      }
+      return [...copiedTexts];
+    }
+
+    for (const detail of [
+      { type: "search", query: "*.ts", toolName: "glob", filePaths: ["src/a.ts", "src/b.ts"] },
+      { type: "search", query: "demo", toolName: "web_search", content: "answer",
+        webResults: [{ title: "Record", url: "https://example.invalid/path" }], annotations: ["note", "second note"] },
+      { type: "search", query: "demo", annotations: ["standalone annotation"] },
+    ]) {
+      const row = protocolTool({ name: detail.toolName ?? "search", detail });
+      const tree = renderInlineToolCall(row, { expand: true });
+      const expected = [
+        detail.content, ...(detail.filePaths ?? []),
+        ...(detail.webResults ?? []).flatMap(hit => [hit.title, hit.url]), ...(detail.annotations ?? []),
+      ].filter(Boolean);
+      check(`${detail.toolName ?? "annotations"} results are visible`, row.hasDetail && expected.every(value => extractText(tree).includes(value)));
+      const copies = expandedCopies(tree);
+      check(`${detail.toolName ?? "annotations"} results are copyable`, copies.some(text => expected.every(value => text.includes(value))));
+    }
+
+    const { ActivityTimeline } = require(path.join(compiledBase, "server", "activity-timeline.js"));
+    const timeline = new ActivityTimeline();
+    timeline.consume("tool-workflow/run-start", { runId: "test", name: "Review" });
+    const workflow = timeline.consume("tool-workflow/run-end", { runId: "test", stopReason: "error" });
+    for (const item of [workflow, {
+      name: "custom_tool", status: "failed", detail: { type: "unknown", input: {}, output: null }, error: "permission denied",
+    }]) {
+      const row = protocolTool(item);
+      equal(`${item.name} retains its string error`, row.error, item.error);
+      check(`${item.name} shows the error when expanded`, extractText(renderInlineToolCall(row, { expand: true })).includes(item.error));
+    }
+
+    for (const unmatched of ["free prose\nA1: One\nA2: extra\n", "A1: spreadsheet cell\nexplanation"]) {
+      const questionTree = renderInlineToolCall(protocolTool({
+        name: "ask_user_question", detail: { type: "unknown", input: { questions: [{ question: "Choose" }] }, output: unmatched },
+      }), { expand: true });
+      check("unmatched answers render in full", extractText(questionTree).includes(unmatched));
+      check("unmatched answers copy verbatim", expandedCopies(questionTree).includes(unmatched));
+    }
+
+    for (const [command, output] of [["pwd", "short output"], [`echo ${"x".repeat(7000)}\n尾部🙂\n`, "long output"], ["true", ""]]) {
+      const row = protocolTool({ name: "bash", detail: { type: "shell", command, output } });
+      const tree = renderInlineToolCall(row, { expand: true });
+      check(`terminal displays the complete ${command.length}-unit command`, extractText(tree).includes(command));
+      equal(`terminal independently copies command and output (${command.length})`, expandedCopies(tree), output ? [command, output] : [command]);
+      if (command.length > 6000) check("long command preview stays bounded", row.summary.length < command.length);
+    }
+
+    for (const answer of ["", "standalone answer"]) {
+      for (const sources of [[], [{ title: "Source", url: "https://example.invalid/" }]]) {
+        const row = protocolTool({
+          name: "web_search", detail: { type: "search", query: "demo" }, metadata: { presentationMeta: { answer, sources } },
+        });
+        const tree = renderInlineToolCall(row, { expand: true });
+        const rendered = extractText(tree);
+        equal(`web empty state for answer=${!!answer}, citations=${sources.length}`, rendered.includes(blockCopy().webNoResults), !answer && !sources.length);
+        if (answer) check("web answer remains visible", rendered.includes(answer));
+        if (sources.length) check("web citation remains linked", findAll(tree, node => node.props?.href === sources[0].url).length === 1);
+      }
+    }
+
     // 1. Changing expandedMaxHeight updates styles.expandedScroll.maxHeight on Read, Diff, and Search ScrollViews.
     const readData = toolCallData(
       {
@@ -4315,6 +4447,9 @@ console.log("runtime component checks (expandedMaxHeight, Read/HighlightedLine a
       currentStyleSettings = { ...currentStyleSettings, expandedMaxHeight: 312 };
       const treeA = renderInlineToolCall(sampleData, { expand: true });
       if (blockName === "DiffBlockView") {
+        equal("diff clipboard keeps the displayed markers and spacing", expandedCopies(treeA), [
+          "@@ -1 +1 @@\n- const a = 1;\n+ const a = 2;",
+        ]);
         const texts = findAll(treeA, (el) => el.type === "Text").map((el) => extractText(el));
         const hasDiffLangHead = texts.includes("diff");
         const hasDiffTitleHead = texts.includes("/repo/sample.ts");

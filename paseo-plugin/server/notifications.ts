@@ -12,7 +12,8 @@
 import type { PluginNotifications, PluginNotificationSendInput, PluginNotificationSendResult } from "@getpaseo/plugin/server";
 import type { FailureReason } from "../shared/antigravity/contracts";
 import type { JobKind } from "../shared/dsh-plugins-api";
-import type { GoalAnswer, GoalPhase } from "../shared/goal";
+import { goalStateSchema, type GoalPhase, type GoalState } from "../shared/goal";
+import { resolveLocale } from "./locale";
 
 export const CONSOLE_SCREEN_ID = "dsh-console";
 
@@ -78,9 +79,7 @@ export function resolveNotificationLocale(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): NotificationLocale {
   if (override === "zh-CN" || override === "en") return override;
-  const raw = (env["LC_ALL"] ?? env["LC_MESSAGES"] ?? env["LANG"] ?? "").toLowerCase();
-  if (raw.startsWith("en")) return "en";
-  return "zh-CN";
+  return resolveLocale(env);
 }
 
 export function formatFallbackSwitchNotification(
@@ -246,43 +245,57 @@ export function formatDshPluginJobNotification(
   };
 }
 
-/**
- * Observes live `GoalAnswer` reads per agent and emits a notification strictly
- * on a live `active -> complete | blocked` transition, never on initial load
- * or session reopen.
- */
+const noticeGoalSchema = goalStateSchema.pick({
+  id: true, revision: true, objective: true, phase: true, blockedReason: true,
+});
+
+type NoticeGoal = Pick<GoalState, "id" | "revision" | "objective" | "phase" | "blockedReason">;
+
 export function createGoalNotificationObserver(
   notifications: Pick<PluginNotificationsDispatcher, "notifyDshGoal">,
-): {
-  observe(agentId: string, answer: GoalAnswer): void;
-  forget(agentId: string): void;
-} {
+) {
   const seen = new Map<string, { id: string; phase: GoalPhase; revision: number }>();
+  const lastSeq = new Map<string, number>();
+  function observe(agentId: string, answer: { available: boolean; goal: NoticeGoal | null }, replay = false): void {
+    if (!answer.available) return;
+    const goal = answer.goal;
+    if (!goal) {
+      seen.delete(agentId);
+      return;
+    }
+    const prev = seen.get(agentId);
+    if (prev?.id === goal.id && goal.revision <= prev.revision) return;
+    seen.set(agentId, { id: goal.id, phase: goal.phase, revision: goal.revision });
+    if (replay || prev?.id !== goal.id || prev.phase !== "active") return;
+    if (goal.phase === "complete" || goal.phase === "blocked") {
+      void notifications.notifyDshGoal({
+        agentId,
+        goalId: goal.id,
+        revision: goal.revision,
+        phase: goal.phase,
+        objective: goal.objective,
+        blockedMessage: goal.blockedReason?.message,
+      });
+    }
+  }
   return {
-    observe(agentId, answer) {
-      if (!answer.available) return;
-      const goal = answer.goal;
-      if (!goal) {
-        seen.delete(agentId);
+    observe,
+    change(agentId: string, data: Record<string, unknown>, seq: unknown, replay: boolean) {
+      if (data.version !== 1) return;
+      if (typeof seq === "number" && Number.isSafeInteger(seq)) {
+        if (seq <= (lastSeq.get(agentId) ?? -1)) return;
+        lastSeq.set(agentId, seq);
+      }
+      if (data.operation === "clear") {
+        observe(agentId, { available: true, goal: null }, replay);
         return;
       }
-      const prev = seen.get(agentId);
-      seen.set(agentId, { id: goal.id, phase: goal.phase, revision: goal.revision });
-      if (!prev || prev.id !== goal.id) return;
-      if (prev.phase !== "active") return;
-      if (goal.phase === "complete" || goal.phase === "blocked") {
-        void notifications.notifyDshGoal({
-          agentId,
-          goalId: goal.id,
-          revision: goal.revision,
-          phase: goal.phase,
-          objective: goal.objective,
-          blockedMessage: goal.blockedReason?.message,
-        });
-      }
+      const goal = noticeGoalSchema.safeParse(data.goal);
+      if (goal.success) observe(agentId, { available: true, goal: goal.data }, replay);
     },
-    forget(agentId) {
+    forget(agentId: string) {
       seen.delete(agentId);
+      lastSeq.delete(agentId);
     },
   };
 }

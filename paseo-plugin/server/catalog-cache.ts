@@ -42,6 +42,7 @@ import { basename, delimiter, dirname, extname, join, resolve } from "node:path"
 import { BRIDGE_PACKAGE_NAME } from "./bridge-assets";
 import { loadYaml } from "./doctor-core.mjs";
 import { resolveDshCommand } from "./dsh-command.mjs";
+import { DshPlugins, readProfileManifestIfPresent } from "./dsh-plugins";
 import type { AppliedDshSetting } from "./dsh-process";
 import { resolveLocale } from "./locale";
 
@@ -63,7 +64,7 @@ export const CATALOG_DISK_TTL_MS = 24 * 60 * 60 * 1000;
  * Bumping this invalidates older disk entries without changing `ENTRY_VERSION`
  * (existing harnesses construct `version: 1` fixtures directly).
  */
-const FINGERPRINT_SCHEMA = "v3";
+const FINGERPRINT_SCHEMA = "v4";
 
 /** Credential files: adding or rotating a provider key changes the model list. */
 const CREDENTIAL_FILES = [".credentials.yaml", ".credentials.yml", "credentials.json"];
@@ -274,6 +275,7 @@ function dshVersionStamp(
   launchStamp: string,
   entryStamp: string,
   env: Readonly<Record<string, string | undefined>>,
+  cwd: string,
 ): string {
   const key = JSON.stringify([resolvedCommandPath, launch.args, launchStamp, entryStamp]);
   const cached = memoizedVersions.get(key);
@@ -284,6 +286,7 @@ function dshVersionStamp(
       timeout: 4_000,
       stdio: ["ignore", "pipe", "ignore"],
       env: env as NodeJS.ProcessEnv,
+      cwd,
       windowsHide: true,
     });
     const version = `version:${out.trim()}`;
@@ -386,6 +389,35 @@ export function catalogFingerprint(options: CatalogFingerprintOptions): string {
   return catalogFingerprints(options).fingerprint;
 }
 
+function fingerprintBundles(
+  options: CatalogFingerprintOptions,
+  dir: string,
+  feed: (tag: string, value: string) => void,
+): void {
+  let bundles: unknown;
+  try {
+    bundles = readProfileManifestIfPresent(dir)?.dsh?.profile?.bundles;
+  } catch {
+    return;
+  }
+  if (!Array.isArray(bundles) || bundles.length === 0) return;
+  const plugins = new DshPlugins({ profile: options.profile, dshHome: options.home, dir });
+  for (const name of bundles) {
+    if (typeof name !== "string" || name === BRIDGE_PACKAGE_NAME) continue;
+    const resolved = plugins.resolveBundlePackage(name);
+    if (resolved === undefined) continue;
+    feed(`bundle:${name}`, realpathOrRaw(resolved.dir));
+    feed(`bundle-manifest:${name}`, JSON.stringify(resolved.manifest));
+    const dsh = resolved.manifest.dsh as { bundle?: { patch?: unknown } } | undefined;
+    const patch = dsh?.bundle?.patch;
+    for (const file of Array.isArray(patch) ? patch : [patch]) {
+      if (typeof file !== "string") continue;
+      const path = join(resolved.dir, file);
+      feed(`bundle-patch:${path}`, CREDENTIAL_FILES.includes(basename(path)) ? fileStamp(path) : contentStamp(path));
+    }
+  }
+}
+
 export function catalogFingerprints(
   options: CatalogFingerprintOptions,
   change?: AppliedDshSetting,
@@ -398,7 +430,7 @@ export function catalogFingerprints(
   const binaryStamp = fileStamp(binaryPath);
   const launchStamp = launchPath === binaryPath ? binaryStamp : fileStamp(launchPath);
   const entryStamp = launchEntryStamp(launch, baseDir);
-  const versionStamp = dshVersionStamp(launch, launchPath, launchStamp, entryStamp, env);
+  const versionStamp = dshVersionStamp(launch, launchPath, launchStamp, entryStamp, env, baseDir);
 
   const profileDir = join(options.home, "profiles", options.profile);
   const sharedBridgeDir = join(options.home, "profiles", "node_modules", BRIDGE_PACKAGE_NAME);
@@ -427,7 +459,7 @@ export function catalogFingerprints(
   feed("launchEntryStamp", entryStamp);
   feed("version", versionStamp);
 
-  for (const [key, value] of normalizedEnvEntries(env)) {
+  for (const [key, value] of normalizedEnvEntries({ ...env, DSH_HOME: options.home, DSH_PASEO_PROFILE: options.profile })) {
     feed(`env:${key}`, value);
   }
 
@@ -444,15 +476,18 @@ export function catalogFingerprints(
   // like a credential file is still stat-only so secret bytes are never read.
   const credentialNames = new Set(CREDENTIAL_FILES);
   for (const file of filesIn(profileDir, false)) {
+    const name = basename(file);
+    if (name === "package.json.lock" || /^\.package\.json\.\d+\.[\da-f-]+\.tmp$/i.test(name)) continue;
     if (change && file === join(profileDir, "cordis.patch.yml")) {
       const patch = readFileSync(file);
       const previous = previousPatchStamp(patch, change, loadYaml(launch, env, process.platform, baseDir));
       feed(`profile-file:${file}`, bufferStamp(patch), previous);
       continue;
     }
-    const stamp = credentialNames.has(basename(file)) ? fileStamp(file) : contentStamp(file);
+    const stamp = credentialNames.has(name) ? fileStamp(file) : contentStamp(file);
     feed(`profile-file:${file}`, stamp);
   }
+  fingerprintBundles(options, profileDir, feed);
 
   // Provisioned bridge at the shared anchor, plus any legacy copy inside the profile.
   for (const file of filesIn(sharedBridgeDir, true)) {

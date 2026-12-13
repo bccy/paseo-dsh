@@ -23,12 +23,12 @@ import {
   PRICING_SCHEMA_VERSION,
   REFERENCE_PRICING,
   createPricingResolver,
+  createPricingTableLookup,
   defaultPricingConfig,
   formatLongContextNote,
   inferModelFamily,
   matchAntigravityReferenceEntry,
   matchReferenceEntry,
-  matchSyncedCatalogEntry,
   modelRatesSchema,
   normalizeModelKey,
   officialProviderRank,
@@ -39,8 +39,6 @@ import {
   pricingSyncRpc,
   pricingUpdateInputSchema,
   pricingUpdateRpc,
-  resolvePricingKey,
-  suggestClosestPricing,
   syncedPricingCatalogSchema,
   type ModelRates,
   type PricingConfig,
@@ -150,7 +148,7 @@ export function pricingCatalogFilePath(options: PricingPathOptions = {}): string
 function normalizeOverridesRecord(
   overrides: Readonly<Record<string, ModelRates>>,
 ): Record<string, ModelRates> {
-  const normalized: Record<string, ModelRates> = {};
+  const normalized: Record<string, ModelRates> = Object.create(null);
   for (const [rawKey, rates] of Object.entries(overrides)) {
     const key = normalizeModelKey(rawKey);
     if (!key) continue;
@@ -172,6 +170,8 @@ function compactError(error: unknown): string {
   return raw.length > MAX_ERROR_LENGTH ? `${raw.slice(0, MAX_ERROR_LENGTH - 1)}…` : raw;
 }
 
+class CatalogSizeError extends Error {}
+
 async function readResponseTextCapped(
   response: Response,
   maxBytes: number,
@@ -182,7 +182,7 @@ async function readResponseTextCapped(
     const declared = Number(rawLength);
     if (Number.isFinite(declared) && declared > maxBytes) {
       abortController.abort();
-      throw new Error(`Catalog response exceeds size cap (${declared} > ${maxBytes} bytes).`);
+      throw new CatalogSizeError();
     }
   }
 
@@ -200,7 +200,7 @@ async function readResponseTextCapped(
         if (total > maxBytes) {
           await reader.cancel().catch(() => undefined);
           abortController.abort();
-          throw new Error(`Catalog response exceeds size cap (${maxBytes} bytes).`);
+          throw new CatalogSizeError();
         }
         chunks.push(value);
       }
@@ -213,7 +213,7 @@ async function readResponseTextCapped(
   const text = await response.text();
   const byteLength = Buffer.byteLength(text, "utf8");
   if (byteLength > maxBytes) {
-    throw new Error(`Catalog response exceeds size cap (${byteLength} > ${maxBytes} bytes).`);
+    throw new CatalogSizeError();
   }
   return text;
 }
@@ -446,7 +446,7 @@ export class PricingStore {
         if (parsed.rates === null) {
           delete next.overrides[normalizedKey];
         } else if (parsed.rates !== undefined) {
-          next.overrides[normalizedKey] = modelRatesSchema.parse(parsed.rates);
+          next.overrides = { ...next.overrides, [normalizedKey]: modelRatesSchema.parse(parsed.rates) };
         }
       }
 
@@ -498,8 +498,9 @@ export class PricingStore {
     await this.load();
     const overrides = this.config.overrides;
     const catalog = this.catalog;
-    const seenNormalized = this.normalizeSeenModels(seenModels);
-    const configuredNormalized = this.normalizeSeenModels(configuredModels);
+    const lookup = createPricingTableLookup(overrides, catalog);
+    const seenNormalized = this.normalizeSeenModels(lookup.resolveKey, seenModels);
+    const configuredNormalized = this.normalizeSeenModels(lookup.resolveKey, configuredModels);
     const seenByKey = seenNormalized.labels;
     const configuredByKey = configuredNormalized.labels;
     const antigravityEligibleKeys = new Set<string>([
@@ -516,7 +517,7 @@ export class PricingStore {
     for (const rawEntry of REFERENCE_PRICING) {
       const entry = matchReferenceEntry(rawEntry.key, nowMs) ?? rawEntry;
       listed.add(entry.key);
-      const custom = overrides[entry.key] ?? null;
+      const custom = Object.hasOwn(overrides, entry.key) ? overrides[entry.key] : null;
       const syncedEntry = catalog?.models[entry.key] ?? null;
       const effective: ModelRates = custom
         ? { ...custom }
@@ -554,29 +555,18 @@ export class PricingStore {
     for (const key of [...extras].sort((left, right) => left.localeCompare(right))) {
       if (listed.has(key)) continue;
       listed.add(key);
-      const custom = overrides[key] ?? null;
-      const syncedEntry = matchSyncedCatalogEntry(key, catalog);
+      const custom = Object.hasOwn(overrides, key) ? overrides[key] : null;
+      const resolved = lookup.resolveRates(key, nowMs);
+      const syncedEntry = resolved?.synced ?? null;
       const matchedRef =
         matchReferenceEntry(key, nowMs) ??
         (antigravityEligibleKeys.has(key) ? matchAntigravityReferenceEntry(key, nowMs) : null);
-      const effective = custom
-        ? { ...custom }
-        : syncedEntry
-          ? { ...syncedEntry.rates }
-          : matchedRef
-            ? { ...matchedRef.rates }
-            : null;
-      const source: PricingRateSource | null = custom
-        ? "override"
-        : syncedEntry
-          ? "synced"
-          : matchedRef
-            ? "reference"
-            : null;
+      const effective = resolved?.rates ?? matchedRef?.rates ?? null;
+      const source = resolved?.source ?? (matchedRef ? "reference" : null);
       const seenLocally = seenByKey.has(key);
       const configured = configuredByKey.has(key);
       const suggestions =
-        !syncedEntry && !matchedRef ? suggestClosestPricing(key, catalog, 3) : undefined;
+        !syncedEntry && !matchedRef ? lookup.suggest(key, 3) : undefined;
 
       rankByKey.set(key, 0);
       rows.push({
@@ -662,6 +652,7 @@ export class PricingStore {
     this.syncing = true;
     this.activeSyncController = controller;
     let timedOut = false;
+    let failure = "Official pricing registry request failed.";
     const timeout = setTimeout(() => {
       timedOut = true;
       controller.abort();
@@ -670,7 +661,8 @@ export class PricingStore {
 
     try {
       if (typeof this.fetchImpl !== "function") {
-        throw new Error("Global fetch API is unavailable in this runtime.");
+        failure = "Global fetch API is unavailable in this runtime.";
+        throw new Error(failure);
       }
 
       const response = await this.fetchImpl(this.catalogUrl, {
@@ -680,19 +672,18 @@ export class PricingStore {
       });
 
       if (!response.ok) {
-        throw new Error(
-          `Official pricing registry returned HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}.`,
-        );
+        const status = response.status;
+        if (Number.isInteger(status) && status >= 100 && status <= 599) {
+          failure = `Official pricing registry returned HTTP ${status}.`;
+        }
+        throw new Error(failure);
       }
 
+      failure = "Could not read the official pricing registry response.";
       const rawText = await readResponseTextCapped(response, this.maxResponseBytes, controller);
-      let rawJson: unknown;
-      try {
-        rawJson = JSON.parse(rawText);
-      } catch (parseError) {
-        throw new Error(`Invalid JSON from official pricing registry: ${compactError(parseError)}`);
-      }
-
+      failure = "Invalid JSON from official pricing registry.";
+      const rawJson: unknown = JSON.parse(rawText);
+      failure = "Invalid catalog from official pricing registry.";
       const syncedAt = new Date(this.now()).toISOString();
       const parsedCatalog = parseModelsDevCatalog(rawJson, syncedAt, DEFAULT_PRICING_SYNC_SOURCE);
 
@@ -701,6 +692,7 @@ export class PricingStore {
         return { ok: false, skipped: true, error: null, status: this.syncStatus() };
       }
 
+      failure = "Could not save the official pricing catalog.";
       await this.persistCatalog(parsedCatalog);
       this.catalog = parsedCatalog;
       this.lastSyncError = null;
@@ -715,10 +707,12 @@ export class PricingStore {
       }
       const message = timedOut
         ? `Request timed out after ${this.syncTimeoutMs}ms`
-        : compactError(error);
+        : error instanceof CatalogSizeError
+          ? `Catalog response exceeds size cap (${this.maxResponseBytes} bytes).`
+          : failure;
       this.lastSyncError = message;
       this.lastFailedAttemptAt = this.now();
-      this.warn(`official pricing sync from ${this.catalogUrl} failed`, error);
+      this.warn("official pricing sync failed", new Error(message));
       return { ok: false, skipped: false, error: message, status: this.syncStatus() };
     } finally {
       this.syncing = false;
@@ -729,26 +723,24 @@ export class PricingStore {
     }
   }
 
-  private normalizeSeenModels(seenModels?: SeenModelsInput): {
+  private normalizeSeenModels(
+    resolveKey: (model: string, provider?: string) => string,
+    seenModels?: SeenModelsInput,
+  ): {
     labels: Map<string, string>;
     antigravityEligible: Set<string>;
   } {
     const labels = new Map<string, string>();
     const antigravityEligible = new Set<string>();
     if (!seenModels) return { labels, antigravityEligible };
-    const overrides = this.config.overrides;
-    const catalog = this.catalog;
-
     const record = (rawModel: string, rawLabel?: string): void => {
       const trimmed = rawModel.trim();
       if (!trimmed) return;
       const lowered = trimmed.toLowerCase();
       const isDirectOrAntigravity = !lowered.includes("/") || lowered.startsWith("antigravity/");
-      const key = resolvePricingKey(
+      const key = resolveKey(
         trimmed,
         lowered.startsWith("antigravity/") ? "antigravity" : undefined,
-        overrides,
-        catalog,
       );
       if (!key || key === "unknown" || key.length > 160) return;
       if (isDirectOrAntigravity) {

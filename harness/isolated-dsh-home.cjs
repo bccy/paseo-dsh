@@ -81,6 +81,24 @@ function removeTree(dir) {
   }
 }
 
+function copyPrivateTree(source, destination) {
+  fs.cpSync(source, destination, {
+    recursive: true,
+    dereference: true,
+    filter(entry) {
+      const stats = fs.statSync(entry);
+      if (!stats.isFile() && !stats.isDirectory()) {
+        throw new Error(`cannot isolate a special file under ${source}`);
+      }
+      return true;
+    },
+  });
+  if (!fs.lstatSync(destination).isDirectory()) throw new Error("expected a directory");
+  for (const entry of fs.readdirSync(destination, { recursive: true, withFileTypes: true })) {
+    if (entry.isSymbolicLink()) throw new Error(`unresolved link in the private copy of ${source}`);
+  }
+}
+
 /**
  * Normalise a `disable` list: unique, trimmed, non-empty ids.
  *
@@ -96,6 +114,71 @@ function normalizeIds(disable) {
     if (trimmed !== "" && ids.includes(trimmed) === false) ids.push(trimmed);
   }
   return ids;
+}
+
+function profileRows(yaml, text) {
+  const document = yaml.parseDocument(text, {
+    keepSourceTokens: true,
+    prettyErrors: false,
+    customTags: [{ tag: "tag:yaml.org,2002:js", resolve: (value) => value }],
+  });
+  const issue = document.errors[0] ?? document.warnings[0];
+  if (issue) throw new Error(`cordis.patch.yml: invalid or unsupported YAML (${issue.code})`);
+  const rows = [];
+  function collect(sequence) {
+    if (!yaml.isSeq(sequence) || sequence.tag || sequence.anchor) {
+      throw new Error("cordis.patch.yml: expected an independent list of profile entries");
+    }
+    for (const entry of sequence.items) {
+      checkMapping(yaml, entry, "profile entry");
+      const id = entry.get("id", true);
+      if (id && (!yaml.isScalar(id) || id.tag || typeof id.value !== "string")) {
+        throw new Error("cordis.patch.yml: cannot isolate a nonliteral profile id");
+      }
+      if (entry.has("insert")) {
+        collect(entry.get("insert", true));
+        continue;
+      }
+      const config = entry.get("config", true);
+      if (entry.get("group") && config !== undefined) collect(config);
+      if (id) rows.push({ entry, id: id.value });
+    }
+  }
+  collect(document.contents);
+  return rows;
+}
+
+function checkMapping(yaml, mapping, label) {
+  if (!yaml.isMap(mapping) || mapping.tag || mapping.anchor || mapping.items.some(({ key }) =>
+    !yaml.isScalar(key) || key.tag || typeof key.value !== "string" || key.value === "<<" || key.value === "__jsExpr")) {
+    throw new Error(`cordis.patch.yml: cannot isolate shared or ambiguous ${label}`);
+  }
+}
+
+function optionEdit(yaml, text, mapping, key, replacement) {
+  const current = mapping.get(key, true);
+  if (mapping.has(key)) {
+    if ((!yaml.isScalar(current) && !yaml.isAlias(current)) || current.anchor || current.tag ||
+        current.type === "BLOCK_LITERAL" || current.type === "BLOCK_FOLDED") {
+      throw new Error(`cordis.patch.yml: cannot safely replace ${key}`);
+    }
+    const [start, end] = current.range;
+    return { start, end, value: start === end ? ` ${replacement} ` : replacement };
+  }
+  let start = mapping.range[0];
+  let value = `${key}: ${replacement}`;
+  if (mapping.flow) {
+    start += 1;
+    if (mapping.items.length) value += ", ";
+  } else {
+    const indent = " ".repeat(mapping.srcToken.indent);
+    const newline = text.includes("\r\n") ? "\r\n" : "\n";
+    if (mapping.items[0].key.value === "id" && key === "disabled") {
+      start = mapping.items[0].value.range[2];
+      value = text[start - 1] === "\n" ? `${indent}${value}${newline}` : `${newline}${indent}${value}`;
+    } else value += newline + indent;
+  }
+  return { start, end: start, value };
 }
 
 /**
@@ -120,18 +203,11 @@ function normalizeIds(disable) {
  *
  *   `- id: dsh-memory` (no `disabled:`) → `disabled: true` inserted after the id
  *   `- id: dsh-memory` `disabled: false` → rewritten to `true`
- *   an id with no block-style `- id: <id>` row → reported as `absent`
+ *   an id with no matching row → reported as `absent`
  *
  * Absence is not a failure: a profile without that plugin has nothing to
  * disable, and a caller that asks for it should still run. The three lists are
  * returned so the caller can print exactly what happened to the clone.
- *
- * The rewrite is line-scoped YAML editing on purpose — this helper is loaded by
- * `require()` from compiled scratch trees where the profile parser the doctor
- * resolves (`yaml` / `js-yaml`) is not guaranteed to be reachable. Only
- * block-style top-level rows are addressable (`- id: <id>` at column 0), which
- * is what DSH's own patch files use; flow style (`- {id: x}`) is out of scope
- * and is reported as `absent`.
  *
  * @param dir - the cloned profile directory.
  * @param home - the throwaway DSH home that was just created.
@@ -146,80 +222,58 @@ function sandboxClonedProfile(dir, home, disable = []) {
   let text;
   try {
     text = fs.readFileSync(patchPath, "utf8");
-  } catch {
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
     return { sandboxed: [], disabled: [], absent: normalizeIds(disable) }; // no patch file: nothing to rewrite
   }
   const wanted = normalizeIds(disable);
-  const lines = text.split("\n");
-  // Top-level list rows, as `[start, end)` line spans. A row that is not an
-  // `id:` line (`- insert:` and friends) is still a boundary but not addressable.
-  const rows = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    if (/^- /.test(lines[index]) === false) continue;
-    const item = /^- id:\s*(.+?)\s*$/.exec(lines[index]);
-    rows.push({
-      id: item === null ? undefined : item[1].replace(/\s+#.*$/, "").replace(/^["']|["']$/g, ""),
-      start: index,
-      end: lines.length,
-    });
-  }
-  for (let index = 0; index + 1 < rows.length; index += 1) rows[index].end = rows[index + 1].start;
-
-  const out = [];
-  const sandboxed = [];
-  const disabled = [];
-  const absent = [];
-  let cursor = 0;
-  for (const row of rows) {
-    while (cursor < row.start) out.push(lines[cursor++]);
-    const body = lines.slice(row.start, row.end);
-    cursor = row.end;
-    const rewritten = [];
-    for (const line of body) {
-      if (row.id === "webserver") {
-        const port = /^(\s+port:\s*)(\d+)\s*(#.*)?$/.exec(line);
-        if (port !== null && Number(port[2]) !== 0) {
-          rewritten.push(`${port[1]}0${port[3] === undefined ? "" : ` ${port[3]}`}`);
-          sandboxed.push("webserver.port");
-          continue;
-        }
-      }
-      if (row.id === "dsh-memory") {
-        const dataDir = /^(\s+dataDir:\s*)(\S+)\s*$/.exec(line);
-        if (dataDir !== null) {
-          const own = path.join(home, "memory-paseo");
-          if (path.resolve(dataDir[2]) !== path.resolve(own)) {
-            rewritten.push(`${dataDir[1]}${own}`);
-            sandboxed.push("dsh-memory.dataDir");
-            continue;
-          }
-        }
-      }
-      rewritten.push(line);
+  const { loadYaml } = require("../paseo-plugin/server/doctor-core.mjs");
+  const { resolveDshCommand } = require("../paseo-plugin/server/dsh-command.mjs");
+  const yaml = loadYaml(resolveDshCommand(process.env.DSH_BINARY ?? "dsh"))?.module;
+  if (!yaml?.parseDocument) throw new Error("cordis.patch.yml: YAML source-range parser unavailable");
+  const rows = profileRows(yaml, text);
+  const own = path.join(home, "memory-paseo");
+  const edits = [];
+  const disabled = new Set();
+  const sandboxed = new Set();
+  for (const { entry, id } of rows) {
+    if (wanted.includes(id)) {
+      if (entry.get("disabled") !== true) edits.push(optionEdit(yaml, text, entry, "disabled", "true"));
+      disabled.add(id);
     }
-    if (row.id !== undefined && wanted.includes(row.id)) {
-      // Entry-level keys sit at two spaces under a `- id:` line (the shape DSH's
-      // own patch files use); a deeper `disabled:` belongs to `config` and is
-      // left alone.
-      const at = rewritten.findIndex((line, index) => index > 0 && /^ {2}disabled:/.test(line));
-      if (at < 0) {
-        rewritten.splice(1, 0, "  disabled: true");
-      } else {
-        const comment = /^ {2}disabled:\s*[^#\n]*?(#.*)?$/.exec(rewritten[at]);
-        rewritten[at] = `  disabled: true${comment?.[1] === undefined ? "" : ` ${comment[1]}`}`;
-      }
-      if (disabled.includes(row.id) === false) disabled.push(row.id);
+    if (id !== "webserver" && id !== "dsh-memory") continue;
+    const config = entry.get("config", true);
+    const key = id === "webserver" ? "port" : "dataDir";
+    const value = id === "webserver" ? "0" : /^[\w./-]+$/.test(own) ? own : JSON.stringify(own);
+    if (config === undefined || (yaml.isScalar(config) && config.value === null)) {
+      edits.push(optionEdit(yaml, text, entry, "config", `{${key}: ${value}}`));
+    } else {
+      checkMapping(yaml, config, `${id}.config`);
+      if (id === "webserver" && config.get(key) === 0 && config.get(key, true).source === "0") continue;
+      edits.push(optionEdit(yaml, text, config, key, value));
     }
-    out.push(...rewritten);
+    sandboxed.add(`${id}.${key}`);
   }
-  while (cursor < lines.length) out.push(lines[cursor++]);
-  for (const id of wanted) {
-    if (disabled.includes(id) === false && absent.includes(id) === false) absent.push(id);
+  let next = text;
+  for (const { start, end, value } of edits.sort((left, right) => right.start - left.start)) {
+    next = next.slice(0, start) + value + next.slice(end);
   }
-  const next = out.join("\n");
-  if (next === text) return { sandboxed, disabled, absent };
-  fs.writeFileSync(patchPath, next);
-  return { sandboxed, disabled, absent };
+  const verified = next === text ? rows : profileRows(yaml, next);
+  if (verified.length !== rows.length || verified.some(({ entry, id }, index) =>
+    id !== rows[index].id || (disabled.has(id) && entry.get("disabled") !== true) ||
+    (id === "webserver" && entry.getIn(["config", "port"]) !== 0) ||
+    (id === "dsh-memory" && entry.getIn(["config", "dataDir"]) !== own))) {
+    throw new Error("cordis.patch.yml: could not verify isolated profile options");
+  }
+  if (sandboxed.has("dsh-memory.dataDir")) {
+    fs.mkdirSync(own, { mode: 0o700 });
+    if (fs.realpathSync(own) !== path.join(fs.realpathSync(home), "memory-paseo")) {
+      throw new Error("cordis.patch.yml: dataDir is outside the cloned home");
+    }
+    fs.accessSync(own, fs.constants.W_OK);
+  }
+  if (next !== text) fs.writeFileSync(patchPath, next);
+  return { sandboxed: [...sandboxed], disabled: [...disabled], absent: wanted.filter((id) => !disabled.has(id)) };
 }
 
 /**
@@ -258,6 +312,9 @@ function prepareDshHome({ script, profile, argv = process.argv.slice(2), env = p
     };
   }
 
+  if (!profileName || profileName === "." || profileName === ".." || profileName === "node_modules" || /[/\\\0]/.test(profileName)) {
+    throw new Error("isolated DSH profile must be a single directory name");
+  }
   const source = sourceHome(env);
   const sourceProfile = path.join(source, "profiles", profileName);
   if (!fs.existsSync(sourceProfile)) {
@@ -266,17 +323,17 @@ function prepareDshHome({ script, profile, argv = process.argv.slice(2), env = p
         `set DSH_PASEO_PROFILE, prepare DSH_HOME yourself, or pass --allow-real-profile`,
     );
   }
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-${script}-`));
-  fs.mkdirSync(path.join(home, "profiles"), { recursive: true });
-  fs.cpSync(sourceProfile, path.join(home, "profiles", profileName), {
-    recursive: true,
-    dereference: false,
-    force: true,
-  });
-  // The clone must not compete with the live DSH for a pinned port, nor write
-  // the live memory store, nor keep a third-party plugin the caller needs out of
-  // the measurement. See {@link sandboxClonedProfile}.
-  const sandbox = sandboxClonedProfile(path.join(home, "profiles", profileName), home, disableRequested);
+  const home = fs.mkdtempSync(path.resolve(os.tmpdir(), `dsh-${script}-`));
+  const destination = path.join(home, "profiles", profileName);
+  let sandbox;
+  try {
+    fs.mkdirSync(path.join(home, "profiles"));
+    copyPrivateTree(sourceProfile, destination);
+    sandbox = sandboxClonedProfile(destination, home, disableRequested);
+  } catch (error) {
+    removeTree(home);
+    throw new Error(`could not isolate the DSH profile: ${error.message}`, { cause: error });
+  }
   // The bridge is outside the profile directory (see SHARED_BRIDGE_NAME). Copy
   // it only when the source has it: a pre-migration home keeps it inside the
   // profile and a never-provisioned home has none, and inventing one would make
@@ -287,11 +344,7 @@ function prepareDshHome({ script, profile, argv = process.argv.slice(2), env = p
   const sourceBridge = path.join(source, "profiles", "node_modules", SHARED_BRIDGE_NAME);
   if (fs.existsSync(path.join(sourceBridge, "package.json"))) {
     try {
-      fs.cpSync(sourceBridge, path.join(home, "profiles", "node_modules", SHARED_BRIDGE_NAME), {
-        recursive: true,
-        dereference: true,
-        force: true,
-      });
+      copyPrivateTree(sourceBridge, path.join(home, "profiles", "node_modules", SHARED_BRIDGE_NAME));
     } catch (error) {
       removeTree(home);
       throw new Error(`could not copy the shared-anchor bridge into the private DSH_HOME: ${error.message}`);
@@ -344,7 +397,7 @@ function announceDshHome(result) {
   const absent = Array.isArray(result.absent) ? result.absent : [];
   if (absent.length > 0) {
     console.log(
-      `no block-style "- id: <id>" row for ${absent.join(", ")} in the cloned profile — nothing to disable, not a failure`,
+      `no row for ${absent.join(", ")} in the cloned profile — nothing to disable, not a failure`,
     );
   }
   const requested = Array.isArray(result.disableRequested) ? result.disableRequested : [];

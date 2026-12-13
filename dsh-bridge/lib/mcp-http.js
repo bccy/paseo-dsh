@@ -22,21 +22,61 @@
  * HTTP server without a DSH profile.
  */
 
+import { MAX_MCP_BYTES, serverReply, ToolCatalog, waitForShared } from './mcp-common.js';
+
 /** Default per-request budget for one JSON-RPC round trip. */
 export const DEFAULT_MCP_TIMEOUT_MS = 60_000;
 
 /** Protocol revision this client speaks; the server may answer with its own. */
 const PROTOCOL_VERSION = '2025-06-18';
 
-/**
- * Ceiling on `tools/list` pages walked in one read.
- *
- * A paginated server is supposed to end with a page that carries no `nextCursor`,
- * but a buggy one can hand back a cursor that names itself forever. Without a
- * bound that is an infinite loop inside a model turn, which is strictly worse than
- * a named failure; with one, the catalog is refused rather than half-cached.
- */
-const MAX_TOOL_PAGES = 100;
+const CANCEL_TIMEOUT_MS = 1500;
+const ERROR_PREFIX_BYTES = 512;
+
+function negotiatedVersion(result) {
+  if (typeof result?.protocolVersion !== 'string') throw new Error('mcp: initialize missing protocolVersion');
+  if (![PROTOCOL_VERSION, '2025-03-26'].includes(result.protocolVersion)) {
+    throw new Error(`mcp: initialize unsupported protocolVersion ${result.protocolVersion}`);
+  }
+  if (!result.capabilities || typeof result.capabilities !== 'object' || Array.isArray(result.capabilities)
+    || typeof result.serverInfo?.name !== 'string' || typeof result.serverInfo.version !== 'string') {
+    throw new Error('mcp: initialize requires capabilities and serverInfo with name and version');
+  }
+  return result.protocolVersion;
+}
+
+function sseParser() {
+  let previousCR = false;
+  let pending = '';
+  let data = [];
+  return function* feed(chunk) {
+    let start = 0;
+    for (const match of chunk.matchAll(/[\r\n]/g)) {
+      const skip = previousCR && match.index === start && match[0] === '\n';
+      previousCR = match[0] === '\r';
+      const line = pending + chunk.slice(start, match.index);
+      pending = '';
+      start = match.index + 1;
+      if (skip) continue;
+      if (line === 'data' || line.startsWith('data:')) {
+        data.push(line.slice(line[5] === ' ' ? 6 : 5));
+      } else if (line === '' && data.length) {
+        const payload = data.join('\n');
+        data = [];
+        if (!payload.trim()) continue;
+        try {
+          yield JSON.parse(payload);
+        } catch {
+          throw new Error(`mcp: unparseable SSE data frame: ${payload.slice(0, 120)}`);
+        }
+      }
+    }
+    if (start < chunk.length) {
+      previousCR = false;
+      pending += chunk.slice(start);
+    }
+  };
+}
 
 /**
  * Parse one `text/event-stream` body into its JSON frames.
@@ -46,19 +86,8 @@ const MAX_TOOL_PAGES = 100;
  * a comment or an event name this client does not consume.
  */
 export function parseSseFrames(text) {
-  const frames = [];
-  for (const line of String(text).split('\n')) {
-    if (!line.startsWith('data:')) continue;
-    const payload = line.slice(5).trim();
-    if (payload === '') continue;
-    try {
-      frames.push(JSON.parse(payload));
-    } catch {
-      // A non-JSON data frame is a server bug, not something to guess around.
-      throw new Error(`mcp: unparseable SSE data frame: ${payload.slice(0, 120)}`);
-    }
-  }
-  return frames;
+  const feed = sseParser();
+  return [...feed(String(text).replace(/^\uFEFF/, ''))];
 }
 
 /** Whether a content type indicates SSE framing. */
@@ -82,30 +111,12 @@ export function isEventStream(contentType) {
  * session, or a tool call reporting success with no content while the real answer
  * arrived one frame later and was dropped.
  *
- * This transport has no server-to-client write channel (one POST per message, the
- * response body is the only thing the server can read), so such a request cannot
- * be answered here. Ignoring it in silence is the one option that is wrong: a
- * server handler awaiting the reply hangs to its own timeout with nothing
- * anywhere saying why. It is therefore reported on stderr and the answer is still
- * the answer.
- *
  * @param body - The parsed response body.
  * @param id - The request id being awaited.
  * @returns The JSON-RPC `result` of the frame answering `id`.
  */
 export function pickResult(body, id) {
   const frames = Array.isArray(body) ? body : [body];
-  for (const frame of frames) {
-    if (frame === null || typeof frame !== 'object') continue;
-    if (frame.method === undefined) continue;
-    // A server-initiated request or notification. Neither is our answer; a request
-    // additionally expects a reply this transport cannot carry.
-    if (frame.id === undefined || frame.id === null) continue;
-    process.stderr.write(
-      `mcp: server sent a "${frame.method}" request (id ${JSON.stringify(frame.id)}) over streamable HTTP; `
-      + 'this transport has no server-to-client channel, so it cannot be answered\n',
-    );
-  }
   const match = frames.find((frame) => frame !== null && typeof frame === 'object' && frame.method === undefined && frame.id === id);
   if (match === undefined) throw new Error(`mcp: no JSON-RPC response for request ${id}`);
   if (match.error !== undefined && match.error !== null) {
@@ -114,6 +125,61 @@ export function pickResult(body, id) {
     throw new Error(`mcp: ${message}${code}`);
   }
   return match.result;
+}
+
+function wireHeaders(headers, sessionId, version) {
+  const result = new Headers(headers);
+  result.set('content-type', 'application/json');
+  result.set('accept', 'application/json, text/event-stream');
+  result.delete('mcp-session-id');
+  result.delete('mcp-protocol-version');
+  if (sessionId !== undefined) result.set('mcp-session-id', sessionId);
+  if (version !== undefined) result.set('mcp-protocol-version', version);
+  return Object.fromEntries(result);
+}
+
+async function postControl(fetchImpl, url, headers, message, signal) {
+  const response = await fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(message), signal });
+  await response.body?.cancel();
+  if (!response.ok) throw new Error(`mcp: control POST failed with HTTP ${response.status}`);
+}
+
+async function readResponse(response, { id, method, reply, onListChanged, signal }) {
+  const streaming = response.ok && isEventStream(response.headers.get('content-type')) && id !== undefined;
+  const feed = streaming ? sseParser() : undefined;
+  const decoder = new TextDecoder('utf-8', { fatal: response.ok });
+  let bytes = 0;
+  let text = '';
+  let answer;
+  async function accept(frames) {
+    for (const frame of frames) {
+      if (frame?.method !== undefined) {
+        if (frame.id != null) await reply(serverReply(frame));
+        else if (frame.method === 'notifications/tools/list_changed') onListChanged?.();
+      } else if (frame?.id === id) {
+        answer ??= frame;
+      }
+    }
+  }
+  for await (const chunk of response.body ?? []) {
+    signal.throwIfAborted();
+    const part = response.ok ? chunk : chunk.subarray(0, ERROR_PREFIX_BYTES - bytes);
+    bytes += part.byteLength;
+    if (bytes > MAX_MCP_BYTES) throw new Error(`mcp: ${method} response exceeds ${MAX_MCP_BYTES} bytes`);
+    const decoded = decoder.decode(part, { stream: true });
+    text += decoded;
+    if (!response.ok && bytes === ERROR_PREFIX_BYTES) break;
+    if (streaming) {
+      await accept(feed(decoded));
+      if (answer !== undefined) return { text, answer };
+    }
+  }
+  text += decoder.decode();
+  if (!streaming && response.ok && id !== undefined && text.trim()) {
+    const body = JSON.parse(text);
+    await accept(Array.isArray(body) ? body : [body]);
+  }
+  return { text, answer };
 }
 
 /**
@@ -137,6 +203,8 @@ export async function mcpRequest({
   params,
   id,
   sessionId,
+  protocolVersion,
+  onListChanged,
   timeoutMs = DEFAULT_MCP_TIMEOUT_MS,
   signal,
   fetchImpl = fetch,
@@ -159,21 +227,26 @@ export async function mcpRequest({
   const message = id === undefined
     ? { jsonrpc: '2.0', method, ...(params === undefined ? {} : { params }) }
     : { jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) };
+  let pending = false;
+  let sentHeaders;
   try {
-    const response = await fetchImpl(url, {
+    sentHeaders = wireHeaders(headers, sessionId, protocolVersion);
+    const dispatched = fetchImpl(url, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-        ...(sessionId === undefined ? {} : { 'mcp-session-id': sessionId }),
-        ...headers,
-      },
+      headers: sentHeaders,
       body: JSON.stringify(message),
       signal: requestSignal,
     });
+    pending = id != null && method !== 'initialize';
+    const response = await dispatched;
     const issuedSession = response.headers?.get?.('mcp-session-id') ?? undefined;
     const contentType = response.headers?.get?.('content-type') ?? '';
-    const text = await response.text();
+    if (!response.ok) pending = false;
+    const { text, answer } = await readResponse(response, {
+      id, method, signal: requestSignal, onListChanged,
+      reply: frame => postControl(fetchImpl, url, wireHeaders(headers, sessionId ?? issuedSession, protocolVersion), frame, requestSignal),
+    });
+    pending = false;
     // A response that arrived while the caller was giving up is a cancellation,
     // not a result: the caller no longer owns this turn's side effects.
     if (signal?.aborted) throw new Error(`mcp: ${method} canceled`);
@@ -201,9 +274,15 @@ export async function mcpRequest({
       error.httpBody = '';
       throw error;
     }
-    const body = isEventStream(contentType) ? parseSseFrames(text) : JSON.parse(text);
-    return { result: pickResult(body, id), sessionId: issuedSession, contentType, text };
+    return { result: pickResult(answer, id), sessionId: issuedSession, contentType, text };
   } catch (error) {
+    if (pending && requestSignal.aborted) {
+      void postControl(fetchImpl, url, sentHeaders, {
+        jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: `canceled ${method}` },
+      }, AbortSignal.timeout(CANCEL_TIMEOUT_MS)).catch(() => {
+        process.stderr.write(`mcp: could not send cancellation for ${method}\n`);
+      });
+    }
     // Caller cancellation wins over the timer when both fired in the same turn:
     // reporting "timed out" for a call the caller withdrew would name the wrong
     // cause. A bare AbortError with no such flag can only have come from the
@@ -311,41 +390,6 @@ export function unavailableBrowserTools(tools, hostGap) {
 }
 
 /**
- * Wait for one shared promise while observing a caller's cancellation.
- *
- * A handshake is connection state, not call state: aborting it because one
- * caller gave up would fail every other caller waiting on the same client, and
- * the next call would have to re-handshake for no reason. The shared work
- * therefore keeps running; only the cancelling caller's wait is rejected.
- *
- * @param promise - The shared operation.
- * @param signal - The caller's cancellation signal, when it has one.
- * @param method - Method name used in the cancellation error.
- * @returns The shared result, or a rejection for this caller alone.
- */
-function waitForShared(promise, signal, method) {
-  if (signal === undefined) return promise;
-  if (signal.aborted) return Promise.reject(new Error(`mcp: ${method} canceled before the request was sent`));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      signal.removeEventListener('abort', onAbort);
-      reject(new Error(`mcp: ${method} canceled`));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
-/**
  * One MCP server connection: initialize once, then list and call tools.
  *
  * `tools/list` is fetched once and reused by default (`cacheTools: true`): the
@@ -359,8 +403,9 @@ function waitForShared(promise, signal, method) {
 export class McpHttpClient {
   #id = 0;
   #sessionId;
+  #protocolVersion;
   #initialized;
-  #tools;
+  #catalog = new ToolCatalog();
   /**
    * Bumped every time the session is disowned.
    *
@@ -404,8 +449,9 @@ export class McpHttpClient {
    */
   #forgetSession() {
     this.#sessionId = undefined;
+    this.#protocolVersion = undefined;
     this.#initialized = undefined;
-    this.#tools = undefined;
+    this.#catalog.invalidate();
     this.#epoch += 1;
   }
 
@@ -440,6 +486,10 @@ export class McpHttpClient {
         params,
         id: this.#nextId(),
         sessionId,
+        protocolVersion: this.#protocolVersion,
+        onListChanged: () => {
+          if (this.#epoch === epoch) this.#catalog.invalidate();
+        },
         timeoutMs: this.timeoutMs,
         signal,
         fetchImpl: this.fetchImpl,
@@ -459,12 +509,14 @@ export class McpHttpClient {
 
   /** Handshake once; a failed handshake is retried on the next call. */
   async ensureInitialized(signal) {
+    if (signal?.aborted) throw new Error('mcp: initialize canceled before the request was sent');
     this.#initialized ??= (async () => {
       // The handshake itself is not passed the caller's signal: it is shared
       // state, and one cancelled caller must not tear it down for the others.
-      await this.#request('initialize', {
+      const { result } = await this.#request('initialize', {
         params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: this.clientInfo },
       });
+      this.#protocolVersion = negotiatedVersion(result);
       // A JSON-RPC *notification*, so it goes to `mcpRequest` directly instead of
       // through `#request` — that helper always attaches an id, and an
       // `id`-bearing notification is not a notification any more: Paseo's server
@@ -478,14 +530,15 @@ export class McpHttpClient {
         headers: this.headers,
         method: 'notifications/initialized',
         sessionId: this.#sessionId,
+        protocolVersion: this.#protocolVersion,
         timeoutMs: this.timeoutMs,
         fetchImpl: this.fetchImpl,
       });
     })().catch((error) => {
-      this.#initialized = undefined;
+      this.#forgetSession();
       throw error;
     });
-    return waitForShared(this.#initialized, signal, 'initialize');
+    return waitForShared(this.#initialized, signal, 'mcp: initialize');
   }
 
   /**
@@ -508,37 +561,10 @@ export class McpHttpClient {
    */
   async listTools({ refresh = false, signal } = {}) {
     await this.ensureInitialized(signal);
-    if (this.#tools === undefined || refresh || this.cacheTools !== true) {
-      const epoch = this.#epoch;
-      const tools = [];
-      let cursor;
-      for (let page = 0; ; page += 1) {
-        if (page >= MAX_TOOL_PAGES) {
-          throw new Error(`mcp: tools/list still paginating after ${MAX_TOOL_PAGES} pages; refusing to cache a partial catalog`);
-        }
-        const result = await this.#call('tools/list', cursor === undefined ? {} : { cursor }, { signal });
-        // "We could not read the catalog" is not "the server has no tools". The
-        // two used to be the same value (`[]`), and the emptiness was cached, so a
-        // server that recovered was still reported as empty for the rest of the
-        // session with no way for the model to tell.
-        if (result === null || typeof result !== 'object' || !Array.isArray(result.tools)) {
-          throw new Error('mcp: tools/list returned no tool array; the catalog is unknown, not empty');
-        }
-        tools.push(...result.tools);
-        const next = result.nextCursor;
-        if (typeof next !== 'string' || next === '') break;
-        cursor = next;
-      }
-      // The session can be disowned while this read is in flight (a parallel
-      // call is the one that sees the 404). A catalog read from the connection
-      // the server has just forgotten must not become the next cache hit, so the
-      // read is repeated against the session that replaced it. The check sits
-      // after the whole loop: checking per page would cache the pages read before
-      // the loss.
-      if (this.#epoch !== epoch) return this.listTools({ refresh, signal });
-      this.#tools = tools;
-    }
-    return this.#tools;
+    const epoch = this.#epoch;
+    const tools = await this.#catalog.read((params, sharedSignal) => this.#call('tools/list', params, { signal: sharedSignal }),
+      { refresh, signal, cacheTools: this.cacheTools });
+    return this.#epoch === epoch ? tools : this.listTools({ signal });
   }
 
   /** Invoke one tool by its server-side name. */

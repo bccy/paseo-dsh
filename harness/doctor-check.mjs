@@ -73,8 +73,7 @@
  * PATH (see `stubHostClis`), because doctor fails a bare host before it reads
  * anything about the sandbox — and case 6, the negative control for the sandbox
  * checks, has to be green on a machine that never installed the tools, such as
- * a CI runner. That holds where doctor resolves the CLIs through PATH; on macOS
- * with Paseo.app installed the bundled CLI is preferred (see `stubHostClis`).
+ * a CI runner.
  * Only the route, credential and bridge verdicts are read.
  *
  * Usage: node harness/doctor-check.mjs
@@ -94,7 +93,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { runDoctor } from "../paseo-plugin/lib/doctor.mjs";
+import { MINIMUM_PASEO, runDoctor } from "../paseo-plugin/lib/doctor.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -128,8 +127,16 @@ function bridgeSourceFiles() {
 const BRIDGE_FILES = bridgeSourceFiles();
 
 const WORK = mkdtempSync(join(tmpdir(), "doctor-check-"));
+const cleanup = () => rmSync(WORK, { recursive: true, force: true });
+process.once("exit", cleanup);
 const PROFILE = "doctor-check";
-process.env.DSH_PASEO_PROFILE = PROFILE;
+const doctorEnv = {
+  DSH_PASEO_PROFILE: PROFILE,
+  PASEO_SERVER_BROWSER_DATA: join(WORK, "browser-data"),
+  HOME: WORK,
+  PATH: [join(WORK, "bin"), "/usr/bin", "/bin"].join(delimiter),
+  PASEO_CLI: join(WORK, "bin", "paseo"),
+};
 
 /**
  * Put stub `dsh` and `paseo` executables at the front of PATH before any doctor
@@ -147,12 +154,6 @@ process.env.DSH_PASEO_PROFILE = PROFILE;
  * the control judge the sandbox instead of the machine — on any host where
  * doctor resolves the CLIs through PATH.
  *
- * The exception is macOS with Paseo.app installed: `findPaseo()` (doctor.mjs)
- * tries `/Applications/Paseo.app/Contents/Resources/bin/paseo` before PATH, so
- * the stub `paseo` is never consulted there and the plugin row — hence case 6 —
- * still reflects that machine's real Paseo state. Linux, GitHub's
- * ubuntu-latest, and a bare mac are all covered by the stub.
- *
  * They answer only the probes doctor makes: `dsh --version`, `paseo --version`
  * and `paseo plugin ls`. Any other argv exits 1 with no output, so a future
  * doctor that asks a new question fails loudly instead of reading a stale stub
@@ -161,7 +162,7 @@ process.env.DSH_PASEO_PROFILE = PROFILE;
  *
  * Keep the versions in step with doctor's constants: `dsh` reports the build
  * this repository was verified against, on the plugin's 0.2.x line and >=
- * MINIMUM_DSH (0.2.1); `paseo` is >= MINIMUM_PASEO (0.16.0). If doctor raises a
+ * MINIMUM_DSH (0.2.1); `paseo` is >= MINIMUM_PASEO. If doctor raises a
  * minimum past these, raise the stubs with it or case 6 turns red wherever the
  * stub is consulted.
  */
@@ -207,9 +208,7 @@ function stubHostClis() {
     [
       "#!/bin/sh",
       'if [ "$1" = "--version" ]; then',
-      // Must clear the plugin's Paseo floor, which this build raised to 0.16
-      // (composer options moved to `controls`/`providerOptions`).
-      '  echo "${DOCTOR_CHECK_PASEO_VERSION:-0.16.0}"',
+      `  echo "\${DOCTOR_CHECK_PASEO_VERSION:-${MINIMUM_PASEO}}"`,
       'elif [ "$1" = "plugin" ] && [ "$2" = "ls" ]; then',
       // The row doctor looks for: a line starting with `dsh-paseo` whose text
       // carries the word `running`.
@@ -220,9 +219,6 @@ function stubHostClis() {
       "",
     ].join("\n"),
   );
-  // `delimiter` is `;` on win32: the scripts cannot run there at all (Windows is
-  // not a supported host), but prepending must not corrupt PATH on the way in.
-  process.env.PATH = [bin, process.env.PATH ?? ""].filter((entry) => entry !== "").join(delimiter);
 }
 stubHostClis();
 
@@ -351,7 +347,7 @@ function install({
     writeFileSync(credentialPath, credentials);
     chmodSync(credentialPath, credentialsMode);
   }
-  process.env.DSH_HOME = home;
+  doctorEnv.DSH_HOME = home;
 }
 
 /**
@@ -372,16 +368,16 @@ const stripAnsi = (text) => text.replace(/\u001b\[[0-9;]*m/g, "");
 function doctor(entry = runDoctor) {
   const chunks = [];
   const realOut = process.stdout.write;
+  const previousCode = process.exitCode;
   process.stdout.write = (chunk) => (chunks.push(String(chunk)), true);
   process.exitCode = 0;
   try {
-    entry();
+    entry({ env: doctorEnv, checkBundledPaseo: false });
+    return { out: chunks.join(""), code: Number(process.exitCode ?? 0) };
   } finally {
     process.stdout.write = realOut;
+    process.exitCode = previousCode;
   }
-  const code = Number(process.exitCode ?? 0);
-  process.exitCode = 0;
-  return { out: chunks.join(""), code: Number(code) };
 }
 
 const results = [];
@@ -783,9 +779,9 @@ const check = (name, pass, detail) => {
     pathToFileURL(join(NO_PARSER_PLUGIN, "lib", "doctor.mjs")).href
   );
 
-  const previousPath = process.env.PATH;
+  const previousPath = doctorEnv.PATH;
   try {
-    process.env.PATH = [fakeDshBin, previousPath ?? ""].filter((entry) => entry !== "").join(delimiter);
+    doctorEnv.PATH = [fakeDshBin, previousPath].join(delimiter);
 
     install({ patch: `${VALID_ROUTE}this is: [not, valid yaml\n`, credentials: VALID_CREDENTIALS });
     const bad = doctor(runNoParserDoctor);
@@ -818,7 +814,7 @@ const check = (name, pass, detail) => {
       goodPlain.trim().split("\n").find((l) => l.includes("YAML")) ?? "(no YAML row)",
     );
   } finally {
-    process.env.PATH = previousPath;
+    doctorEnv.PATH = previousPath;
   }
 
   // Neither place has a parser: still a warning, never a failure. The published
@@ -976,22 +972,27 @@ const check = (name, pass, detail) => {
   );
 }
 
-// The manifest's >=0.16.0 floor is stable, not a core-digit beta allowance.
-for (const [version, expectedCode] of [['0.16.0-beta.2', 1], ['0.16.0', 0], ['0.17.0', 0], ['0.17.0-alpha.1', 0]]) {
+const readPackage = createRequire(import.meta.url);
+const manifestFloor = readPackage("../paseo-plugin/paseo-plugin.json").requirements.paseo;
+const peerFloor = readPackage("../paseo-plugin/package.json").peerDependencies["@getpaseo/plugin"];
+check("manifest, peer dependency and doctor agree on the Paseo floor", manifestFloor === peerFloor && manifestFloor === `>=${MINIMUM_PASEO}`);
+for (const [version, expectedCode] of [["0.18.9", 1], ["0.19.0-beta.2", 1], ["0.19.0", 0], ["0.21.2", 0], ["0.20.0-alpha.1", 0]]) {
   install({ patch: VALID_ROUTE, credentials: VALID_CREDENTIALS });
-  process.env.DOCTOR_CHECK_PASEO_VERSION = version;
+  doctorEnv.DOCTOR_CHECK_PASEO_VERSION = version;
   try {
     const run = doctor();
     check(`Paseo ${version} respects the stable floor`, run.code === expectedCode,
       `exit ${run.code}; expected ${expectedCode}`);
-    if (version === '0.17.0-alpha.1') check('a later prerelease is unverified, not green', run.out.includes('this later prerelease was not verified'));
+    if (expectedCode === 1) check("upgrade advice uses the declared floor", run.out.includes(`needs Paseo >= ${manifestFloor.slice(2)} stable`));
+    if (version === "0.20.0-alpha.1") check("a later prerelease is unverified, not green", run.out.includes("this later prerelease was not verified"));
   } finally {
-    delete process.env.DOCTOR_CHECK_PASEO_VERSION;
+    delete doctorEnv.DOCTOR_CHECK_PASEO_VERSION;
   }
 }
 
-rmSync(WORK, { recursive: true, force: true });
+cleanup();
+process.off("exit", cleanup);
 
 const failed = results.filter((result) => !result.pass).length;
 console.log(`\n  ${results.length - failed}/${results.length} passed`);
-process.exit(failed === 0 ? 0 : 1);
+if (failed) process.exitCode = 1;

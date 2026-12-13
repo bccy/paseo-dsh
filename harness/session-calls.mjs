@@ -14,10 +14,8 @@
  *
  * Exit codes:
  *   0  every shown call was diffed against a schema and carried only declared keys
- *   1  at least one call carried keys the schema never declared
- *   2  the audit could not be completed for at least one call (no `request/header`
- *      schema, or arguments that are not JSON) — "not checked" is not "clean", so
- *      this fails closed instead of exiting 0 over an empty gate
+ *   1  at least one call had a non-object root, undeclared keys or missing required keys
+ *   2  incomplete log, no matching calls, missing schema or unreadable arguments
  *
  * Why this exists
  * ---------------
@@ -108,7 +106,7 @@ async function decode(file) {
     stream.on("data", (chunk) => chunks.push(chunk));
     stream.on("error", reject);
     stream.on("end", resolve);
-    fs.createReadStream(file).pipe(stream);
+    fs.createReadStream(file).on("error", reject).pipe(stream);
   }).catch((error) => {
     throw new Error(`cannot decode ${file}: ${why}; fallback also failed: ${error.message}`);
   });
@@ -120,16 +118,30 @@ async function decode(file) {
 function parseEvents(text, file) {
   const events = [];
   let unparsed = 0;
+  let missing = 0;
+  let nextSeq = 0;
   for (const line of text.split("\n")) {
     if (line.trim() === "") continue;
     try {
-      events.push(JSON.parse(line));
+      const event = JSON.parse(line);
+      if (typeof event?.type !== "string") throw new Error("invalid event");
+      if (event.seq !== undefined) {
+        if (!Number.isSafeInteger(event.seq) || event.seq < nextSeq) throw new Error("invalid sequence");
+        if (event.seq > nextSeq) {
+          missing += event.seq - nextSeq;
+          events.push(null);
+        }
+        nextSeq = event.seq + 1;
+      }
+      events.push(event);
     } catch {
       unparsed++;
+      events.push(null);
     }
   }
-  if (unparsed > 0) warnings.push(`${file}: ${unparsed} line(s) failed to parse as JSON`);
-  return { events, unparsed };
+  if (unparsed > 0) warnings.push(`${file}: ${unparsed} unreadable JSONL record(s)`);
+  if (missing > 0) warnings.push(`${file}: ${missing} missing event sequence number(s)`);
+  return { events, unparsed, missing };
 }
 
 // ---------------------------------------------------------------- schema
@@ -141,16 +153,14 @@ function parseEvents(text, file) {
  * call can only be judged against the schema that was really in front of the
  * model at the time.
  */
-function schemasFrom(events) {
+function schemasFrom(header) {
   const byTool = new Map();
-  for (const event of events) {
-    if (event.type !== "request/header") continue;
-    const tools = event.data?.header?.tools;
-    if (!Array.isArray(tools)) continue;
-    for (const tool of tools) {
-      const name = tool?.name ?? tool?.function?.name;
-      const parameters = tool?.parameters ?? tool?.function?.parameters;
-      if (typeof name === "string" && parameters !== undefined) byTool.set(name, parameters);
+  if (!Array.isArray(header?.tools)) return byTool;
+  for (const tool of header.tools) {
+    const name = tool?.name ?? tool?.function?.name;
+    const parameters = tool?.parameters ?? tool?.function?.parameters;
+    if (typeof name === "string" && parameters && typeof parameters === "object" && !Array.isArray(parameters)) {
+      byTool.set(name, parameters);
     }
   }
   return byTool;
@@ -215,7 +225,7 @@ const labelOf = (file) => path.basename(path.dirname(file));
 if (has("--list") || argv.length === 0) {
   for (const { file, mtime } of files.slice(0, Number(valueOf("--limit", "40")))) {
     const { events } = parseEvents(await decode(file), file);
-    const calls = events.filter((event) => event.type === "tool/call").length;
+    const calls = events.filter((event) => event?.type === "tool/call").length;
     const bytes = fs.statSync(file).size;
     console.log(
       `${new Date(mtime).toISOString().slice(0, 19)}  ${String(calls).padStart(4)} calls  ` +
@@ -243,22 +253,39 @@ const showRaw = has("--raw");
 let invalidCalls = 0;
 /** Calls the audit could not judge: no schema, or arguments that are not JSON. */
 let uncheckedCalls = 0;
+let shownCalls = 0;
+let unparsedLines = 0;
+let missingEvents = 0;
+let unreadableFiles = 0;
 
 for (const { file } of selected) {
-  const { events } = parseEvents(await decode(file), file);
-  const schemas = schemasFrom(events);
-  const calls = events.filter((event) => event.type === "tool/call");
-  const shown = toolFilter === null
-    ? calls
-    : calls.filter((event) => event.data?.name === toolFilter);
-
-  console.log(`\n### ${labelOf(file)} — ${calls.length} tool call(s), showing ${shown.length}`);
-  if (schemas.size === 0) {
-    warnings.push(`${labelOf(file)}: no request/header, so calls cannot be diffed against a schema`);
+  let text;
+  try {
+    text = await decode(file);
+  } catch (error) {
+    warnings.push(error.message);
+    unreadableFiles++;
+    continue;
+  }
+  const { events, unparsed, missing } = parseEvents(text, file);
+  unparsedLines += unparsed;
+  missingEvents += missing;
+  let schemas = new Map();
+  let calls = 0;
+  const shown = [];
+  for (const event of events) {
+    if (event === null || event.type === "request/header") {
+      schemas = schemasFrom(event?.data?.header);
+    } else if (event.type === "tool/call") {
+      calls++;
+      const data = event.data ?? {};
+      if (toolFilter === null || data.name === toolFilter) shown.push({ data, schema: schemas.get(data.name) });
+    }
   }
 
-  for (const [index, event] of shown.entries()) {
-    const data = event.data ?? {};
+  console.log(`\n### ${labelOf(file)} — ${calls} tool call(s), showing ${shown.length}`);
+  shownCalls += shown.length;
+  for (const [index, { data, schema }] of shown.entries()) {
     const raw = typeof data.arguments === "string" ? data.arguments : JSON.stringify(data.arguments);
     let parsed;
     try {
@@ -270,17 +297,18 @@ for (const { file } of selected) {
       continue;
     }
 
-    const schema = schemas.get(data.name);
     const problems = { unknown: [], missing: [], absent: [] };
-    if (schema !== undefined) audit(schema, parsed, "", problems);
+    const objectRoot = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+    if (schema !== undefined && objectRoot) audit(schema, parsed, "", problems);
 
-    const clean = problems.unknown.length === 0 && problems.missing.length === 0;
-    if (!clean) invalidCalls++;
+    const clean = objectRoot && problems.unknown.length === 0 && problems.missing.length === 0;
+    if (schema !== undefined && !clean) invalidCalls++;
     if (schema === undefined) uncheckedCalls++;
     const verdict = schema === undefined ? "no schema" : clean ? "ok" : "INVALID";
 
     console.log(`\n--- [${verdict}] ${data.name} (${raw.length} B) ---`);
-    console.log(`keys: ${Object.keys(parsed).join(", ")}`);
+    if (objectRoot) console.log(`keys: ${Object.keys(parsed).join(", ")}`);
+    else console.log(`  arguments: expected object, got ${parsed === null ? "null" : Array.isArray(parsed) ? "array" : typeof parsed}`);
     for (const key of problems.unknown.slice(0, 12)) console.log(`  UNDECLARED ${key}`);
     if (problems.unknown.length > 12) console.log(`  … ${problems.unknown.length - 12} more undeclared`);
     for (const key of problems.missing) console.log(`  MISSING    ${key}`);
@@ -290,8 +318,13 @@ for (const { file } of selected) {
 }
 
 for (const warning of warnings) console.error(`warning: ${warning}`);
+console.log(`\nshown=${shownCalls} unchecked=${uncheckedCalls} invalid=${invalidCalls} unparsed=${unparsedLines} missing=${missingEvents} unreadable=${unreadableFiles}`);
+if (unparsedLines || missingEvents || unreadableFiles || shownCalls === 0) {
+  console.error(`audit incomplete: ${shownCalls === 0 ? "no matching tool calls" : "incomplete session log"}`);
+  process.exit(2);
+}
 if (invalidCalls > 0) {
-  console.error(`\n${invalidCalls} call(s) carried keys their schema never declared`);
+  console.error(`\n${invalidCalls} call(s) had invalid arguments`);
   process.exit(1);
 }
 if (uncheckedCalls > 0) {

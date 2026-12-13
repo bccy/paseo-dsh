@@ -336,6 +336,7 @@ const copyHolds = (extension) => {
     'compaction/end',
     'compaction/start',
     'compaction/summary',
+    'agent-preset/selected',
     'subagent/descriptor',
     'subagent/catalog',
     'tool/call',

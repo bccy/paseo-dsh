@@ -53,8 +53,9 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$REPO" ]; then
-  REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO="$(dirname "${BASH_SOURCE[0]}")"
 fi
+REPO="$(CDPATH= cd -P -- "$REPO" && pwd -P)" || exit 1
 
 DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
 PASEO_HOME="${PASEO_HOME:-$HOME/.paseo}"
@@ -88,6 +89,9 @@ PASEO_BIN="$(find_paseo || true)"
 say "paseo       $PASEO_BIN"
 [ -d "$REPO/dsh-bridge" ] || die "$REPO/dsh-bridge is missing; pass --repo with the checkout path"
 [ -d "$REPO/paseo-plugin" ] || die "$REPO/paseo-plugin is missing; pass --repo with the checkout path"
+if [ ! -f "$PROFILE_DIR/cordis.patch.yml" ]; then
+  [ -f "$REPO/templates/cordis.patch.yml" ] && [ -r "$REPO/templates/cordis.patch.yml" ] || die "missing or unreadable route template in $REPO"
+fi
 say "checkout    $REPO"
 
 # The plugin spawns `dsh --profile $DSH_PASEO_PROFILE` (default paseo), resolved
@@ -196,7 +200,7 @@ if [ -e "$BRIDGE_LINK" ]; then
   say "profiles/node_modules/dsh-paseo-bridge is a real directory (plugin-provisioned); leaving it alone"
 else
   ln -s "$REPO/dsh-bridge" "$BRIDGE_LINK"
-  if [ ! -L "$BRIDGE_LINK" ] || [ "$(readlink "$BRIDGE_LINK")" != "$REPO/dsh-bridge" ]; then
+  if [ ! -L "$BRIDGE_LINK" ] || [ ! -d "$BRIDGE_LINK" ] || [ "$(readlink "$BRIDGE_LINK")" != "$REPO/dsh-bridge" ]; then
     die "could not link $BRIDGE_LINK -> $REPO/dsh-bridge"
   fi
   say "linked profiles/node_modules/dsh-paseo-bridge -> $REPO/dsh-bridge (transient: the plugin replaces it from its embedded copy on load)"
@@ -251,7 +255,7 @@ cat <<EOF
        checkout is a worked example with the common pitfalls annotated.
 
        Not sure what your endpoint supports? Probe it first:
-         node $REPO/tools/probe-provider.mjs \\
+         node "$REPO/tools/probe-provider.mjs" \\
            --base-url <your endpoint>/v1 \\
            --api-key-env <YOUR_KEY_ENV_VAR> \\
            --model <your-model-id>
@@ -259,7 +263,7 @@ cat <<EOF
     3. Self-check the install. This is a checkout, so use its own CLI — \`npx\`
        would download the published package instead — with the same profile the
        daemon will use:
-         DSH_PASEO_PROFILE=$PROFILE node $REPO/paseo-plugin/bin/paseo-dsh.mjs doctor
+         DSH_PASEO_PROFILE=$PROFILE node "$REPO/paseo-plugin/bin/paseo-dsh.mjs" doctor
 
     4. Restart the Paseo daemon so it loads the plugin and the new config.
 
@@ -270,7 +274,7 @@ cat <<EOF
   script makes at profiles/node_modules/dsh-paseo-bridge only covers the window
   before the plugin loads. After editing
   dsh-bridge/, regenerate it (and commit the result):
-    node $REPO/paseo-plugin/scripts/generate-bridge-assets.mjs
+    node "$REPO/paseo-plugin/scripts/generate-bridge-assets.mjs"
 
   See docs/ADOPTION.md for the full walkthrough and the pitfalls to avoid.
 EOF

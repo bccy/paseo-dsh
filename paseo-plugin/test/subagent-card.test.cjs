@@ -337,19 +337,10 @@ test("extractSubagentTelemetryFromEvents ignores fork-inherited prefix and never
   const telemetry = extractSubagentTelemetryFromEvents(
     [
       {
-        type: "subagent/descriptor",
+        type: "agent-preset/selected",
         seq: 0,
-        data: {
-          version: 3,
-          mode: "continuable",
-          provider: "fork",
-          label: "Forked branch",
-          agentPreset: "reviewer",
-          agentProvider: "fixture",
-          agentModel: "beta",
-        },
+        data: { agentPreset: "parent" },
       },
-      // Inherited parent events (seq < 4) must NOT be counted in steps/tokens/duration/report.
       { type: "turn/start", seq: 1, time: 1000, data: { turn: 0 } },
       {
         type: "assistant/message",
@@ -363,11 +354,23 @@ test("extractSubagentTelemetryFromEvents ignores fork-inherited prefix and never
         },
       },
       { type: "turn/end", seq: 3, time: 5000, data: { turn: 0, reason: { kind: "completed" } } },
-      // Child's own suffix (seq >= 4)
-      { type: "turn/start", seq: 4, time: 10000, data: { turn: 1 } },
+      { type: "agent-preset/selected", seq: 4, data: { agentPreset: "reviewer" } },
+      {
+        type: "subagent/descriptor",
+        seq: 5,
+        data: {
+          version: 3,
+          mode: "continuable",
+          provider: "fork",
+          label: "Forked branch",
+          agentProvider: "fixture",
+          agentModel: "beta",
+        },
+      },
+      { type: "turn/start", seq: 6, time: 10000, data: { turn: 1 } },
       {
         type: "assistant/message",
-        seq: 5,
+        seq: 7,
         time: 12000,
         data: {
           turn: 1,
@@ -378,7 +381,7 @@ test("extractSubagentTelemetryFromEvents ignores fork-inherited prefix and never
       },
       {
         type: "assistant/message",
-        seq: 6,
+        seq: 8,
         time: 14500,
         data: {
           turn: 1,
@@ -387,7 +390,7 @@ test("extractSubagentTelemetryFromEvents ignores fork-inherited prefix and never
           message: { content: [{ type: "text", text: "Child final conclusion." }] },
         },
       },
-      { type: "turn/end", seq: 7, time: 15250, data: { turn: 1, reason: { kind: "completed" } } },
+      { type: "turn/end", seq: 9, time: 15250, data: { turn: 1, reason: { kind: "completed" } } },
     ],
     4,
   );
@@ -597,6 +600,7 @@ test("DshSession live same-turn updates merge in place and cross-turn completion
 });
 
 test("DshSession.replayHistory hydrates subagent metadata from parent log and child telemetry without extra RPCs when no subagents exist", async () => {
+  const { historyEvents } = await import("../../dsh-bridge/lib/image-host-path.js");
   const historyCalls = [];
   const histories = new Map();
   histories.set("root-replay", {
@@ -661,31 +665,33 @@ test("DshSession.replayHistory hydrates subagent metadata from parent log and ch
     available: true,
     inheritedEventCount: 2,
     events: [
-      {
-        type: "subagent/descriptor",
-        seq: 0,
-        data: { version: 3, mode: "continuable", provider: "fork", label: "Check fork telemetry", agentProvider: "fixture", agentModel: "gamma" },
-      },
+      { type: "agent-preset/selected", seq: 0, data: { agentPreset: "parent" } },
       {
         type: "assistant/message",
         seq: 1,
         time: 500,
         data: { turn: 0, step: 1, usage: { outputTokens: 8888 }, message: { content: [{ type: "text", text: "PARENT PREFIX" }] } },
       },
-      { type: "turn/start", seq: 2, time: 1200, data: { turn: 1 } },
+      { type: "agent-preset/selected", seq: 2, data: { agentPreset: "reviewer" } },
+      {
+        type: "subagent/descriptor",
+        seq: 3,
+        data: { version: 3, mode: "continuable", provider: "fork", label: "Check fork telemetry", agentProvider: "fixture", agentModel: "gamma" },
+      },
+      { type: "turn/start", seq: 4, time: 1200, data: { turn: 1 } },
       {
         type: "assistant/message",
-        seq: 3,
+        seq: 5,
         time: 4000,
         data: { turn: 1, step: 1, usage: { outputTokens: 150 }, message: { content: [{ type: "text", text: "Checking..." }] } },
       },
       {
         type: "assistant/message",
-        seq: 4,
+        seq: 6,
         time: 7000,
         data: { turn: 1, step: 2, usage: { outputTokens: 350 }, message: { content: [{ type: "text", text: "Fork audit passed cleanly." }] } },
       },
-      { type: "turn/end", seq: 5, time: 7400, data: { turn: 1, reason: { kind: "completed" } } },
+      { type: "turn/end", seq: 7, time: 7400, data: { turn: 1, reason: { kind: "completed" } } },
     ],
   });
 
@@ -699,7 +705,7 @@ test("DshSession.replayHistory hydrates subagent metadata from parent log and ch
       historyCalls.push(sid);
       const entry = histories.get(sid);
       if (entry === undefined) throw new Error(`missing fixture ${sid}`);
-      return entry;
+      return { ...entry, events: historyEvents({}, entry.events) };
     },
   };
 
@@ -739,6 +745,7 @@ test("DshSession.replayHistory hydrates subagent metadata from parent log and ch
     report: "Fork audit passed cleanly.",
     childSessionId: "child-fork-1",
     mode: "continuable",
+    preset: "reviewer",
     model: "fixture/gamma",
     steps: 2,
     durationMs: 6200,
@@ -790,6 +797,34 @@ test("DshSession.replayHistory hydrates subagent metadata from parent log and ch
   await plainSession.close();
 });
 
+test("child preset selection survives history projection, skips inherited events and publishes live changes", async () => {
+  const { historyEvents } = await import("../../dsh-bridge/lib/image-host-path.js");
+  const descriptor = { version: 3, mode: "continuable", provider: "fork", label: "Review" };
+  const history = historyEvents({}, [
+    { type: "agent-preset/selected", seq: 0, data: { agentPreset: "parent" } },
+    { type: "step/start", seq: 1, data: {} },
+    { type: "subagent/descriptor", seq: 2, data: descriptor },
+  ]);
+  assert.deepEqual(history.map(event => event.seq), [0, 2]);
+  assert.equal(extractSubagentTelemetryFromEvents(history, 2).preset, undefined);
+  const reports = [];
+  const child = new DshChildSession({
+    id: "root:sub:fork", nativeId: "fork", subsession: true, cwd: "/work",
+    closed: () => false, emit() {}, log() {}, resolvePermission() {},
+    onTelemetry: (nativeId, telemetry) => reports.push(telemetry),
+  });
+  child.replay(history, 2);
+  assert.equal(child.telemetry().preset, undefined);
+  const changes = [" analyst ", "reviewer", "  ", 37].map((agentPreset, index) => ({
+    type: "agent-preset/selected", seq: index + 3, data: { agentPreset },
+  }));
+  for (const event of changes) child.event(event);
+  assert.deepEqual(reports.filter(report => report.preset).map(report => report.preset), ["analyst", "reviewer"]);
+  const replay = historyEvents({}, [...history, ...changes]);
+  assert.equal(extractSubagentTelemetryFromEvents(replay, 2).preset, "reviewer");
+  assert.equal(child.telemetry().preset, "reviewer");
+});
+
 test("DshChildSession tracks telemetry across replay + live continuation and fail()", () => {
   const reports = [];
   const child = new DshChildSession({
@@ -806,15 +841,16 @@ test("DshChildSession tracks telemetry across replay + live continuation and fai
 
   child.replay(
     [
-      { type: "subagent/descriptor", seq: 0, data: { mode: "continuable", agentPreset: "analyst", label: "Analyze" } },
-      { type: "turn/start", seq: 1, time: 1000, data: { turn: 1 } },
+      { type: "agent-preset/selected", seq: 0, data: { agentPreset: "analyst" } },
+      { type: "subagent/descriptor", seq: 1, data: { version: 3, mode: "continuable", provider: "fork", label: "Analyze" } },
+      { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
       {
         type: "assistant/message",
-        seq: 2,
+        seq: 3,
         time: 2000,
         data: { turn: 1, step: 1, usage: { outputTokens: 40 }, message: { content: [{ type: "text", text: "Turn 1 done" }] } },
       },
-      { type: "turn/end", seq: 3, time: 2500, data: { turn: 1, reason: { kind: "completed" } } },
+      { type: "turn/end", seq: 4, time: 2500, data: { turn: 1, reason: { kind: "completed" } } },
     ],
     0,
   );
@@ -1381,13 +1417,22 @@ test("DshSession pushes cross-turn subagent completions over subscribeSubagentCa
   // Child finishes AFTER Turn 1 ended (root is idle): subscription MUST receive completed card!
   handlers.onEvent({
     sessionId: "child-async-1",
-    event: { type: "turn/start", seq: 1, time: 2000, data: { turn: 1 } },
+    event: { type: "agent-preset/selected", seq: 0, data: { agentPreset: "reviewer" } },
+  });
+  handlers.onEvent({
+    sessionId: "child-async-1",
+    event: { type: "subagent/descriptor", seq: 1, data: { version: 3, mode: "continuable", provider: "fixture", label: "后台核查接口" } },
+  });
+  assert.equal(pushed.at(-1)?.["call-async-1"]?.preset, "reviewer");
+  handlers.onEvent({
+    sessionId: "child-async-1",
+    event: { type: "turn/start", seq: 2, time: 2000, data: { turn: 1 } },
   });
   handlers.onEvent({
     sessionId: "child-async-1",
     event: {
       type: "assistant/message",
-      seq: 2,
+      seq: 3,
       time: 3200,
       data: {
         turn: 1,
@@ -1399,7 +1444,7 @@ test("DshSession pushes cross-turn subagent completions over subscribeSubagentCa
   });
   handlers.onEvent({
     sessionId: "child-async-1",
-    event: { type: "turn/end", seq: 3, time: 4500, data: { turn: 1, reason: { kind: "completed" } } },
+    event: { type: "turn/end", seq: 4, time: 4500, data: { turn: 1, reason: { kind: "completed" } } },
   });
 
   const latestPushed = pushed.at(-1)?.["call-async-1"];
@@ -1412,6 +1457,7 @@ test("DshSession pushes cross-turn subagent completions over subscribeSubagentCa
     report: "全部导出核查完成。",
     childSessionId: "child-async-1",
     mode: "continuable",
+    preset: "reviewer",
     steps: 1,
     durationMs: 2500,
     outputTokens: 180,

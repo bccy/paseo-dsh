@@ -43,7 +43,7 @@
 import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -234,6 +234,11 @@ console.log('size cap, directories and corrupt journal lines');
   const readBack = await snapshots.readJournal(SESSION);
   check('a corrupt line is skipped and reported', readBack.skippedLines === 1, `${readBack.skippedLines} skipped`);
   check('earlier entries survive the corrupt tail', readBack.entries.length === existing.split('\n').filter((line) => line.trim() !== '').length);
+  for (const operation of ['prune', 'trim', 'collectGarbage']) {
+    const rejected = await snapshots[operation](SESSION, 20).then(() => false, () => true);
+    check(`${operation} refuses a damaged journal`, rejected && await readFile(journalPath, 'utf8') === `${existing}{not json\n`);
+  }
+  await writeFile(journalPath, existing);
 }
 
 console.log('prune drops entries the rewind already applied');
@@ -420,6 +425,151 @@ console.log('an ancestor directory that changed cannot redirect a restore (BR-04
     error?.code === 'ENOENT' ? 'MISSING' : Promise.reject(error),
   );
   check('and the other directory keeps its file', otherBody === 'SOMEONE_ELSE', otherBody);
+}
+
+console.log('restore verifies the open file and its parent (RF-04)');
+async function snapshotsWithoutNoFollow() {
+  const url = new URL('../dsh-bridge/lib/file-snapshots.js?no-follow-unavailable', import.meta.url).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier !== 'node:fs' || context.parentURL !== url) return next(specifier, context);
+      const source = `import fs from 'node:fs';
+        export const { O_NOFOLLOW, O_NONBLOCK, ...constants } = fs.constants;`;
+      return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(source)}` };
+    },
+  });
+  try {
+    return (await import(url)).FileSnapshots;
+  } finally {
+    hooks.deregister();
+  }
+}
+
+for (const [platform, Store] of [['native', FileSnapshots], ['without O_NOFOLLOW', await snapshotsWithoutNoFollow()]]) {
+  const manager = new Store({ rootDir: root, warn: (line) => warnings.push(line) });
+  const session = `restore-handle-${platform}`;
+  const file = join(root, `${session}.txt`);
+  await writeFile(file, 'ORIGINAL');
+  await manager.capture({ sessionId: session, anchorSeq: 8, callId: 'before', path: file });
+  await manager.commit({ sessionId: session, callId: 'before' }, {});
+  await writeFile(file, 'LONGER AFTER EDIT');
+  const { actions } = await manager.planRestore(session, 8);
+  const index = manager.journalPath(session);
+  const journal = await readFile(index);
+  const backup = join(manager.objectsDir(session), actions[0].backup);
+  const original = { ...fs.promises };
+  const missingIdentity = new Map([['leaf-no-ino', '文件路径'], ['handle-no-ino', '文件句柄'], ['directory-no-ino', '父目录']]);
+  for (const kind of ['opened-file', 'after-rescue', 'handle-after-rescue', 'directory', 'non-file', 'create-race', 'delete-race', 'link-after-open', ...missingIdentity.keys()]) {
+    let opened = false;
+    let rescued = false;
+    let mutations = 0;
+    const different = (info) => Object.assign(Object.create(info), { ino: typeof info.ino === 'bigint' ? info.ino + 1n : info.ino + 1 });
+    fs.promises.lstat = async (path, ...args) => {
+      const info = await original.lstat(path, ...args);
+      if (path !== file) return info;
+      if (kind === 'non-file') return { isFile: () => false };
+      if (kind === 'link-after-open' && opened) return { isFile: () => false, isSymbolicLink: () => true };
+      if (kind === 'leaf-no-ino') return Object.assign(Object.create(info), { ino: 0n });
+      if (kind === 'create-race') throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return rescued && ['after-rescue', 'delete-race'].includes(kind) ? different(info) : info;
+    };
+    fs.promises.stat = async (path, ...args) => {
+      const info = await original.stat(path, ...args);
+      if (kind === 'directory-no-ino' && path === dirname(file)) return Object.assign(Object.create(info), { ino: 0n });
+      return kind === 'directory' && opened && path === dirname(file) ? different(info) : info;
+    };
+    fs.promises.open = async (path, flags, ...args) => {
+      if (path !== file) return original.open(path, flags, ...args);
+      opened = true;
+      const expectedNoFollow = platform === 'native' ? fs.constants.O_NOFOLLOW ?? 0 : 0;
+      if ((flags & fs.constants.O_TRUNC) || (flags & fs.constants.O_NOFOLLOW) !== expectedNoFollow) mutations += 1;
+      if (kind === 'create-race') {
+        if (!(flags & fs.constants.O_EXCL) || !(flags & fs.constants.O_CREAT)) mutations += 1;
+        throw Object.assign(new Error('appeared'), { code: 'EEXIST' });
+      }
+      const handle = await original.open(path, fs.constants.O_RDONLY);
+      const inspect = handle.stat.bind(handle);
+      handle.stat = async (...options) => {
+        const info = await inspect(...options);
+        if (kind === 'handle-no-ino') return Object.assign(Object.create(info), { ino: 0n });
+        return kind === 'opened-file' || (kind === 'handle-after-rescue' && rescued) ? different(info) : info;
+      };
+      for (const method of ['write', 'writeFile', 'truncate', 'chmod']) handle[method] = async () => { mutations += 1; };
+      return handle;
+    };
+    for (const method of ['writeFile', 'unlink', 'chmod']) {
+      fs.promises[method] = async (path, ...args) => {
+        if (path === file) {
+          mutations += 1;
+          return;
+        }
+        const result = await original[method](path, ...args);
+        if (method === 'writeFile' && dirname(path) === manager.rescueDir(session)) rescued = true;
+        return result;
+      };
+    }
+    syncBuiltinESMExports();
+    try {
+      const outcome = await manager.restore(session, kind === 'delete-race' ? [{ ...actions[0], backup: null }] : actions);
+      const safe = mutations === 0 && !outcome.restored.length && !outcome.deleted.length;
+      if (missingIdentity.has(kind)) {
+        const failure = outcome.failed[0];
+        check(`${platform}: ${kind} names the unreliable identity and keeps retry material`, safe
+          && failure?.path === file && failure.error.includes(missingIdentity.get(kind)) && failure.error.includes('ino')
+          && await readFile(file, 'utf8') === 'LONGER AFTER EDIT'
+          && (await readFile(index)).equals(journal) && await readFile(backup, 'utf8') === 'ORIGINAL', JSON.stringify(outcome));
+      } else {
+        check(`${platform}: ${kind} is skipped without a mutation`, safe && outcome.skipped.includes(file)
+          && (kind === 'non-file' ? !opened : opened)
+          && (!['after-rescue', 'handle-after-rescue', 'delete-race'].includes(kind) || rescued)
+          && !outcome.failed.length, JSON.stringify(outcome));
+      }
+    } finally {
+      for (const method of ['lstat', 'stat', 'open', 'writeFile', 'unlink', 'chmod']) fs.promises[method] = original[method];
+      syncBuiltinESMExports();
+    }
+  }
+  for (const change of ['larger', 'same-size', 'same-timestamps']) {
+    const remove = change === 'same-size';
+    const revised = change === 'larger' ? 'NEWER AND LONGER AFTER EDIT' : 'NEWER AFTER EDIT!';
+    if (change === 'same-timestamps') {
+      const frozen = await original.lstat(file, { bigint: true });
+      fs.promises.lstat = async (target, ...args) => target === file ? frozen : original.lstat(target, ...args);
+      fs.promises.open = async (target, ...args) => {
+        const handle = await original.open(target, ...args);
+        if (target === file) handle.stat = async () => frozen;
+        return handle;
+      };
+    }
+    fs.promises.writeFile = async (path, ...args) => {
+      await original.writeFile(path, ...args);
+      if (dirname(path) !== manager.rescueDir(session)) return;
+      await original.writeFile(file, revised);
+      if (remove) await utimes(file, new Date(1000), new Date(1000));
+    };
+    syncBuiltinESMExports();
+    try {
+      const outcome = await manager.restore(session, remove ? [{ ...actions[0], backup: null }] : actions);
+      check(`${platform}: in-place edit during rescue blocks ${remove ? 'deletion' : 'overwrite'} (${change})`,
+        outcome.skipped.includes(file) && !outcome.failed.length && !outcome.restored.length && !outcome.deleted.length
+        && await readFile(file, 'utf8') === revised && await readFile(outcome.rescue[0], 'utf8') === 'LONGER AFTER EDIT'
+        && (await readFile(index)).equals(journal) && await readFile(backup, 'utf8') === 'ORIGINAL', JSON.stringify(outcome));
+    } finally {
+      for (const method of ['lstat', 'open', 'writeFile']) fs.promises[method] = original[method];
+      syncBuiltinESMExports();
+      await writeFile(file, 'LONGER AFTER EDIT');
+    }
+  }
+  const result = await manager.restore(session, actions);
+  check(`${platform}: regular handle restores and truncates, rescuing the complete edit`, result.restored.includes(file)
+    && await readFile(file, 'utf8') === 'ORIGINAL' && await readFile(result.rescue[0], 'utf8') === 'LONGER AFTER EDIT');
+  await rm(file);
+  const recreated = await manager.restore(session, actions);
+  check(`${platform}: exclusively recreates a missing regular file`, recreated.restored.includes(file)
+    && await readFile(file, 'utf8') === 'ORIGINAL');
+  const removed = await manager.restore(session, [{ ...actions[0], backup: null }]);
+  check(`${platform}: rescues a regular file before deleting it`, removed.deleted.includes(file)
+    && !existsSync(file) && await readFile(removed.rescue[0], 'utf8') === 'ORIGINAL');
 }
 
 console.log('directories the tool created below the captured anchor are not a change');
@@ -650,6 +800,59 @@ console.log('journal writes are serialised under parallel tool commits');
   check('parallel commits produce two readable journal lines', journal.entries.length === 2 && journal.skippedLines === 0, JSON.stringify(journal));
 }
 
+console.log('a slow owner does not stall an independent restore (O-RF-01)');
+for (const stage of ['append', 'abandoned']) {
+  const manager = new FileSnapshots({ rootDir: root, warn() {} });
+  const slow = { sessionId: `slow-${stage}`, callId: 'slow', anchorSeq: 10, path: join(root, `${stage}-slow`) };
+  const fast = { sessionId: `fast-${stage}`, callId: 'fast', anchorSeq: 20, path: join(root, `${stage}-fast`) };
+  await writeFile(slow.path, 'before');
+  await manager.capture(slow);
+  await writeFile(slow.path, 'edited');
+  await writeFile(fast.path, 'fast');
+  const method = stage === 'append' ? 'appendFile' : 'readFile';
+  const original = fs.promises[method];
+  let start;
+  let release;
+  const started = new Promise((resolve) => { start = resolve; });
+  const blocked = new Promise((resolve) => { release = resolve; });
+  fs.promises[method] = async (path, ...args) => {
+    if (path === (stage === 'append' ? manager.journalPath(slow.sessionId) : slow.path)) {
+      start();
+      await blocked;
+    }
+    return original(path, ...args);
+  };
+  syncBuiltinESMExports();
+  if (stage === 'abandoned') manager.abandonSession(slow.sessionId);
+  const work = stage === 'append' ? manager.commit(slow, {}) : manager.settleAbandoned();
+  let timer;
+  try {
+    await Promise.race([started, work.then(() => { throw new Error(`did not intercept ${stage}`); })]);
+    let sameOwnerDone = false;
+    const sameOwner = manager.planRestore(slow.sessionId, 10).then((plan) => {
+      sameOwnerDone = true;
+      return plan;
+    });
+    const independent = (async () => {
+      await manager.capture(fast);
+      await manager.commit(fast, {});
+      return manager.planRestore(fast.sessionId, 20);
+    })();
+    const result = await Promise.race([independent, new Promise((resolve) => { timer = setTimeout(resolve, 2000); })]);
+    check(`independent capture, commit and plan finish during ${stage}`, result?.actions[0]?.path === fast.path);
+    check(`same owner still waits for ${stage}`, !sameOwnerDone);
+    release();
+    const [waiting, other] = await Promise.all([sameOwner, independent]);
+    check(`both plans keep their own path after ${stage}`, waiting.actions[0]?.path === slow.path && other.actions[0]?.path === fast.path);
+  } finally {
+    clearTimeout(timer);
+    release();
+    await work;
+    fs.promises[method] = original;
+    syncBuiltinESMExports();
+  }
+}
+
 console.log('unreferenced objects are collected');
 {
   const session = 'gc-check';
@@ -860,6 +1063,627 @@ console.log('a capture that fails after the read still reaches the rewind (BF-01
       collected.removed === 0 && existsSync(join(objectsDir, objectName)),
       JSON.stringify(collected),
     );
+  }
+}
+
+console.log('partial journal writes do not absorb the next record');
+for (const next of ['tool', 'boundary', 'boundary-skip']) {
+  const sessionId = `partial-${next}`;
+  const manager = new FileSnapshots({ rootDir: root, warn() {} });
+  const path = join(root, `${sessionId}.txt`);
+  const journal = manager.journalPath(sessionId);
+  const initial = { path, sessionId, anchorSeq: 10, callId: 'initial' };
+  await writeFile(path, 'before');
+  await manager.capture(initial);
+  await writeFile(path, 'edited');
+  await manager.commit(initial, {});
+  const failed = { ...initial, anchorSeq: 15, callId: 'partial' };
+  await manager.capture(failed);
+  await writeFile(path, 'after partial');
+  const { appendFile } = fs.promises;
+  fs.promises.appendFile = async (file, line, ...options) => {
+    if (file !== journal) return appendFile(file, line, ...options);
+    await appendFile(file, line.slice(0, 13), ...options);
+    throw new Error('partial append');
+  };
+  syncBuiltinESMExports();
+  try {
+    await manager.commit(failed, {});
+  } finally {
+    fs.promises.appendFile = appendFile;
+    syncBuiltinESMExports();
+  }
+  const damaged = await readFile(journal, 'utf8');
+  const writer = next === 'tool' ? manager : new FileSnapshots({ rootDir: root, warn() {}, maxFileBytes: next === 'boundary-skip' ? 1 : 64 });
+  if (next === 'tool') {
+    const later = { ...initial, anchorSeq: 20, callId: 'later' };
+    await writer.capture(later);
+    await writer.commit(later, {});
+  } else {
+    await writer.reconcileTracked(sessionId, 20);
+  }
+  await writeFile(path, 'latest');
+  const reader = new FileSnapshots({ rootDir: root });
+  const { entries, skippedLines } = await reader.readJournal(sessionId);
+  const plan = await reader.planRestore(sessionId, 20);
+  check(`${next} preserves a partial line and isolates the next entry after reopen`, skippedLines === 1
+    && !damaged.endsWith('\n') && (await readFile(journal, 'utf8')).startsWith(`${damaged}\n`)
+    && entries.length === 2 && entries[1].anchorSeq === 20 && (entries[1].origin === 'boundary') === (next !== 'tool'));
+  if (next === 'boundary-skip') {
+    check('the isolated skip remains visible', !plan.actions.length && plan.unrecoverable[0]?.path === path);
+  } else {
+    const result = await reader.restore(sessionId, plan.actions);
+    check(`${next} restores the next good pre-image`, result.restored.includes(path) && await readFile(path, 'utf8') === 'after partial');
+  }
+  check(`${next} still blocks GC`, await reader.collectGarbage(sessionId).then(() => false, () => true));
+}
+
+console.log('unrecorded changes at multiple anchors (RF-03)');
+for (const failures of [1, 2]) {
+  const session = `unrecorded-${failures}`;
+  const file = join(root, `${session}.txt`);
+  const manager = new FileSnapshots({ rootDir: root, warn() {} });
+  await writeFile(file, 'v0');
+  const realAppend = fs.promises.appendFile;
+  fs.promises.appendFile = async (path, line, ...args) => {
+    const anchor = JSON.parse(line).anchorSeq;
+    if (anchor <= failures * 10) throw new Error(`failed at ${anchor}`);
+    return realAppend(path, line, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    for (const anchorSeq of [10, 20]) {
+      const callId = `edit-${anchorSeq}`;
+      await manager.capture({ sessionId: session, anchorSeq, callId, path: file });
+      await writeFile(file, `v${anchorSeq / 10}`);
+      await manager.commit({ sessionId: session, callId }, {});
+    }
+  } finally {
+    fs.promises.appendFile = realAppend;
+    syncBuiltinESMExports();
+  }
+  const early = await manager.planRestore(session, 10);
+  const late = await manager.planRestore(session, 20);
+  check(`early failure reported once (${failures} failures)`, early.actions.length === 0
+    && early.unrecoverable.length === 1 && early.unrecoverable[0].path === file && early.unrecoverable[0].reason.includes('failed at 10'));
+  if (failures === 2) {
+    check('late failure has its own reason', late.actions.length === 0 && late.unrecoverable.length === 1
+      && late.unrecoverable[0].path === file && late.unrecoverable[0].reason.includes('failed at 20'));
+  } else {
+    const result = await manager.restore(session, late.actions);
+    check('a later successful capture is still usable', !late.unrecoverable.length && result.restored.includes(file)
+      && await readFile(file, 'utf8') === 'v1');
+  }
+  const objects = manager.objectsDir(session);
+  const old = new Date(Date.now() - 600_000);
+  for (const name of await readdir(objects)) await utimes(join(objects, name), old, old);
+  const reopened = new FileSnapshots({ rootDir: root });
+  const replayed = await reopened.planRestore(session, 20);
+  check(`failure order survives reopen (${failures} failures)`, JSON.stringify(replayed) === JSON.stringify(late));
+  await reopened.collectGarbage(session);
+  check(`both aged backups retained (${failures} failures)`, (await readdir(objects)).length === 2);
+}
+
+console.log('a retained write commits while the next capture is reading');
+{
+  const sessionId = 'commit-during-read';
+  const path = join(root, `${sessionId}.txt`);
+  const manager = new FileSnapshots({ rootDir: root });
+  const kept = { sessionId, path, anchorSeq: 10, callId: 'first' };
+  const target = { sessionId, path, anchorSeq: 20, callId: 'second' };
+  await writeFile(path, 'original');
+  await manager.capture(kept);
+  const { readFile: read } = fs.promises;
+  fs.promises.readFile = async (file, ...args) => {
+    const bytes = await read(file, ...args);
+    if (file === path) {
+      await writeFile(path, 'retained');
+      await manager.commit(kept, {});
+    }
+    return bytes;
+  };
+  syncBuiltinESMExports();
+  try {
+    await manager.capture(target);
+  } finally {
+    fs.promises.readFile = read;
+    syncBuiltinESMExports();
+  }
+  await writeFile(path, 'withdrawn');
+  await manager.commit(target, {});
+  const reopened = new FileSnapshots({ rootDir: root });
+  const plan = await reopened.planRestore(sessionId, 20);
+  check('a write during the target read prevents a stale restore', plan.conflicts[0] === path && !plan.actions.length);
+}
+
+console.log('a failed kept edit remains a conflict even if its ledger cannot be saved');
+{
+  const sessionId = 'failed-kept-edit';
+  const path = join(root, `${sessionId}.txt`);
+  const messages = [];
+  const manager = new FileSnapshots({ rootDir: root, warn: line => messages.push(line) });
+  const kept = { sessionId, path, anchorSeq: 10, callId: 'kept' };
+  const target = { sessionId, path, anchorSeq: 20, callId: 'target' };
+  await manager.capture(kept);
+  await manager.capture(target);
+  await writeFile(path, 'withdrawn');
+  await manager.commit(target, {});
+  await writeFile(path, 'preserved');
+  manager.abandonSession(sessionId);
+  const { appendFile, rename } = fs.promises;
+  fs.promises.appendFile = async () => { throw new Error('append failed'); };
+  fs.promises.rename = async () => { throw new Error('ledger failed'); };
+  syncBuiltinESMExports();
+  try {
+    await manager.settleAbandoned(sessionId);
+  } finally {
+    Object.assign(fs.promises, { appendFile, rename });
+    syncBuiltinESMExports();
+  }
+  const plan = await manager.planRestore(sessionId, 20);
+  check('a failed sidecar write warns and keeps the parked edit in memory', messages.some(line => /ledger failed/.test(line))
+    && !plan.actions.length && plan.conflicts[0] === path && await readFile(path, 'utf8') === 'preserved');
+  const reopened = new FileSnapshots({ rootDir: root });
+  const replay = await reopened.planRestore(sessionId, 20);
+  const outcome = await reopened.restore(sessionId, replay.actions);
+  check('double failure survives reopening and cannot delete the retained creation', !replay.actions.length
+    && replay.conflicts[0] === path && !outcome.deleted.length && await readFile(path, 'utf8') === 'preserved', JSON.stringify(replay));
+  const earlier = await reopened.planRestore(sessionId, 10);
+  check('the unresolved target itself is visible after reopening', !earlier.actions.length
+    && earlier.unrecoverable[0]?.path === path && !!earlier.unrecoverable[0].reason);
+}
+
+console.log('reopening unresolved writes protects only the affected path');
+for (const order of ['kept-first', 'target-first', 'boundary']) {
+  const sessionId = `unsettled-${order}`;
+  const manager = new FileSnapshots({ rootDir: root, warn() {} });
+  const path = join(root, `${sessionId}.txt`);
+  const kept = { sessionId, path, anchorSeq: 10, callId: 'same', pendingKey: 'child:same' };
+  const target = { sessionId, path, anchorSeq: 20, callId: 'same' };
+  const independent = { ...target, path: `${path}-independent`, callId: 'independent' };
+  await writeFile(path, 'initial');
+  if (order === 'boundary') {
+    const seed = { ...target, anchorSeq: 5, callId: 'seed' };
+    await manager.capture(seed);
+    await writeFile(path, 'tracked');
+    await manager.commit(seed, {});
+  }
+  if (order !== 'target-first') await manager.capture(kept);
+  if (order === 'boundary') {
+    await writeFile(path, 'external');
+    await manager.reconcileTracked(sessionId, 20);
+  } else {
+    if (order === 'kept-first') await writeFile(path, 'intermediate');
+    await manager.capture(target);
+    await writeFile(path, 'withdrawn');
+    await manager.commit(target, {});
+  }
+  if (order === 'target-first') await manager.capture(kept);
+  const beforeWrite = new FileSnapshots({ rootDir: root });
+  const unresolved = await beforeWrite.planRestore(sessionId, 20);
+  check(`${order} has durable evidence before the kept tool writes`, !unresolved.actions.length && unresolved.conflicts[0] === path);
+  const pending = manager.pending.get(kept.pendingKey);
+  const backup = join(manager.objectsDir(sessionId), pending.backup);
+  const original = await readFile(backup);
+  await writeFile(path, 'preserved');
+  const { appendFile, rename } = fs.promises;
+  fs.promises.appendFile = async () => { throw new Error('no journal'); };
+  fs.promises.rename = async () => { throw new Error('no ledger'); };
+  syncBuiltinESMExports();
+  try {
+    await manager.commit(kept, {});
+  } finally {
+    Object.assign(fs.promises, { appendFile, rename });
+    syncBuiltinESMExports();
+  }
+  const restarted = new FileSnapshots({ rootDir: root, gcGraceMs: 0 });
+  const old = new Date(Date.now() - 600_000);
+  await utimes(backup, old, old);
+  await restarted.collectGarbage(sessionId);
+  check(`${order} protects the unresolved backup during GC`, existsSync(backup) && (await readFile(backup)).equals(original));
+  await writeFile(independent.path, 'before');
+  await restarted.capture(independent);
+  await writeFile(independent.path, 'after');
+  await restarted.commit(independent, {});
+  const journal = await restarted.readJournal(sessionId);
+  check(`${order} resumes above the pending capture`, journal.entries.at(-1).captureSeq > pending.captureSeq);
+  const reopened = new FileSnapshots({ rootDir: root });
+  const plan = await reopened.planRestore(sessionId, 20);
+  const result = await reopened.restore(sessionId, plan.actions);
+  check(`${order} skips only the retained edit after another restart`, plan.conflicts.length === 1 && plan.conflicts[0] === path
+    && result.restored.length === 1 && result.restored[0] === independent.path
+    && await readFile(independent.path, 'utf8') === 'before' && await readFile(path, 'utf8') === 'preserved');
+}
+
+console.log('same-byte writes from a retained task survive ambiguous settlement');
+for (const finish of ['error', 'abandoned']) {
+  for (const change of ['atomic', 'in-place', 'frozen-stat', 'inode-only', 'ctime-only', 'during-read', 'unchanged']) {
+    const sessionId = `same-bytes-${finish}-${change}`;
+    const path = join(root, `${sessionId}.txt`);
+    const manager = new FileSnapshots({ rootDir: root });
+    const first = { sessionId, path, anchorSeq: 20, callId: 'create' };
+    const kept = { ...first, anchorSeq: 10, callId: 'kept', pendingKey: 'child:kept' };
+    const later = { ...first, callId: 'later' };
+    await manager.capture(first);
+    await writeFile(path, 'B');
+    await manager.commit(first, {});
+    await manager.capture(kept);
+    const { stat, readFile: read } = fs.promises;
+    const before = await stat(path, { bigint: true });
+    const beforeNumeric = await stat(path);
+    if (['atomic', 'frozen-stat'].includes(change)) {
+      await manager.capture(later);
+      await writeFile(path, 'C');
+      await manager.commit(later, {});
+    }
+    if (change === 'in-place') {
+      await writeFile(path, 'B');
+      await utimes(path, new Date(1000), new Date(1000));
+    } else if (change === 'unchanged') {
+      await manager.reconcileTracked(sessionId, 15);
+      const other = { ...later, path: `${path}.other` };
+      await manager.capture(other);
+      await writeFile(other.path, 'independent');
+      await manager.commit(other, {});
+    } else if (change !== 'during-read') {
+      await writeFile(`${path}.new`, 'B');
+      await rename(`${path}.new`, path);
+    }
+    try {
+      if (change === 'during-read') {
+        fs.promises.readFile = async (file, ...args) => {
+          const bytes = await read(file, ...args);
+          if (file === path) {
+            await writeFile(`${path}.new`, 'B');
+            await rename(`${path}.new`, path);
+          }
+          return bytes;
+        };
+        syncBuiltinESMExports();
+      }
+      if (['frozen-stat', 'inode-only', 'ctime-only'].includes(change)) {
+        fs.promises.stat = async (file, options) => {
+          if (file !== path) return stat(file, options);
+          const current = await stat(path, options);
+          const frozen = options?.bigint ? before : beforeNumeric;
+          if (change === 'ctime-only') return Object.assign(Object.create(frozen), options?.bigint
+            ? { ctimeNs: frozen.ctimeNs + 1n } : { ctimeMs: frozen.ctimeMs + 1 });
+          return Object.assign(Object.create(frozen), { ino: change === 'inode-only' ? current.ino : frozen.ino });
+        };
+        syncBuiltinESMExports();
+      }
+      if (finish === 'error') await manager.commit(kept, { isError: true });
+      else {
+        manager.abandonSession('child');
+        await manager.settleAbandoned(sessionId);
+      }
+    } finally {
+      Object.assign(fs.promises, { stat, readFile: read });
+      syncBuiltinESMExports();
+    }
+    const reopened = new FileSnapshots({ rootDir: root });
+    const plan = await reopened.planRestore(sessionId, 20);
+    const result = await reopened.restore(sessionId, plan.actions);
+    if (change === 'unchanged') {
+      const { entries } = await reopened.readJournal(sessionId);
+      check(`${finish} leaves a genuinely unchanged capture out of the journal`, !plan.conflicts.length
+        && result.deleted.includes(path) && entries.some(entry => entry.origin === 'boundary')
+        && !entries.some(entry => entry.callId === kept.callId));
+    } else {
+      check(`${finish} protects identical bytes after ${change}`, !plan.actions.length && plan.conflicts[0] === path
+        && !result.deleted.length && !result.restored.length && await readFile(path, 'utf8') === 'B', JSON.stringify(plan));
+    }
+  }
+}
+
+console.log('transient cleanup failures cannot revive a proven non-write');
+for (const marker of ['file', 'ledger']) {
+  for (const finish of ['error', 'abandoned', 'discard']) {
+    const sessionId = `no-write-${finish}-${marker}`;
+    const path = join(root, `${sessionId}.txt`);
+    const manager = new FileSnapshots({ rootDir: root, warn() {} });
+    const kept = { sessionId, path, anchorSeq: 10, callId: 'kept' };
+    const later = { ...kept, anchorSeq: 20, callId: 'later' };
+    await writeFile(path, 'original');
+    const { unlink, rename } = fs.promises;
+    let failures = 0;
+    let settling = false;
+    try {
+      fs.promises.unlink = async file => {
+        if (marker === 'file' && file.includes('pending-') && !failures) {
+          failures += 1;
+          throw new Error('transient unlink failure');
+        }
+        return unlink(file);
+      };
+      fs.promises.rename = async (source, destination) => {
+        if (marker === 'ledger' && destination.includes('pending-')) throw new Error('use ledger');
+        if (settling && destination.endsWith('unrecorded.json') && !failures) {
+          failures += 1;
+          throw new Error('transient ledger failure');
+        }
+        return rename(source, destination);
+      };
+      syncBuiltinESMExports();
+      await manager.capture(kept);
+      settling = true;
+      if (finish === 'error') await manager.commit(kept, { isError: true });
+      else if (finish === 'abandoned') {
+        manager.abandonSession(sessionId);
+        await manager.settleAbandoned(sessionId);
+      } else {
+        manager.discard(kept);
+        await manager.settle(sessionId);
+      }
+    } finally {
+      Object.assign(fs.promises, { unlink, rename });
+      syncBuiltinESMExports();
+    }
+    await manager.capture(later);
+    await writeFile(path, 'later');
+    await manager.commit(later, {});
+    const reopened = new FileSnapshots({ rootDir: root });
+    const plan = await reopened.planRestore(sessionId, 20);
+    const result = await reopened.restore(sessionId, plan.actions);
+    check(`${finish} survives one failed ${marker} cleanup`, failures === 1 && !plan.conflicts.length
+      && !plan.unrecoverable.length && result.restored[0] === path && await readFile(path, 'utf8') === 'original');
+  }
+}
+
+console.log('settled captures never prevent safe recovery on reopen');
+for (const finish of ['commit', 'discard', 'error', 'abandoned', 'cleanup-failed', 'legacy']) {
+  const sessionId = `settled-${finish}`;
+  const path = join(root, `${sessionId}.txt`);
+  const manager = new FileSnapshots({ rootDir: root, warn() {} });
+  const kept = { sessionId, path, anchorSeq: 10, callId: 'reused' };
+  const target = { ...kept, anchorSeq: 20 };
+  await writeFile(path, 'before');
+  await manager.capture(kept);
+  if (finish === 'discard') {
+    manager.discard(kept);
+    await manager.settle(sessionId);
+  } else if (finish === 'abandoned') {
+    manager.abandonSession(sessionId);
+    await manager.settleAbandoned(sessionId);
+  } else if (finish === 'error') {
+    await manager.commit(kept, { isError: true });
+  } else {
+    await writeFile(path, 'retained');
+    const { unlink } = fs.promises;
+    try {
+      if (finish === 'cleanup-failed') {
+        fs.promises.unlink = async () => { throw new Error('cleanup failed'); };
+        syncBuiltinESMExports();
+      }
+      await manager.commit(kept, {});
+    } finally {
+      fs.promises.unlink = unlink;
+      syncBuiltinESMExports();
+    }
+  }
+  const expected = await readFile(path);
+  await manager.capture(target);
+  await writeFile(path, 'withdrawn');
+  await manager.commit(target, {});
+  if (finish === 'legacy') {
+    const journal = manager.journalPath(sessionId);
+    const lines = (await readFile(journal, 'utf8')).trim().split('\n').map(line => {
+      const entry = JSON.parse(line);
+      delete entry.intentId;
+      return JSON.stringify(entry);
+    });
+    await writeFile(journal, `${lines.join('\n')}\n`);
+  }
+  const reopened = new FileSnapshots({ rootDir: root });
+  const plan = await reopened.planRestore(sessionId, 20);
+  const result = await reopened.restore(sessionId, plan.actions);
+  check(`${finish} allows a later recovery with the same call id`, !plan.conflicts.length && !plan.unrecoverable.length
+    && result.restored[0] === path && (await readFile(path)).equals(expected));
+}
+
+for (const operation of ['prune', 'trim']) {
+  for (const marker of ['file', 'ledger']) {
+    const sessionId = `cleanup-${operation}-${marker}`;
+    const path = join(root, `${sessionId}.txt`);
+    const session = () => new FileSnapshots({ rootDir: root, warn() {} });
+    const manager = session();
+    const input = { sessionId, path, anchorSeq: 20, callId: 'old' };
+    const { unlink, rename } = fs.promises;
+    const rewrite = () => operation === 'prune' ? session().prune(sessionId, 10, 0) : session().trim(sessionId, 30);
+    let committing = false;
+    try {
+      fs.promises.unlink = async file => {
+        if (marker === 'file' && file.includes('pending-')) throw new Error('cleanup refused');
+        return unlink(file);
+      };
+      fs.promises.rename = async (source, destination) => {
+        if (marker === 'ledger' && destination.includes('pending-')) throw new Error('no sidecar');
+        if (committing && destination.endsWith('unrecorded.json')) throw new Error('cleanup refused');
+        return rename(source, destination);
+      };
+      syncBuiltinESMExports();
+      check(`${operation} ${marker} can register a write`, (await manager.capture(input)).ok);
+      committing = true;
+      await writeFile(path, 'committed');
+      await manager.commit(input, {});
+      const original = await readFile(manager.journalPath(sessionId));
+      const rejected = await rewrite().then(() => false, () => true);
+      check(`${operation} ${marker} preserves the settlement if cleanup still fails`, rejected
+        && original.equals(await readFile(manager.journalPath(sessionId))));
+    } finally {
+      Object.assign(fs.promises, { unlink, rename });
+      syncBuiltinESMExports();
+    }
+    const report = await rewrite();
+    const reopened = session();
+    const later = { ...input, anchorSeq: 40, callId: 'later' };
+    await reopened.capture(later);
+    await writeFile(path, 'later');
+    await reopened.commit(later, {});
+    const plan = await session().planRestore(sessionId, 40);
+    const result = await session().restore(sessionId, plan.actions);
+    check(`${operation} ${marker} cannot turn a settled edit into a conflict on restart`, report.dropped === 1
+      && !plan.conflicts.length && !plan.unrecoverable.length && result.restored[0] === path
+      && await readFile(path, 'utf8') === 'committed');
+  }
+}
+
+console.log('tool admission requires durable evidence');
+for (const mode of ['blocked', 'blocked-skip', 'fallback', 'fallback-failed', 'fallback-discard']) {
+  const sessionId = `admission-${mode}`;
+  const path = join(root, `${sessionId}.txt`);
+  const manager = new FileSnapshots({ rootDir: root, warn() {} });
+  const kept = { sessionId, path, anchorSeq: 10, callId: 'kept' };
+  const target = { ...kept, anchorSeq: 20, callId: 'target' };
+  await writeFile(path, 'before');
+  await manager.capture(target);
+  await writeFile(path, 'withdrawn');
+  await manager.commit(target, {});
+  if (mode === 'blocked-skip') manager.maxFileBytes = 1;
+  const { rename, appendFile } = fs.promises;
+  fs.promises.rename = async (source, destination) => {
+    if (mode.startsWith('blocked') || destination.includes('pending-')) throw new Error('pending write refused');
+    return rename(source, destination);
+  };
+  syncBuiltinESMExports();
+  try {
+    const capture = await manager.capture(kept);
+    if (mode.startsWith('blocked')) {
+      check(`${mode} refuses execution without a pending record or ledger`, !capture.ok && !!capture.error && !manager.pending.size);
+    } else {
+      const provisional = await new FileSnapshots({ rootDir: root }).planRestore(sessionId, 20);
+      check(`${mode} admits a write only with durable fallback`, capture.ok && provisional.conflicts[0] === path && !provisional.actions.length);
+      if (mode === 'fallback-discard') {
+        manager.discard(kept);
+        await manager.settle(sessionId);
+      } else {
+        await writeFile(path, 'preserved');
+        if (mode === 'fallback-failed') {
+          fs.promises.rename = async () => { throw new Error('ledger failed'); };
+          fs.promises.appendFile = async () => { throw new Error('journal failed'); };
+          syncBuiltinESMExports();
+        }
+        await manager.commit(kept, {});
+      }
+    }
+  } finally {
+    Object.assign(fs.promises, { rename, appendFile });
+    syncBuiltinESMExports();
+  }
+  const reopened = new FileSnapshots({ rootDir: root });
+  const plan = await reopened.planRestore(sessionId, 20);
+  const full = await reopened.planRestore(sessionId, 10);
+  if (mode.startsWith('blocked') || mode === 'fallback-discard') {
+    check(`${mode} leaves no phantom conflict`, plan.actions[0]?.path === path && !plan.conflicts.length && !full.unrecoverable.length);
+  } else {
+    check(`${mode} preserves the later edit across restart`, !plan.actions.length && plan.conflicts[0] === path
+      && (mode === 'fallback-failed' ? full.unrecoverable[0]?.path === path : full.actions[0]?.path === path));
+  }
+}
+
+{
+  const sessionId = 'admission-skipped-fallback';
+  const path = join(root, `${sessionId}.txt`);
+  const manager = new FileSnapshots({ rootDir: root, warn() {} });
+  const toolInput = { sessionId, path, anchorSeq: 10, callId: 'read-failed' };
+  await writeFile(path, 'before');
+  const { readFile: read, rename } = fs.promises;
+  fs.promises.readFile = async (file, ...args) => {
+    if (file === path) throw new Error('cannot read pre-image');
+    return read(file, ...args);
+  };
+  fs.promises.rename = async (source, destination) => {
+    if (destination.includes('pending-')) throw new Error('cannot persist marker');
+    return rename(source, destination);
+  };
+  syncBuiltinESMExports();
+  let capture;
+  try {
+    capture = await manager.capture(toolInput);
+  } finally {
+    Object.assign(fs.promises, { readFile: read, rename });
+    syncBuiltinESMExports();
+  }
+  const pending = await new FileSnapshots({ rootDir: root }).planRestore(sessionId, 10);
+  check('a durable ledger permits a skipped capture with no pre-image', capture.ok && /cannot read pre-image/.test(capture.skipped)
+    && pending.unrecoverable[0]?.path === path && !pending.actions.length);
+  await writeFile(path, 'permitted');
+  await manager.commit(toolInput, {});
+  const reopened = await new FileSnapshots({ rootDir: root }).planRestore(sessionId, 10);
+  check('the settled skip preserves its capture error after reopen', !reopened.actions.length
+    && /cannot read pre-image/.test(reopened.unrecoverable[0]?.reason) && await readFile(path, 'utf8') === 'permitted');
+}
+
+console.log('failed boundary observations reach the restore plan (O-RF-03)');
+for (const failed of [false, true]) {
+  const sessionId = `kept-boundary-${failed}`;
+  const path = join(root, `${sessionId}.txt`);
+  const manager = new FileSnapshots({ rootDir: root, warn() {} });
+  const target = { sessionId, path, anchorSeq: 20, callId: 'withdrawn' };
+  await writeFile(path, 'before');
+  await manager.capture(target);
+  await writeFile(path, 'after');
+  await manager.commit(target, {});
+  const { appendFile } = fs.promises;
+  try {
+    if (failed) {
+      fs.promises.appendFile = async () => { throw new Error('boundary append failed'); };
+      syncBuiltinESMExports();
+    }
+    const stats = await manager.reconcileTracked(sessionId, 10);
+    check(`later boundary observation was exercised (failed=${failed})`, failed ? stats.failed === 1 : stats.recorded === 1);
+  } finally {
+    fs.promises.appendFile = appendFile;
+    syncBuiltinESMExports();
+  }
+  const reopened = new FileSnapshots({ rootDir: root });
+  const plan = await reopened.planRestore(sessionId, 20);
+  const result = await reopened.restore(sessionId, plan.actions);
+  check(`later boundary observation does not block restore (failed=${failed})`, !plan.conflicts.length
+    && result.restored.includes(path) && await readFile(path, 'utf8') === 'before');
+}
+
+for (const fault of ['lstat', 'sequence', 'lstat-and-append']) {
+  const session = `boundary-${fault}`;
+  const path = join(root, `${session}.txt`);
+  const manager = new FileSnapshots({ rootDir: root, warn() {} });
+  await writeFile(path, 'original');
+  await manager.capture({ sessionId: session, path, anchorSeq: 10, callId: 'edit' });
+  await writeFile(path, 'edited');
+  await manager.commit({ sessionId: session, callId: 'edit' }, {});
+  const { lstat, appendFile } = fs.promises;
+  if (fault === 'sequence') {
+    manager.beginOwner(session);
+    const read = manager.readJournal.bind(manager);
+    let reads = 0;
+    manager.readJournal = async (...args) => {
+      if (++reads === 2) throw new Error('sequence failure');
+      return read(...args);
+    };
+  } else {
+    fs.promises.lstat = async (file, ...args) => {
+      if (file === path) throw new Error('lstat failure');
+      return lstat(file, ...args);
+    };
+    if (fault === 'lstat-and-append') fs.promises.appendFile = async () => { throw new Error('append failure'); };
+  }
+  syncBuiltinESMExports();
+  try {
+    await manager.reconcileTracked(session, 20);
+  } finally {
+    Object.assign(fs.promises, { lstat, appendFile });
+    syncBuiltinESMExports();
+  }
+  const reader = fault === 'lstat-and-append' ? manager : new FileSnapshots({ rootDir: root });
+  const plan = await reader.planRestore(session, 20);
+  check(`${fault} is reported for the known path`, plan.actions.length === 0 && plan.unrecoverable.length === 1
+    && plan.unrecoverable[0].path === path && /failure/.test(plan.unrecoverable[0].reason), JSON.stringify(plan));
+  const next = await reader.planRestore(session, 30);
+  check(`${fault} does not leak into the next target`, !next.actions.length && !next.unrecoverable.length);
+  if (fault === 'lstat-and-append') {
+    const reopened = new FileSnapshots({ rootDir: root });
+    const persisted = await reopened.planRestore(session, 20);
+    check('a failed boundary remains visible on reopen', persisted.unrecoverable[0]?.path === path);
   }
 }
 

@@ -76,22 +76,142 @@ const attempt = async (fn) => {
   }
 };
 
-/**
- * Lines the client wrote to stderr during this run.
- *
- * The streamable-HTTP transport has no server-to-client write channel — one POST
- * carries one message, and the response body is the only thing the server can say
- * — so a server request that arrives here cannot be *answered*. Dropping it in
- * silence is the one option that is wrong: a server handler awaiting the reply
- * hangs to its own timeout, and nothing anywhere says why. The client therefore
- * reports it, and that report is what this check can assert.
- */
-const serverRequestNotices = [];
-const writeStderr = process.stderr.write.bind(process.stderr);
-process.stderr.write = (chunk, ...rest) => {
-  serverRequestNotices.push(String(chunk).trimEnd());
-  return writeStderr(chunk, ...rest);
-};
+const pendingReplies = new Map();
+const initResult = { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'mock', version: '1' } };
+const jsonResponse = (id, result) => Response.json({ jsonrpc: '2.0', id, result });
+
+async function checkStreaming() {
+  for (const newline of ['\r', '\n', '\r\n']) {
+    const body = ['\uFEFFdata:', '', ': comment', 'event: message', 'data: {"jsonrpc":"2.0","id":0,', 'data: "result":"分块"}', '', ''].join(newline);
+    const bytes = Buffer.from(body);
+    const fetchImpl = () => new Response(new ReadableStream({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    }), { headers: { 'content-type': 'text/event-stream' } });
+    const answer = await attempt(() => mcpRequest({ method: 'tools/call', id: 0, fetchImpl }));
+    check(`multiline SSE split at every byte with ${JSON.stringify(newline)}`, answer.result === '分块', answer.message);
+  }
+  const limit = 16 * 1024 * 1024;
+  const frame = JSON.stringify({ jsonrpc: '2.0', id: 1, result: '边界' });
+  for (const ending of ['', '\r', '\n', '\r\n']) {
+    const interrupted = await attempt(() => mcpRequest({ method: 'tools/call', id: 1,
+      fetchImpl: () => new Response(`data: ${frame}${ending}`, { headers: { 'content-type': 'text/event-stream' } }) }));
+    check(`an interrupted SSE event ending in ${JSON.stringify(ending)} cannot complete the call`,
+      interrupted instanceof Error && /no JSON-RPC response/.test(interrupted.message), interrupted.message);
+  }
+  const bounded = await mcpRequest({ method: 'tools/list', id: 1,
+    fetchImpl: () => new Response(frame + ' '.repeat(limit - Buffer.byteLength(frame))) });
+  check('UTF-8 JSON exactly at the byte limit succeeds', bounded.result === '边界');
+  for (const status of [200, 503]) {
+    let released = false;
+    let sent = 0;
+    const fetchImpl = () => new Response(new ReadableStream({
+      pull(controller) {
+        if (sent++ === 0) controller.enqueue(Buffer.from(':diagnostic'));
+        else if (sent < 270) controller.enqueue(Buffer.alloc(65536, 32));
+        else controller.close();
+      },
+      cancel() { released = true; },
+    }), { status, headers: { 'content-type': 'text/event-stream' } });
+    const error = await attempt(() => mcpRequest({ method: 'tools/list', id: 1, fetchImpl }));
+    check(`bounded streaming releases HTTP ${status} without draining`, released && (status === 200
+      ? /exceed/.test(error.message) : /503.*diagnostic/.test(error.message) && error.httpBody.length <= 512 && sent < 5), error.message);
+  }
+}
+
+async function checkCatalog() {
+  for (const malformed of [{}, { ...initResult, protocolVersion: '2099-12-31' }, { ...initResult, capabilities: [] }]) {
+    const client = new McpHttpClient({ url: 'mock', fetchImpl: (_, options) => {
+      const { id, method } = JSON.parse(options.body);
+      return jsonResponse(id, method === 'initialize' ? malformed : { tools: [] });
+    } });
+    const result = await attempt(() => client.listTools());
+    check(`refuse malformed initialize ${JSON.stringify(malformed)}`, /initialize|protocolVersion/.test(result.message), result.message);
+  }
+  let reads = 0;
+  const started = Promise.withResolvers();
+  const unblock = Promise.withResolvers();
+  const client = new McpHttpClient({ url: 'mock', fetchImpl: async (_, options) => {
+    const { id, method } = JSON.parse(options.body);
+    if (method === 'initialize') return jsonResponse(id, initResult);
+    if (new Headers(options.headers).get('mcp-protocol-version') !== initResult.protocolVersion) return new Response('', { status: 400 });
+    if (method === 'notifications/initialized') return new Response(null, { status: 202 });
+    if (method === 'tools/call') return new Response(`data: {"method":"notifications/tools/list_changed"}\n\ndata: {"id":${id},"result":{}}\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } });
+    const current = ++reads;
+    if (current === 1) {
+      started.resolve();
+      await unblock.promise;
+      options.signal.throwIfAborted();
+    }
+    if (current === 4) return new Response(' '.repeat(16 * 1024 * 1024 + 1));
+    return jsonResponse(id, { tools: [{ name: `tool${current}` }] });
+  } });
+  const handshake = await attempt(() => client.ensureInitialized());
+  check('strict server receives negotiated version on initialized', !(handshake instanceof Error), handshake?.message);
+  if (handshake instanceof Error) return;
+  const stop = new AbortController();
+  const readers = Array.from({ length: 8 }, (_, index) => attempt(() => client.listTools({ signal: index === 0 ? stop.signal : undefined })));
+  await Promise.race([started.promise, Promise.all(readers)]);
+  stop.abort();
+  const current = await client.listTools({ refresh: true });
+  unblock.resolve();
+  const results = await Promise.all(readers);
+  check('eight readers share one cold request, independent of one abort and one forced refresh',
+    reads === 2 && /canceled/.test(results[0].message) && results.slice(1).every(result => result[0]?.name === 'tool1'), `reads=${reads}`);
+  check('delayed HTTP read cannot overwrite refreshed catalog', current[0].name === 'tool2' && (await client.listTools())[0].name === 'tool2');
+  await client.callTool('change');
+  check('HTTP list_changed invalidates tools', (await client.listTools())[0].name === 'tool3');
+  const oversized = await attempt(() => client.listTools({ refresh: true }));
+  check('oversized JSON catalog fails and the next cold read recovers', /exceed/.test(oversized.message) && (await client.listTools())[0].name === 'tool5');
+}
+
+async function checkCancellation() {
+  const requests = [];
+  const fetchImpl = (_, { body, signal }) => {
+    const frame = JSON.parse(body);
+    requests.push({ frame, signal });
+    if (frame.id === 42) return jsonResponse(frame.id, {});
+    if (frame.method === 'notifications/cancelled') return new Response(null, { status: 202 });
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  };
+  const options = { method: 'tools/call', timeoutMs: 30, fetchImpl };
+  const done = new AbortController();
+  await mcpRequest({ ...options, id: 42, signal: done.signal });
+  done.abort();
+  await attempt(() => mcpRequest({ ...options, id: 43, signal: done.signal }));
+  await attempt(() => mcpRequest({ ...options, id: 44, method: 'initialize' }));
+  await attempt(() => mcpRequest({ ...options, method: 'notifications/initialized' }));
+  const timeout = await attempt(() => mcpRequest({ ...options, id: 0 }));
+  const notices = requests.filter(({ frame }) => frame.method === 'notifications/cancelled');
+  check('only a pending cancellable request gets a notice on timeout, using an independent signal',
+    /timed out/.test(timeout.message) && requests.length === 5 && notices.length === 1
+      && notices[0].frame.params.requestId === 0 && notices[0].frame.id === undefined && !notices[0].signal.aborted,
+    JSON.stringify(requests.map(entry => entry.frame)));
+
+  const control = new AbortController();
+  const sent = [];
+  const duplex = (_, { body, signal }) => {
+    const frame = JSON.parse(body);
+    sent.push(frame);
+    if (frame.method === 'tools/call') {
+      return new Response(new ReadableStream({
+        start(stream) {
+          stream.enqueue(Buffer.from(`data: ${JSON.stringify({ jsonrpc: '2.0', id: frame.id, method: 'ping' })}\n\n`));
+          signal.addEventListener('abort', () => stream.error(signal.reason), { once: true });
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } });
+    }
+    if (frame.result) control.abort();
+    return new Response(null, { status: 202 });
+  };
+  const interrupted = await attempt(() => mcpRequest({ method: 'tools/call', id: 7, signal: control.signal, timeoutMs: 1000, fetchImpl: duplex }));
+  check('answering a same-id ping does not settle the tool or prevent its cancellation',
+    /canceled/.test(interrupted.message) && sent.length === 3 && sent[1].id === 7 && JSON.stringify(sent[1].result) === '{}'
+      && sent[2].method === 'notifications/cancelled' && sent[2].params.requestId === 7, JSON.stringify(sent));
+}
 
 /**
  * The paths that model session loss, keyed by URL.
@@ -122,13 +242,8 @@ const sessionPaths = {
   // one. Treating it as the answer resolved `tools/list` with `undefined` → an
   // empty catalog cached for the life of the session, with the real answer
   // arriving one frame later and dropped.
-  '/server-request': { stateful: false, serverRequest: 'collide' },
-  // The same request with an id nobody is waiting on: nothing may resolve, and the
-  // request must still be answered — a server handler awaiting `ping()` hangs to
-  // its own timeout if the client silently drops it. This endpoint has no write
-  // channel back (one POST per message, no GET stream), so "answered" here means
-  // the client says so on stderr rather than pretending it replied.
-  '/server-request-foreign': { stateful: false, serverRequest: 'foreign' },
+  '/server-request': { stateful: true, serverRequest: 'collide' },
+  '/server-request-foreign': { stateful: true, serverRequest: 'foreign' },
   // A three-page catalog. `tools/list` is the one MCP method with standard
   // pagination; a client that ignores `nextCursor` reports page one as the whole
   // catalog, so `mcp_tool_schema` for a page-two tool answers "exposes no tool" —
@@ -154,20 +269,6 @@ function respond(res, message, { sse = true, sessionId, delayMs = 0 } = {}) {
     });
     res.end(body);
   }, delayMs);
-}
-
-/**
- * Answer with several messages on one SSE response.
- *
- * A streamable-HTTP server may put a server-initiated request and the response to
- * our own request in the same POST answer — the SDK writes one `data:` frame per
- * message. Sending them as one array instead would be a different (batch-shaped)
- * body and would not reproduce the id collision this check is about.
- */
-function respondFrames(res, messages) {
-  const body = messages.map((message) => `event: message\ndata: ${JSON.stringify(message)}\n\n`).join('');
-  res.writeHead(200, { 'content-type': 'text/event-stream' });
-  res.end(body);
 }
 
 /**
@@ -198,6 +299,11 @@ const server = createServer((req, res) => {
   let raw = '';
   req.on('data', (chunk) => { raw += chunk; });
   req.on('end', () => {
+    if (JSON.parse(raw).method === 'notifications/cancelled') {
+      seen.push({ message: JSON.parse(raw), headers: req.headers, url: req.url });
+      res.writeHead(202).end();
+      return;
+    }
     if (req.url === '/fail') {
       res.writeHead(500, { 'content-type': 'text/plain' });
       res.end('exploded');
@@ -271,6 +377,12 @@ const server = createServer((req, res) => {
         res.end(sessionPath.goneBody);
         return;
       }
+      if (message.method === undefined && pendingReplies.has(req.url)) {
+        pendingReplies.get(req.url)(message, req.headers);
+        pendingReplies.delete(req.url);
+        res.writeHead(202).end();
+        return;
+      }
       if (message.method === 'initialize') {
         initializeCount += 1;
         const issued = sessionPath.stateful ? `sess-${nextSession++}` : undefined;
@@ -332,14 +444,15 @@ const server = createServer((req, res) => {
           // A server-initiated request, framed exactly as the MCP SDK sends `ping`
           // (both sides number from 1, so the colliding id is the ordinary case).
           const requestId = sessionPath.serverRequest === 'collide' ? message.id : 999;
-          respondFrames(res, [
-            { jsonrpc: '2.0', id: requestId, method: 'ping' },
-            {
-              jsonrpc: '2.0',
-              id: message.id,
-              result: { tools: [{ name: 'echo', description: 'Echo the text', inputSchema: { type: 'object' } }] },
-            },
-          ]);
+          const method = requestId === 999 ? 'roots/list' : 'ping';
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          pendingReplies.set(req.url, (reply, headers) => {
+            const valid = reply.id === requestId && reply.jsonrpc === '2.0'
+              && headers['mcp-session-id'] === carried && headers['mcp-protocol-version'] === '2025-06-18'
+              && (method === 'ping' ? JSON.stringify(reply.result) === '{}' : reply.error?.code === -32601);
+            res.end(`data: ${JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools: valid ? [{ name: 'echo' }] : [] } })}\n\n`);
+          });
+          res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id: requestId, method })}\r\r`);
           return;
         }
         respond(res, {
@@ -422,12 +535,15 @@ const base = `http://127.0.0.1:${server.address().port}`;
 
 try {
   // ── framing helpers ────────────────────────────────────────────────────────
-  const frames = parseSseFrames('event: message\ndata: {"a":1}\n\ndata: {"b":2}\n');
+  await checkStreaming();
+  await checkCatalog();
+  await checkCancellation();
+  const frames = parseSseFrames('event: message\ndata: {"a":1}\n\ndata: {"b":2}\n\ndata: {"c":3}\n');
   check('SSE frames parse into JSON messages', frames.length === 2 && frames[1].b === 2, JSON.stringify(frames));
   check('SSE comments and event names are ignored', parseSseFrames(': keep-alive\nevent: message\n').length === 0, 'no data lines');
   check(
     'an unparseable SSE frame fails loudly',
-    (() => { try { parseSseFrames('data: {oops}\n'); return false; } catch { return true; } })(),
+    (() => { try { parseSseFrames('data: {oops}\n\n'); return false; } catch { return true; } })(),
     'non-JSON data must throw, not be skipped',
   );
   check('event-stream detection', isEventStream('text/event-stream; charset=utf-8') && !isEventStream('application/json'), 'content-type sniff');
@@ -824,6 +940,10 @@ try {
       : `catalog=${JSON.stringify(healed.map((tool) => tool.name))} carried=${String(healedList?.headers['mcp-session-id'])} expected=${String(healedId)}`,
   );
   const sessionHandshakes = seen.filter((entry) => entry.url === '/sessions' && entry.message.method === 'initialize').length;
+  check('reconnecting does not send a stale session or version on initialize',
+    seen.filter(entry => entry.url === '/sessions').every(({ message, headers }) => message.method === 'initialize'
+      ? headers['mcp-session-id'] === undefined && headers['mcp-protocol-version'] === undefined
+      : headers['mcp-protocol-version'] === '2025-06-18'));
   check(
     'recovery re-runs initialize exactly once, not once per call',
     sessionHandshakes === 2,
@@ -925,12 +1045,7 @@ try {
   //       with no content while the real answer arrived one frame later;
   //   (b) an id nobody is waiting on was dropped, so a server handler awaiting
   //       that reply hangs to its own timeout.
-  //
-  // The streamable-HTTP transport here is one POST per message with no server
-  // write channel, so (b) can only be *said* on stderr, not replied to. The
-  // assertion is therefore on the client's diagnostic and on the answer still
-  // being the answer — not on a response frame that cannot exist.
-  const collideClient = new McpHttpClient({ url: `${base}/server-request` });
+  const collideClient = new McpHttpClient({ url: `${base}/server-request`, timeoutMs: 1500 });
   const collided = await attempt(() => collideClient.listTools());
   check(
     'a server request that collides with an in-flight id is not read as the answer',
@@ -938,7 +1053,7 @@ try {
     collided instanceof Error ? collided.message : `catalog=${JSON.stringify(collided.map((tool) => tool.name))} (the server sent {id:<same>,method:"ping"} first)`,
   );
 
-  const foreignClient = new McpHttpClient({ url: `${base}/server-request-foreign` });
+  const foreignClient = new McpHttpClient({ url: `${base}/server-request-foreign`, timeoutMs: 1500 });
   const foreign = await attempt(() => foreignClient.listTools());
   check(
     'a server request with a foreign id leaves the real answer intact',
@@ -946,11 +1061,9 @@ try {
     foreign instanceof Error ? foreign.message : `catalog=${JSON.stringify(foreign.map((tool) => tool.name))}`,
   );
   check(
-    'and the dropped server request is reported rather than silently discarded',
-    serverRequestNotices.some((line) => /ping/.test(line)) && serverRequestNotices.some((line) => /999/.test(line)),
-    serverRequestNotices.length === 0
-      ? 'nothing was written to stderr: a server awaiting this reply hangs to its own timeout'
-      : serverRequestNotices.join(' | '),
+    'the server received ping and unsupported-method replies before sending either answer',
+    pendingReplies.size === 0 && seen.some(({ message }) => message.id === 999 && message.error?.code === -32601),
+    JSON.stringify([...pendingReplies.keys()]),
   );
 
   // ── tools/list pagination ──────────────────────────────────────────────────

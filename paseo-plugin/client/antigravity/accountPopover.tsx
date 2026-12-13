@@ -28,13 +28,14 @@ export interface AccountPopoverSnapshot {
   readonly currentAccountId: string;
   readonly pendingAccountId?: string | null;
   readonly running: boolean;
+  readonly turnId?: string | null;
 }
 
 export interface AccountPopoverOptions {
   readonly agentId: string;
   readonly read: () => AccountPopoverSnapshot;
   readonly subscribe: (listener: () => void) => () => void;
-  readonly onSwitch: (account: AccountSummary, when: "now" | "after-turn", toast?: ToastApi) => void;
+  readonly onSwitch: (account: AccountSummary, when: "now" | "after-turn", toast?: ToastApi, turnId?: string | null) => void;
   readonly onCancelPending?: (toast?: ToastApi) => void;
   readonly onManage: () => void;
 }
@@ -157,7 +158,7 @@ export function makeAccountPopover(
                     return;
                   }
                   close();
-                  options.onSwitch(account, "now", toast);
+                  options.onSwitch(account, "after-turn", toast);
                 }}
                 style={({ hovered = false, pressed }: HoverState) => {
                   const fill = !disabled ? rowActiveFill(hovered, pressed) : undefined;
@@ -239,7 +240,7 @@ export function makeAccountPopover(
                     onPress={() => {
                       setPendingId(null);
                       close();
-                      options.onSwitch(account, "now", toast);
+                      options.onSwitch(account, "now", toast, snapshot.turnId ?? null);
                     }}
                     style={({ hovered = false, pressed }: HoverState) => ({
                       flexDirection: "row",

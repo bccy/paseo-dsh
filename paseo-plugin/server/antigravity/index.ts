@@ -80,7 +80,7 @@ export interface RegisterAntigravityServerOptions {
 }
 
 export interface AntigravityServerHandle {
-  dispose: () => void;
+  dispose: () => Promise<void>;
   stats: UsageStatsReader;
   service: AccountService;
   detectPresence: () => Promise<AntigravityPresence>;
@@ -186,7 +186,7 @@ export function registerAntigravityServer(
     keepalive.dispose();
     fallback.dispose();
     stats.dispose();
-    service.dispose();
+    return service.dispose();
   };
 
   try {
@@ -525,7 +525,7 @@ export function registerAntigravityServer(
       void ready.then(() => push({ revision: service.currentRevision() })).catch(() => undefined);
     });
   } catch (error) {
-    dispose();
+    void dispose().catch(() => console.warn("Antigravity cleanup failed after registration error"));
     throw error;
   }
 

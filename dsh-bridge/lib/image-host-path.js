@@ -413,6 +413,7 @@ export const REPLAYED_EVENT_TYPES = new Set([
   'turn/end',
   'turn/start',
   'user/message',
+  'agent-preset/selected',
   'subagent/descriptor',
   // DSH 0.2.2-rc.3's member directory: `{version:3, name, label, …}` in the
   // PARENT's log, and the only place a `send_message` target's description can

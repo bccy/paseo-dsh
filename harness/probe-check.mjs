@@ -25,7 +25,7 @@
  *      the status, not the wording, decides that this is an environment
  *      failure. This is the regression for `isVerdict`'s auth/quota branch.
  *   6. Nothing probed at all exits non-zero: `set -e` and `if ! npx … probe`
- *      read that code. A 400 whose body names `reasoning_effort` (or the
+ *      read that code. A 400 that explicitly rejects `reasoning_effort` (or the
  *      `developer` role) is still a real refusal, and the compatibility advice
  *      still appears.
  *   7. The happy path still prints the fragment and exits 0.
@@ -56,7 +56,7 @@ const server = http.createServer((request, reply) => {
     } catch {
       parsed = undefined;
     }
-    const scripted = respond(parsed);
+    const scripted = respond(parsed, request.url);
     reply.writeHead(scripted.status, { "content-type": scripted.type ?? "application/json" });
     reply.end(typeof scripted.body === "string" ? scripted.body : JSON.stringify(scripted.body));
   });
@@ -92,6 +92,42 @@ async function probe(args) {
 }
 
 const args = ["--base-url", baseUrl, "--api-key-env", ENV_NAME, "--model", "some-model"];
+
+{
+  const paths = new Set();
+  respond = (body, url) => {
+    paths.add(url);
+    return { status: 200, body: { choices: [{ message: { content: "391" } }] } };
+  };
+  const url = `${baseUrl}/PATH_MARKER?token=QUERY_MARKER#FRAGMENT_MARKER`;
+  const run = await probe(["--base-url", url, "--api-key-env", ENV_NAME, "--model", `test-${KEY}`]);
+  check("endpoint shows only its origin and model fields never echo the key", run.code === 0 &&
+    run.out.startsWith(`endpoint: ${new URL(baseUrl).origin}\n`) && run.out.includes("profile fragment omitted") &&
+    !/MARKER|LEAKCANARY/.test(run.out + run.err));
+  check("the request keeps the API path and query in the correct order", paths.size === 1 && paths.has("/v1/PATH_MARKER/chat/completions?token=QUERY_MARKER"));
+  for (const [status, padding] of [[401, 218], [200, 138]]) {
+    respond = () => ({ status, body: `${"x".repeat(padding)}${KEY}${"x".repeat(500)}` });
+    const failure = await probe(args);
+    check(`HTTP ${status} error is scrubbed before truncation`, failure.code === 1 && !failure.out.includes("sk-probe-check") && failure.out.includes("***"));
+  }
+  respond = () => ({ status: 403, body: { message: `denied ${url} ${KEY} ${"x".repeat(700)}` } });
+  const failure = await probe(args);
+  check("structured errors omit URL parameters and are bounded", failure.code === 1 && failure.out.includes("denied") &&
+    !/MARKER|LEAKCANARY|x{241}/.test(failure.out + failure.err));
+  const malformed = await probe(["--base-url", `invalid:${KEY}`, "--api-key-env", ENV_NAME, "--model", "test"]);
+  check("malformed endpoints fail without echoing the URL", malformed.code === 2 && !/LEAKCANARY/.test(malformed.out + malformed.err));
+  const previousFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (endpoint) => {
+      throw new Error(`request failed for ${endpoint}`, { cause: new Error(`Bearer CAUSE_MARKER ${KEY}`) });
+    };
+    const network = await probe(["--base-url", url.replace("http://", "http://user:PASS_MARKER@"), "--api-key-env", ENV_NAME, "--model", "test"]);
+    check("network errors strip userinfo, paths, queries and nested secrets", network.code === 1 &&
+      network.out.includes("request failed") && !/MARKER|LEAKCANARY/.test(network.out + network.err));
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+}
 
 // ---- 1. a 200 that carries an error is a failure -------------------------
 {
@@ -275,6 +311,57 @@ const args = ["--base-url", baseUrl, "--api-key-env", ENV_NAME, "--model", "some
   check("and it exits non-zero", run.code === 1, `exit ${run.code}`);
 }
 
+{
+  const padding = "x".repeat(320);
+  for (const [name, errorFor, rejected, status = 400] of [
+    ["generic error with long request echo", (body) => ({
+      message: `Bad Request ${padding} request=${JSON.stringify(body)}`,
+    }), false],
+    ["unrelated refusal with quoted request data", (body) => ({
+      message: `Unsupported model. Original request: ${JSON.stringify({ ...body, model: "unsupported developer and unsupported reasoning_effort" })}`,
+    }), false],
+    ["mentions without rejection", () => ({ message: "Bad Request while processing developer and reasoning_effort" }), false],
+    ["developer account error", () => ({ message: "Invalid developer credentials" }), false],
+    ["structured request outside the error", (body) => ({ request: body, code: "bad_request" }), false],
+    ["unrelated param", () => ({ param: "model", code: "unsupported_parameter", message: "Bad Request" }), false],
+    ["other probe dimension", (body, param) => ({
+      param: param === "reasoning_effort" ? "messages[0].role" : "reasoning_effort", code: "unsupported_value",
+    }), false],
+    ["generic code", (body, param) => ({ param, code: "invalid_request_error", message: "Bad Request" }), false],
+    ["throttled structured error", (body, param) => ({ param, code: "unsupported_parameter" }), false, 429],
+    ["explicit refusal after long context", (body, param) => ({
+      message: `Trace {1234} ${padding} ${param === "reasoning_effort" ? "'reasoning_effort' is not supported" : "role 'developer' is not supported"}. Request: ${JSON.stringify(body)}`,
+    }), true],
+    ["explicit refusal before a request echo", (body, param) => ({
+      message: `This model doesn't support ${param === "reasoning_effort" ? param : "developer role"}. Request: ${JSON.stringify(body)}`,
+    }), true],
+    ["explicit rejection of the supplied value", (body, param) => ({
+      message: `Unsupported value: '${param}' does not support '${body.reasoning_effort ?? "developer"}' with this model.`,
+    }), true],
+    ["structured param and code", (body, param) => ({
+      param, code: param === "reasoning_effort" ? "unsupported_parameter" : "unsupported_value", message: "Bad Request",
+    }), true],
+    ["structured refusal without message", (body, param) => ({ param, code: "unsupported_value" }), true],
+  ]) {
+    respond = (body) => {
+      const developer = body.messages[0].role === "developer";
+      if (!developer && body.reasoning_effort === undefined) {
+        return { status: 200, body: { choices: [{ message: { content: "391" } }] } };
+      }
+      return { status, body: { error: errorFor(body, developer ? "messages[0].role" : "reasoning_effort") } };
+    };
+    const run = await probe(args);
+    const lines = run.out.split("\n").filter((line) => line.startsWith("  reasoning_effort="));
+    check(`${name}: all effort verdicts, advice and exit code`,
+      lines.length === 6 && lines.every((line) => line.includes(`${rejected ? "rejected" : "unknown"} (${status})`)) &&
+      run.out.includes("reasoningEfforts: false") === rejected && run.code === (rejected ? 0 : 1));
+    check(`${name}: developer verdict and advice`,
+      run.out.includes(rejected ? "role=developer ......... REJECTED" : "role=developer ......... unknown") &&
+      run.out.includes("supportsDeveloperRole: false") === rejected);
+    check(`${name}: request data stays out of diagnostics`, !/You are terse|What is 17\*23|"messages":/.test(run.out + run.err));
+  }
+}
+
 // ---- 6. a 4xx on the effort spellings *is* a refusal ---------------------
 {
   respond = (body) =>
@@ -296,6 +383,35 @@ const args = ["--base-url", baseUrl, "--api-key-env", ENV_NAME, "--model", "some
     run.out.includes("reasoningEfforts: false"),
   );
   check("exit 0: the route answered, it just does not reason", run.code === 0, `exit ${run.code}`);
+}
+
+{
+  const prefix = `denied ${KEY} ${"x".repeat(300)} `;
+  for (const [status, tail, rejected] of [
+    [400, "unsupported reasoning_effort", true],
+    [400, "Bad Request", false],
+    [400, "token=reasoning_effort", false],
+    [429, "unsupported reasoning_effort", false],
+  ]) {
+    respond = (body) => {
+      const developer = body?.messages?.some((message) => message.role === "developer");
+      if (!developer && body?.reasoning_effort === undefined) {
+        return { status: 200, body: { choices: [{ message: { content: "391" } }] } };
+      }
+      const message = prefix + (developer ? tail.replace("reasoning_effort", "developer") : tail);
+      return { status, body: { error: { message } } };
+    };
+    const run = await probe(args);
+    const lines = run.out.split("\n").filter((line) => line.startsWith("  reasoning_effort="));
+    const verdict = `${rejected ? "rejected" : "unknown"} (${status})`;
+    check(`long ${status} ending in ${tail}: effort and role verdicts use only cleaned evidence`,
+      run.code === (rejected ? 0 : 1) && lines.length === 6 && lines.every((line) => line.includes(verdict)) &&
+      run.out.includes(rejected ? "REJECTED -> needs compat.supportsDeveloperRole: false" : "role=developer ......... unknown") &&
+      run.out.includes("reasoningEfforts: false") === rejected);
+    check(`long ${status} ending in ${tail}: details are scrubbed and limited to 240 characters`,
+      lines.length > 0 && lines.every((line) => line.endsWith(`denied *** ${"x".repeat(229)}`)) &&
+      !/LEAKCANARY|unsupported |Bad Request|token=|x{230}/.test(run.out + run.err));
+  }
 }
 
 // ---- 6b. a 4xx that names the developer role is a refusal ----------------

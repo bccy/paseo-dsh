@@ -1213,11 +1213,24 @@ process.on("exit", () => {
   const sessionG = `settings-g-${Date.now()}`;
   const resumeId = `settings-resume-${Date.now()}`;
   const setMarkG = setFrames().length;
+  const migrationId = `${sessionG}-migration`;
+  await open(migrationId, { persistence: { version: 1, data: { sessionId: resumeId } } });
+  const migrated = events.find(event => event.type === "session.opened" && event.sessionId === migrationId)?.persistence;
+  const migrationNotices = events.filter(event => event.type === "session.notice" && event.sessionId === migrationId);
+  check(
+    "a legacy handle acquires its source once without changing settings",
+    migrated?.data?.sessionId === resumeId && /^[a-f0-9]{64}$/.test(migrated.data.sourceDigest)
+      && migrationNotices.length === 1 && migrationNotices[0].notice.id === `dsh-persistence-migration-${migrationId}`
+      && migrationNotices[0].notice.severity === "info" && setFrames().length === setMarkG,
+    JSON.stringify(migrationNotices.map(event => event.notice)),
+  );
+  await conn.send({ type: "session.close", sessionId: migrationId });
+  await until(event => event.type === "session.closed" && event.sessionId === migrationId, "migration session closed");
   const markG = events.length;
   const stderrLines = await captureStderr(async () => {
     await open(sessionG, {
       providerOptions: { "dsh:dsh-unrestricted:enabled": false }, // runtime is true
-      persistence: { version: 1, data: { sessionId: resumeId } },
+      persistence: migrated,
     });
   });
   await sleep(200);
@@ -1248,10 +1261,12 @@ process.on("exit", () => {
   // a runtime `true` is not a divergence, and printing it as one would put a
   // false line on every reopen.
   const sessionH = `settings-h-${Date.now()}`;
+  await conn.send({ type: "session.close", sessionId: sessionG });
+  await until(event => event.type === "session.closed" && event.sessionId === sessionG, "session G closed");
   const matchingStderr = await captureStderr(async () => {
     await open(sessionH, {
       providerOptions: { "dsh:dsh-unrestricted:enabled": "on" }, // runtime is true
-      persistence: { version: 1, data: { sessionId: `settings-resume-${Date.now()}` } },
+      persistence: migrated,
     });
   });
   check(

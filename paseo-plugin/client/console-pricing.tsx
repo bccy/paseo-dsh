@@ -45,14 +45,11 @@ import {
   PRICING_CATALOG_SCHEMA_VERSION,
   convertCurrency,
   exchangeRateSchema,
-  matchAntigravityReferenceEntry,
-  matchReferenceEntry,
   modelRatesSchema,
   normalizeModelKey,
   pricingGetRpc,
   pricingSyncRpc,
   pricingUpdateRpc,
-  resolvePricingKey,
   stripProviderPrefix,
   suggestClosestPricing,
   type Currency,
@@ -78,6 +75,44 @@ const NARROW_WIDTH_PX = 480;
 const INITIAL_VISIBLE_ROWS = 50;
 const BACKGROUND_SYNC_POLL_MS = 1_500;
 const MAX_BACKGROUND_SYNC_POLLS = 20;
+
+const pendingWrites = new WeakMap<PluginClientContext, Promise<void>>();
+
+export async function readPricing(client: PluginClientContext): Promise<PricingState> {
+  const pending = pendingWrites.get(client);
+  if (pending) await pending;
+  return client.rpc(pricingGetRpc, {});
+}
+
+export function updatePricing(client: PluginClientContext, input: PricingUpdateInput) {
+  const pending = pendingWrites.get(client);
+  const send = async () => client.rpc(pricingUpdateRpc, input);
+  const result = pending ? pending.then(send) : send();
+  const clear = () => {
+    if (pendingWrites.get(client) === done) pendingWrites.delete(client);
+  };
+  const done = result.then(clear, clear);
+  pendingWrites.set(client, done);
+  return result;
+}
+
+export function pricingReadOnly(state: PricingState) {
+  return Boolean((state.recoveredFromCorruption || state.readError) && !state.corruptBackupPath);
+}
+
+export function pricingWarning(state: PricingState | null, locale: string): string | null {
+  if (!state || (!state.recoveredFromCorruption && !state.readError)) return null;
+  const backup = state.corruptBackupPath;
+  const detail = state.readError ? ` ${state.readError}` : "";
+  if (locale === "zh-CN") {
+    return `单价配置读取失败，曾回退到默认值。${detail}\n${backup
+      ? `原文件已备份至 ${backup}。如需恢复原单价，请核对备份并重新填写。`
+      : "备份失败，已暂停保存。请先修复或移走原文件，再重新加载配置。"}`;
+  }
+  return `Pricing could not be read. Defaults were loaded.${detail}\n${backup
+    ? `Original backed up to ${backup}. Review the backup and re-enter any rates you want to restore.`
+    : "Backup failed. Saving is disabled. Repair or move the original file and reload pricing."}`;
+}
 
 export interface PricingDialogProps {
   visible: boolean;
@@ -622,21 +657,58 @@ interface RateDraft {
   longCached: string;
   longCacheWrite: string;
   longOutput: string;
+  tierSource?: string;
+  contextTiers?: ModelRates["contextTiers"];
 }
 
-function draftFromRates(rates: ModelRates | null, fallbackCurrency: Currency): RateDraft {
+type DraftChange = RateDraft | ((current: RateDraft) => RateDraft);
+type RowChange = RateDraft | null | ((current: RateDraft | undefined) => RateDraft);
+
+function hasHiddenTiers(draft: RateDraft) {
+  return draft.hasLongTier && (draft.contextTiers?.length ?? 0) > 1;
+}
+
+function changeRateCurrency(draft: RateDraft, currency: Currency, usdToCnyRate: number): RateDraft {
+  if (currency === draft.currency || hasHiddenTiers(draft)) return draft;
+  const convert = (raw: string) => {
+    const amount = Number(raw);
+    if (!raw.trim() || !Number.isFinite(amount) || amount < 0) return raw;
+    return String(convertCurrency(amount, draft.currency, currency, usdToCnyRate));
+  };
+  const base = {
+    currency,
+    input: convert(draft.input),
+    cached: convert(draft.cached),
+    cacheWrite: convert(draft.cacheWrite),
+    output: convert(draft.output),
+  };
+  if (!draft.hasLongTier) return { ...draftFromRates(null, currency), ...base };
+  return {
+    ...draft,
+    ...base,
+    longInput: convert(draft.longInput),
+    longCached: convert(draft.longCached),
+    longCacheWrite: convert(draft.longCacheWrite),
+    longOutput: convert(draft.longOutput),
+  };
+}
+
+function draftFromRates(rates: ModelRates | null, fallbackCurrency: Currency, tierSource?: string): RateDraft {
+  const first = rates?.contextTiers?.[0];
   return {
     currency: rates?.currency ?? fallbackCurrency,
     input: fmtInputNumber(rates?.input),
     cached: fmtInputNumber(rates?.cached),
     cacheWrite: fmtInputNumber(rates?.cacheWrite),
     output: fmtInputNumber(rates?.output),
-    hasLongTier: Boolean(rates?.longContextThreshold),
-    longThreshold: fmtInputNumber(rates?.longContextThreshold),
-    longInput: fmtInputNumber(rates?.longInput),
-    longCached: fmtInputNumber(rates?.longCached),
-    longCacheWrite: fmtInputNumber(rates?.longCacheWrite),
-    longOutput: fmtInputNumber(rates?.longOutput),
+    hasLongTier: Boolean(first || rates?.longContextThreshold),
+    longThreshold: fmtInputNumber(first?.threshold ?? rates?.longContextThreshold),
+    longInput: fmtInputNumber(first?.input ?? rates?.longInput),
+    longCached: fmtInputNumber(first?.cached ?? rates?.longCached),
+    longCacheWrite: fmtInputNumber(first ? first.cacheWrite : rates?.longCacheWrite),
+    longOutput: fmtInputNumber(first?.output ?? rates?.longOutput),
+    tierSource: first || rates?.longContextThreshold ? tierSource : undefined,
+    contextTiers: rates?.contextTiers,
   };
 }
 
@@ -686,6 +758,13 @@ function validateRateDraft(
       candidate.longCacheWrite = longCacheWrite.value;
     }
     candidate.longOutput = longOutput;
+    if (draft.contextTiers) {
+      candidate.contextTiers = [
+        { threshold, input: longInput, cached: longCached, output: longOutput,
+          ...(longCacheWrite.kind === "ok" ? { cacheWrite: longCacheWrite.value } : {}) },
+        ...draft.contextTiers.slice(1),
+      ];
+    }
   }
 
   const parsed = modelRatesSchema.safeParse(candidate);
@@ -718,9 +797,8 @@ function buildConvertedRatesPreview(
 
 function buildClientSyncedCatalog(state: PricingState | null): SyncedPricingCatalog | null {
   if (!state) return null;
-  const models: Record<string, SyncedCatalogEntry> = {};
-  const providerModels: Record<string, SyncedCatalogEntry> = {};
-  let count = 0;
+  const models: Record<string, SyncedCatalogEntry> = Object.create(null);
+  const providerModels: Record<string, SyncedCatalogEntry> = Object.create(null);
 
   for (const row of state.models) {
     if (!row.synced) continue;
@@ -733,9 +811,8 @@ function buildClientSyncedCatalog(state: PricingState | null): SyncedPricingCata
       provider,
       rates: row.synced,
     };
-    if (!(bareId in models)) {
+    if (normalizeModelKey(row.key) === bareId) {
       models[bareId] = entry;
-      count += 1;
     }
     if (row.syncedProvider) {
       const scoped = `${normalizeModelKey(row.syncedProvider)}/${bareId}`;
@@ -745,7 +822,7 @@ function buildClientSyncedCatalog(state: PricingState | null): SyncedPricingCata
     }
   }
 
-  if (count === 0) return null;
+  if (!Object.keys(models).length && !Object.keys(providerModels).length) return null;
   return {
     version: PRICING_CATALOG_SCHEMA_VERSION,
     source: state.sync.source || DEFAULT_PRICING_SYNC_SOURCE,
@@ -769,35 +846,21 @@ function resolveFocusTarget(
   const exactMatch = state.models.find((row) => normalizeModelKey(row.key) === normalized);
   if (exactMatch) return { key: exactMatch.key, syntheticRow: null };
 
-  const bare = stripProviderPrefix(normalized);
-  if (bare && bare !== normalized) {
-    const bareMatch = state.models.find((row) => normalizeModelKey(row.key) === bare);
-    if (bareMatch) return { key: bareMatch.key, syntheticRow: null };
-  }
-
-  const resolvedKey = resolvePricingKey(raw, undefined, state.overrides, syncedCatalog);
-  const resolvedMatch = state.models.find((row) => normalizeModelKey(row.key) === resolvedKey);
-  if (resolvedMatch) return { key: resolvedMatch.key, syntheticRow: null };
-
-  const syntheticKey = (
-    resolvedKey && resolvedKey !== "unknown" ? resolvedKey : normalized
-  ).slice(0, MAX_MODEL_KEY_LENGTH);
-  if (!syntheticKey) return { key: null, syntheticRow: null };
-
-  const matchedRef = matchReferenceEntry(raw) ?? matchAntigravityReferenceEntry(raw);
+  const synced = syncedCatalog?.providerModels[normalized];
+  const custom = Object.prototype.hasOwnProperty.call(state.overrides, normalized) ? state.overrides[normalized] : null;
   const suggestions = suggestClosestPricing(raw, syncedCatalog, 3);
   const syntheticRow: PricingModelRow = {
-    key: syntheticKey,
+    key: normalized,
     label: raw.slice(0, MAX_MODEL_KEY_LENGTH),
-    family: matchedRef?.family ?? null,
+    family: null,
     prefixes: [],
-    reference: matchedRef ? { ...matchedRef.rates } : null,
-    synced: null,
-    syncedProvider: null,
-    custom: null,
-    effective: matchedRef ? { ...matchedRef.rates } : null,
-    source: matchedRef ? "reference" : null,
-    note: matchedRef?.note ?? null,
+    reference: null,
+    synced: synced?.rates ?? null,
+    syncedProvider: synced?.provider ?? null,
+    custom,
+    effective: custom ?? synced?.rates ?? null,
+    source: custom ? "override" : synced ? "synced" : null,
+    note: null,
     seenLocally: true,
     ...(suggestions.length > 0 ? { suggestions } : {}),
   };
@@ -908,7 +971,7 @@ function RateFieldsEditor({
   defaultLongThreshold: number;
   disabled: boolean;
   narrow: boolean;
-  onChange(next: RateDraft): void;
+  onChange(next: DraftChange): void;
 }) {
   const sym = currencySymbol(draft.currency);
   const convertedPreview = buildConvertedRatesPreview(draft, displayCurrency, usdToCnyRate, locale);
@@ -916,36 +979,13 @@ function RateFieldsEditor({
 
   const toggleLongTier = () => {
     if (disabled) return;
-    const nextEnabled = !draft.hasLongTier;
-    if (nextEnabled && !draft.longThreshold && !draft.longInput && !draft.longOutput) {
-      const baseInput = parseRequiredRate(draft.input) ?? 0;
-      const baseCached = parseRequiredRate(draft.cached) ?? 0;
-      const baseOutput = parseRequiredRate(draft.output) ?? 0;
-      const baseCacheWrite = parseOptionalRate(draft.cacheWrite);
-      onChange({
-        ...draft,
-        hasLongTier: true,
-        longThreshold: String(defaultLongThreshold),
-        longInput: fmtCompactNumber(baseInput * 2),
-        longCached: fmtCompactNumber(baseCached * 2),
-        longCacheWrite:
-          baseCacheWrite.kind === "ok" ? fmtCompactNumber(baseCacheWrite.value * 2) : "",
-        longOutput: fmtCompactNumber(baseOutput * 1.5),
-      });
-      return;
-    }
-    onChange({
-      ...draft,
-      hasLongTier: nextEnabled,
-      ...(nextEnabled && !draft.longThreshold
-        ? { longThreshold: String(defaultLongThreshold) }
-        : {}),
-    });
+    onChange((current) => ({ ...current, hasLongTier: !current.hasLongTier }));
   };
 
+  const currencyLocked = disabled || hasHiddenTiers(draft);
   const currencyOptions = useMemo(
-    () => CURRENCY_OPTIONS.map((option) => ({ ...option, disabled })),
-    [disabled],
+    () => CURRENCY_OPTIONS.map((option) => ({ ...option, disabled: currencyLocked })),
+    [currencyLocked],
   );
 
   return (
@@ -967,7 +1007,7 @@ function RateFieldsEditor({
           options={currencyOptions}
           fullWidth={narrow}
           onChange={(currency) => {
-            if (!disabled) onChange({ ...draft, currency });
+            if (!currencyLocked) onChange((current) => changeRateCurrency(current, currency, usdToCnyRate));
           }}
         />
       </View>
@@ -981,7 +1021,7 @@ function RateFieldsEditor({
           placeholder="0"
           editable={!disabled}
           narrow={narrow}
-          onChangeText={(input) => onChange({ ...draft, input })}
+          onChangeText={(input) => onChange((current) => ({ ...current, input }))}
         />
         <RateInputField
           colors={colors}
@@ -991,7 +1031,7 @@ function RateFieldsEditor({
           placeholder="0"
           editable={!disabled}
           narrow={narrow}
-          onChangeText={(cached) => onChange({ ...draft, cached })}
+          onChangeText={(cached) => onChange((current) => ({ ...current, cached }))}
         />
         <RateInputField
           colors={colors}
@@ -1001,7 +1041,7 @@ function RateFieldsEditor({
           placeholder={copy.optionalPlaceholder}
           editable={!disabled}
           narrow={narrow}
-          onChangeText={(cacheWrite) => onChange({ ...draft, cacheWrite })}
+          onChangeText={(cacheWrite) => onChange((current) => ({ ...current, cacheWrite }))}
         />
         <RateInputField
           colors={colors}
@@ -1011,7 +1051,7 @@ function RateFieldsEditor({
           placeholder="0"
           editable={!disabled}
           narrow={narrow}
-          onChangeText={(output) => onChange({ ...draft, output })}
+          onChangeText={(output) => onChange((current) => ({ ...current, output }))}
         />
       </View>
 
@@ -1053,6 +1093,20 @@ function RateFieldsEditor({
             borderColor: colors.border,
           }}
         >
+          <Muted colors={colors} small>
+            {draft.tierSource
+              ? `${locale === "zh-CN" ? "阶梯初始值来源" : "Initial tier rates from"} · ${draft.tierSource}`
+              : locale === "zh-CN"
+                ? "请按实际报价填写阶梯阈值和单价。"
+                : "Enter the tier threshold and rates from your price list."}
+          </Muted>
+          {hasHiddenTiers(draft) ? (
+            <Muted colors={colors} small>
+              {locale === "zh-CN"
+                ? "这里只编辑第一档，保存时保留后续档位。关闭阶梯会移除所有档位。"
+                : "Only the first tier is editable. Saving keeps later tiers. Turning this off removes all tiers."}
+            </Muted>
+          ) : null}
           <View
             style={{
               flexDirection: narrow ? "column" : "row",
@@ -1068,7 +1122,7 @@ function RateFieldsEditor({
               editable={!disabled}
               narrow={narrow}
               integerOnly
-              onChangeText={(longThreshold) => onChange({ ...draft, longThreshold })}
+              onChangeText={(longThreshold) => onChange((current) => ({ ...current, longThreshold }))}
             />
             {parsedThreshold !== null ? (
               <Text
@@ -1093,7 +1147,7 @@ function RateFieldsEditor({
               placeholder="0"
               editable={!disabled}
               narrow={narrow}
-              onChangeText={(longInput) => onChange({ ...draft, longInput })}
+              onChangeText={(longInput) => onChange((current) => ({ ...current, longInput }))}
             />
             <RateInputField
               colors={colors}
@@ -1103,7 +1157,7 @@ function RateFieldsEditor({
               placeholder="0"
               editable={!disabled}
               narrow={narrow}
-              onChangeText={(longCached) => onChange({ ...draft, longCached })}
+              onChangeText={(longCached) => onChange((current) => ({ ...current, longCached }))}
             />
             <RateInputField
               colors={colors}
@@ -1113,7 +1167,7 @@ function RateFieldsEditor({
               placeholder={copy.optionalPlaceholder}
               editable={!disabled}
               narrow={narrow}
-              onChangeText={(longCacheWrite) => onChange({ ...draft, longCacheWrite })}
+              onChangeText={(longCacheWrite) => onChange((current) => ({ ...current, longCacheWrite }))}
             />
             <RateInputField
               colors={colors}
@@ -1123,7 +1177,7 @@ function RateFieldsEditor({
               placeholder="0"
               editable={!disabled}
               narrow={narrow}
-              onChangeText={(longOutput) => onChange({ ...draft, longOutput })}
+              onChangeText={(longOutput) => onChange((current) => ({ ...current, longOutput }))}
             />
           </View>
         </View>
@@ -1222,6 +1276,8 @@ function PricingModelRowCard({
   focused,
   narrow,
   globalBusy,
+  editedDraft,
+  setDraft,
   onToggle,
   onSave,
   onReset,
@@ -1236,23 +1292,16 @@ function PricingModelRowCard({
   focused: boolean;
   narrow: boolean;
   globalBusy: boolean;
+  editedDraft?: RateDraft;
+  setDraft(next: RowChange): void;
   onToggle(): void;
   onSave(rates: ModelRates, appliedLabel?: string): Promise<void>;
   onReset(): Promise<void>;
 }) {
-  const [draft, setDraft] = useState<RateDraft>(() =>
-    draftFromRates(row.effective, displayCurrency),
-  );
   const [busy, setBusy] = useState(false);
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const inFlightRef = useRef(false);
-
-  const effectiveFingerprint = JSON.stringify(row.effective ?? null);
-  useEffect(() => {
-    setDraft(draftFromRates(row.effective, displayCurrency));
-    setError("");
-  }, [effectiveFingerprint, displayCurrency, row.key]);
 
   const disabled = busy || globalBusy;
   const suggestions = row.suggestions ?? [];
@@ -1271,6 +1320,7 @@ function PricingModelRowCard({
   const summaryText = row.effective
     ? `${formatRatesSummary(row.effective)} ${copy.perMillionShort}`
     : copy.unpricedSummary;
+  const draft = editedDraft ?? draftFromRates(row.effective, displayCurrency, sourceBadge.label);
 
   const showKeySubtitle = normalizeModelKey(row.label) !== normalizeModelKey(row.key);
 
@@ -1314,7 +1364,8 @@ function PricingModelRowCard({
 
   const handleFillSuggestion = (suggestion: PricingSuggestion) => {
     if (disabled) return;
-    setDraft(draftFromRates(suggestion.rates, displayCurrency));
+    setDraft(draftFromRates(suggestion.rates, displayCurrency,
+      `${suggestion.source === "synced" ? copy.badgeSynced : copy.badgeReference} · ${suggestion.label}`));
     setError("");
   };
 
@@ -1335,7 +1386,7 @@ function PricingModelRowCard({
   };
 
   const handleCancel = () => {
-    setDraft(draftFromRates(row.effective, displayCurrency));
+    setDraft(null);
     setError("");
     onToggle();
   };
@@ -1699,7 +1750,7 @@ function PricingModelRowCard({
             disabled={disabled}
             narrow={narrow}
             onChange={(next) => {
-              setDraft(next);
+              setDraft(typeof next === "function" ? (current) => next(current ?? draft) : next);
               if (error) setError("");
             }}
           />
@@ -1781,6 +1832,7 @@ export function PricingDialog({
   const openSessionRef = useRef(0);
   const appliedFocusTokenRef = useRef<string | null>(null);
   const loadRequestIdRef = useRef(0);
+  const refreshRef = useRef<number | null>(null);
   const mutationInFlightRef = useRef(false);
   const mountedRef = useRef(true);
   const fallbackScrollRef = useRef<NativeScrollView | null>(null);
@@ -1788,10 +1840,23 @@ export function PricingDialog({
   const [state, setState] = useState<PricingState | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
-  const [mutating, setMutating] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const readOnly = state !== null && pricingReadOnly(state);
+  const editsDisabled = saving || readOnly || !state;
+  const warning = pricingWarning(state, locale);
   const [syncBusy, setSyncBusy] = useState(false);
 
-  const [rateInput, setRateInput] = useState(String(DEFAULT_USD_TO_CNY_RATE));
+  const [rateDraft, setRateDraft] = useState<string | null>(null);
+  const [rowDrafts, setRowDrafts] = useState(() => new Map<string, RateDraft>());
+  const editRow = useCallback((key: string, change: RowChange) => {
+    setRowDrafts((current) => {
+      const draft = typeof change === "function" ? change(current.get(key)) : change;
+      const next = new Map(current);
+      if (draft) next.set(key, draft);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
   const [rateError, setRateError] = useState("");
   const [rateBusy, setRateBusy] = useState(false);
 
@@ -1867,27 +1932,31 @@ export function PricingDialog({
 
   const loadState = useCallback(async () => {
     const requestId = ++loadRequestIdRef.current;
+    refreshRef.current = requestId;
     setLoading(true);
     setLoadError("");
     try {
-      const next = await client.rpc(pricingGetRpc, {});
-      if (loadRequestIdRef.current !== requestId) return;
+      const next = await readPricing(client);
+      if (!mountedRef.current || loadRequestIdRef.current !== requestId) return;
       setState(next);
-      setRateInput(String(next.usdToCnyRate));
-      setRateError("");
+      onUpdated?.(next);
     } catch (reason) {
-      if (loadRequestIdRef.current !== requestId) return;
+      if (!mountedRef.current || loadRequestIdRef.current !== requestId) return;
       setLoadError(errorMessage(reason, copy.loadFailed));
     } finally {
-      if (loadRequestIdRef.current === requestId) {
+      if (mountedRef.current && refreshRef.current === requestId) {
+        refreshRef.current = null;
         setLoading(false);
       }
     }
-  }, [client, copy.loadFailed]);
+  }, [client, copy.loadFailed, onUpdated]);
 
   useEffect(() => {
     if (!visible) {
       loadRequestIdRef.current += 1;
+      refreshRef.current = null;
+      setLoading(false);
+      setState(null);
       return;
     }
     void loadState();
@@ -1912,15 +1981,19 @@ export function PricingDialog({
 
     const pollOnce = async () => {
       if (cancelled || !mountedRef.current) return;
-      if (mutationInFlightRef.current) {
+      if (mutationInFlightRef.current || refreshRef.current !== null) {
         schedule();
         return;
       }
       attempts += 1;
       const requestId = ++loadRequestIdRef.current;
       try {
-        const next = await client.rpc(pricingGetRpc, {});
-        if (cancelled || !mountedRef.current || loadRequestIdRef.current !== requestId) return;
+        const next = await readPricing(client);
+        if (cancelled || !mountedRef.current) return;
+        if (loadRequestIdRef.current !== requestId) {
+          schedule();
+          return;
+        }
         setState(next);
         if (!next.sync.syncing) {
           onUpdated?.(next);
@@ -1946,29 +2019,34 @@ export function PricingDialog({
 
   const applyUpdate = useCallback(
     async (payload: PricingUpdateInput): Promise<PricingState> => {
-      if (mutationInFlightRef.current) {
+      if (!state || readOnly || mutationInFlightRef.current) {
         throw new Error(copy.saveFailed);
       }
       mutationInFlightRef.current = true;
-      setMutating(true);
+      setSaving(true);
       try {
         loadRequestIdRef.current += 1;
-        const next = await client.rpc(pricingUpdateRpc, payload);
+        const next = await updatePricing(client, payload);
         if (mountedRef.current) {
+          loadRequestIdRef.current += 1;
           setState(next);
-          setRateInput(String(next.usdToCnyRate));
-          setRateError("");
+          if (payload.usdToCnyRate !== undefined) {
+            setRateDraft(null);
+            setRateError("");
+          }
+          if (payload.key) editRow(payload.key, null);
+          if (payload.resetOverrides) setRowDrafts(new Map());
+          onUpdated?.(next);
         }
-        onUpdated?.(next);
         return next;
       } finally {
         mutationInFlightRef.current = false;
         if (mountedRef.current) {
-          setMutating(false);
+          setSaving(false);
         }
       }
     },
-    [client, copy.saveFailed, onUpdated],
+    [client, copy.saveFailed, onUpdated, state, readOnly, editRow],
   );
 
   const clientSyncedCatalog = useMemo(() => buildClientSyncedCatalog(state), [state]);
@@ -2025,6 +2103,7 @@ export function PricingDialog({
 
   const displayCurrency: Currency = state?.displayCurrency ?? "USD";
   const currentRate = state?.usdToCnyRate ?? DEFAULT_USD_TO_CNY_RATE;
+  const rateInput = rateDraft ?? String(currentRate);
   const parsedDraftRate = parseExchangeRateInput(rateInput);
   const rateDirty = state !== null && rateInput.trim() !== String(state.usdToCnyRate);
   const previewRate = parsedDraftRate ?? currentRate;
@@ -2066,8 +2145,8 @@ export function PricingDialog({
   );
 
   const displayCurrencyOptions = useMemo(
-    () => CURRENCY_OPTIONS.map((option) => ({ ...option, disabled: !state || mutating })),
-    [state, mutating],
+    () => CURRENCY_OPTIONS.map((option) => ({ ...option, disabled: editsDisabled })),
+    [editsDisabled],
   );
 
   const filterOptions = useMemo(() => {
@@ -2139,19 +2218,18 @@ export function PricingDialog({
   const renderedRows = canCollapseList ? visibleRows.slice(0, INITIAL_VISIBLE_ROWS) : visibleRows;
 
   const handleSyncNow = async () => {
-    if (!state || mutating || syncBusy || mutationInFlightRef.current) return;
+    if (editsDisabled || syncBusy || mutationInFlightRef.current) return;
     mutationInFlightRef.current = true;
-    setMutating(true);
+    setSaving(true);
     setSyncBusy(true);
     try {
       loadRequestIdRef.current += 1;
       const next = await client.rpc(pricingSyncRpc, { force: true });
       if (mountedRef.current) {
+        loadRequestIdRef.current += 1;
         setState(next);
-        setRateInput(String(next.usdToCnyRate));
-        setRateError("");
+        onUpdated?.(next);
       }
-      onUpdated?.(next);
       if (next.sync.lastError) {
         toast.error(copy.syncFailedToast(next.sync.lastError));
       } else {
@@ -2165,13 +2243,13 @@ export function PricingDialog({
       mutationInFlightRef.current = false;
       if (mountedRef.current) {
         setSyncBusy(false);
-        setMutating(false);
+        setSaving(false);
       }
     }
   };
 
   const handleToggleAutoSync = async () => {
-    if (!state || mutating || syncBusy) return;
+    if (editsDisabled || syncBusy) return;
     const nextEnabled = !state.autoSync;
     try {
       await applyUpdate({ autoSync: nextEnabled });
@@ -2182,7 +2260,7 @@ export function PricingDialog({
   };
 
   const handleCurrencyChange = async (nextCurrency: Currency) => {
-    if (!state || nextCurrency === state.displayCurrency || mutating) return;
+    if (editsDisabled || nextCurrency === state.displayCurrency) return;
     setRateError("");
     try {
       await applyUpdate({ displayCurrency: nextCurrency });
@@ -2195,7 +2273,7 @@ export function PricingDialog({
   };
 
   const handleSaveRate = async (overrideRate?: number) => {
-    if (!state || mutating) return;
+    if (editsDisabled) return;
     const candidate = overrideRate ?? parseExchangeRateInput(rateInput);
     if (candidate === null) {
       setRateError(copy.invalidExchangeRate(MIN_USD_TO_CNY_RATE, MAX_USD_TO_CNY_RATE));
@@ -2224,7 +2302,7 @@ export function PricingDialog({
   };
 
   const handleSubmitNew = async () => {
-    if (mutating) return;
+    if (editsDisabled) return;
     const key = normalizeModelKey(newKey);
     if (!key || key.length > MAX_MODEL_KEY_LENGTH) {
       setAddError(copy.invalidModelKey);
@@ -2252,7 +2330,7 @@ export function PricingDialog({
   };
 
   const handleResetAllOverrides = async () => {
-    if (mutating) return;
+    if (editsDisabled) return;
     setResetAllBusy(true);
     try {
       await applyUpdate({ resetOverrides: true });
@@ -2303,6 +2381,7 @@ export function PricingDialog({
       style={{ gap: space.lg }}
     >
       <Muted colors={colors}>{copy.subtitle}</Muted>
+      {warning ? <Callout colors={colors} tone="warning" title={warning} /> : null}
 
       {/* Official API Pricing Sync strip (models.dev) */}
       <Card colors={colors} style={{ padding: space.md, gap: space.sm + 2 }}>
@@ -2361,7 +2440,7 @@ export function PricingDialog({
             icon="RefreshCw"
             label={syncActive ? copy.syncingAction : copy.syncAction}
             loading={syncActive}
-            disabled={!state || mutating || syncActive}
+            disabled={editsDisabled || syncActive}
             style={narrow ? { width: "100%" } : { flexShrink: 0 }}
             onPress={() => void handleSyncNow()}
           />
@@ -2382,17 +2461,17 @@ export function PricingDialog({
           accessibilityRole="switch"
           accessibilityState={{
             checked: Boolean(state?.autoSync ?? true),
-            disabled: !state || mutating || syncActive,
+            disabled: editsDisabled || syncActive,
           }}
           accessibilityLabel={copy.syncAutoLabel}
-          disabled={!state || mutating || syncActive}
+          disabled={editsDisabled || syncActive}
           onPress={() => void handleToggleAutoSync()}
           style={{
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
             gap: space.sm,
-            opacity: !state || mutating || syncActive ? 0.55 : 1,
+            opacity: editsDisabled || syncActive ? 0.55 : 1,
           }}
         >
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
@@ -2507,9 +2586,9 @@ export function PricingDialog({
                   autoCapitalize="none"
                   autoCorrect={false}
                   value={rateInput}
-                  editable={!mutating && state !== null}
+                  editable={!editsDisabled}
                   onChangeText={(text) => {
-                    setRateInput(text);
+                    setRateDraft(text.trim() === String(currentRate) ? null : text);
                     if (rateError) setRateError("");
                   }}
                   onSubmitEditing={() => {
@@ -2545,17 +2624,29 @@ export function PricingDialog({
                 variant="primary"
                 label={copy.saveRate}
                 loading={rateBusy}
-                disabled={!rateDirty || (mutating && !rateBusy)}
+                disabled={!rateDirty || (editsDisabled && !rateBusy)}
                 style={narrow ? { flex: 1 } : undefined}
                 onPress={() => void handleSaveRate()}
               />
-              {state && state.usdToCnyRate !== DEFAULT_USD_TO_CNY_RATE ? (
+              {rateDraft !== null ? (
+                <Button
+                  colors={colors}
+                  size="sm"
+                  variant="ghost"
+                  label={copy.cancel}
+                  disabled={saving}
+                  onPress={() => {
+                    setRateDraft(null);
+                    setRateError("");
+                  }}
+                />
+              ) : state && state.usdToCnyRate !== DEFAULT_USD_TO_CNY_RATE ? (
                 <Button
                   colors={colors}
                   size="sm"
                   variant={narrow ? "secondary" : "ghost"}
                   label={copy.resetRate(DEFAULT_USD_TO_CNY_RATE)}
-                  disabled={mutating}
+                  disabled={editsDisabled}
                   style={narrow ? { flex: 1 } : undefined}
                   onPress={() => void handleSaveRate(DEFAULT_USD_TO_CNY_RATE)}
                 />
@@ -2599,7 +2690,7 @@ export function PricingDialog({
             icon="RefreshCw"
             label={copy.refresh}
             loading={loading && state !== null}
-            disabled={loading || mutating}
+            disabled={loading || saving}
             onPress={() => void loadState()}
           />
         </View>
@@ -2690,6 +2781,25 @@ export function PricingDialog({
           </View>
         ) : null}
 
+        {loadError ? (
+          <Callout
+            colors={colors}
+            tone="danger"
+            icon="CircleAlert"
+            title={loadError}
+            action={
+              <Button
+                colors={colors}
+                size="sm"
+                variant="secondary"
+                icon="RefreshCw"
+                label={copy.retry}
+                disabled={loading || saving}
+                onPress={() => void loadState()}
+              />
+            }
+          />
+        ) : null}
         {loading && !state ? (
           <View
             style={{
@@ -2703,24 +2813,7 @@ export function PricingDialog({
             <ActivityIndicator size="small" color={colors.accent} />
             <Muted colors={colors}>{copy.loading}</Muted>
           </View>
-        ) : loadError && !state ? (
-          <Callout
-            colors={colors}
-            tone="danger"
-            icon="CircleAlert"
-            title={loadError}
-            action={
-              <Button
-                colors={colors}
-                size="sm"
-                variant="secondary"
-                icon="RefreshCw"
-                label={copy.retry}
-                onPress={() => void loadState()}
-              />
-            }
-          />
-        ) : visibleRows.length === 0 ? (
+        ) : !state ? null : visibleRows.length === 0 ? (
           <View style={{ paddingVertical: space.md, gap: space.sm, alignItems: "flex-start" }}>
             <Muted colors={colors}>
               {effectiveFilter !== "catalog" && trimmedSearch.length > 0 && catalogSearchMatches > 0
@@ -2756,9 +2849,6 @@ export function PricingDialog({
           </View>
         ) : (
           <View style={{ gap: space.sm }}>
-            {loadError ? (
-              <Callout colors={colors} tone="danger" icon="CircleAlert" title={loadError} />
-            ) : null}
             {renderedRows.map((row) => (
               <PricingModelRowCard
                 key={row.key}
@@ -2771,7 +2861,9 @@ export function PricingDialog({
                 expanded={expandedKey === row.key}
                 focused={focusTarget.key === row.key}
                 narrow={narrow}
-                globalBusy={mutating}
+                globalBusy={editsDisabled}
+                editedDraft={rowDrafts.get(row.key)}
+                setDraft={(next) => editRow(row.key, next)}
                 onToggle={() =>
                   setExpandedKey((current) => (current === row.key ? null : row.key))
                 }
@@ -2874,7 +2966,7 @@ export function PricingDialog({
               autoCapitalize="none"
               autoCorrect={false}
               value={newKey}
-              editable={!addBusy && !mutating}
+              editable={!addBusy && !editsDisabled}
               onChangeText={(text) => {
                 setNewKey(text);
                 if (addError) setAddError("");
@@ -2914,10 +3006,11 @@ export function PricingDialog({
                       key={`${candidate.source}:${candidate.id}`}
                       accessibilityRole="button"
                       accessibilityLabel={copy.fillSuggestionLabel(candidate.label)}
-                      disabled={addBusy || mutating}
+                      disabled={addBusy || editsDisabled}
                       onPress={(event) => {
                         event?.stopPropagation?.();
-                        setNewDraft(draftFromRates(candidate.rates, displayCurrency));
+                        setNewDraft(draftFromRates(candidate.rates, displayCurrency,
+                          `${candidate.source === "synced" ? copy.badgeSynced : copy.badgeReference} · ${candidate.label}`));
                         if (addError) setAddError("");
                       }}
                       style={(state) => ({
@@ -2942,7 +3035,7 @@ export function PricingDialog({
                                   ? 0.1
                                   : 0.06,
                               ),
-                        opacity: addBusy || mutating ? 0.5 : 1,
+                        opacity: addBusy || editsDisabled ? 0.5 : 1,
                       })}
                     >
                       {index === 0 ? (
@@ -2975,7 +3068,7 @@ export function PricingDialog({
             displayCurrency={displayCurrency}
             usdToCnyRate={currentRate}
             defaultLongThreshold={DEFAULT_LONG_CONTEXT_THRESHOLD}
-            disabled={addBusy || mutating}
+            disabled={addBusy || editsDisabled}
             narrow={narrow}
             onChange={(next) => {
               setNewDraft(next);
@@ -3006,7 +3099,7 @@ export function PricingDialog({
               icon="Check"
               label={copy.save}
               loading={addBusy}
-              disabled={mutating && !addBusy}
+              disabled={editsDisabled && !addBusy}
               onPress={() => void handleSubmitNew()}
             />
           </View>
@@ -3026,7 +3119,7 @@ export function PricingDialog({
             variant="secondary"
             icon="Plus"
             label={copy.addModel}
-            disabled={!state || mutating}
+            disabled={editsDisabled}
             onPress={handleOpenAddForm}
           />
           {state?.hasCustomOverrides ? (
@@ -3036,7 +3129,7 @@ export function PricingDialog({
               variant="ghost"
               icon="RotateCcw"
               label={copy.resetAllOverrides}
-              disabled={mutating || confirmResetAll}
+              disabled={editsDisabled || confirmResetAll}
               onPress={() => setConfirmResetAll(true)}
             />
           ) : null}
@@ -3046,7 +3139,7 @@ export function PricingDialog({
             size="sm"
             variant="ghost"
             label={copy.close}
-            disabled={mutating}
+            disabled={saving}
             onPress={onClose}
           />
         </View>
@@ -3061,7 +3154,7 @@ export function PricingDialog({
         title={copy.title}
         icon={<SafeIcon name="Coins" size={18} color={colors.accent} />}
         onOpenChange={(open) => {
-          if (!open && !mutating) onClose();
+          if (!open && !saving) onClose();
         }}
       >
         <HostModal.Content>{body}</HostModal.Content>
@@ -3076,7 +3169,7 @@ export function PricingDialog({
       transparent
       animationType="fade"
       onRequestClose={() => {
-        if (!mutating) onClose();
+        if (!saving) onClose();
       }}
     >
       <View
@@ -3126,7 +3219,7 @@ export function PricingDialog({
               variant="ghost"
               icon="X"
               accessibilityLabel={copy.close}
-              disabled={mutating}
+              disabled={saving}
               onPress={onClose}
             />
           </View>

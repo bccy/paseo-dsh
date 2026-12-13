@@ -85,8 +85,9 @@ export function parseCmdline(ctx, program) { program._action(); }
 import { appendFileSync } from 'node:fs';
 const log = process.env.BRIDGE_ENTRY_CALL_LOG;
 const record = (entry) => { if (log !== undefined && log !== '') appendFileSync(log, JSON.stringify(entry) + '\\n'); };
+export let failTransport;
 export class PaseoTransport {
-  constructor(stdin, stdout) { this.stdin = stdin; this.stdout = stdout; this.handler = null; }
+  constructor(stdin, stdout, options) { this.stdin = stdin; this.stdout = stdout; this.handler = null; failTransport = options?.onFailure; }
   onRequest(handler) { this.handler = handler; }
   start() { this.started = true; }
   close() {}
@@ -390,6 +391,20 @@ check(
   readCalls().filter((call) => call.method === 'transport.notify').length === 0,
   JSON.stringify(readCalls()),
 );
+
+const { failTransport } = await import(stubs.transport);
+const exit = process.exit;
+const shutdown = [];
+try {
+  ctx.root.fiber.dispose = () => { shutdown.push("disposed"); };
+  process.exit = code => { shutdown.push(code); };
+  failTransport?.(new Error("output closed"));
+  failTransport?.(new Error("duplicate output error"));
+  await new Promise(resolve => setImmediate(resolve));
+  check("broken output disposes the runtime and exits once", JSON.stringify(shutdown) === '["disposed",1]', JSON.stringify(shutdown));
+} finally {
+  process.exit = exit;
+}
 
 for (const disposer of effectDisposers.reverse()) {
   try {

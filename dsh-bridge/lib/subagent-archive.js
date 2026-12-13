@@ -81,7 +81,7 @@ export function registerSubagentArchiveTool(ctx) {
           running: {
             type: 'array',
             required: true,
-            description: 'Live children skipped because their turn is still running.',
+            description: 'Sessions skipped for active turns, descendants, jobs or schedules.',
             items: { type: 'string' },
           },
           failed: {
@@ -122,14 +122,14 @@ export function registerSubagentArchiveTool(ctx) {
         throw new Error('archive_subagents: this DSH runtime composes no workspace registry');
       }
       const archivedIds = new Set([...registry.archivedSessionIds].map(String));
-
-      /** @type {Array<{ id: string }>} */
-      let candidates;
+      const failures = new Map();
+      const parents = new Map();
       if (scope === 'all') {
         const headers = await registry.listStoredHeaders();
-        candidates = headers
-          .filter((header) => header.origin === 'subagent' && header.parentSession !== undefined)
-          .map((header) => ({ id: String(header.id) }));
+        for (const header of headers) {
+          if (header.origin !== 'subagent' || header.parentSession === undefined) continue;
+          parents.set(String(header.id), String(header.parentSession));
+        }
       } else {
         const subagents = ctx.get('subagents');
         if (subagents === undefined) {
@@ -137,64 +137,69 @@ export function registerSubagentArchiveTool(ctx) {
         }
         const sessionId = String(exec.agent.session.header.id);
         const listing = await subagents.listDescendants(sessionId);
-        candidates = listing
-          .filter((row) => row.kind === 'child')
-          .map((row) => ({ id: String(row.id) }));
+        for (const row of listing) {
+          const id = String(row.id);
+          if (row.kind === 'diagnostic') {
+            failures.set(id, row.reason === 'unsupported'
+              ? 'unsupported subagent mode'
+              : `${row.reason} catalog, branch not traversed`);
+          } else if (row.kind !== 'child') {
+            throw new Error(`archive_subagents: unknown catalog row ${row.kind}`);
+          }
+          parents.set(id, String(row.parentId ?? sessionId));
+        }
       }
 
-      // Deduplicate before bucketing: `listDescendants` can reach the same child
-      // through more than one parent path, and the archive set is a flat list.
-      const seen = new Set();
-      const pending = [];
-      const alreadyArchived = [];
-      for (const candidate of candidates) {
-        if (seen.has(candidate.id)) continue;
-        seen.add(candidate.id);
-        (archivedIds.has(candidate.id) ? alreadyArchived : pending).push(candidate.id);
+      const candidates = [...parents.keys()].filter((id) => !failures.has(id));
+      const remaining = new Map();
+      for (const parent of parents.values()) {
+        if (parents.has(parent)) remaining.set(parent, (remaining.get(parent) ?? 0) + 1);
       }
-
-      // Skip turning children: `stopActivity` would interrupt their in-flight
-      // turn, and archiving something the user is still watching is not what
-      // "archive finished subagents" means.
-      //
-      // The live state is `Agent.status`, the lifecycle field DSH exposes on the
-      // bare Agent (`'idle' | 'running'`, dsh-agent runtime-types). There is no
-      // snapshot accessor on that object, so the previous
-      // `live.session.getSnapshot?.().running` silently evaluated to `false` for
-      // every child: this guard never fired, and a running child was archived —
-      // `stopActivity` stopping its turn — while the report claimed it had been
-      // skipped.
+      const ready = [...parents.keys()].filter((id) => !remaining.has(id));
       const agents = ctx.get('agents');
-      const running = [];
-      const targets = [];
-      for (const id of pending) {
-        const live = agents?.get?.(id);
-        (live?.status === 'running' ? running : targets).push(id);
-      }
-
-      const archived = [];
-      const failed = [];
-      if (dryRun) {
-        archived.push(...targets);
-      } else {
-        for (const id of targets) {
+      const busy = new Set();
+      const archived = new Set();
+      for (const id of ready) {
+        if (!failures.has(id) && !archivedIds.has(id) && !busy.has(id)) {
           try {
-            await registry.archiveSession(id, { stopActivity: true });
-            archived.push(id);
+            if (agents?.get?.(id)?.status === 'running') {
+              busy.add(id);
+            } else if (dryRun) {
+              const activity = await ctx.waterfall('workspace/session-activity', { sessionId: id }, () => Promise.resolve([]));
+              if (!Array.isArray(activity)) throw new Error('workspace/session-activity did not return a list');
+              if (activity.length > 0) busy.add(id);
+              else archived.add(id);
+            } else {
+              await registry.archiveSession(id);
+              archived.add(id);
+            }
           } catch (error) {
-            failed.push({ sessionId: id, error: error instanceof Error ? error.message : String(error) });
+            if (error?.name === 'WorkspaceActiveSessionError') busy.add(id);
+            else failures.set(id, error instanceof Error ? error.message : String(error));
           }
         }
+        const parent = parents.get(id);
+        if (!remaining.has(parent)) continue;
+        if (failures.has(id) && !failures.has(parent)) failures.set(parent, `cannot archive failed branch ${id}`);
+        if (busy.has(id)) busy.add(parent);
+        const count = remaining.get(parent) - 1;
+        if (count === 0) {
+          remaining.delete(parent);
+          ready.push(parent);
+        } else remaining.set(parent, count);
+      }
+      for (const id of remaining.keys()) {
+        if (!failures.has(id)) failures.set(id, 'cyclic subagent lineage');
       }
 
       return {
         scope,
         dryRun,
         total: candidates.length,
-        archived,
-        alreadyArchived,
-        running,
-        failed,
+        archived: candidates.filter((id) => archived.has(id)),
+        alreadyArchived: candidates.filter((id) => archivedIds.has(id) && !failures.has(id)),
+        running: candidates.filter((id) => busy.has(id) && !failures.has(id) && !archivedIds.has(id)),
+        failed: Array.from(failures, ([sessionId, error]) => ({ sessionId, error })),
       };
     },
   }));

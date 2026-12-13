@@ -136,6 +136,7 @@ interface CachedLog {
 
 interface CachedInboxFile {
   mtimeMs: number;
+  ctimeMs: number;
   size: number;
   sender: string | null;
   at: string | null;
@@ -721,7 +722,11 @@ export class SubagentReader {
   private readonly logs = new Map<string, CachedLog>();
   private readonly toolSummariesCache = new Map<string, CachedToolSummaries>();
   private readonly listCache = new Map<string, { at: number; hasCost: boolean; value: SubagentList }>();
-  private readonly inboxCache = new Map<string, { dirMtimeMs: number; files: Map<string, CachedInboxFile> }>();
+  private readonly inboxCache = new Map<string, {
+    dirMtimeMs: number;
+    names: string[];
+    files: Map<string, CachedInboxFile>;
+  }>();
   private readonly firstSeenDescriptor = new Map<string, number>();
   private readonly agents: ContextReader;
   private readonly cliDir: string;
@@ -1030,18 +1035,23 @@ export class SubagentReader {
       }
     };
     const cachedInbox = this.inboxCache.get(conversationId);
-    if (cachedInbox && cachedInbox.dirMtimeMs === dirStat.mtimeMs) {
-      for (const file of cachedInbox.files.values()) remember(file);
+    const names = cachedInbox?.dirMtimeMs === dirStat.mtimeMs
+      ? cachedInbox.names
+      : await fs.readdir(dir).catch(() => null);
+    if (!names) {
+      this.inboxCache.delete(conversationId);
       return result;
     }
-    const names = await fs.readdir(dir).catch(() => [] as string[]);
     const nextFiles = new Map<string, CachedInboxFile>();
     for (const name of names) {
       if (!name.endsWith(".json") || name === "read.json") continue;
       const stat = await fs.lstat(path.join(dir, name)).catch(() => null);
       if (!stat?.isFile() || stat.isSymbolicLink()) continue;
       const prevCached = cachedInbox?.files.get(name);
-      if (prevCached && prevCached.mtimeMs === stat.mtimeMs && prevCached.size === stat.size) {
+      if (
+        prevCached && prevCached.mtimeMs === stat.mtimeMs &&
+        prevCached.ctimeMs === stat.ctimeMs && prevCached.size === stat.size
+      ) {
         nextFiles.set(name, prevCached);
         remember(prevCached);
         continue;
@@ -1055,7 +1065,7 @@ export class SubagentReader {
         const sender = typeof message.sender === "string" && typeof message.content === "string" ? message.sender : null;
         const at = typeof message.timestamp === "string" ? message.timestamp : null;
         const content = typeof message.content === "string" ? message.content : "";
-        const file: CachedInboxFile = { mtimeMs: stat.mtimeMs, size: stat.size, sender, at, content };
+        const file: CachedInboxFile = { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, sender, at, content };
         nextFiles.set(name, file);
         remember(file);
       } catch {
@@ -1063,7 +1073,7 @@ export class SubagentReader {
       }
     }
     this.inboxCache.delete(conversationId);
-    this.inboxCache.set(conversationId, { dirMtimeMs: dirStat.mtimeMs, files: nextFiles });
+    this.inboxCache.set(conversationId, { dirMtimeMs: dirStat.mtimeMs, names, files: nextFiles });
     while (this.inboxCache.size > MAX_INBOX_CACHE) {
       const oldest = this.inboxCache.keys().next().value;
       if (oldest) this.inboxCache.delete(oldest);
@@ -1307,6 +1317,13 @@ export class SubagentReader {
     return { summaries, swarmTitle };
   }
 
+  private async currentRoot(paseo: PaseoApi, agentId: string) {
+    const info = await this.agents.conversationOf(paseo, agentId, { fresh: true });
+    const cached = this.listCache.get(agentId);
+    if (cached && cached.value.conversationId !== (info?.conversationId ?? null)) this.forget(agentId);
+    return info;
+  }
+
   async list(
     paseo: PaseoApi,
     agentId: string,
@@ -1314,7 +1331,7 @@ export class SubagentReader {
   ): Promise<SubagentList> {
     const { budget, expectedConversationId, skipCost = false } =
       options && "dirsLeft" in options ? { budget: options } : options ?? {};
-    const info = await this.agents.conversationOf(paseo, agentId);
+    const info = await this.currentRoot(paseo, agentId);
     const conversationId = info?.conversationId ?? null;
     if (expectedConversationId && expectedConversationId !== conversationId) {
       return { conversationId, swarmTitle: null, subagents: [] };
@@ -1329,10 +1346,13 @@ export class SubagentReader {
       this.rememberList(agentId, cached);
       return cached.value;
     }
-    if (cached && (!skipCost || Date.now() - cached.at >= 2500)) this.listCache.delete(agentId);
     const value: SubagentList = { conversationId, swarmTitle: null, subagents: [] };
     if (conversationId) {
       const collected = await this.collect(conversationId, 1, info?.closed ?? false, skipCost);
+      const latest = await this.currentRoot(paseo, agentId);
+      if (latest?.conversationId !== conversationId) {
+        return { conversationId: latest?.conversationId ?? null, swarmTitle: null, subagents: [] };
+      }
       value.subagents = collected.summaries;
       value.swarmTitle = collected.swarmTitle;
     }
@@ -1384,20 +1404,16 @@ export class SubagentReader {
   ): Promise<SubagentDetail> {
     const list = await this.list(paseo, agentId);
     const summary = list.subagents.find((subagent) => subagent.id === subagentId) ?? null;
+    const empty: SubagentDetail = { summary: null, entries: [], report: null, artifacts: [], truncated: false, totalEntries: 0 };
     // Only conversations this agent created can be read through it.
-    if (
-      !summary ||
-      !list.conversationId ||
-      !(await this.isVerifiedChild(paseo, agentId, subagentId, undefined, list.conversationId, list))
-    ) {
-      return { summary: null, entries: [], report: null, artifacts: [], truncated: false, totalEntries: 0 };
-    }
+    if (!summary || !this.belongsToRoot(list, subagentId)) return empty;
     const [log, inbox, artifacts, boardPosts] = await Promise.all([
       this.rows(subagentId),
       this.reports(summary.parentId),
       listArtifacts(this.cliDir, subagentId),
       summary.origin === "swarm" ? readSwarmBoard(this.cliDir, summary.parentId) : Promise.resolve([] as BoardPost[]),
     ]);
+    if ((await this.currentRoot(paseo, agentId))?.conversationId !== list.conversationId) return empty;
     const rows = log?.rows ?? [];
     const entries: TranscriptEntry[] = [];
     const open: TranscriptEntry["tools"] = [];
@@ -1496,7 +1512,7 @@ export class SubagentReader {
   }> {
     if (!UUID.test(subagentId)) throw new Error("Invalid subagent id.");
     const list = await this.list(paseo, agentId);
-    if (!list.subagents.some((subagent) => subagent.id === subagentId)) {
+    if (!this.belongsToRoot(list, subagentId)) {
       throw new Error("That subagent does not belong to this agent.");
     }
     const root = brainDir(this.cliDir, subagentId);
@@ -1504,6 +1520,9 @@ export class SubagentReader {
     const kind = classifyArtifactKind(cleaned);
     const limit = kind === "image" ? MAX_IMAGE_BYTES : kind === "binary" ? 0 : MAX_ARTIFACT_BYTES;
     const result = await readSafeRelativeFile(root, segments, limit, { rejectIfTooLarge: kind === "image" });
+    if ((await this.currentRoot(paseo, agentId))?.conversationId !== list.conversationId) {
+      throw new Error("That subagent does not belong to this agent.");
+    }
     if (kind === "image") {
       if (result.tooLarge) {
         return {
@@ -1564,9 +1583,19 @@ export class SubagentReader {
    * commands with different summaries are dropped instead of mislabeling new commands.
    */
   async toolSummaries(paseo: PaseoApi, agentId: string): Promise<ToolSummaries> {
-    const conversationId = await this.agents.conversationId(paseo, agentId);
-    if (!conversationId) return { byCommand: {}, prefixes: [] };
+    const rootId = async () => typeof this.agents.conversationOf === "function"
+      ? (await this.currentRoot(paseo, agentId))?.conversationId
+      : this.agents.conversationId(paseo, agentId);
+    const conversationId = await rootId();
+    const empty = { byCommand: {}, prefixes: [] };
+    if (!conversationId) return empty;
+    const summaries = await this.readToolSummaries(conversationId);
+    if (await rootId() === conversationId) return summaries;
+    this.toolSummariesCache.delete(conversationId);
+    return empty;
+  }
 
+  private async readToolSummaries(conversationId: string): Promise<ToolSummaries> {
     const fullFile = fullLogPath(this.cliDir, conversationId);
     const fullStat = await fs.stat(fullFile).catch(() => null);
     if (fullStat?.isFile()) {
@@ -1621,11 +1650,16 @@ export class SubagentReader {
     expectedConversationId?: string,
     prelisted?: SubagentList,
   ): Promise<boolean> {
-    const rootId = (await this.agents.conversationOf(paseo, agentId))?.conversationId;
-    if (!rootId || childConversationId.toLowerCase() === rootId.toLowerCase()) return false;
-    if (expectedConversationId && expectedConversationId.toLowerCase() !== rootId.toLowerCase()) return false;
     const listed = prelisted ?? (await this.list(paseo, agentId));
-    if (!listed.conversationId || listed.conversationId.toLowerCase() !== rootId.toLowerCase()) return false;
+    if (!this.belongsToRoot(listed, childConversationId)) return false;
+    const rootId = (await this.currentRoot(paseo, agentId))?.conversationId;
+    if (!rootId || listed.conversationId?.toLowerCase() !== rootId.toLowerCase()) return false;
+    return !expectedConversationId || expectedConversationId.toLowerCase() === rootId.toLowerCase();
+  }
+
+  private belongsToRoot(listed: SubagentList, childConversationId: string): boolean {
+    const rootId = listed.conversationId;
+    if (!rootId || childConversationId.toLowerCase() === rootId.toLowerCase()) return false;
     const rootLower = rootId.toLowerCase();
     const byId = new Map(listed.subagents.map((entry) => [entry.id.toLowerCase(), entry]));
     let cursor = childConversationId.toLowerCase();
@@ -1637,7 +1671,7 @@ export class SubagentReader {
       chain.push(entry);
       cursor = entry.parentId.toLowerCase();
     }
-    return (await this.agents.conversationOf(paseo, agentId))?.conversationId?.toLowerCase() === rootLower;
+    return true;
   }
 
   forget(agentId: string): void {

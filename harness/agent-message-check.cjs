@@ -10,13 +10,6 @@
  * message from another agent, which is exactly the kind of silent degradation
  * this repo asserts against.
  *
- * The head is asserted as `label · summary`: the event ("Agent finished") then
- * the sender, which is the shape the protocol's own display model produces
- * (`buildAgentMessageDisplay`: `displayName` = event, `summary` = sender). The
- * English event labels are compared against that model instead of a hand-copied
- * list, so a reworded catalog there fails here; the Chinese labels, the sender
- * fallbacks and every degradation path are pinned by hand.
- *
  * One degradation used to be a host defect, not a payload one: Paseo 0.12's app
  * dropped `agentMessage` while rebuilding tool-call items for a plugin
  * transformer (FIELD-NOTES #64), so `index.client.tsx` handed those rows back to
@@ -131,6 +124,7 @@ try {
 }
 const buildAgentMessageDisplay =
   protocolPresentation === null ? undefined : protocolPresentation.buildAgentMessageDisplay;
+const convertNotification = protocolPresentation?.legacyAgentNotificationToolCall;
 
 /** The exact shape 0.12's daemon hands the client (`projectAgentMessage`). */
 function agentRow(agentMessage, detail) {
@@ -197,7 +191,7 @@ console.log("the five events are labelled from the protocol's own model");
 {
   check(
     "the protocol's agent-message presentation is loadable",
-    typeof buildAgentMessageDisplay === "function",
+    typeof buildAgentMessageDisplay === "function" || typeof convertNotification === "function",
     protocolPresentation === null ? "require failed" : typeof buildAgentMessageDisplay,
   );
   equal(
@@ -224,6 +218,18 @@ console.log("the five events are labelled from the protocol's own model");
 
     setLocale("en");
     const english = toolCallData(agentRow(message), "complete");
+    if (typeof convertNotification === "function") {
+      const converted = convertNotification(message);
+      if (event === "message") {
+        equal("the current protocol preserves peer message metadata", converted, null);
+        equal("peer message keeps its sender and text", [english.summary, english.body], [message.sender.title, message.text]);
+      } else {
+        const current = toolCallData({ ...converted, status: "completed", error: null }, "complete");
+        equal(`${event}: legacy and current protocol notifications agree`,
+          [current.label, current.summary, current.body],
+          [english.label, message.sender.title, message.text]);
+      }
+    }
     if (display !== undefined) {
       equal(`${event} (en): the protocol's display name`, english.label, display.displayName);
       equal(`${event} (en): the protocol's summary (the sender)`, english.summary, display.summary);
@@ -233,13 +239,7 @@ console.log("the five events are labelled from the protocol's own model");
     setLocale("zh-CN");
     const chinese = toolCallData(agentRow(message), "complete");
     equal(`${event} (zh): a pinned Chinese label`, chinese.label, ZH_EVENT_LABELS[event]);
-    if (display !== undefined) {
-      check(
-        `${event} (zh) is translated, not copied from English`,
-        chinese.label !== display.displayName,
-        chinese.label,
-      );
-    }
+    check(`${event} has a localized label`, chinese.label !== english.label, chinese.label);
   }
   setLocale(undefined);
 }

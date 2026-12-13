@@ -133,11 +133,12 @@ const en = {
     migrateHeading: "Migrate agents",
     migrateTarget: "Target account",
     migrateMode: "Migration mode",
-    migrateModeAfterTurn: "Switch on next session open",
+    migrateModeAfterTurn: "Wait for running turns",
     migrateModeAfterTurnHint:
-      "Long-lived open sessions stay on the current account until reopened; choose “Switch immediately” to move now.",
-    migrateModeIdleOnly: "Closed agents only",
+      "Idle agents switch now. Running agents switch after their current turn.",
+    migrateModeIdleOnly: "Idle agents only",
     migrateModeNow: "Switch immediately",
+    migrateInterruptAck: "I confirm that switching accounts now may interrupt running turns on this account.",
     migrateAction: "Migrate",
     migrateNoTarget: "No other signed-in account available.",
     migrateDone:

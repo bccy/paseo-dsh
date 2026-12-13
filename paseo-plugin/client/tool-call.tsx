@@ -859,30 +859,24 @@ function WebBlockView({
                   {data.answer}
                 </Text>
               )}
-              {data.sources.length === 0 ? (
-                <Text style={styles.webMeta}>{copy.webNoResults}</Text>
-              ) : (
-                data.sources.map((source, index) => (
-                  <View key={`${index}:${source.url}`} style={styles.webSourceRow}>
-                    {/* RN has no `<ol>` and no `value` attribute, so the
-                        reference number is a column of its own. */}
-                    <Text style={styles.webSourceIndex}>{`${index + 1}.`}</Text>
-                    <View style={styles.webSourceBody}>
-                      <Link href={source.url} style={styles.webSourceLink}>
-                        {source.label}
-                      </Link>
-                      {source.snippet === "" ? null : (
-                        <Text style={styles.webSnippet} selectable>
-                          {source.snippet}
-                        </Text>
-                      )}
-                      {source.publishedAt === "" ? null : (
-                        <Text style={styles.webPublished}>{source.publishedAt}</Text>
-                      )}
-                    </View>
+              {data.sources.map((source, index) => (
+                <View key={`${index}:${source.url}`} style={styles.webSourceRow}>
+                  <Text style={styles.webSourceIndex}>{`${index + 1}.`}</Text>
+                  <View style={styles.webSourceBody}>
+                    <Link href={source.url} style={styles.webSourceLink}>
+                      {source.label}
+                    </Link>
+                    {source.snippet === "" ? null : (
+                      <Text style={styles.webSnippet} selectable>
+                        {source.snippet}
+                      </Text>
+                    )}
+                    {source.publishedAt === "" ? null : (
+                      <Text style={styles.webPublished}>{source.publishedAt}</Text>
+                    )}
                   </View>
-                ))
-              )}
+                </View>
+              ))}
             </Pressable>
           </ScrollView>
         )}
@@ -1969,24 +1963,29 @@ export function InlineToolCall({
                           />
                         </Pressable>
                       </ScrollView>
-                      {hasBody && data.status !== "running" && data.body.trim() !== "" ? (
-                        <CopyControl text={data.body} style={styles.cardHeadAction} />
+                      {data.headline !== "" ? (
+                        <CopyControl text={data.headline} style={styles.cardHeadAction} />
                       ) : null}
                     </View>
                     {hasBody ? <View style={styles.divider} /> : null}
                     {hasBody ? (
-                      <ScrollView
-                        style={styles.terminalOutput}
-                        contentContainerStyle={styles.output}
-                        nestedScrollEnabled
-                        testID={SCROLL_BOX_TEST_ID}
-                      >
-                        <Pressable onPress={collapseBody}>
-                          <Text style={styles.outputText} selectable>
-                            {data.body}
-                          </Text>
-                        </Pressable>
-                      </ScrollView>
+                      <View style={styles.commandRow}>
+                        <ScrollView
+                          style={[styles.terminalOutput, { flex: 1, minWidth: 0 }]}
+                          contentContainerStyle={styles.output}
+                          nestedScrollEnabled
+                          testID={SCROLL_BOX_TEST_ID}
+                        >
+                          <Pressable onPress={collapseBody}>
+                            <Text style={styles.outputText} selectable>
+                              {data.body}
+                            </Text>
+                          </Pressable>
+                        </ScrollView>
+                        {data.status !== "running" && data.body.trim() !== "" ? (
+                          <CopyControl text={data.body} style={styles.cardHeadAction} />
+                        ) : null}
+                      </View>
                     ) : null}
                   </View>
                 ) : data.search !== null ? (

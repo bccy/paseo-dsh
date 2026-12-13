@@ -1,8 +1,8 @@
 /** Private base+bridge profile using only the user's existing route/credentials.
  * No custom memory/web plugins, no edits to the installed DSH or live profile. */
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, existsSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, existsSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -13,7 +13,7 @@ export function liveProfile({ projections = false } = {}) {
   const root = process.env.DSH_INSTALL_DIR ?? join(homedir(), '.npm-global/lib/node_modules/@deepseek-ai/dsh');
   const dshRequire = createRequire(join(root, 'package.json'));
   const yaml = dshRequire('yaml');
-  const sourceHome = process.env.DSH_HOME ?? join(homedir(), '.dsh');
+  const sourceHome = resolve(process.env.DSH_HOME ?? join(homedir(), '.dsh'));
   const sourceProfile = process.env.DSH_PASEO_PROFILE ?? 'paseo';
   const build = require('./plugin-build.cjs').resolvePluginBuild(undefined, '.dbg-p003');
   const home = mkdtempSync(join(tmpdir(), 'p003-live-'));
@@ -56,18 +56,25 @@ export function apply(ctx) {
     { id: 'p003-probe', name: 'p003-probe' }, ...projectionRows,
   ] }]), { mode: 0o600 });
   for (const file of ['.credentials.yaml', '.credentials.yml']) {
-    if (existsSync(join(sourceHome, file))) copyFileSync(join(sourceHome, file), join(home, file));
+    if (existsSync(join(sourceHome, file))) symlinkSync(join(sourceHome, file), join(home, file));
   }
   const env = { ...process.env };
-  return { home, build, env, binary: process.env.DSH_BINARY ?? join(root, 'bin/dsh.mjs'),
+  return { home, build, env, binary: require(join(build, 'server/dsh-process.js')).resolveDshBinary(env),
     cleanup() { for (const [key, value] of Object.entries(prior)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } rmSync(home, { recursive: true, force: true }); } };
 }
 
 export function bridge(profile) {
-  const launch = resolveDshCommand(process.env.DSH_BINARY ?? join(homedir(), '.npm-global/bin/dsh'), profile.env, profile.home);
+  const launch = resolveDshCommand(profile.binary, profile.env, profile.home);
   const child = spawn(launch.command, [...launch.args, '--profile', 'p003'],
     { cwd: profile.home, env: profile.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   const frames = [], pending = new Map(); let id = 0, stderr = '';
+  child.on('error', error => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+    pending.clear();
+  });
   child.stderr.on('data', data => { stderr += data; });
   const send = frame => child.stdin.write(JSON.stringify(frame) + '\n');
   createInterface({ input: child.stdout }).on('line', line => {
@@ -83,7 +90,7 @@ export function bridge(profile) {
     rpc(method, params = {}) { return new Promise((resolve, reject) => { const n = ++id;
       const timer = setTimeout(() => { pending.delete(n); reject(new Error(`timeout ${method}: ${stderr.slice(-800)}`)); }, 120000);
       pending.set(n, { resolve, reject, timer }); send({ jsonrpc: '2.0', id: n, method, params }); }); },
-    async close() { if (child.exitCode === null) { child.stdin.end(); await new Promise(r => child.once('exit', r)); } },
+    async close() { if (child.pid && child.exitCode === null && child.signalCode === null) { child.stdin.end(); await new Promise(resolve => child.once('exit', resolve)); } },
   };
 }
 

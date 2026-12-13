@@ -15,8 +15,8 @@
  *   read and stored by content hash under the session's `objects/` directory. A
  *   missing file is recorded as `backup: null` (the rewind deletes it).
  * - After the tool succeeds, one line is appended to the session journal:
- *   `{anchorSeq, captureSeq, captureOrderVersion, callId, path, backup, mode,
- *   dirPath, dirReal}`. `anchorSeq` is the delegated turn's dispatch anchor or,
+ *   `{anchorSeq, captureSeq, captureOrderVersion, commitThrough, callId, path, backup, mode,
+ *   dirPath, dirReal, dirId}`. `anchorSeq` is the delegated turn's dispatch anchor or,
  *   for the root session, the newest human user message seq at execution time.
  *   `captureSeq` resumes the retained journal's high-water mark, so concurrent
  *   parent/child edits of one path restore the state before the *first* touch,
@@ -32,8 +32,8 @@
  *   be created or written, the parent identity could not be resolved): the tool
  *   still runs, so the path must be journaled as a skip even though there is no
  *   object. A journal append that fails cannot be journaled at all; that fact is
- *   kept in an in-memory ledger which `planRestore` folds into `unrecoverable`
- *   and which keeps the object out of the garbage collector (BF-01).
+ *   kept in a best-effort failure ledger with an in-memory fallback.
+ *   It protects the backup from garbage collection (BF-01).
  *
  *   The order is only provable **per path**: a line written before this build
  *   carries no `captureOrderVersion`, and a process-local counter that restarted
@@ -82,9 +82,9 @@
  * @module dsh-bridge/file-snapshots
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { appendFile, chmod, copyFile, lstat, mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, open, readdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 
@@ -345,16 +345,49 @@ function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
+class FileIdentityError extends Error {}
+
+function identityOf(info, subject) {
+  const validId = (value) => typeof value === 'bigint' || Number.isSafeInteger(value);
+  if (!validId(info?.dev) || info.dev < 0 || !validId(info.ino) || info.ino <= 0) {
+    throw new FileIdentityError(`${subject}缺少可靠的设备号或文件编号（dev/ino），无法确认身份`);
+  }
+  return `${info.dev}:${info.ino}`;
+}
+
+function sameRevision(before, after) {
+  return before.size === after.size
+    && (before.mtimeNs ?? before.mtimeMs) === (after.mtimeNs ?? after.mtimeMs)
+    && (before.ctimeNs ?? before.ctimeMs) === (after.ctimeNs ?? after.ctimeMs);
+}
+
+async function journalSeparator(path) {
+  const handle = await open(path, 'r').catch((error) => {
+    if (error?.code !== 'ENOENT') throw error;
+  });
+  if (!handle) return '';
+  try {
+    const { size } = await handle.stat();
+    if (size === 0) return '';
+    const tail = Buffer.alloc(1);
+    const { bytesRead } = await handle.read(tail, 0, 1, size - 1);
+    if (bytesRead !== 1) throw new Error('could not read the end of the snapshot journal');
+    return tail[0] === 10 ? '' : '\n';
+  } finally {
+    await handle.close();
+  }
+}
+
 /** Serialise one journal entry, preserving every field the reader understands. */
 function journalLine(entry) {
   return `${JSON.stringify({
     anchorSeq: entry.anchorSeq,
     ...(entry.captureSeq === undefined ? {} : { captureSeq: entry.captureSeq }),
+    ...(entry.intentId === undefined ? {} : { intentId: entry.intentId }),
+    ...(entry.commitThrough === undefined ? {} : { commitThrough: entry.commitThrough }),
+    ...(entry.overlapAnchor === undefined ? {} : { overlapAnchor: entry.overlapAnchor }),
     ...(entry.captureOrderVersion === undefined ? {} : { captureOrderVersion: entry.captureOrderVersion }),
     ...(entry.callId === undefined ? {} : { callId: entry.callId }),
-    // `boundary` marks a record written by the human-message re-check rather
-    // than by a tool's own write-ahead capture. Readers must treat it like any
-    // other pre-image; the field only makes the journal auditable.
     ...(entry.origin === undefined ? {} : { origin: entry.origin }),
     path: entry.path,
     ...(entry.skip === undefined
@@ -366,6 +399,7 @@ function journalLine(entry) {
           // written before this field existed restore with the hash check only.
           ...(entry.size === undefined ? {} : { size: entry.size }),
           ...(entry.dirPath === undefined ? {} : { dirPath: entry.dirPath, dirReal: entry.dirReal }),
+          ...(entry.dirId === undefined ? {} : { dirId: entry.dirId }),
         }
       : { skip: entry.skip }),
     time: new Date().toISOString(),
@@ -373,7 +407,7 @@ function journalLine(entry) {
 }
 
 /**
- * The file state a failed capture keeps for the later "did the write land" check.
+ * The file state a capture keeps for the later "did the write land" check.
  *
  * A capture that fails after `stat` has no captured bytes to compare against, so
  * `commit` on an `isError` result compares this fingerprint instead. `contentHash`
@@ -381,16 +415,17 @@ function journalLine(entry) {
  * makes the comparison exact; without it the stat fields are the best evidence
  * available (BF-02).
  *
- * @param {import('node:fs').Stats} info
- * @returns {{exists: boolean, size: number, mtimeMs: number, ino: number, mode: number}}
+ * @param {import('node:fs').BigIntStats} info
  */
 function fingerprintOf(info) {
   return {
     exists: true,
-    size: info.size,
-    mtimeMs: info.mtimeMs,
+    size: Number(info.size),
+    mtimeNs: info.mtimeNs ?? info.mtimeMs,
+    ctimeNs: info.ctimeNs ?? info.ctimeMs,
+    dev: info.dev,
     ino: info.ino,
-    mode: info.mode,
+    mode: Number(info.mode),
   };
 }
 
@@ -401,8 +436,7 @@ function fingerprintOf(info) {
  * a journal, content-addressed objects and rescue copies.
  */
 export class FileSnapshots {
-  /** Tail of the serialised journal-write chain. */
-  #writeQueue;
+  #writeQueues = new Map();
 
   /**
    * Path -> tail of the chain that serialises captures of that one path.
@@ -417,6 +451,8 @@ export class FileSnapshots {
    * captures currently in flight rather than by every path ever edited.
    */
   #pathQueues = new Map();
+  #observations = new Map();
+  #activeCaptures = new Map();
 
   /**
    * Session id -> tail of the chain that serialises boundary re-checks.
@@ -448,18 +484,6 @@ export class FileSnapshots {
    */
   #sequenceRoots = new Set();
 
-  /**
-   * Session id -> path -> the earliest change whose journal line could not be
-   * written.
-   *
-   * The journal is the only durable input to `planRestore`, so a failed append
-   * leaves nothing to plan from. Without this ledger the rewind would find an
-   * empty plan and report "this message changed no files" while a tracked tool
-   * really did modify the path. Entries are kept for the life of the process and
-   * folded into `unrecoverable` (BF-01); they are deliberately not durable —
-   * the failure is a full/unwritable disk, which is exactly what would break a
-   * sidecar file too, and the journal line was never durable to begin with.
-   */
   #unrecorded = new Map();
 
   /**
@@ -475,8 +499,6 @@ export class FileSnapshots {
   #abandoned = new Map();
 
   /**
-   * Key -> promise of a parked snapshot whose change check is in flight.
-   *
    * {@link settleAbandoned} removes an entry from {@link #abandoned} before its
    * first `await`, so two callers cannot settle the same entry twice. That means
    * a concurrent caller (a rewind planning while a session teardown is
@@ -504,51 +526,36 @@ export class FileSnapshots {
     this.gcGraceMs = options.gcGraceMs ?? GC_GRACE_MS;
     /** Pending key (see `pendingKeyOf`) -> snapshot entry between execute and post-execute. */
     this.pending = new Map();
-    /**
-     * Serialises journal read-modify-write operations. Editing tools can run in
-     * parallel inside one turn; two `appendFile`/rewrite operations interleaving
-     * would corrupt the JSONL (the reader skips bad lines, i.e. silently loses
-     * snapshots).
-     */
-    this.#writeQueue = Promise.resolve();
     this.warn = options.warn ?? ((line) => process.stderr.write(`[bridge] ${line}\n`));
   }
 
   /** Run one journal mutation after the previous one has settled. */
-  #enqueue(task) {
-    const run = this.#writeQueue.then(task, task);
-    this.#writeQueue = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+  #enqueue(sessionId, task) {
+    return this.#serialize(this.#writeQueues, sessionId, task);
   }
 
-  /** Run one capture of `path` after the previous capture of the same path. */
-  #serializeOnPath(path, task) {
-    const previous = this.#pathQueues.get(path) ?? Promise.resolve();
-    const run = previous.then(task, task);
-    const tail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.#pathQueues.set(path, tail);
-    return run.finally(() => {
-      if (this.#pathQueues.get(path) === tail) this.#pathQueues.delete(path);
+  #observe(sessionId, path, task) {
+    return this.#serialize(this.#pathQueues, path, async () => {
+      const observation = { sessionId };
+      this.#observations.set(path, observation);
+      try {
+        return await task(observation);
+      } finally {
+        this.#observations.delete(path);
+      }
     });
   }
 
-  /** Run one boundary re-check after the previous one for the same session. */
-  #serializeOnReconcile(sessionId, task) {
-    const previous = this.#reconcileQueues.get(sessionId) ?? Promise.resolve();
+  #serialize(queues, key, task) {
+    const previous = queues.get(key) ?? Promise.resolve();
     const run = previous.then(task, task);
     const tail = run.then(
       () => undefined,
       () => undefined,
     );
-    this.#reconcileQueues.set(sessionId, tail);
+    queues.set(key, tail);
     return run.finally(() => {
-      if (this.#reconcileQueues.get(sessionId) === tail) this.#reconcileQueues.delete(sessionId);
+      if (queues.get(key) === tail) queues.delete(key);
     });
   }
 
@@ -561,9 +568,8 @@ export class FileSnapshots {
    * in both, and a rewind could restore an intermediate version while reporting
    * success.
    *
-   * The retained journal is the only durable record of what was already handed
-   * out, so it is read once per session per writer epoch and its highest
-   * `captureSeq` becomes the floor. Two things make that sound:
+   * The retained journal and failed writes are read once per session per writer
+   * epoch. Their highest capture or commit watermark becomes the floor.
    *
    * - DSH's session write lease admits one bridge writer per session at a time,
    *   so no other process is allocating for this journal while this one reads it.
@@ -575,15 +581,16 @@ export class FileSnapshots {
    * @returns {Promise<number>}
    */
   #nextCaptureSequence(sessionId) {
-    return this.#enqueue(async () => {
+    return this.#enqueue(sessionId, async () => {
       if (!this.#sequenceRoots.has(sessionId)) {
         const { entries, skippedLines } = await this.readJournal(sessionId);
         if (skippedLines > 0) {
           this.warn(`capture order read skipped ${skippedLines} damaged journal line(s) for ${sessionId}`);
         }
-        for (const entry of entries) {
-          if (entry.captureSeq !== undefined) {
-            this.#captureSequence = Math.max(this.#captureSequence, entry.captureSeq);
+        const failures = await this.#restoreEvidence(sessionId, entries);
+        for (const records of [entries, failures.values()]) {
+          for (const entry of records) {
+            this.#captureSequence = Math.max(this.#captureSequence, entry.captureSeq ?? 0, entry.commitThrough ?? 0);
           }
         }
         if (this.#sequenceRoots.size >= SEQUENCE_ROOTS_MAX) {
@@ -613,7 +620,8 @@ export class FileSnapshots {
    *   re-check; omitted waits for every session (the legacy behaviour).
    */
   async settle(sessionId) {
-    await this.#writeQueue;
+    if (sessionId === undefined) await Promise.all(this.#writeQueues.values());
+    else await this.#writeQueues.get(sessionId);
     // A boundary re-check that is still reading files may be about to append a
     // line the plan needs: a rewind that starts right after the human message
     // must not restore over the external change the re-check is recording.
@@ -623,7 +631,7 @@ export class FileSnapshots {
       ? [...this.#reconcileQueues.values()]
       : [this.#reconcileQueues.get(String(sessionId))].filter((task) => task !== undefined);
     await Promise.allSettled(pending);
-    await this.settleAbandoned();
+    await this.settleAbandoned(sessionId);
   }
 
   /**
@@ -668,8 +676,7 @@ export class FileSnapshots {
    * it into a durable `skip` line when the tool succeeds — including failures
    * **after** the bytes were read (object store, parent identity), which used to
    * be a bare stderr line and let a rewind report "no files changed" (BF-01).
-   * Only a failure to even register the pending entry returns `ok: false`; that
-   * path is folded into the in-memory ledger so the rewind still reports it.
+   * If neither durable record can be created, `ok: false` blocks dispatch.
    *
    * @param {{sessionId: string, anchorSeq: number, callId: string, path: string, pendingKey?: string}} input
    * @returns {Promise<{ok: true, skipped?: string} | {ok: false, error: string}>}
@@ -682,7 +689,7 @@ export class FileSnapshots {
       // observed. Allocating before the read let a delayed read carry an early
       // number, so `planRestore` picked a pre-image that was newer than the one
       // it claimed to restore (BF-02).
-      return await this.#serializeOnPath(input.path, async () => {
+      return await this.#observe(input.sessionId, input.path, async (observation) => {
         // A capture that fails once the bytes were read still has to leave a
         // trace: the tool is going to run anyway. The order allocated before the
         // failure travels with the skip so the ranking stays honest, and the
@@ -693,7 +700,7 @@ export class FileSnapshots {
         try {
           let info;
           try {
-            info = await stat(input.path);
+            info = await stat(input.path, { bigint: true });
           } catch (error) {
             if (error?.code === 'ENOENT') {
               // The tool is about to create the file: the rewind deletes it. The
@@ -701,8 +708,9 @@ export class FileSnapshots {
               // redirected through an ancestor symlink.
               fingerprint = { exists: false };
               captureSeq = await this.#nextCaptureSequence(input.sessionId);
-              this.pending.set(key, {
+              return await this.#stageCapture(key, {
                 ownerSessionId: input.sessionId,
+                overlapAnchor: observation.overlapAnchor,
                 anchorSeq: input.anchorSeq,
                 captureSeq,
                 callId: input.callId,
@@ -711,7 +719,6 @@ export class FileSnapshots {
                 mode: null,
                 ...(await this.#captureIdentity(input.path)),
               });
-              return { ok: true };
             }
             return await this.#recordSkippedCapture(key, input, `stat failed: ${errorMessage(error)}`);
           }
@@ -738,18 +745,19 @@ export class FileSnapshots {
           fingerprint = { ...fingerprint, contentHash: backup };
           captureSeq = await this.#nextCaptureSequence(input.sessionId);
           await this.#storeObject(input.sessionId, bytes, backup);
-          this.pending.set(key, {
+          return await this.#stageCapture(key, {
             ownerSessionId: input.sessionId,
+            overlapAnchor: observation.overlapAnchor,
             anchorSeq: input.anchorSeq,
             captureSeq,
             callId: input.callId,
             path: input.path,
             backup,
+            fingerprint,
             size: bytes.length,
-            mode: info.mode & 0o777,
+            mode: fingerprint.mode & 0o777,
             ...(await this.#captureIdentity(input.path)),
           });
-          return { ok: true };
         } catch (error) {
           // The read may have succeeded before the object store or the identity
           // check failed. Record the skip here (inside the per-path chain) so the
@@ -764,12 +772,7 @@ export class FileSnapshots {
         }
       });
     } catch (error) {
-      // Last resort: even the pending entry could not be registered (an internal
-      // failure, e.g. the journal read behind the sequence allocation). Keep the
-      // fact in the ledger so a rewind still reports the path instead of
-      // claiming nothing changed.
       this.pending.delete(key);
-      this.#noteUnrecorded(input.sessionId, input.anchorSeq, input.path, `capture failed: ${errorMessage(error)}`);
       return { ok: false, error: errorMessage(error) };
     }
   }
@@ -794,7 +797,7 @@ export class FileSnapshots {
    * @param {string} reason
    * @param {number} [captureSeq] - an order already allocated by the failed attempt.
    * @param {{exists: boolean, size?: number, mtimeMs?: number, ino?: number, mode?: number, contentHash?: string}} [fingerprint]
-   * @returns {Promise<{ok: true, skipped: string}>}
+   * @returns {Promise<{ok: true, skipped: string} | {ok: false, error: string}>}
    */
   async #recordSkippedCapture(key, input, reason, captureSeq, fingerprint) {
     let sequence = captureSeq;
@@ -808,7 +811,7 @@ export class FileSnapshots {
         sequence = undefined;
       }
     }
-    this.pending.set(key, {
+    return this.#stageCapture(key, {
       ownerSessionId: input.sessionId,
       anchorSeq: input.anchorSeq,
       ...(sequence === undefined ? {} : { captureSeq: sequence }),
@@ -817,7 +820,111 @@ export class FileSnapshots {
       skip: reason,
       ...(fingerprint === undefined ? {} : { fingerprint }),
     });
-    return { ok: true, skipped: reason };
+  }
+
+  #intentPath(sessionId, intentId) {
+    return join(this.sessionDir(sessionId), `pending-${intentId}.json`);
+  }
+
+  async #stageCapture(key, pending) {
+    const { ownerSessionId, path, anchorSeq, captureSeq, callId, backup } = pending;
+    const intentId = randomUUID();
+    const record = { intentId, path, anchorSeq, captureSeq, callId, backup, origin: 'tool' };
+    return this.#enqueue(ownerSessionId, async () => {
+      try {
+        await mkdir(this.sessionDir(ownerSessionId), { recursive: true });
+        await this.#replaceIndex(this.#intentPath(ownerSessionId, intentId), Buffer.from(JSON.stringify(record)));
+      } catch (error) {
+        const reason = `could not persist pending snapshot for ${path}: ${errorMessage(error)}`;
+        this.warn(reason);
+        try {
+          const ledger = await this.#readFailures(ownerSessionId);
+          ledger.set(intentId, { ...record, unresolved: true, reason });
+          await this.#saveFailures(ownerSessionId, ledger);
+          pending.ledgerIntent = true;
+        } catch (failure) {
+          return { ok: false, error: `${reason}; failure ledger unavailable: ${errorMessage(failure)}` };
+        }
+      }
+      pending.intentId = intentId;
+      const active = this.#activeCaptures.get(path) ?? new Set();
+      active.add(pending);
+      this.#activeCaptures.set(path, active);
+      pending.overlapAnchor = this.#observations.get(path)?.overlapAnchor;
+      this.pending.set(key, pending);
+      return pending.skip === undefined ? { ok: true } : { ok: true, skipped: pending.skip };
+    });
+  }
+
+  #retireCapture(pending) {
+    const active = this.#activeCaptures.get(pending.path);
+    active?.delete(pending);
+    if (active?.size === 0) this.#activeCaptures.delete(pending.path);
+  }
+
+  async #finishCapture(pending, retries = 0) {
+    if (!pending?.intentId) return;
+    this.#retireCapture(pending);
+    try {
+      if (pending.ledgerIntent) {
+        const ledger = await this.#readFailures(pending.ownerSessionId);
+        if (ledger.get(pending.intentId)?.unresolved) {
+          ledger.delete(pending.intentId);
+          await this.#saveFailures(pending.ownerSessionId, ledger);
+        }
+      } else {
+        await unlink(this.#intentPath(pending.ownerSessionId, pending.intentId));
+      }
+    } catch (error) {
+      if (!pending.ledgerIntent && error?.code === 'ENOENT') return;
+      if (retries > 0) return this.#finishCapture(pending, retries - 1);
+      this.warn(`could not clear pending snapshot for ${pending.path}: ${errorMessage(error)}`);
+    }
+  }
+
+  async #restoreEvidence(sessionId, entries, beforeRewrite = false) {
+    const failures = await this.#readFailures(sessionId);
+    const names = await readdir(this.sessionDir(sessionId)).catch((error) => {
+      if (error?.code === 'ENOENT') return [];
+      throw error;
+    });
+    const intents = names.filter(name => name.startsWith('pending-') && name.endsWith('.json'));
+    if (!intents.length && !failures.size) return failures;
+    const journaled = new Map();
+    for (const entry of entries) {
+      if (entry.intentId && entry.origin !== 'boundary') journaled.set(entry.intentId, entry);
+    }
+    const isJournaled = record => {
+      const entry = journaled.get(record.intentId);
+      return entry && entry.path === record.path && entry.anchorSeq === record.anchorSeq;
+    };
+    let ledgerChanged = false;
+    for (const [key, failure] of failures) {
+      if (failure.unresolved && isJournaled(failure)) {
+        failures.delete(key);
+        ledgerChanged = true;
+      }
+    }
+    if (beforeRewrite && ledgerChanged) await this.#saveFailures(sessionId, failures);
+    for (const name of intents) {
+      const marker = join(this.sessionDir(sessionId), name);
+      const record = JSON.parse(await readFile(marker, 'utf8'));
+      if (typeof record?.intentId !== 'string' || name !== `pending-${record.intentId}.json`
+        || typeof record.path !== 'string' || !isAbsolute(record.path) || record.origin !== 'tool'
+        || !Number.isSafeInteger(record.anchorSeq) || record.anchorSeq < 0
+        || (record.captureSeq !== undefined && (!Number.isSafeInteger(record.captureSeq) || record.captureSeq < 1))
+        || (record.backup != null && !/^[0-9a-f]{64}$/.test(record.backup))) {
+        throw new Error(`invalid pending snapshot: ${name}`);
+      }
+      if (isJournaled(record)) {
+        if (beforeRewrite) await unlink(marker);
+        continue;
+      }
+      const failure = failures.get(record.intentId);
+      if (failure && !failure.unresolved && failure.path === record.path && failure.anchorSeq === record.anchorSeq) continue;
+      failures.set(record.intentId, { ...record, unresolved: true, reason: '文件写入尚未确认结算，已保留快照并跳过恢复' });
+    }
+    return failures;
   }
 
   /**
@@ -831,16 +938,17 @@ export class FileSnapshots {
    * both halves are recorded.
    *
    * @param {string} path
-   * @returns {Promise<{dirPath: string, dirReal: string} | undefined>}
+   * @returns {Promise<{dirPath: string, dirReal: string, dirId: string} | undefined>}
    */
   async #captureIdentity(path) {
     let dir = dirname(path);
     for (;;) {
       try {
         const real = await realpath(dir);
-        const info = await stat(dir);
-        if (!info.isDirectory()) return undefined;
-        return { dirPath: dir, dirReal: real };
+        const info = await stat(dir, { bigint: true });
+        if (!info.isDirectory()) throw new Error(`cannot identify parent directory ${dir}`);
+        const dirId = identityOf(info, '父目录');
+        return { dirPath: dir, dirReal: real, dirId };
       } catch (error) {
         if (error?.code !== 'ENOENT') throw error;
         const parent = dirname(dir);
@@ -865,7 +973,7 @@ export class FileSnapshots {
    * is all they support). A failure to resolve the identity counts as a
    * mismatch: the restore cannot prove it would write the object it captured.
    *
-   * @param {{path: string, dirPath?: string, dirReal?: string}} action
+   * @param {{path: string, dirPath?: string, dirReal?: string, dirId?: string}} action
    * @returns {Promise<boolean>}
    */
   async #pathIdentityChanged(action) {
@@ -878,14 +986,16 @@ export class FileSnapshots {
         );
         return true;
       }
-      const info = await stat(action.dirPath);
-      if (!info.isDirectory()) {
-        this.warn(`file restore skipped: the captured parent of ${action.path} is no longer a directory`);
+      const info = await stat(action.dirPath, { bigint: true });
+      const dirId = identityOf(info, '父目录');
+      if (!info.isDirectory() || (action.dirId !== undefined && dirId !== action.dirId)) {
+        this.warn(`file restore skipped: cannot confirm the captured parent of ${action.path}`);
         return true;
       }
       const parent = dirname(action.path);
       const below = relative(action.dirPath, parent);
-      if (below !== '' && below !== '.' && !below.startsWith('..') && !isAbsolute(below)) {
+      if (below === '..' || below.startsWith(`..${sep}`) || isAbsolute(below)) return true;
+      if (below !== '' && below !== '.') {
         let cursor = action.dirPath;
         for (const part of below.split(sep)) {
           if (part === '') continue;
@@ -906,6 +1016,7 @@ export class FileSnapshots {
         }
       }
     } catch (error) {
+      if (error instanceof FileIdentityError) throw error;
       this.warn(`file restore skipped: cannot verify the parent directory of ${action.path}: ${errorMessage(error)}`);
       return true;
     }
@@ -943,7 +1054,7 @@ export class FileSnapshots {
         this.warn(`could not verify whether ${String(pending.path ?? '')} changed: ${errorMessage(error)}`);
         changed = true;
       }
-      if (!changed) return;
+      if (!changed) return this.#enqueue(input.sessionId, () => this.#finishCapture(pending, 2));
     }
     if (pending.skip !== undefined) {
       // The tool still succeeded (or provably wrote), so the file may have
@@ -952,21 +1063,7 @@ export class FileSnapshots {
       // in-memory log line would be gone by then.
       this.warn(`file snapshot skipped for ${String(pending.path ?? '')}: ${pending.skip}`);
     }
-    try {
-      await this.#appendJournalLine(input.sessionId, pending);
-    } catch (error) {
-      this.warn(`could not record a file snapshot for ${input.sessionId}: ${errorMessage(error)}`);
-      // The journal is the durable record, so a failed append must not vanish:
-      // fold the path into the in-memory ledger `planRestore` reports. The object
-      // (when one was written) stays protected by the same entry.
-      this.#noteUnrecorded(
-        input.sessionId,
-        pending.anchorSeq,
-        pending.path,
-        `snapshot not recorded: ${errorMessage(error)}`,
-        pending.backup,
-      );
-    }
+    await this.#appendJournalLine(input.sessionId, pending);
   }
 
   /**
@@ -981,10 +1078,31 @@ export class FileSnapshots {
    * @returns {Promise<void>}
    */
   async #appendJournalLine(sessionId, pending) {
-    await this.#enqueue(async () => {
-      await mkdir(this.sessionDir(sessionId), { recursive: true });
-      const line = journalLine({ ...pending, captureOrderVersion: CAPTURE_ORDER_VERSION });
-      await appendFile(this.journalPath(sessionId), line, 'utf8');
+    const observation = this.#observations.get(pending.path);
+    if (pending.origin !== 'boundary') {
+      this.#retireCapture(pending);
+      if (observation?.sessionId === sessionId) {
+        observation.overlapAnchor = Math.min(observation.overlapAnchor ?? Infinity, pending.anchorSeq);
+      }
+      for (const other of this.#activeCaptures.get(pending.path) ?? []) {
+        if (other.ownerSessionId === sessionId && other.anchorSeq !== pending.anchorSeq) other.overlappingWrite = true;
+      }
+    }
+    await this.#enqueue(sessionId, async () => {
+      const entry = { ...pending, captureOrderVersion: CAPTURE_ORDER_VERSION };
+      if (entry.origin !== 'boundary') entry.commitThrough = this.#captureSequence;
+      try {
+        await mkdir(this.sessionDir(sessionId), { recursive: true });
+        const journal = this.journalPath(sessionId);
+        const separator = await journalSeparator(journal);
+        await appendFile(journal, separator + journalLine(entry), { encoding: 'utf8', flush: true });
+      } catch (error) {
+        if (entry.origin === 'boundary') throw error;
+        this.warn(`could not record a file snapshot for ${sessionId}: ${errorMessage(error)}`);
+        const saved = await this.#noteUnrecorded(sessionId, entry, `snapshot not recorded: ${errorMessage(error)}`);
+        if (!saved || pending.ledgerIntent) return;
+      }
+      await this.#finishCapture(pending);
     });
   }
 
@@ -995,8 +1113,8 @@ export class FileSnapshots {
    * the assumption that "a failed write did not change the file". DSH's editing
    * tools publish atomically and only then let the caller's cancellation rewrite
    * the completed body to ABORTED, so the rename can be on disk while the result
-   * says `isError` (BF-02). The comparison below keeps the entry exactly when the
-   * bytes (or the file's existence) differ from what was captured.
+   * says `isError` (BF-02). Equal bytes may also follow a replacement or an
+   * overlapping edit that restored the captured content.
    *
    * A capture that failed has no backup to compare against. When it got as far as
    * reading the bytes their hash was kept for this check; when it did not, the
@@ -1018,30 +1136,7 @@ export class FileSnapshots {
    * @returns {Promise<boolean>}
    */
   async #pendingChanged(pending) {
-    if (pending.skip !== undefined) {
-      const fingerprint = pending.fingerprint;
-      if (fingerprint === undefined) return true;
-      if (fingerprint.contentHash !== undefined) {
-        // Same cheap length pre-check as the backup branch below (R1).
-        const now = await this.#statFingerprint(pending.path);
-        if (!now.exists) return true;
-        if (fingerprint.size !== undefined && now.size !== fingerprint.size) return true;
-        let bytes;
-        try {
-          bytes = await readFile(pending.path);
-        } catch (error) {
-          if (error?.code === 'ENOENT') return true;
-          throw error;
-        }
-        return objectKey(bytes) !== fingerprint.contentHash;
-      }
-      const now = await this.#statFingerprint(pending.path);
-      if (now === undefined || fingerprint.exists !== now.exists) return true;
-      if (!fingerprint.exists) return false;
-      if (fingerprint.size !== now.size) return true;
-      if (fingerprint.ino !== undefined && now.ino !== undefined && fingerprint.ino !== now.ino) return true;
-      return fingerprint.mtimeMs !== now.mtimeMs;
-    }
+    if (pending.overlappingWrite || (pending.overlapAnchor !== undefined && pending.overlapAnchor !== pending.anchorSeq)) return true;
     if (pending.backup === null) {
       // Captured as absent: it changed iff the file exists now.
       try {
@@ -1052,18 +1147,19 @@ export class FileSnapshots {
         throw error;
       }
     }
-    let info;
-    try {
-      info = await stat(pending.path);
-    } catch (error) {
-      if (error?.code === 'ENOENT') return true; // deleted after the capture
-      throw error;
+    const before = pending.fingerprint;
+    if (!before) return true;
+    const matches = observed => observed.exists && identityOf(before, '捕获文件') === identityOf(observed, '当前文件')
+      && sameRevision(before, observed) && before.mode === observed.mode;
+    const current = await this.#statFingerprint(pending.path);
+    if (!current.exists || !before.exists) return current.exists !== before.exists;
+    if (current.size !== before.size) return true;
+    if (before.contentHash !== undefined) {
+      const bytes = await readFile(pending.path);
+      if (objectKey(bytes) !== before.contentHash) return true;
+      if (!matches(await this.#statFingerprint(pending.path))) return true;
     }
-    // Cheap and decisive: a different length cannot be the captured content, so
-    // the hash (and its full read) is only needed when the lengths match.
-    if (typeof pending.size === 'number' && info.size !== pending.size) return true;
-    const bytes = await readFile(pending.path);
-    return objectKey(bytes) !== pending.backup;
+    return pending.overlappingWrite === true || !matches(current);
   }
 
   /**
@@ -1074,52 +1170,74 @@ export class FileSnapshots {
    */
   async #statFingerprint(path) {
     try {
-      return fingerprintOf(await stat(path));
+      return fingerprintOf(await stat(path, { bigint: true }));
     } catch (error) {
       if (error?.code === 'ENOENT') return { exists: false };
       throw error;
     }
   }
 
-  /**
-   * Remember a path whose snapshot could not be written to the journal.
-   *
-   * The journal is the only durable input to `planRestore`, so a failed append
-   * leaves nothing to plan from. This ledger keeps the fact (and the object name,
-   * so `collectGarbage` does not delete the last retry material) for the life of
-   * the process, and `planRestore` folds it into `unrecoverable` so the receipt
-   * says the path could not be restored instead of "no files changed" (BF-01).
-   *
-   * Deliberately in memory: the failure is usually a full or unwritable disk,
-   * which is exactly the condition that would break a sidecar file too, and the
-   * journal line was never durable to begin with. A process restart loses it —
-   * the rewind cannot claim what it cannot read. Bounded per session by
-   * {@link MAX_UNRECORDED}, and the earliest anchor for one path wins because it
-   * covers every later rewind too.
-   *
-   * @param {string} sessionId
-   * @param {number} anchorSeq
-   * @param {string} path
-   * @param {string} reason
-   * @param {string | null} [backup]
-   */
-  #noteUnrecorded(sessionId, anchorSeq, path, reason, backup) {
-    let byPath = this.#unrecorded.get(sessionId);
-    if (byPath === undefined) {
-      byPath = new Map();
+  #failurePath(sessionId) {
+    return join(this.sessionDir(sessionId), 'unrecorded.json');
+  }
+
+  async #readFailures(sessionId) {
+    const text = await readFile(this.#failurePath(sessionId), 'utf8').catch((error) => {
+      if (error?.code !== 'ENOENT') throw error;
+    });
+    const failures = new Map();
+    if (text !== undefined) {
+      const records = JSON.parse(text);
+      if (!Array.isArray(records)) throw new Error('invalid file snapshot failure ledger');
+      for (const record of records) {
+        if (typeof record?.path !== 'string' || !isAbsolute(record.path)
+          || !Number.isSafeInteger(record.anchorSeq) || record.anchorSeq < 0
+          || !['tool', 'boundary'].includes(record.origin) || typeof record.reason !== 'string'
+          || (record.intentId !== undefined && (typeof record.intentId !== 'string' || !record.intentId))
+          || (record.unresolved !== undefined && (record.unresolved !== true || !record.intentId || record.origin !== 'tool'))
+          || (record.captureSeq !== undefined && (!Number.isSafeInteger(record.captureSeq) || record.captureSeq < 1))
+          || (record.commitThrough !== undefined && (!Number.isSafeInteger(record.commitThrough) || record.commitThrough < 0))) {
+          throw new Error('invalid file snapshot failure record');
+        }
+        failures.set(this.#failureKey(record), record);
+      }
+    }
+    for (const [key, entry] of this.#unrecorded.get(sessionId) ?? []) failures.set(key, entry);
+    return failures;
+  }
+
+  #failureKey(entry) {
+    return entry.intentId ?? `${entry.anchorSeq}:${entry.origin}:${entry.captureSeq ?? ''}:${entry.backup ?? ''}:${entry.path}`;
+  }
+
+  async #saveFailures(sessionId, failures) {
+    const records = [...failures.values()];
+    const unresolved = records.filter(record => record.unresolved);
+    const settled = records.filter(record => !record.unresolved).slice(-MAX_UNRECORDED);
+    await this.#replaceIndex(this.#failurePath(sessionId), Buffer.from(JSON.stringify([...unresolved, ...settled])));
+  }
+
+  async #noteUnrecorded(sessionId, entry, reason) {
+    let failures = this.#unrecorded.get(sessionId);
+    if (failures === undefined) {
+      failures = new Map();
       if (this.#unrecorded.size >= SEQUENCE_ROOTS_MAX) {
         this.#unrecorded.delete(this.#unrecorded.keys().next().value);
       }
-      this.#unrecorded.set(sessionId, byPath);
+      this.#unrecorded.set(sessionId, failures);
     }
-    const previous = byPath.get(path);
-    if (previous !== undefined && previous.anchorSeq <= anchorSeq) return;
-    byPath.set(path, {
-      anchorSeq,
-      reason,
-      ...(typeof backup === 'string' ? { backup } : {}),
-    });
-    if (byPath.size > MAX_UNRECORDED) byPath.delete(byPath.keys().next().value);
+    const { path, anchorSeq, backup, captureSeq, callId, commitThrough, intentId, origin = 'tool' } = entry;
+    const record = { path, anchorSeq, reason, backup, captureSeq, commitThrough, callId, intentId, origin };
+    failures.set(this.#failureKey(record), record);
+    if (failures.size > MAX_UNRECORDED) failures.delete(failures.keys().next().value);
+    try {
+      const all = await this.#readFailures(sessionId);
+      await this.#saveFailures(sessionId, all);
+      return true;
+    } catch (error) {
+      this.warn(`could not persist snapshot failure details for ${path}: ${errorMessage(error)}`);
+      return false;
+    }
   }
 
   /**
@@ -1159,19 +1277,30 @@ export class FileSnapshots {
    *
    * @returns {Promise<void>}
    */
-  async settleAbandoned() {
+  async settleAbandoned(ownerId) {
     for (;;) {
+      const claims = new Set();
+      for (const claim of this.#settling.values()) {
+        if (ownerId === undefined || claim.owner === ownerId) claims.add(claim.task);
+      }
       for (const [key, entry] of [...this.#abandoned]) {
-        if (this.#settling.has(key)) continue;
+        const owner = entry.pending.ownerSessionId ?? entry.sessionId;
+        if (ownerId !== undefined && owner !== ownerId) continue;
+        const active = this.#settling.get(key);
+        if (active !== undefined) {
+          claims.add(active.task);
+          continue;
+        }
         const task = this.#settleOneAbandoned(key, entry);
-        this.#settling.set(key, task);
+        claims.add(task);
+        this.#settling.set(key, { owner, task, pending: entry.pending });
         task.then(
           () => this.#forgetSettling(key, task),
           () => this.#forgetSettling(key, task),
         );
       }
-      if (this.#settling.size === 0 && this.#abandoned.size === 0) return;
-      await Promise.allSettled([...this.#settling.values()]);
+      if (claims.size === 0) return;
+      await Promise.allSettled(claims);
       // Loop again: an entry may have been parked while the claims above ran.
     }
   }
@@ -1186,7 +1315,7 @@ export class FileSnapshots {
    * @param {Promise<void>} task
    */
   #forgetSettling(key, task) {
-    if (this.#settling.get(key) === task) this.#settling.delete(key);
+    if (this.#settling.get(key)?.task === task) this.#settling.delete(key);
   }
 
   /**
@@ -1209,19 +1338,8 @@ export class FileSnapshots {
       );
       changed = true;
     }
-    if (!changed) return;
-    try {
-      await this.#appendJournalLine(owner, pending);
-    } catch (error) {
-      this.warn(`could not record a file snapshot for ${owner}: ${errorMessage(error)}`);
-      this.#noteUnrecorded(
-        owner,
-        pending.anchorSeq,
-        pending.path,
-        `snapshot not recorded: ${errorMessage(error)}`,
-        pending.backup,
-      );
-    }
+    if (!changed) return this.#enqueue(owner, () => this.#finishCapture(pending, 2));
+    await this.#appendJournalLine(owner, pending);
   }
 
   /**
@@ -1236,6 +1354,7 @@ export class FileSnapshots {
     const key = pendingKeyOf(input);
     const pending = this.pending.get(key);
     this.pending.delete(key);
+    if (pending) void this.#enqueue(pending.ownerSessionId, () => this.#finishCapture(pending, 2));
     return pending;
   }
 
@@ -1250,7 +1369,7 @@ export class FileSnapshots {
    * counted, never acted on.
    *
    * @param {string} sessionId
-   * @returns {Promise<{entries: Array<{anchorSeq: number, captureSeq?: number, captureOrderVersion?: number, callId?: string, origin?: string, path: string, backup?: string | null, mode?: number | null, size?: number, skip?: string, dirPath?: string, dirReal?: string}>, skippedLines: number}>}
+   * @returns {Promise<{entries: Array<{anchorSeq: number, captureSeq?: number, captureOrderVersion?: number, callId?: string, origin?: string, path: string, backup?: string | null, mode?: number | null, size?: number, skip?: string, dirPath?: string, dirReal?: string, dirId?: string}>, skippedLines: number}>}
    */
   async readJournal(sessionId) {
     let text;
@@ -1281,6 +1400,7 @@ export class FileSnapshots {
       const hasDirPath = parsed?.dirPath !== undefined;
       const hasDirReal = parsed?.dirReal !== undefined;
       const dirValid = hasDirPath === hasDirReal
+        && (parsed?.dirId === undefined || (hasDirPath && typeof parsed.dirId === 'string' && /^\d+:\d+$/.test(parsed.dirId)))
         && (!hasDirPath
           || (typeof parsed.dirPath === 'string' && isAbsolute(parsed.dirPath)
             && typeof parsed.dirReal === 'string' && isAbsolute(parsed.dirReal)));
@@ -1295,6 +1415,10 @@ export class FileSnapshots {
         || !kindValid
         || !dirValid
         || !sizeValid
+        || (parsed.overlapAnchor !== undefined
+          && (!Number.isSafeInteger(parsed.overlapAnchor) || parsed.overlapAnchor < 0))
+        || (parsed.commitThrough !== undefined
+          && (!Number.isSafeInteger(parsed.commitThrough) || parsed.commitThrough < 0))
         || (parsed.captureSeq !== undefined
           && (!Number.isSafeInteger(parsed.captureSeq) || parsed.captureSeq <= 0))) {
         skippedLines += 1;
@@ -1302,7 +1426,10 @@ export class FileSnapshots {
       }
       entries.push({
         anchorSeq: parsed.anchorSeq,
+        ...(typeof parsed.intentId === 'string' ? { intentId: parsed.intentId } : {}),
         captureSeq: typeof parsed.captureSeq === 'number' ? parsed.captureSeq : undefined,
+        ...(parsed.commitThrough === undefined ? {} : { commitThrough: parsed.commitThrough }),
+        ...(parsed.overlapAnchor === undefined ? {} : { overlapAnchor: parsed.overlapAnchor }),
         captureOrderVersion: parsed.captureOrderVersion === CAPTURE_ORDER_VERSION
           ? CAPTURE_ORDER_VERSION
           : undefined,
@@ -1319,6 +1446,7 @@ export class FileSnapshots {
               ...(typeof parsed.size === 'number' ? { size: parsed.size } : {}),
             }),
         ...(hasDirPath ? { dirPath: parsed.dirPath, dirReal: parsed.dirReal } : {}),
+        ...(parsed.dirId === undefined ? {} : { dirId: parsed.dirId }),
       });
     }
     return { entries, skippedLines };
@@ -1373,10 +1501,10 @@ export class FileSnapshots {
       return stats;
     }
     try {
-      return await this.#serializeOnReconcile(sessionId, async () => {
+      return await this.#serialize(this.#reconcileQueues, sessionId, async () => {
         // See every journal line already submitted by a settled tool before
         // deciding what the newest record for each path is.
-        await this.#writeQueue;
+        await this.#writeQueues.get(sessionId);
         const { entries, skippedLines } = await this.readJournal(sessionId);
         if (skippedLines > 0) {
           this.warn(`boundary re-check skipped ${skippedLines} damaged journal line(s) for ${sessionId}`);
@@ -1393,7 +1521,8 @@ export class FileSnapshots {
           try {
             // Same per-path lock the tool capture uses: the comparison/read and
             // the record must not interleave with a capture of this path.
-            const outcome = await this.#serializeOnPath(
+            const outcome = await this.#observe(
+              sessionId,
               path,
               async () => this.#reconcileOnePath(sessionId, anchorSeq, path, latest),
             );
@@ -1447,7 +1576,9 @@ export class FileSnapshots {
       // would only put unrelated content into `objects/`.
       info = await lstat(path);
     } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
+      if (error?.code !== 'ENOENT') {
+        return this.#recordBoundarySkip(sessionId, anchorSeq, path, `stat failed: ${errorMessage(error)}`, latest);
+      }
       // The file is gone. "Gone then and gone now" is not a change; a file that
       // had content (or was only ever a skip) was deleted externally.
       if (latest?.skip === undefined && latest?.backup === null) return 'unchanged';
@@ -1510,10 +1641,16 @@ export class FileSnapshots {
    * @returns {Promise<'recorded' | 'skip-recorded'>}
    */
   async #recordBoundary(sessionId, anchorSeq, path, backup, details) {
-    const captureSeq = await this.#nextCaptureSequence(sessionId);
+    let captureSeq;
+    try {
+      captureSeq = await this.#nextCaptureSequence(sessionId);
+    } catch (error) {
+      return this.#recordBoundarySkip(sessionId, anchorSeq, path, `capture order failed: ${errorMessage(error)}`);
+    }
     const base = {
       anchorSeq,
       captureSeq,
+      overlapAnchor: this.#observations.get(path)?.overlapAnchor,
       captureOrderVersion: CAPTURE_ORDER_VERSION,
       callId: boundaryCallId(anchorSeq, path),
       origin: 'boundary',
@@ -1523,7 +1660,7 @@ export class FileSnapshots {
       const identity = await this.#captureIdentity(path);
       if (backup !== null) {
         await this.#storeObject(sessionId, details.bytes, backup);
-        await this.#appendBoundaryLine(sessionId, {
+        await this.#appendJournalLine(sessionId, {
           ...base,
           backup,
           mode: details.info.mode & 0o777,
@@ -1531,7 +1668,7 @@ export class FileSnapshots {
           ...(identity === undefined ? {} : identity),
         });
       } else {
-        await this.#appendBoundaryLine(sessionId, {
+        await this.#appendJournalLine(sessionId, {
           ...base,
           backup: null,
           mode: null,
@@ -1542,16 +1679,13 @@ export class FileSnapshots {
     } catch (error) {
       const reason = `boundary capture failed: ${errorMessage(error)}`;
       try {
-        await this.#appendBoundaryLine(sessionId, { ...base, skip: reason });
+        await this.#appendJournalLine(sessionId, { ...base, skip: reason });
         return 'skip-recorded';
       } catch (lineError) {
-        this.#noteUnrecorded(
-          sessionId,
-          anchorSeq,
-          path,
+        await this.#enqueue(sessionId, () => this.#noteUnrecorded(
+          sessionId, { ...base, backup },
           `boundary re-check not recorded: ${errorMessage(lineError)}`,
-          backup ?? undefined,
-        );
+        ));
         throw error;
       }
     }
@@ -1571,10 +1705,15 @@ export class FileSnapshots {
    * @returns {Promise<'skip-recorded' | 'unchanged'>}
    */
   async #recordBoundarySkip(sessionId, anchorSeq, path, reason, latest) {
-    if (latest?.skip === reason) return 'unchanged';
+    if (latest?.anchorSeq === anchorSeq && latest.skip === reason) return 'unchanged';
+    let captureSeq;
     try {
-      const captureSeq = await this.#nextCaptureSequence(sessionId);
-      await this.#appendBoundaryLine(sessionId, {
+      captureSeq = await this.#nextCaptureSequence(sessionId);
+    } catch (error) {
+      reason = `${reason} (capture order failed: ${errorMessage(error)})`;
+    }
+    try {
+      await this.#appendJournalLine(sessionId, {
         anchorSeq,
         captureSeq,
         captureOrderVersion: CAPTURE_ORDER_VERSION,
@@ -1588,23 +1727,12 @@ export class FileSnapshots {
       // A boundary that cannot even record why it cannot snapshot still has to
       // make the later rewind loud: the ledger makes `planRestore` report the
       // path unrecoverable instead of restoring an older pre-image silently.
-      this.#noteUnrecorded(sessionId, anchorSeq, path, `boundary re-check not recorded: ${errorMessage(error)}`);
+      await this.#enqueue(sessionId, () => this.#noteUnrecorded(
+        sessionId, { anchorSeq, captureSeq, origin: 'boundary', path },
+        `${reason} (boundary re-check not recorded: ${errorMessage(error)})`,
+      ));
       throw error;
     }
-  }
-
-  /**
-   * Append one already-complete boundary line on the journal queue.
-   *
-   * @param {string} sessionId
-   * @param {object} entry
-   * @returns {Promise<void>}
-   */
-  async #appendBoundaryLine(sessionId, entry) {
-    await this.#enqueue(async () => {
-      await mkdir(this.sessionDir(sessionId), { recursive: true });
-      await appendFile(this.journalPath(sessionId), journalLine(entry), 'utf8');
-    });
   }
 
   /**
@@ -1653,7 +1781,7 @@ export class FileSnapshots {
    *
    * @param {string} sessionId
    * @param {number} targetSeq
-   * @returns {Promise<{actions: Array<{path: string, backup: string | null, mode: number | null, size?: number, dirPath?: string, dirReal?: string}>, unrecoverable: Array<{path: string, reason: string}>, skippedLines: number}>}
+   * @returns {Promise<{actions: Array<{path: string, backup: string | null, mode: number | null, size?: number, dirPath?: string, dirReal?: string, dirId?: string}>, unrecoverable: Array<{path: string, reason: string}>, skippedLines: number, conflicts: string[]}>}
    */
   async planRestore(sessionId, targetSeq) {
     // A tool that has settled may still have its journal line queued behind a
@@ -1661,14 +1789,26 @@ export class FileSnapshots {
     // restore and then prune its entry as if it had been handled.
     await this.settle(sessionId);
     const { entries, skippedLines } = await this.readJournal(sessionId);
-    /** @type {Map<string, {path: string, backup?: string | null, mode?: number | null, skip?: string, dirPath?: string, dirReal?: string, rank: number}>} */
+    /** @type {Map<string, {path: string, backup?: string | null, mode?: number | null, skip?: string, dirPath?: string, dirReal?: string, dirId?: string, rank: number, ordered: boolean}>} */
     const byPath = new Map();
     /** Per path, the distinct pre-images recorded by numbered (post-migration) lines. */
     const orderedPreimages = new Map();
     /** Per path, the single pre-image recorded by pre-migration lines. */
     const legacyPreimages = new Map();
+    const lastKeptEdit = new Map();
+    const rememberKeptEdit = (entry, afterTargetCommit) => {
+      if (entry.origin === 'boundary') return;
+      const through = afterTargetCommit || entry.captureSeq === undefined
+        ? Infinity
+        : Math.max(entry.captureSeq, entry.commitThrough ?? 0);
+      lastKeptEdit.set(entry.path, Math.max(lastKeptEdit.get(entry.path) ?? 0, through));
+    };
     for (const entry of entries) {
-      if (entry.anchorSeq < targetSeq) continue;
+      if (entry.anchorSeq < targetSeq) {
+        rememberKeptEdit(entry, byPath.has(entry.path));
+        continue;
+      }
+      if (entry.overlapAnchor < targetSeq) lastKeptEdit.set(entry.path, Infinity);
       const identity = `${String(entry.backup)}:${String(entry.mode)}`;
       // `skip` lines carry no pre-image, so they cannot make an old journal's
       // ordering ambiguous; only real backups participate in that judgement.
@@ -1712,6 +1852,8 @@ export class FileSnapshots {
             }
           : { skip: entry.skip }),
         ...(entry.dirPath === undefined ? {} : { dirPath: entry.dirPath, dirReal: entry.dirReal }),
+        ...(entry.dirId === undefined ? {} : { dirId: entry.dirId }),
+        ordered: entry.captureOrderVersion === CAPTURE_ORDER_VERSION && entry.captureSeq !== undefined,
         rank,
       });
     }
@@ -1719,13 +1861,18 @@ export class FileSnapshots {
     // all. Fold the in-memory ledger in: the path cannot be restored to the
     // target state even when a *later* journal line exists, because that line's
     // pre-image already includes the unrecorded change (BF-01).
-    const unrecorded = this.#unrecorded.get(sessionId);
+    const unrecorded = await this.#restoreEvidence(sessionId, entries);
     /** @type {Map<string, string>} path -> reason it cannot be restored. */
     const unrecoverableByPath = new Map();
-    for (const [path, entry] of unrecorded ?? []) {
-      if (entry.anchorSeq >= targetSeq) unrecoverableByPath.set(path, entry.reason);
+    for (const entry of unrecorded.values()) {
+      if (entry.anchorSeq < targetSeq) {
+        rememberKeptEdit(entry, entry.unresolved);
+      } else if (!unrecoverableByPath.has(entry.path)) {
+        unrecoverableByPath.set(entry.path, entry.reason);
+      }
     }
     const actions = [];
+    const conflicts = [];
     for (const entry of byPath.values()) {
       if (unrecoverableByPath.has(entry.path)) continue; // ledger reason already recorded
       if (entry.skip !== undefined) {
@@ -1735,16 +1882,21 @@ export class FileSnapshots {
         unrecoverableByPath.set(entry.path, entry.skip);
         continue;
       }
+      if (lastKeptEdit.has(entry.path) && (!entry.ordered || lastKeptEdit.get(entry.path) >= entry.rank)) {
+        conflicts.push(entry.path);
+        continue;
+      }
       actions.push({
         path: entry.path,
         backup: entry.backup,
         mode: entry.mode,
         ...(entry.size === undefined ? {} : { size: entry.size }),
         ...(entry.dirPath === undefined ? {} : { dirPath: entry.dirPath, dirReal: entry.dirReal }),
+        ...(entry.dirId === undefined ? {} : { dirId: entry.dirId }),
       });
     }
     const unrecoverable = [...unrecoverableByPath].map(([path, reason]) => ({ path, reason }));
-    return { actions, unrecoverable, skippedLines };
+    return { actions, unrecoverable, skippedLines, conflicts };
   }
 
   /**
@@ -1764,7 +1916,7 @@ export class FileSnapshots {
    * the file (BF-03).
    *
    * @param {string} sessionId
-   * @param {Array<{path: string, backup: string | null, mode: number | null, size?: number, dirPath?: string, dirReal?: string}>} actions
+   * @param {Array<{path: string, backup: string | null, mode: number | null, size?: number, dirPath?: string, dirReal?: string, dirId?: string}>} actions
    * @returns {Promise<{restored: string[], deleted: string[], skipped: string[], alreadyAbsent: string[], failed: Array<{path: string, error: string}>, rescue: string[], rescueDir: string}>}
    */
   async restore(sessionId, actions) {
@@ -1773,14 +1925,19 @@ export class FileSnapshots {
     for (const action of actions) {
       try {
         if (await this.#pathIdentityChanged(action)) {
+          this.warn(`file restore skipped: cannot verify the target of ${action.path}`);
           outcome.skipped.push(action.path);
           continue;
         }
         let info;
         try {
-          info = await lstat(action.path);
+          info = await lstat(action.path, { bigint: true });
         } catch (error) {
-          if (error?.code !== 'ENOENT') throw error;
+          if (error?.code !== 'ENOENT') {
+            this.warn(`file restore skipped: cannot inspect ${action.path}: ${errorMessage(error)}`);
+            outcome.skipped.push(action.path);
+            continue;
+          }
           info = undefined;
         }
         if (info !== undefined && !info.isFile()) {
@@ -1789,60 +1946,113 @@ export class FileSnapshots {
           outcome.skipped.push(action.path);
           continue;
         }
-        const exists = info !== undefined;
-        if (action.backup === null) {
-          if (!exists) {
-            // Nothing to delete: the file the tool was about to create never
-            // appeared, or was already removed. This is not a partial restore
-            // and must not be reported as one.
-            outcome.alreadyAbsent.push(action.path);
-            continue;
-          }
-          outcome.rescue.push(await this.#rescue(rescueDir, action.path));
-          await unlink(action.path);
-          outcome.deleted.push(action.path);
+        if (action.backup === null && info === undefined) {
+          outcome.alreadyAbsent.push(action.path);
           continue;
         }
-        const objectPath = join(this.objectsDir(sessionId), action.backup);
-        const bytes = await readFile(objectPath);
-        // A content-addressed object is only ever written once, so a half-written
-        // one (ENOSPC/crash) or an externally corrupted file would be trusted
-        // forever unless verified here. Recompute the hash the object name came
-        // from — and the captured length when the line recorded one — before
-        // writing it over the user's file (BF-03). A mismatch is a failed
-        // restore, never a truncated file on disk; the rescue copy is taken only
-        // when the write is actually about to happen.
-        if (action.size !== undefined && bytes.length !== action.size) {
-          throw new Error(
-            `snapshot object ${action.backup} is corrupt (${String(bytes.length)} bytes, expected ${String(action.size)}); refusing to write it back`,
-          );
-        }
-        const actual = objectKey(bytes);
-        if (actual !== action.backup) {
-          throw new Error(
-            `snapshot object ${action.backup} is corrupt (content hash ${actual}); refusing to write it back`,
-          );
-        }
-        if (exists) outcome.rescue.push(await this.#rescue(rescueDir, action.path));
-        await mkdir(dirname(action.path), { recursive: true });
-        await writeFile(action.path, bytes);
-        if (action.mode !== null) {
-          try {
-            await chmod(action.path, action.mode);
-          } catch (error) {
-            // The bytes are back; only the permission bits failed. Reporting the
-            // path as failed would claim the content was not restored.
-            this.warn(
-              `file content restored but chmod failed for ${action.path}: ${error instanceof Error ? error.message : String(error)}`,
-            );
+        const bytes = action.backup === null ? null : await this.#readBackup(sessionId, action);
+        if (info === undefined) {
+          if (await this.#pathIdentityChanged(action)) {
+            outcome.skipped.push(action.path);
+            continue;
           }
+          await mkdir(dirname(action.path), { recursive: true });
         }
-        outcome.restored.push(action.path);
+        if (!await this.#restoreVerified(action, info, bytes, outcome)) {
+          this.warn(`file restore skipped: cannot confirm the identity of ${action.path}`);
+          outcome.skipped.push(action.path);
+          continue;
+        }
+        if (bytes === null) outcome.deleted.push(action.path);
+        else outcome.restored.push(action.path);
       } catch (error) {
         outcome.failed.push({ path: action.path, error: error instanceof Error ? error.message : String(error) });
       }
     }
     return outcome;
+  }
+
+  async #readBackup(sessionId, action) {
+    const bytes = await readFile(join(this.objectsDir(sessionId), action.backup));
+    if (action.size !== undefined && bytes.length !== action.size) {
+      throw new Error(
+        `snapshot object ${action.backup} is corrupt (${String(bytes.length)} bytes, expected ${String(action.size)}); refusing to write it back`,
+      );
+    }
+    const actual = objectKey(bytes);
+    if (actual !== action.backup) {
+      throw new Error(
+        `snapshot object ${action.backup} is corrupt (content hash ${actual}); refusing to write it back`,
+      );
+    }
+    return bytes;
+  }
+
+  async #restoreVerified(action, info, bytes, outcome) {
+    const { path } = action;
+    const parent = dirname(path);
+    const originalId = info === undefined ? undefined : identityOf(info, '文件路径');
+    const directory = await stat(parent, { bigint: true });
+    const directoryId = identityOf(directory, '父目录');
+    if (!directory.isDirectory() || await this.#pathIdentityChanged(action)) return false;
+    const matchesLeaf = async (expected, revision) => {
+      const leaf = await lstat(path, { bigint: true }).catch((error) => {
+        if (error?.code !== 'ENOENT') throw error;
+      });
+      return leaf?.isFile() && !leaf.isSymbolicLink() && identityOf(leaf, '文件路径') === expected
+        && (revision === undefined || sameRevision(revision, leaf));
+    };
+    if (fsConstants.O_NOFOLLOW === undefined && originalId !== undefined && !await matchesLeaf(originalId)) return false;
+    const access = info === undefined
+      ? fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY
+      : bytes === null ? fsConstants.O_RDONLY : fsConstants.O_RDWR;
+    const flags = access | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    let handle;
+    try {
+      handle = await open(path, flags, 0o600);
+    } catch (error) {
+      if (['ENOENT', 'EEXIST', 'ELOOP', 'EISDIR', 'ENOTDIR', 'ENXIO'].includes(error?.code)) return false;
+      throw error;
+    }
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (!opened.isFile()) return false;
+      const fileId = identityOf(opened, '文件句柄');
+      if (originalId !== undefined && (originalId !== fileId || !sameRevision(info, opened))) return false;
+      const stillVerified = async (revision) => {
+        if (await this.#pathIdentityChanged(action)) return false;
+        const current = await stat(parent, { bigint: true });
+        if (!current.isDirectory() || identityOf(current, '父目录') !== directoryId) return false;
+        const handleInfo = await handle.stat({ bigint: true });
+        if (!handleInfo.isFile() || identityOf(handleInfo, '文件句柄') !== fileId) return false;
+        if (revision !== undefined && !sameRevision(revision, handleInfo)) return false;
+        return matchesLeaf(fileId, revision);
+      };
+      if (!await stillVerified(opened)) return false;
+      if (info !== undefined) {
+        const rescue = await this.#rescue(outcome.rescueDir, path, handle);
+        outcome.rescue.push(rescue.target);
+        if (!await stillVerified(opened)) return false;
+        const currentHash = createHash('sha256');
+        for await (const chunk of handle.createReadStream({ start: 0, autoClose: false })) currentHash.update(chunk);
+        if (currentHash.digest('hex') !== rescue.hash) return false;
+        if (!await stillVerified(opened)) return false;
+      }
+      if (bytes === null) {
+        await unlink(path);
+        return true;
+      }
+      await handle.writeFile(bytes);
+      await handle.truncate(bytes.length);
+      if (action.mode !== null) {
+        await handle.chmod(action.mode).catch((error) => {
+          this.warn(`file content restored but chmod failed for ${path}: ${errorMessage(error)}`);
+        });
+      }
+      return await stillVerified();
+    } finally {
+      await handle.close();
+    }
   }
 
   /**
@@ -1863,9 +2073,9 @@ export class FileSnapshots {
    *
    * @param {string} rescueDir
    * @param {string} path
-   * @returns {Promise<string>} the rescue file's path.
+   * @returns {Promise<{target: string, hash: string}>}
    */
-  async #rescue(rescueDir, path) {
+  async #rescue(rescueDir, path, handle) {
     await mkdir(rescueDir, { recursive: true });
     // Timestamp + process-wide sequence: two rewinds restoring the same path must
     // not overwrite the earlier rescue copy (it is the manual-recovery material).
@@ -1876,8 +2086,16 @@ export class FileSnapshots {
     const readable = basename(path).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'file';
     const name = `${Date.now()}-${++rescueSeq}-${digest}-${readable}`;
     const target = join(rescueDir, name);
-    await copyFile(path, target, fsConstants.COPYFILE_FICLONE ?? 0);
-    return target;
+    const stream = handle.createReadStream({ start: 0, autoClose: false });
+    const hash = createHash('sha256');
+    async function* chunks() {
+      for await (const chunk of stream) {
+        hash.update(chunk);
+        yield chunk;
+      }
+    }
+    await writeFile(target, chunks(), { flag: 'wx', mode: 0o600 });
+    return { target, hash: hash.digest('hex') };
   }
 
   /**
@@ -1894,28 +2112,37 @@ export class FileSnapshots {
    * @param {number} targetSeq
    * @returns {Promise<{kept: number, dropped: number}>}
    */
-  async prune(sessionId, targetSeq) {
-    return this.#enqueue(async () => {
-      const { entries } = await this.readJournal(sessionId);
-      const kept = entries.filter((entry) => entry.anchorSeq <= targetSeq);
-      const dropped = entries.length - kept.length;
-      if (dropped === 0) return { kept: kept.length, dropped: 0 };
-      const lines = kept.map(journalLine).join('');
-      await mkdir(this.sessionDir(sessionId), { recursive: true });
-      await writeFile(this.journalPath(sessionId), lines, 'utf8');
-      return { kept: kept.length, dropped };
-    });
+  async prune(sessionId, targetSeq, keepFromAnchor) {
+    const { kept, dropped } = await this.#rewriteJournal(sessionId, targetSeq, keepFromAnchor);
+    return { kept, dropped };
+  }
+
+  async #maintenanceEntries(sessionId) {
+    const { entries, skippedLines } = await this.readJournal(sessionId);
+    if (skippedLines > 0) throw new Error(`快照索引存在 ${skippedLines} 行损坏记录`);
+    return entries;
+  }
+
+  async #replaceIndex(journal, bytes) {
+    const temporary = `${journal}.${randomUUID()}.tmp`;
+    let staged = false;
+    try {
+      await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600, flush: true });
+      staged = true;
+      if ((await stat(temporary)).size !== bytes.length) throw new Error('快照索引写入不完整');
+      await rename(temporary, journal);
+    } catch (error) {
+      if (staged || error?.code !== 'EEXIST') {
+        await unlink(temporary).catch((cleanupError) => {
+          if (cleanupError?.code !== 'ENOENT') this.warn(errorMessage(cleanupError));
+        });
+      }
+      throw error;
+    }
   }
 
   /**
    * Trim journal entries no future rewind can reach, with a hard safety cap.
-   *
-   * A rewind to target T restores entries anchored at or after T, and T is always
-   * a visible non-first human message. Entries anchored below the oldest such
-   * message can therefore never be selected again — dropping them is lossless.
-   * When no such message exists (the session was rewound down to its first
-   * message), nothing currently visible is rewindable and future targets are
-   * newer messages, so every existing entry is equally unreachable.
    *
    * `MAX_ANCHORS` is a hard bound on the reachable set, not the semantic cutoff:
    * beyond it the oldest reachable entries are dropped **and warned about**, so a
@@ -1928,31 +2155,36 @@ export class FileSnapshots {
    * @returns {Promise<{dropped: number, capped: boolean}>}
    */
   async trim(sessionId, keepFromAnchor) {
-    return this.#enqueue(async () => {
-      const { entries } = await this.readJournal(sessionId);
+    const { dropped, capped } = await this.#rewriteJournal(sessionId, Infinity, keepFromAnchor ?? -Infinity);
+    return { dropped, capped };
+  }
+
+  async #rewriteJournal(sessionId, targetSeq, keepFromAnchor) {
+    return this.#enqueue(sessionId, async () => {
+      const entries = await this.#maintenanceEntries(sessionId);
       // A caller may pass `Infinity` (no future rewind target exists), which must
       // drop everything; only a missing/NaN argument falls back to legacy keep-all.
       const reachableFloor = typeof keepFromAnchor === 'number' && !Number.isNaN(keepFromAnchor)
         ? keepFromAnchor
         : Number.NEGATIVE_INFINITY;
-      const reachable = entries.filter((entry) => entry.anchorSeq >= reachableFloor);
-      const anchors = [...new Set(reachable.map((entry) => entry.anchorSeq))].sort((left, right) => left - right);
-      let kept = reachable;
-      let capped = false;
+      let kept = entries.filter((entry) => entry.anchorSeq >= reachableFloor && entry.anchorSeq <= targetSeq);
+      const anchors = keepFromAnchor === undefined ? [] : [...new Set(kept.map((entry) => entry.anchorSeq))];
+      let cutoff;
       if (anchors.length > MAX_ANCHORS) {
-        const cutoff = anchors[anchors.length - MAX_ANCHORS];
-        kept = reachable.filter((entry) => entry.anchorSeq >= cutoff);
-        capped = true;
+        anchors.sort((left, right) => left - right);
+        cutoff = anchors[anchors.length - MAX_ANCHORS];
+        kept = kept.filter((entry) => entry.anchorSeq >= cutoff);
+      }
+      if (kept.length !== entries.length) {
+        if (entries.some(entry => entry.intentId)) await this.#restoreEvidence(sessionId, entries, true);
+        await this.#replaceIndex(this.journalPath(sessionId), Buffer.from(kept.map(journalLine).join('')));
+      }
+      if (cutoff !== undefined) {
         this.warn(
           `file-snapshot journal capped at ${MAX_ANCHORS} anchors; entries anchored below ${cutoff} are no longer restorable`,
         );
       }
-      const dropped = entries.length - kept.length;
-      if (dropped === 0) return { dropped: 0, capped: false };
-      const lines = kept.map(journalLine).join('');
-      await mkdir(this.sessionDir(sessionId), { recursive: true });
-      await writeFile(this.journalPath(sessionId), lines, 'utf8');
-      return { dropped, capped };
+      return { kept: kept.length, dropped: entries.length - kept.length, capped: cutoff !== undefined };
     });
   }
 
@@ -1974,8 +2206,8 @@ export class FileSnapshots {
    * @returns {Promise<{removed: number, keptRecent: number}>}
    */
   async collectGarbage(sessionId) {
-    return this.#enqueue(async () => {
-      const { entries } = await this.readJournal(sessionId);
+    return this.#enqueue(sessionId, async () => {
+      const entries = await this.#maintenanceEntries(sessionId);
       const referenced = new Set(entries.map((entry) => entry.backup).filter((backup) => typeof backup === 'string'));
       // Captures that have not committed yet: the object is written before the
       // journal line exists, so a rewind racing a still-running edit would
@@ -1983,12 +2215,15 @@ export class FileSnapshots {
       for (const pending of this.pending.values()) {
         if (typeof pending?.backup === 'string') referenced.add(pending.backup);
       }
+      for (const entries of [this.#abandoned, this.#settling]) {
+        for (const { pending } of entries.values()) {
+          if (pending.ownerSessionId === sessionId && typeof pending.backup === 'string') referenced.add(pending.backup);
+        }
+      }
       // Paths whose journal line could not be written: their object is the only
       // retry material left while the process can still report the path.
-      for (const byPath of this.#unrecorded.values()) {
-        for (const entry of byPath.values()) {
-          if (typeof entry.backup === 'string') referenced.add(entry.backup);
-        }
+      for (const entry of (await this.#restoreEvidence(sessionId, entries)).values()) {
+        if (typeof entry.backup === 'string') referenced.add(entry.backup);
       }
       let names;
       try {
@@ -2011,7 +2246,7 @@ export class FileSnapshots {
           await unlink(target);
           removed += 1;
         } catch (error) {
-          this.warn(`could not remove unreferenced snapshot object ${name}: ${error instanceof Error ? error.message : String(error)}`);
+          throw new Error(`could not remove unreferenced snapshot object ${name}: ${errorMessage(error)}`);
         }
       }
       return { removed, keptRecent };

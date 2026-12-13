@@ -319,6 +319,41 @@ console.log('bridge server: paseo/goal read path\n');
   );
 }
 
+{
+  const { GoalService } = await import('@deepseek-ai/dsh-goal');
+  const sessionId = 'goal-cas';
+  const expected = { id: ACTIVE_GOAL.id, revision: ACTIVE_GOAL.revision };
+  const clear = { sessionId, name: 'paseo/goal/clear', arguments: JSON.stringify(expected) };
+  const changes = [];
+  let current;
+  const goals = Object.create(GoalService.prototype);
+  const { server, agents } = makeServer({ goals });
+  const live = liveSession(server, agents, sessionId);
+  goals.prepareMutation = agent => {
+    if (agent !== live) throw new Error('wrong live agent');
+    return [current ? { goal: current, updatedAt: current.updatedAt } : null, {}];
+  };
+  goals.commit = (_agent, _runtime, change) => changes.push(change);
+  const submit = () => server.handleRequest('paseo/command/run', clear);
+  for (const next of [{ ...ACTIVE_GOAL, id: 'goal-other' }, { ...ACTIVE_GOAL, revision: 5 }, null]) {
+    current = next;
+    const error = await rejection(submit());
+    check('native CAS rejects a replacement, later revision or missing goal without writing',
+      /stale goal ref|no current goal/.test(error?.message) && changes.length === 0, error?.message);
+  }
+  current = ACTIVE_GOAL;
+  const answer = await submit();
+  check('matching native CAS writes one tombstone for the exact confirmed goal',
+    answer.kind === 'success' && changes.length === 1 && changes[0].operation === 'clear' &&
+    changes[0].cleared.id === expected.id && changes[0].cleared.revision === expected.revision + 1);
+  const invalid = await rejection(server.handleRequest('paseo/command/run', { ...clear, arguments: '{}' }));
+  check('missing CAS fields fail before mutation', invalid instanceof TypeError && changes.length === 1);
+  const legacy = makeServer({ goals: goalsService(ACTIVE_GOAL).service });
+  liveSession(legacy.server, legacy.agents, sessionId);
+  const unavailable = await rejection(legacy.server.handleRequest('paseo/command/run', clear));
+  check('missing CAS support does not fall back to /goal clear', /cannot clear/.test(unavailable?.message));
+}
+
 const failedCount = results.filter((result) => !result.pass).length;
 console.log(`\n  ${results.length - failedCount}/${results.length} passed`);
 process.exit(failedCount === 0 ? 0 : 1);

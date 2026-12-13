@@ -25,12 +25,15 @@ const {
   convertCurrency,
   createPricingResolver,
   defaultPricingConfig,
+  formatLongContextNote,
   getReferencePricingEntry,
+  matchAntigravityReferenceEntry,
   matchReferenceEntry,
   matchSyncedCatalogEntry,
   modelRatesSchema,
   normalizeModelKey,
   parseModelsDevCatalog,
+  pricingConfigSchema,
   pricingGetRpc,
   pricingStateSchema,
   pricingSuggestionSchema,
@@ -161,6 +164,180 @@ test("prefix matching covers deepseek/claude/gpt/o-series/gemini with longest-pr
 });
 
 // ---- Override precedence -------------------------------------------------------------------
+
+test("distinct variants never inherit base reference, catalog, or family override rates", async (context) => {
+  const base = REFERENCE_PRICING.find((entry) => entry.family === "OpenAI").key;
+  const mini = `${base}-mini`;
+  const payload = buildSampleModelsDevPayload();
+  const provider = OFFICIAL_PROVIDER_PRIORITY.find((candidate) => payload[candidate]?.models?.[base]);
+  assert.ok(provider);
+  const overrides = { [base]: { currency: "USD", input: 9, cached: 1, output: 10 } };
+  const catalog = parseModelsDevCatalog({
+    [provider]: { models: { [base]: { cost: { input: 2, output: 3 } } } },
+  });
+  const variants = ["-pro", "-audio-preview", "-realtime", "-mini-tts", "-transcribe", ".77", "-v2"]
+    .map((suffix) => base + suffix);
+  const tokens = { input: 1_000_000, cached: 0, output: 1_000_000 };
+  const resolver = createPricingResolver({ overrides }, catalog);
+  for (const model of variants) {
+    const scoped = `relay/${provider}/${model}`;
+    assert.equal(matchReferenceEntry(scoped), null, model);
+    assert.equal(matchSyncedCatalogEntry(scoped, catalog), null, model);
+    assert.equal(calculateCallCost({ model: scoped, tokens }).priced, false, model);
+    assert.equal(resolver.resolveKey(scoped), model);
+    const result = resolver.priceCall({ model: scoped, tokens });
+    assert.equal(result.source, null);
+    assert.equal(result.cost, null);
+  }
+  assert.equal(resolver.resolveRates(`${base}-2025-08-07`).source, "override");
+  assert.equal(resolver.resolveRates(`${mini}-2025-08-07`).source, "reference");
+  const pro = `${base}-pro`;
+  const full = parseModelsDevCatalog(payload);
+  const synced = createPricingResolver({ overrides }, full).priceCall({ model: pro, provider, tokens });
+  assert.equal(synced.source, "synced");
+  assert.equal(synced.cost, 135);
+  assert.equal(resolveModelRates(pro, { [pro]: overrides[base] }, provider, full).source, "override");
+  const store = new PricingStore({ dshHome: makeTempDir(context) });
+  context.after(() => store.dispose());
+  const extra = `${REFERENCE_PRICING.find((entry) => entry.family === "Gemini").prefixes[0]}-audio`;
+  const rows = (await store.state([...variants, extra])).models;
+  for (const key of [...variants, extra]) {
+    const row = rows.find((item) => item.key === key);
+    assert.equal(row?.effective, null, key);
+    assert.equal(row.source, null);
+  }
+});
+
+test("P2-23 Antigravity effort aliases use exact defaults without broadening other providers", () => {
+  const { ANTIGRAVITY_DEFAULT_PRICING, resolvePricingKey: resolveAgKey } =
+    require("../shared/antigravity/pricing-defaults.ts");
+  const resolver = createPricingResolver();
+  for (const { key, label } of ANTIGRAVITY_DEFAULT_PRICING) {
+    for (const model of [`${key}-max`, `antigravity/${key}-max`, `${label} (Max)`]) {
+      assert.equal(resolveAgKey(model), key, model);
+      assert.equal(matchAntigravityReferenceEntry(model)?.key, key, model);
+      assert.equal(resolver.resolveRates(model, "antigravity")?.pricingKey, key, model);
+    }
+    assert.equal(resolver.resolveRates(`${key}-max`, "fixture-route"), null, key);
+  }
+  const unknown = createPricingResolver({ overrides: {
+    fixture: { currency: "USD", input: 11, cached: 0, output: 0 },
+  } });
+  for (const model of ["fixture (Max)", "fixture-max", "fixture (Audio)"]) {
+    assert.equal(unknown.resolveRates(model, "antigravity"), null, model);
+  }
+});
+
+test("P2-23 usage totals, daily costs and editor keys isolate parenthesized variants from base prices", async (context) => {
+  const { UsageStatsEngine } = require("../server/usage-stats.ts");
+  const { ANTIGRAVITY_DEFAULT_PRICING, resolvePricingKey: resolveAgKey } =
+    require("../shared/antigravity/pricing-defaults.ts");
+  const base = ANTIGRAVITY_DEFAULT_PRICING[0];
+  const provider = OFFICIAL_PROVIDER_PRIORITY.find((name) => name === base.provider.toLowerCase());
+  assert.ok(provider);
+  const payload = { [provider]: { models: { [base.key]: { cost: { input: 7, output: 10 } } } } };
+  const catalog = parseModelsDevCatalog(payload);
+  const now = Date.now();
+  const record = {
+    conversationId: "fixture", at: now - 1000, modelId: base.key, label: base.label,
+    pricingKey: base.key, input: 1_000_000, cached: 0, output: 0, isSubagent: false,
+  };
+  const engine = new UsageStatsEngine({
+    dshHome: makeTempDir(context), now: () => now, pricer: createPricingResolver(),
+    antigravityStats: { async allRecords() { return [record]; } },
+  });
+  context.after(() => engine.dispose());
+  const check = async (model, expectedKey, cost) => {
+    record.modelId = model;
+    assert.equal(resolveAgKey(model), expectedKey);
+    const stats = await engine.stats({ range: "7d" });
+    assert.equal(stats.totals.requests, 1);
+    assert.equal(stats.totals.pricedRequests, cost === null ? 0 : 1, model);
+    assert.equal(stats.totals.cost, cost ?? 0, model);
+    assert.equal(stats.models[0].priced, cost === null ? "none" : "full", model);
+    assert.equal(stats.models[0].pricingKey, expectedKey, model);
+    assert.equal((await engine.daily()).summary.totalCost, cost, model);
+    assert.deepEqual([...(await engine.seenPricingModels()).keys()], [expectedKey], model);
+  };
+  const audio = `${base.key}-audio`;
+  const rawAudio = `${base.key} (Audio)`;
+  await check(rawAudio, audio, null);
+  await check(`${base.key}-max`, base.key, base.rates.input);
+  const custom = { currency: "USD", input: 11, cached: 0, output: 0 };
+  for (const overrides of [{}, { [base.key]: custom }]) {
+    engine.setPricer(createPricingResolver({ overrides }, catalog));
+    await check(`${base.key}-max`, base.key, overrides[base.key]?.input ?? 7);
+    for (const suffix of ["Audio", "Realtime", "Pro", "v2", "Unlisted"]) {
+      const model = `${base.key} (${suffix})`;
+      assert.equal(matchReferenceEntry(model), null, model);
+      assert.equal(matchSyncedCatalogEntry(model, catalog), null, model);
+      await check(model, `${base.key}-${suffix.toLowerCase()}`, null);
+    }
+  }
+  engine.setPricer(createPricingResolver({ overrides: { [audio]: custom } }, catalog));
+  await check(rawAudio, audio, 11);
+  await check(`${base.label} (Audio)`, audio, 11);
+  await check(`${base.key}-max`, base.key, 7);
+  payload[provider].models[audio] = { cost: { input: 13, output: 21 } };
+  engine.setPricer(createPricingResolver({ overrides: { [base.key]: custom } }, parseModelsDevCatalog(payload)));
+  await check(rawAudio, audio, 13);
+  await check(`${base.key} (Realtime)`, `${base.key}-realtime`, null);
+});
+
+test("P2-23 normalized unknown suffixes retain their identity in pricing tables with and without a catalog", async (context) => {
+  const { ANTIGRAVITY_DEFAULT_PRICING, resolvePricingKey: resolveAgKey } =
+    require("../shared/antigravity/pricing-defaults.ts");
+  const base = ANTIGRAVITY_DEFAULT_PRICING[0];
+  const provider = base.provider.toLowerCase();
+  const payload = { [provider]: { models: { [base.key]: { cost: { input: 7, output: 10 } } } } };
+  const store = new PricingStore({ dshHome: makeTempDir(context), fetchImpl: async () => makeJsonResponse(payload) });
+  context.after(() => store.dispose());
+  const variants = ["Unlisted", "Alternate Mode"].map((suffix) => `${base.key} (${suffix})`);
+  const keys = variants.map((model) => resolveAgKey(model));
+  const check = async (baseInput) => {
+    const resolver = store.createResolver();
+    const seen = new Map(variants.map((model) => [resolver.resolveKey(model, "antigravity"), base.label]));
+    assert.deepEqual([...seen.keys()], keys);
+    const state = await store.state(seen);
+    for (const key of keys) {
+      const row = state.models.find((item) => item.key === key);
+      assert.equal(row?.seenLocally, true, key);
+      assert.equal(row.effective, null);
+      assert.equal(row.reference, null);
+      assert.equal(row.synced, null);
+      for (const route of [undefined, "antigravity"]) {
+        assert.equal(resolver.resolveKey(key, route), key);
+        assert.equal(resolver.resolveRates(key, route), null);
+      }
+    }
+    const original = state.models.find((row) => row.key === base.key);
+    assert.equal(original.seenLocally, false);
+    assert.equal(original.effective.input, baseInput);
+    for (const alias of [`${base.key}-max`, `${base.label} (High)`]) {
+      const resolved = resolver.resolveRates(alias, "antigravity");
+      assert.equal(resolved.pricingKey, base.key);
+      assert.equal(resolved.rates.input, baseInput);
+    }
+  };
+  await check(base.rates.input);
+  assert.equal((await store.syncOfficialCatalog()).ok, true);
+  await check(7);
+  await store.update({ key: base.key, rates: { currency: "USD", input: 11, cached: 0, output: 0 } });
+  await check(11);
+  const rates = { currency: "USD", input: 17, cached: 1, output: 23 };
+  await store.update({ key: keys[0], rates });
+  await store.reload();
+  const resolver = store.createResolver();
+  for (const model of [variants[0], keys[0], `${keys[0]}-high`, `${keys[0]} (High)`, `${base.label} Unlisted`,
+    `${variants[0]} (High)`, `${variants[0]}-high`, `${base.label} (Unlisted) (High)`]) {
+    assert.equal(resolveAgKey(model), keys[0], model);
+    assert.equal(resolver.resolveKey(model, "antigravity"), keys[0], model);
+    assert.deepEqual(resolver.resolveRates(model, "antigravity")?.rates, rates, model);
+  }
+  assert.equal(resolver.resolveRates(`${keys[0]}-high`, "fixture-route"), null);
+  assert.equal(resolver.resolveRates(keys[1], "antigravity"), null);
+  assert.equal(resolver.resolveRates(`${base.key}-max`, "antigravity").rates.input, 11);
+});
 
 test("resolveModelRates applies strict override precedence over built-in family references", () => {
   const familyOverride = { currency: "USD", input: 10, cached: 1, output: 30 };
@@ -1098,12 +1275,16 @@ test("parseModelsDevCatalog enforces official first-party priority, tier parsing
   assert.equal(catalog.models["gpt-5-pro"]?.rates.cached, 15);
   assert.equal(catalog.models["gpt-5-pro"]?.rates.output, 120);
 
-  // Explicit `tiers` threshold (272k) wins over legacy `context_over_200k` alias; multi-tier picks lowest threshold (32k).
   assert.equal(catalog.models["gpt-5.4"]?.rates.longContextThreshold, 272_000);
+  assert.equal(Object.hasOwn(catalog.models["gpt-5.4"].rates, "contextTiers"), false);
   assert.equal(catalog.models["gpt-5.4"]?.rates.longInput, 5);
   assert.equal(catalog.models["gpt-5.4"]?.rates.longOutput, 22.5);
   assert.equal(catalog.models["qwen3-coder-flash"]?.rates.longContextThreshold, 32_000);
   assert.equal(catalog.models["qwen3-coder-flash"]?.rates.longInput, 0.5);
+  assert.deepEqual(catalog.models["qwen3-coder-flash"].rates.contextTiers, [
+    { threshold: 32_000, input: 0.5, cached: 0.1, cacheWrite: 0.625, output: 2.5 },
+    { threshold: 128_000, input: 0.8, cached: 0.16, cacheWrite: 1, output: 4 },
+  ]);
 
   // Legacy `context_over_200k` still parsed when `tiers` is omitted.
   assert.equal(catalog.models["gemini-2.5-pro"]?.rates.longContextThreshold, 200_000);
@@ -1122,6 +1303,214 @@ test("parseModelsDevCatalog enforces official first-party priority, tier parsing
   assert.throws(() => parseModelsDevCatalog(null));
   assert.throws(() => parseModelsDevCatalog([]));
   assert.throws(() => parseModelsDevCatalog({ openrouter: { models: { "a/b": { cost: { input: 1, output: 2 } } } } }));
+});
+
+test("context tiers preserve the audited threshold shapes, provider and all four token rates", () => {
+  const shapes = [[32_000, 256_000], [32_000, 128_000], [32_000, 128_000, 256_000],
+    [32_768, 131_072], [128_000, 256_000]];
+  const providers = OFFICIAL_PROVIDER_PRIORITY.slice(0, 2);
+  const payload = {};
+  const cases = [];
+  for (const [region, provider] of providers.entries()) {
+    const models = {};
+    for (const [index, thresholds] of shapes.entries()) {
+      const model = `fixture-${index}`;
+      const levels = [0, ...thresholds].map((threshold, level) => {
+        const input = 10 * region + level + 1;
+        return { threshold, input, cached: input / 10, cacheWrite: input * 2, output: input * 3 };
+      });
+      const upstream = levels.map(({ threshold, input, cached, cacheWrite, output }) => ({
+        input, cache_read: cached, cache_write: cacheWrite, output, tier: { type: "context", size: threshold },
+      }));
+      models[model] = { cost: { ...upstream[0], tiers: upstream.slice(1).reverse() } };
+      cases.push({ provider, model, levels });
+    }
+    payload[provider] = { models };
+  }
+  const catalog = parseModelsDevCatalog(payload);
+  const resolver = createPricingResolver({ displayCurrency: "CNY", usdToCnyRate: 7 }, catalog);
+  for (const { provider, model, levels } of cases) {
+    const resolved = resolver.resolveRates(model, provider);
+    assert.equal(resolved.synced.provider, provider);
+    assert.equal(resolver.resolveRates(`${provider}/${model}`).synced.provider, provider);
+    assert.deepEqual(resolved.rates.contextTiers, levels.slice(1));
+    for (const [index, { threshold }] of levels.slice(1).entries()) {
+      for (const delta of [-1, 0, 1]) {
+        const expected = levels[delta > 0 ? index + 1 : index];
+        const total = threshold + delta;
+        for (const tokens of [
+          { input: total, cached: 0, cacheWrite: 0, output: 0 },
+          { input: 0, cached: total, cacheWrite: 0, output: 0 },
+          { input: 0, cached: 0, cacheWrite: total, output: 0 },
+          { input: total - 17, cached: 10, cacheWrite: 7, output: 90_000 },
+        ]) {
+          const result = resolver.priceCall({ provider, model, tokens });
+          const cost = (tokens.input * expected.input + tokens.cached * expected.cached +
+            tokens.cacheWrite * expected.cacheWrite + tokens.output * expected.output) / 1_000_000;
+          assert.equal(result.source, "synced");
+          assert.equal(result.pricingKey, `${provider}/${model}`);
+          assert.equal(result.longContext, expected.threshold > 0);
+          assertApprox(result.nativeCost, cost);
+          assertApprox(result.cost, cost * 7);
+        }
+      }
+    }
+  }
+});
+
+test("Astra P2-24 keeps same-ID usage, editor rows and saved prices scoped across reload", async (context) => {
+  const providers = OFFICIAL_PROVIDER_PRIORITY.slice(0, 2);
+  const model = "fixture-2.1";
+  const keys = providers.map((provider) => `${provider}/${model}`);
+  const payload = Object.fromEntries(providers.map((provider, index) => [provider, {
+    models: { [model]: { cost: { input: index + 1, output: index + 3 } } },
+  }]));
+  const store = new PricingStore({
+    dshHome: makeTempDir(context),
+    fetchImpl: async () => makeJsonResponse(payload),
+  });
+  context.after(() => store.dispose());
+  assert.equal((await store.syncOfficialCatalog()).ok, true);
+  const tokens = { input: 1_000_000, cached: 0, output: 0 };
+  const editor = async (expected, globalInput = 1) => {
+    const resolver = store.createResolver();
+    const seen = new Map();
+    for (const [index, provider] of providers.entries()) {
+      const key = resolver.resolveKey(model, provider);
+      assert.equal(key, keys[index]);
+      assert.equal(resolver.resolveKey(key.toUpperCase()), key);
+      assert.equal(resolver.resolveRates(key).rates.input, expected[index]);
+      const call = resolver.priceCall({ model, provider, tokens });
+      assert.equal(call.pricingKey, key);
+      assert.equal(call.cost, expected[index]);
+      const alias = resolver.resolveRates("fixture-2-1", provider);
+      assert.equal(alias.pricingKey, key);
+      assert.equal(alias.rates.input, expected[index]);
+      seen.set(key, model);
+    }
+    assert.equal(resolver.resolveKey(model), model);
+    assert.equal(resolver.resolveKey(model, "unknown-route"), model);
+    assert.equal(resolver.priceCall({ model, tokens }).cost, globalInput);
+    const state = pricingGetRpc.output.parse(JSON.parse(JSON.stringify(await store.state(seen, keys))));
+    const rows = keys.map((key) => state.models.find((row) => row.key === key));
+    for (const [index, row] of rows.entries()) {
+      assert.equal(row.seenLocally, true);
+      assert.equal(row.configured, true);
+      assert.equal(row.syncedProvider, providers[index]);
+      assert.equal(row.synced.input, index + 1);
+      assert.equal(row.effective.input, expected[index]);
+      assert.deepEqual(row.custom, state.overrides[row.key] ?? null);
+    }
+    assert.equal(state.models.find((row) => row.key === model).effective.input, globalInput);
+    return rows;
+  };
+  const [first, second] = await editor([1, 2]);
+  const changed = { ...second.effective, input: 12 };
+  await store.update({ key: second.key, rates: changed });
+  assert.deepEqual((await store.reload()).overrides, { [second.key]: changed });
+  await editor([1, 12]);
+  await store.update({ key: first.key, rates: { ...first.effective, input: 11 } });
+  assert.deepEqual(Object.keys((await store.reload()).overrides).sort(), [...keys].sort());
+  await editor([11, 12]);
+  const legacy = { ...first.effective, input: 9 };
+  await store.update({ resetOverrides: true, key: model, rates: legacy });
+  const inherited = await editor([9, 9], 9);
+  await store.update({ key: inherited[1].key, rates: changed });
+  assert.deepEqual((await store.reload()).overrides, { [model]: legacy, [second.key]: changed });
+  await editor([9, 12], 9);
+  await store.update({ key: second.key, rates: null });
+  await editor([9, 9], 9);
+});
+
+test("Astra P2-24 legacy alias prices match the clicked provider row before and after saving", async (context) => {
+  const providers = OFFICIAL_PROVIDER_PRIORITY.slice(0, 2);
+  const canonical = "fixture-2.1";
+  const alias = "fixture-2-1";
+  const payload = Object.fromEntries(providers.map((provider, index) => [provider, {
+    models: { [canonical]: { cost: { input: index + 1, output: index + 3 } } },
+  }]));
+  const store = new PricingStore({
+    dshHome: makeTempDir(context),
+    fetchImpl: async () => makeJsonResponse(payload),
+  });
+  const handlers = new Map();
+  const seen = new Map();
+  context.after(registerPricingRpc({ handle(contract, handler) { handlers.set(contract, handler); } }, store, {
+    getSeenModels: () => seen,
+  }));
+  const rpc = async (contract, input) => contract.output.parse(
+    await handlers.get(contract)(contract.input.parse(input), { paseo: {} }),
+  );
+  const legacy = { currency: "USD", input: 9, cached: 0.5, output: 17 };
+  await store.update({ key: alias, rates: legacy });
+  assert.equal((await store.syncOfficialCatalog()).ok, true);
+  const tokens = { input: 1_000_000, cached: 0, output: 0 };
+  const click = async (provider, model, expected) => {
+    const resolver = store.createResolver();
+    const call = resolver.priceCall({ model, provider, tokens });
+    assert.equal(call.cost, expected.input);
+    assert.equal(call.pricingKey, resolver.resolveKey(model, provider));
+    seen.set(call.pricingKey, model);
+    const state = await rpc(pricingGetRpc, {});
+    const row = state.models.find((item) => item.key === call.pricingKey);
+    assert.deepEqual(row?.effective, expected, call.pricingKey);
+    assert.equal(row.key, `${provider}/${model}`);
+    assert.equal(row.source, call.source);
+    assert.equal(row.syncedProvider, provider);
+    assert.equal(row.seenLocally, true);
+    assert.deepEqual(row.custom, state.overrides[row.key] ?? null);
+    assert.deepEqual(resolver.resolveRates(row.key).rates, expected);
+    return row;
+  };
+  const [first, second] = providers;
+  const target = await click(second, alias, legacy);
+  assert.equal(target.custom, null);
+  assert.equal(target.synced.input, 2);
+  await click(first, alias, legacy);
+  const changed = { ...legacy, input: 12 };
+  const saved = await rpc(pricingUpdateRpc, { key: target.key, rates: changed });
+  assert.deepEqual(saved.models.find((row) => row.key === target.key).effective, changed);
+  assert.deepEqual((await store.reload()).overrides, { [alias]: legacy, [target.key]: changed });
+  await click(second, alias, changed);
+  await click(first, alias, legacy);
+  const resolver = store.createResolver();
+  const embedded = resolver.resolveRates(`relay/${target.key}`);
+  assert.equal(embedded.pricingKey, target.key);
+  assert.deepEqual(embedded.rates, changed);
+  const explicit = resolver.resolveRates(target.key, first);
+  assert.equal(explicit.pricingKey, `${first}/${alias}`);
+  assert.deepEqual(explicit.rates, legacy);
+  const catalog = store.catalogSnapshot();
+  for (const provider of providers) {
+    await click(provider, canonical, catalog.providerModels[`${provider}/${canonical}`].rates);
+  }
+  assert.equal(store.createResolver().priceCall({ model: alias, tokens }).cost, 9);
+  assert.equal(store.createResolver().priceCall({ model: canonical, tokens }).cost, 1);
+  await rpc(pricingUpdateRpc, { key: target.key, rates: null });
+  assert.deepEqual((await store.reload()).overrides, { [alias]: legacy });
+  await click(second, alias, legacy);
+  const namespaced = `custom-namespace/${alias}`;
+  await store.update({ key: namespaced, rates: changed });
+  const exact = store.createResolver().resolveRates(namespaced, first);
+  assert.equal(exact.pricingKey, namespaced);
+  assert.deepEqual(exact.rates, changed);
+});
+
+test("invalid tiers are skipped, duplicate thresholds are stable, and cache fallback stays in tier", () => {
+  const first = { input: 2, output: 4, cache_read: 0, cache_write: 0, tier: { type: "context", size: 1000 } };
+  const tiers = [null, { ...first, tier: { type: "other", size: 20 } }, { ...first, input: -1 },
+    first, { ...first, input: 99 }, { input: 3, output: 9, tier: { type: "context", size: 32768 } }];
+  const cost = { input: 1, output: 4, cache_write: 6, tiers };
+  const catalog = parseModelsDevCatalog({ [OFFICIAL_PROVIDER_PRIORITY[0]]: { models: { sample: { cost } } } });
+  const rates = catalog.models.sample.rates;
+  assert.equal(rates.contextTiers.length, 2);
+  assert.equal(rates.longInput, 2);
+  assert.equal(rates.longCached, 0);
+  assert.equal(rates.longCacheWrite, 0);
+  assert.equal(calculateNativeCost({ cached: 10_000, cacheWrite: 1000 }, rates).cost, 0);
+  assert.equal(calculateNativeCost({ cached: 30_000, cacheWrite: 3000 }, rates).cost, 0.099);
+  assert.match(formatLongContextNote(rates), />1K .*?>32768 /);
+  assert.equal(modelRatesSchema.safeParse({ ...rates, contextTiers: [{ ...rates.contextTiers[0], cached: -1 }] }).success, false);
 });
 
 test("resolution precedence: overrides > synced official catalog > built-in reference > unpriced, with safe fuzzy guards", () => {
@@ -1204,6 +1593,96 @@ test("resolution precedence: overrides > synced official catalog > built-in refe
   assert.equal(unknown.priced, false);
   assert.equal(unknown.cost, null);
   assert.equal(unknown.source, null);
+});
+
+test("multi-tier overrides persist across reload and malformed replacements do not erase rates", async (context) => {
+  const store = new PricingStore({ dshHome: makeTempDir(context) });
+  context.after(() => store.dispose());
+  const { id: key, rates } = Object.values(parseModelsDevCatalog(buildSampleModelsDevPayload()).models)
+    .find((entry) => entry.rates.contextTiers?.length === 2);
+  await store.update({ key, rates });
+  await store.reload();
+  const tokens = { input: 200_000, cached: 0, output: 0 };
+  const priced = store.createResolver().priceCall({ model: key, tokens });
+  assert.equal(priced.cost, 0.16);
+  assert.equal(priced.source, "override");
+  const [first, second] = rates.contextTiers;
+  for (const contextTiers of [[], [second, first], [first, first]]) {
+    await assert.rejects(store.update({ key, rates: { ...rates, contextTiers } }));
+  }
+  assert.deepEqual((await store.reload()).overrides[key], rates);
+  const row = (await store.state()).models.find((item) => item.key === key);
+  assert.deepEqual(row.effective, rates);
+});
+
+test("special model keys survive catalog indexing, override edits, RPC validation and disk reload", async (context) => {
+  const keys = ["__proto__", "constructor", "prototype", "ordinary"];
+  const provider = OFFICIAL_PROVIDER_PRIORITY[0];
+  const models = Object.fromEntries(keys.map((key, index) => [key, { cost: { input: index + 1, output: 2 } }]));
+  const store = new PricingStore({
+    dshHome: makeTempDir(context),
+    fetchImpl: async () => makeJsonResponse({ [provider]: { models } }),
+  });
+  context.after(() => store.dispose());
+  const initial = await store.state(keys);
+  for (const key of keys) assert.equal(initial.models.find((row) => row.key === key)?.source, null);
+  assert.equal((await store.syncOfficialCatalog()).ok, true);
+  const rates = { currency: "USD", input: 90, cached: 0, output: 7 };
+  for (const [index, key] of keys.entries()) {
+    assert.equal(store.createResolver().resolveRates(key).rates.input, index + 1);
+    assert.equal(store.createResolver().resolveRates(key, provider).synced.provider, provider);
+    await store.update({ key, rates: { ...rates, input: 8 } });
+    await store.update({ key, rates });
+  }
+  await store.reload();
+  const state = pricingGetRpc.output.parse(JSON.parse(JSON.stringify(await store.state(keys))));
+  assert.equal(Object.getPrototypeOf(state.overrides), Object.prototype);
+  for (const key of keys) {
+    assert.equal(Object.hasOwn(state.overrides, key), true);
+    assert.deepEqual(state.overrides[key], rates);
+    assert.equal(state.models.find((row) => row.key === key)?.source, "override");
+    assert.equal(store.createResolver().resolveRates(key).rates.input, 90);
+    await store.update({ key, rates: null });
+    assert.equal(store.createResolver().resolveRates(key).source, "synced");
+  }
+  assert.deepEqual((await store.reload()).overrides, {});
+  assert.equal(store.hasCustomOverrides(), false);
+  assert.equal(pricingConfigSchema.safeParse({ overrides: { ["__proto__"]: { ...rates, input: -1 } } }).success, false);
+});
+
+test("catalog sync only exposes safe failure stages and HTTP codes, retaining the last valid catalog", async (context) => {
+  const marker = "synthetic-private-marker";
+  const catalogUrl = `https://fixture.invalid/${marker}?query=${marker}`;
+  const warnings = [];
+  let mode = "ok";
+  const store = new PricingStore({
+    dshHome: makeTempDir(context),
+    catalogUrl,
+    fetchImpl: async (url) => {
+      assert.equal(url, catalogUrl);
+      if (mode === "request") throw new Error(`failed ${url}`);
+      if (mode === "http") return { ok: false, status: 503, statusText: marker };
+      if (mode === "body") return { ok: true, text: async () => { throw new Error(marker); } };
+      if (mode === "json") return makeJsonResponse(marker);
+      return makeJsonResponse(buildSampleModelsDevPayload());
+    },
+    onWarning: (message, error) => warnings.push([message, error.message, error.stack]),
+  });
+  context.after(() => store.dispose());
+  assert.equal((await store.syncOfficialCatalog()).ok, true);
+  const initial = store.catalogSnapshot();
+  for (const [stage, pattern] of [["request", /request failed/], ["http", /HTTP 503/],
+    ["body", /read .*response/], ["json", /Invalid JSON/]]) {
+    mode = stage;
+    const result = await store.syncOfficialCatalog({ force: true });
+    assert.equal(result.ok, false);
+    assert.match(result.error, pattern);
+    const state = await store.state();
+    assert.equal(state.sync.lastError, result.error);
+    assert.doesNotMatch(JSON.stringify([result, state.sync, warnings]), /fixture\.invalid|synthetic-private-marker/);
+    assert.deepEqual(store.catalogSnapshot(), initial);
+  }
+  assert.equal(warnings.length, 4);
 });
 
 test("PricingStore official catalog sync: atomic disk cache, TTL, single-flight, backward-compat autoSync, and safe error fallback", async (t) => {
@@ -1457,8 +1936,12 @@ test("registerPricingRpc wires dsh.pricing.sync, lazy stale refresh on get, and 
     { startAutoSync: true, autoSyncDelayMs: 15 },
   );
   t.after(dispose2);
-  await new Promise((r) => setTimeout(r, 60));
+  const deadline = Date.now() + 5_000;
+  while (!store2.syncStatus().syncedAt && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   assert.equal(startupFetches, 1, "delayed startup auto-sync should fetch once when cache missing");
+  assert.ok(store2.syncStatus().syncedAt);
   dispose2();
 });
 
@@ -1708,6 +2191,64 @@ test("suggestClosestPricing returns [] for unrelated names and handles edge case
   const originalInput = catalog.models["gemini-3.1-pro"].rates.input;
   one[0].rates.input = 9999;
   assert.equal(catalog.models["gemini-3.1-pro"].rates.input, originalInput);
+});
+
+test("state builds each catalog index and suggestion pool at most once, then refreshes after sync", async (context) => {
+  const provider = OFFICIAL_PROVIDER_PRIORITY[0];
+  const family = REFERENCE_PRICING[0].key.split("-")[0];
+  const models = Object.fromEntries(Array.from({ length: 1000 }, (_, index) => [
+    `sample-${index}`, { cost: { input: 1, output: 2 } },
+  ]));
+  const store = new PricingStore({
+    dshHome: makeTempDir(context),
+    fetchImpl: async () => makeJsonResponse({ [provider]: { models } }),
+  });
+  context.after(() => store.dispose());
+  assert.equal((await store.syncOfficialCatalog()).ok, true);
+  const catalog = store.catalog;
+  let indexScans = 0;
+  let poolReads = 0;
+  catalog.providerModels = new Proxy(catalog.providerModels, {
+    ownKeys(target) {
+      indexScans++;
+      return Reflect.ownKeys(target);
+    },
+  });
+  const sample = catalog.models["sample-0"];
+  const name = sample.name;
+  Object.defineProperty(sample, "name", { get() { poolReads++; return name; } });
+  const queries = Array.from({ length: 100 }, (_, index) => `${family}-fixture-${index}`);
+  for (const count of [0, 20, 100]) {
+    indexScans = 0;
+    poolReads = 0;
+    const state = await store.state(queries.slice(0, count / 2), queries.slice(count / 2, count));
+    assert.equal(indexScans, count ? 1 : 0);
+    assert.equal(poolReads, count ? 2 : 1);
+    const unpriced = state.models.filter((row) => row.source === null);
+    assert.equal(unpriced.length, count);
+    if (count) {
+      const first = unpriced.find((row) => row.key === queries[0]);
+      assert.ok(first.suggestions.length > 0);
+      assert.deepEqual(first.suggestions, suggestClosestPricing(first.key, catalog));
+    }
+  }
+  const key = queries[0];
+  const rates = { currency: "USD", input: 7, cached: 0, output: 20 };
+  await store.update({ key, rates });
+  const row = async () => (await store.state(queries.slice(0, 2))).models.find((item) => item.key === key);
+  assert.deepEqual((await row()).effective, rates);
+  models[key] = { cost: { input: 9, output: 21 } };
+  assert.equal((await store.syncOfficialCatalog({ force: true })).ok, true);
+  const overridden = await row();
+  assert.equal(overridden.source, "override");
+  assert.equal(overridden.synced.input, 9);
+  await store.update({ key, rates: null });
+  const synced = await row();
+  assert.equal(synced.source, "synced");
+  assert.equal(synced.effective.input, 9);
+  assert.equal(synced.suggestions, undefined);
+  const next = (await store.state(queries.slice(1, 2))).models.find((item) => item.key === queries[1]);
+  assert.deepEqual(next.suggestions, suggestClosestPricing(queries[1], store.catalogSnapshot()));
 });
 
 test("PricingStore.state attaches suggestions to non-standard models and preserves them after override", async (t) => {

@@ -448,6 +448,7 @@ console.log("\nthe first session open reuses the prewarmed child");
 }
 
 // ---------------------------------------------------------------------------
+await conn.close();
 // b2) the control: an env with only the daemon's per-agent identity keys does
 // **not** retire the prewarmed child.
 console.log("\na first session whose env carries only the identity keys keeps the prewarmed child");
@@ -727,7 +728,6 @@ console.log("\nthe prewarmed child is cold for its first session and joined for 
 // ---------------------------------------------------------------------------
 // b) an open that races the prewarm's in-flight spawn joins it.
 console.log("\nan open that races the prewarm's spawn joins it instead of spawning");
-await conn.close();
 {
   // Park the process-level `initialize`, which is the request `DshProcess.start()`
   // awaits: the prewarm is then provably still starting when the open arrives.

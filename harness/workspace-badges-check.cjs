@@ -76,6 +76,24 @@ j.agent({...agent,workspaceId:'other',status:'closed'});check('closed removes ev
 j.state('a',{available:true,data:[job]});check('late closed answer cannot resurrect',store.getSnapshot('other').jobs,null);
 g.agent(agent);g.state('a',{available:true,data:{...goal,phase:'complete'},visible:true});g.state('a',{available:true,data:{...goal,phase:'complete'},visible:false});check('seen transition clears complete badge',store.getSnapshot('w').goal,null);
 un();store.dispose();g.agent(agent);g.state('a',{available:true,data:goal});check('disposed store stays empty',store.getSnapshot('w'),{goal:null,team:null,jobs:null});
+{
+  const indexed = createWorkspaceStatusStore();
+  const jobs = indexed.observer('jobs');
+  let unrelatedReads = 0;
+  for (let number = 0; number < 100; number++) {
+    jobs.agent({ ...agent, id: `unrelated-${number}`, get workspaceId() { unrelatedReads++; return `other-${number}`; } });
+  }
+  jobs.agent(agent);
+  unrelatedReads = 0;
+  jobs.state(agent.id, { available: true, data: [job] });
+  console.log(JSON.stringify({ unrelatedReads }));
+  check('one active workspace never scans other workspaces', unrelatedReads, 0);
+  jobs.remove(agent.id);
+  jobs.agent({ ...agent, id: 'new' });
+  jobs.state('new', { available: true, data: [job] });
+  check('removed agent leaves no contribution in the workspace index', indexed.getSnapshot('w').jobs.counts.info, 1);
+  indexed.dispose();
+}
 // Load UI using only host module substitutes. Registration and rendering never read data.
 const originalLoad=Module._load;const ui=function NativeBadge(){};
 Module._load=function(id,parent,main){if(id==='@getpaseo/plugin/client/ui')return {WorkspaceRowBadge:ui};if(id==='react')return {useCallback:f=>f,useSyncExternalStore:(_,get)=>get()};if(id==='react/jsx-runtime')return {jsx:(type,props)=>({type,props})};return originalLoad.call(this,id,parent,main)};

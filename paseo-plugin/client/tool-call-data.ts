@@ -193,11 +193,7 @@ export interface ToolCallData {
    *
    * This is the one thing a failed row cannot derive from `detail`: a failed
    * `write`/`edit` still carries what was *requested* in its detail, and a tool
-   * whose output was empty leaves no text at all. The daemon already sends
-   * `error: { message }` on every failed tool_call (`server/timeline.ts`), so
-   * dropping it here is what turned a failure into a red icon with nothing to
-   * read. The renderer shows it as the row's summary line and in the expanded
-   * block.
+   * whose output was empty leaves no text at all.
    */
   error: string;
   /**
@@ -606,6 +602,22 @@ function parseSearch(meta: Record<string, unknown>): SearchBlockData | null {
   return null;
 }
 
+function searchResultText(detail: ToolDetail): string {
+  const lines = [str(detail, "content")];
+  if (Array.isArray(detail.filePaths)) {
+    for (const path of detail.filePaths) if (typeof path === "string") lines.push(path);
+  }
+  if (Array.isArray(detail.webResults)) {
+    for (const hit of detail.webResults) {
+      if (isRecord(hit)) lines.push(str(hit, "title"), str(hit, "url"));
+    }
+  }
+  if (Array.isArray(detail.annotations)) {
+    for (const note of detail.annotations) if (typeof note === "string") lines.push(note);
+  }
+  return lines.filter(line => line !== "").join("\n");
+}
+
 function parseRead(detail: ToolDetail, meta: Record<string, unknown>): ReadBlockData | null {
   if (!Array.isArray(meta.lines)) return null;
   const totalLines = numberField(meta, "totalLines");
@@ -890,34 +902,6 @@ function parseDiffs(raw: unknown): MetaDiff[] | null {
   return diffs;
 }
 
-/** The body text one diff pair contributes: `---`/`+++` and its hunks. */
-function diffPairBody(diff: MetaDiff): string {
-  const lines: string[] = [`--- ${diff.path}`, `+++ ${diff.path}`];
-  for (const hunk of diffHunks(diffOps(diff.oldText, diff.newText))) {
-    lines.push(hunkHeader(hunk));
-    for (const op of hunk.ops) {
-      if (op.kind === "add") lines.push(`+${op.text}`);
-      else if (op.kind === "del") lines.push(`-${op.text}`);
-      else lines.push(` ${op.text}`);
-    }
-  }
-  return lines.join("\n");
-}
-
-/** The rows one diff pair contributes, without its own file announcement. */
-function diffPairRows(diff: MetaDiff): DiffRow[] {
-  const rows: DiffRow[] = [];
-  for (const hunk of diffHunks(diffOps(diff.oldText, diff.newText))) {
-    rows.push({ kind: "hunk", text: hunkHeader(hunk) });
-    for (const op of hunk.ops) {
-      if (op.kind === "add") rows.push({ kind: "add", text: op.text });
-      else if (op.kind === "del") rows.push({ kind: "del", text: op.text });
-      else rows.push({ kind: "context", text: op.text });
-    }
-  }
-  return rows;
-}
-
 /**
  * Build the diff card from `meta.diffs`.
  *
@@ -944,6 +928,7 @@ function parseDiffBlock(
   if (diffs.length === 0) return null;
   const distinctPaths = new Set(diffs.map((diff) => diff.path)).size;
   const rows: DiffRow[] = [];
+  const lines: string[] = [];
   diffs.forEach((diff, index) => {
     if (index === 0) {
       // A single-file diff leaves the path to the card head (the preview's own
@@ -956,13 +941,23 @@ function parseDiffBlock(
     } else {
       rows.push({ kind: "path", text: diff.path });
     }
-    rows.push(...diffPairRows(diff));
+    lines.push(`--- ${diff.path}`, `+++ ${diff.path}`);
+    for (const hunk of diffHunks(diffOps(diff.oldText, diff.newText))) {
+      const header = hunkHeader(hunk);
+      rows.push({ kind: "hunk", text: header });
+      lines.push(header);
+      for (const op of hunk.ops) {
+        rows.push(op);
+        const prefix = op.kind === "add" ? "+" : op.kind === "del" ? "-" : " ";
+        lines.push(prefix + op.text);
+      }
+    }
   });
   if (rows.length === 0) return null;
   const operation = meta.operation === "create" || meta.operation === "update" ? meta.operation : "";
   return {
     rows,
-    body: diffs.map(diffPairBody).join("\n"),
+    body: lines.join("\n"),
     operation,
     path: diffs[0].path,
   };
@@ -1418,19 +1413,11 @@ function str(source: ToolDetail, key: string): string {
   return typeof value === "string" ? value : "";
 }
 
-/**
- * The failure reason carried by a tool_call item's `error`, or "".
- *
- * The protocol shape is `{ message }` on a failed item and `null` on every
- * other one (`server/timeline.ts` fills `message` with the failed tool's own
- * output, else `"tool failed"`). Read defensively — history replayed from an
- * older daemon, or a payload from a newer one, can carry anything — but an
- * unreadable value yields "" rather than a made-up reason.
- */
 function errorTextOf(value: unknown): string {
-  if (!isRecord(value)) return "";
-  const message = value.message;
-  return typeof message === "string" ? message : "";
+  if (isRecord(value) && typeof value.message === "string") {
+    if (value.message.trim() !== "" || Object.keys(value).length === 1) return value.message;
+  }
+  return stringifyValue(value, true);
 }
 
 /**
@@ -2546,13 +2533,21 @@ function askQuestionCard(input: unknown, output: unknown, failed: boolean): Tool
   const result: ToolFieldEntry[] = [];
   let receipt = "";
   if (outputText !== "") {
-    const blocks = outputText.split(/\n(?=A\d+:\s*)/u);
-    const byIndex = new Map<number, string>();
-    for (const block of blocks) {
-      const match = /^A(\d+):\s*([\s\S]*)$/u.exec(block.trim());
-      if (match) byIndex.set(Number(match[1]) - 1, (match[2] ?? "").trim());
-    }
-    if (byIndex.size > 0) {
+    if (/^[ \t]*A\d+:/mu.test(outputText)) {
+      const blocks = outputText.split(/\r?\n(?=[ \t]*A\d+:)/u);
+      if (blocks.length !== entries.length) return null;
+      const byIndex = new Map<number, string>();
+      for (const block of blocks) {
+        const match = /^A([1-9]\d*):([\s\S]*)$/u.exec(block);
+        if (!match) return null;
+        const index = Number(match[1]) - 1;
+        const answer = match[2].trim();
+        if (index >= entries.length || byIndex.has(index) || answer === "") return null;
+        byIndex.set(index, answer);
+      }
+      if (!multi && entries[0].options.length === 0 && byIndex.get(0)?.toLowerCase() !== QUESTION_SKIPPED_TEXT) {
+        return null;
+      }
       const values = [...byIndex.values()];
       if (values.every((value) => value.toLowerCase() === QUESTION_SKIPPED_TEXT)) {
         receipt = qc.skipped;
@@ -4163,6 +4158,9 @@ export function toolCallData(
     kind === "web" && meta !== undefined
       ? parseWeb(meta, type === "fetch" ? "fetch" : "search")
       : null;
+  if (type === "search" && agentMessage === undefined && search === null && web === null) {
+    body = searchResultText(detail);
+  }
   if (diffBlock !== null) {
     // A real hunk diff replaces the raw file contents (`write` used to hand the
     // whole file to the diff surface) and the protocol's flat diff alike. It is
@@ -4274,7 +4272,7 @@ export function toolCallData(
   // A row with the generic card has no separate block lead: the card already
   // shows the arguments, and a compact copy of its first fact above the card
   // would be the same line twice.
-  const headline = truncate(
+  const headline = kind === "terminal" ? detailHeadline : truncate(
     fields !== null
       ? ""
       : detailHeadline !== "" ? detailHeadline : description === "" ? "" : primary,

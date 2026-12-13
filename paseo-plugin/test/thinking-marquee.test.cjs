@@ -954,6 +954,66 @@ test("a resumed thought keeps its scroll position after settle, drain and timest
   }
 });
 
+test("CS-02 a revised translation remeasures from the first changed chunk and restores retired text", async () => {
+  let current = "暂".repeat(408);
+  const harness = createNativeThinkingHarness(() => ({
+    translated: current, marqueeTranslated: current, latestTranslatedLine: current, pending: false,
+  }));
+  try {
+    let text = "A long sentence awaiting its final punctuation ".repeat(8).trim();
+    const width = (_index, chunk) => chunk.length * (chunk.startsWith("暂") ? 13 : 8);
+    const controller = () => harness.baseLine().props.controller;
+    const position = () => harness.getRevealed().getNativeValue();
+    harness.render(makeProps({ text }));
+    harness.layoutChrome();
+    harness.layoutChunks(width);
+    await harness.flushMicrotasks();
+    await harness.advanceTime(1100, width);
+    assert.ok(controller().retiredCount > 1);
+    const prior = position();
+    const previousLayout = controller().onChunkLayout;
+    current += "追".repeat(48);
+    text += " and more";
+    harness.render(makeProps({ text }));
+    assert.equal(position(), prior);
+    current = "暂".repeat(24) + "改".repeat(432);
+    text += ".";
+    harness.render(makeProps({ text }));
+    assert.equal(controller().retiredCount, 1);
+    assert.equal(controller().retiredWidth, 312);
+    assert.equal(position(), 312);
+    assert.ok(controller().mountedChunks[0].startsWith("改"));
+    previousLayout(1, 3000);
+    await harness.advanceTime(150);
+    assert.equal(position(), 312);
+    harness.layoutChunks(width);
+    await harness.flushMicrotasks();
+    await harness.advanceTime(1100, width);
+    assert.ok(controller().retiredCount > 1);
+    assert.equal(controller().retiredWidth, 312 + (controller().retiredCount - 1) * 192);
+    current = "终".repeat(456);
+    harness.render(makeProps({ text }));
+    assert.equal(controller().retiredCount, 0);
+    assert.equal(controller().retiredWidth, 0);
+    assert.equal(position(), 0);
+    assert.ok(controller().mountedChunks[0].startsWith("终"));
+    harness.layoutChunks(width);
+    await harness.flushMicrotasks();
+    await harness.advanceTime(1100, width);
+    assert.ok(controller().retiredCount > 0);
+    current = "短译文";
+    harness.render(makeProps({ text }));
+    assert.equal(controller().retiredCount, 0);
+    assert.deepEqual(controller().mountedChunks, [current]);
+    harness.layoutChunks(width);
+    await harness.flushMicrotasks();
+    await harness.advanceTime(1000, width);
+    assert.ok(position() > 0 && position() < 100);
+  } finally {
+    harness.cleanup();
+  }
+});
+
 test("temporary translation gaps keep the committed marquee, never another agent's text", async () => {
   const first = "第一段已经翻译完成。";
   const whole = first + "第二段接着显示。".repeat(10);

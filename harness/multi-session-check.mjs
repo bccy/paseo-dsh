@@ -911,6 +911,7 @@ console.log("\nclosing one session leaves the other working");
 // the difference is computed against the env the child was **spawned** with, and
 // the connection above already spawned one with the harness's own env.
 console.log("\na per-session env the shared process cannot apply");
+await conn.close();
 {
   // The caller of this check is itself a DSH shell: a real one carries the bridge's
   // per-execution facts (`DSH_PASEO_AGENT_ID` / `..._CWD` / `..._WORKSPACE_ID`) in
@@ -930,7 +931,7 @@ console.log("\na per-session env the shared process cannot apply");
   const envConn = await registration.connect({ capabilities: ["prompt.message"] });
   const envEvents = [];
   envConn.onEvent((event) => envEvents.push(event));
-  const openWith = async (sessionId, cwd, env) => {
+  const openWith = async (sessionId, cwd, env, expectFailure = false) => {
     const mark = envEvents.length;
     await envConn.send({
       type: "session.open",
@@ -939,10 +940,8 @@ console.log("\na per-session env the shared process cannot apply");
       config: { cwd, mode: "build", env },
       history: "skip",
     });
-    await waitFor(
-      envEvents.slice(mark),
-      (event) => event.type === "session.ready" && event.sessionId === sessionId,
-    );
+    if (expectFailure) return envEvents.slice(mark);
+    await waitFor(envEvents.slice(mark), (event) => event.type === "session.ready" && event.sessionId === sessionId);
     // The open warnings are emitted right after `session.ready`, in the same
     // synchronous publish step — but they go through `#notice`, which emits one
     // event per warning, so give the event loop a turn before reading them.
@@ -1120,23 +1119,23 @@ console.log("\na per-session env the shared process cannot apply");
     PASEO_WORKSPACE_ID: "workspace-third",
     [appliedKey]: appliedValue,
     [envKey]: envValue,
-  });
-  const warnings = third.filter((event) => event.notice?.title === "会话环境变量未生效");
+  }, true);
+  const errors = third.filter((event) => event.type === "request.failed" && event.requestId === "env-open-env-third-custom");
   check(
-    "a session with a custom env key gets the warning",
-    warnings.length === 1,
-    `${String(warnings.length)} warning(s): ${third.map((event) => String(event.notice?.title)).join(" | ") || "(none)"}`,
+    "an incompatible custom environment is rejected before the session is opened",
+    errors.length === 1 && !third.some((event) => event.type === "session.ready" || event.type === "session.opened"),
+    JSON.stringify(third.map((event) => event.type)),
   );
-  const text = warnings.map((event) => String(event.notice?.description ?? "")).join(" ");
+  const text = errors.map((event) => String(event.error?.message ?? "")).join(" ");
   check(
     "…naming the key that did not take effect",
     text.includes(envKey),
-    JSON.stringify(warnings[0]?.notice?.description ?? ""),
+    text,
   );
   check(
     "…and never the value it would have had",
     text !== "" && !text.includes(envValue),
-    JSON.stringify(warnings[0]?.notice?.description ?? ""),
+    text,
   );
   // From the other direction: this open's per-agent keys differ from the spawn
   // env's (the first session's workspace id was requested but dropped, and this
@@ -1153,13 +1152,11 @@ console.log("\na per-session env the shared process cannot apply");
       && !text.includes("PASEO_HUB_CONFIG_JSON")
       && !text.includes("BB_THREAD_STORAGE")
       && !text.includes("PASEO_THREAD_STORAGE"),
-    JSON.stringify(warnings[0]?.notice?.description ?? ""),
+    text,
   );
 
   await envConn.close();
 }
-
-await conn.close();
 
 console.log(`\n  ${passed}/${passed + failed} passed`);
 if (skipped.length > 0) {

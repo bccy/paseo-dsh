@@ -6,6 +6,8 @@
  *
  * @module dsh-paseo/server/session
  */
+import { randomUUID } from "node:crypto";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import type {
   ProviderConfigChanges,
   ProviderConfigState,
@@ -53,6 +55,7 @@ import {
 import { paseoIdentityFromEnv } from "./identity-env";
 import { ASSISTANT_DELTA_EVENT, TimelineBuilder, mcpIdentityForTool } from "./timeline";
 import { isGoalRoundSource } from "./activity-timeline";
+import { createGoalNotificationObserver, type PluginNotificationsDispatcher } from "./notifications";
 import { assistantStreamFirstTokenTime } from "./first-token";
 import {
   buildSessionMetrics,
@@ -65,6 +68,7 @@ import {
   formatSubagentModel,
   isSubagentToolName,
   mapSubagentStopReason,
+  selectedSubagentPreset,
   subagentMetadataFromItemMetadata,
   type DshSubagentMetadata,
   type SubagentMode,
@@ -360,6 +364,33 @@ const CHILD_BUFFER_LIMIT = 2000;
  */
 const SUBAGENT_TELEMETRY_REPLAY_BUDGET_MS = 1_500;
 const SUBAGENT_TELEMETRY_REPLAY_CONCURRENCY = 4;
+const CHILD_PREFETCH_BYTES = 8 * 1024 * 1024;
+type ChildHistory = Awaited<ReturnType<DshProcess["history"]>>;
+type PendingChildFrame =
+  | { kind: "event"; sessionId: string; event: { type: string; [key: string]: unknown } }
+  | { kind: "status"; sessionId: string; status: string }
+  | { kind: "output-error"; sessionId: string; message: string };
+
+const ADMISSION_LIMIT = 512;
+const ADMISSION_BYTES = 8 * 1024 * 1024;
+const ADMISSION_DECODE_BYTES = 2 * ADMISSION_BYTES;
+const ADMISSION_CONTROL_BYTES = 256 * 1024;
+
+interface PromptAdmission {
+  turnId: string;
+  pending: number;
+  events: (ProviderEvent | Buffer)[];
+  bytes: number;
+  decodedBytes: number;
+  rows: number;
+  ended: boolean;
+  controlsFull?: boolean;
+}
+
+function questionCancellation(signal?: AbortSignal): Error {
+  const reason = signal && "reason" in signal ? signal.reason : undefined;
+  return reason instanceof Error ? reason : new Error("question cancelled");
+}
 
 /**
  * Held events for one label-less child before it is opened without a title.
@@ -418,6 +449,7 @@ const INTERRUPT_ACK_TIMEOUT_MS = 1_500;
 const USAGE_REPLAY_DELAYS_MS = [0, 250, 1000, 3000] as const;
 
 export interface DshSessionOptions {
+  goalNotifications?: Pick<PluginNotificationsDispatcher, "notifyDshGoal">;
   systemPrompt?: string;
   /**
    * Paseo's own name for this agent (`config.title` on the session open).
@@ -591,8 +623,7 @@ function textBlocks(content: unknown): string {
   return content
     .filter((block): block is Record<string, unknown> => isRecord(block) && block.type === "text")
     .map((block) => (typeof block.text === "string" ? block.text : ""))
-    .join("\n")
-    .trim();
+    .join("\n");
 }
 
 /**
@@ -611,7 +642,7 @@ function textBlocks(content: unknown): string {
  */
 function messageRowText(content: unknown): string {
   const text = textBlocks(content);
-  if (text !== "") return text;
+  if (text.trim() !== "") return text;
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
   for (const block of content) {
@@ -692,6 +723,7 @@ export class DshSession {
   /** DSH's session id (see {@link DshSessionOptions.dshSessionId}). */
   readonly #dshSessionId: string;
   readonly #options: DshSessionOptions;
+  readonly #goalObserver?: ReturnType<typeof createGoalNotificationObserver>;
   readonly #timeline = new TimelineBuilder({ warn: (line) => this.#options.log(line) });
   #process: DshProcess | undefined;
   #route: DshRoute;
@@ -702,6 +734,7 @@ export class DshSession {
   #mode: string;
   #thinkingOption: string | undefined;
   #turnId: string | null = null;
+  #admission?: PromptAdmission;
   /**
    * Whether `session.turn started` has been emitted for the issued {@link #turnId}.
    *
@@ -726,6 +759,7 @@ export class DshSession {
    * status-only ending the idle fallback still closes as `completed`.
    */
   #turnEndState: { state: "completed" | "canceled" | "failed"; error?: string } | null = null;
+  #outputError?: string;
   #replaySeq = 0;
   /**
    * Whether this session joined a process that was already serving conversations
@@ -745,7 +779,12 @@ export class DshSession {
    * (root or a native subagent child) asked so the resolution is attributed
    * back to the same session.
    */
-  #pendingPermissions = new Map<string, { sessionId: string; resolve: (response: ProviderPermissionResponse) => void }>();
+  #pendingPermissions = new Map<string, {
+    sessionId: string;
+    resolve: (response: ProviderPermissionResponse) => void;
+    cancel?: (reason: Error) => void;
+    turnId?: string;
+  }>();
   /**
    * Suffix counter for a card whose natural id is already pending in this session.
    *
@@ -772,6 +811,7 @@ export class DshSession {
   #childByProviderId = new Map<string, DshChildSession>();
   /** Measured child execution telemetry keyed by DSH child session id. */
   #childTelemetry = new Map<string, SubagentTelemetry>();
+  #prefetchedChildren = new Map<string, ChildHistory>();
   /** Live subscribers for cross-turn `subagent` / `subagent_fork` card updates. */
   #subagentCardListeners = new Set<(cards: Record<string, DshSubagentMetadata>) => void>();
   /**
@@ -814,10 +854,7 @@ export class DshSession {
   /** Child opened notices held until the root is ready or their parent appears. */
   #pendingOpened: DshChildOpened[] = [];
   /** Child events and statuses held until the root is ready. */
-  #pendingChildEvents: Array<
-    | { kind: "event"; sessionId: string; event: { type: string; [key: string]: unknown } }
-    | { kind: "status"; sessionId: string; status: string }
-  > = [];
+  #pendingChildEvents: PendingChildFrame[] = [];
   /**
    * Children whose stored history is being replayed (read + open + replay).
    *
@@ -938,6 +975,9 @@ export class DshSession {
     this.id = options.sessionId;
     this.#dshSessionId = options.dshSessionId ?? options.sessionId;
     this.#options = options;
+    if (options.agentId && options.goalNotifications) {
+      this.#goalObserver = createGoalNotificationObserver(options.goalNotifications);
+    }
     this.#modes = options.modes;
     this.#planAdvertised = options.modes.some((mode) => mode.id === "plan");
     this.#route = options.route;
@@ -972,12 +1012,16 @@ export class DshSession {
     return {
       onEvent: (payload) => this.#onSessionEvent(payload),
       onStatus: (status, sessionId) => this.#onStatus(status, sessionId),
-      onQuestion: (request, sessionId) => this.#onQuestion(request, sessionId),
+      onOutputError: (message, sessionId) => this.#onOutputError(message, sessionId),
+      onQuestion: (request, sessionId, signal?: AbortSignal) => this.#onQuestion(request, sessionId, signal),
       onPermission: (request, sessionId, signal) => this.#onPermission(request, sessionId, signal),
       onChildOpened: (payload) => this.#onChildOpened(payload),
       onExit: (code, signal) => {
         if (this.#closed) return;
         const message = `DeepSeek Harness exited (code ${code ?? "null"}, signal ${signal ?? "none"})`;
+        this.#releaseAdmission();
+        this.#withdrawQuestions(new Error(message));
+        this.#prefetchedChildren.clear();
         // Children first, then the root. The daemon treats `session.runtime_failed`
         // as terminal for the session it names and rejects whatever that session
         // has pending — so a child announced after the root's own failure would be
@@ -1937,6 +1981,7 @@ export class DshSession {
   async controlGoal(
     action: GoalAction,
     objective?: string,
+    expected?: { id: string; revision: number },
   ): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
     const args = goalCommandArguments(action, objective);
     if (!args.ok) return { ok: false, error: args.error };
@@ -1945,8 +1990,23 @@ export class DshSession {
       return { ok: false, error: "this session is closed; reopen it before controlling its goal" };
     }
     try {
-      const result = await process.runCommand(this.#dshSessionId, "goal", args.args);
-      if (result.kind === "error") {
+      if (action === "clear") {
+        if (!expected?.id || !Number.isSafeInteger(expected.revision) || expected.revision < 1) {
+          return { ok: false, error: "Clearing a goal requires its confirmed id and revision." };
+        }
+        const current = await process.goal(this.#dshSessionId);
+        if (!current.available) return { ok: false, error: current.error?.message ?? "Cannot read the current goal." };
+        if (current.goal?.id !== expected.id || current.goal.revision !== expected.revision) {
+          return { ok: false, error: "The goal has changed. Review it before clearing." };
+        }
+        if (this.#closed || this.#process !== process) {
+          return { ok: false, error: "The session changed. Reopen it before clearing the goal." };
+        }
+      }
+      const result = action === "clear"
+        ? await process.runCommand(this.#dshSessionId, "paseo/goal/clear", JSON.stringify(expected))
+        : await process.runCommand(this.#dshSessionId, "goal", args.args);
+      if (result.kind !== "success") {
         return { ok: false, error: result.text ?? "the goal command was rejected" };
       }
       return { ok: true, message: result.text ?? "" };
@@ -1996,6 +2056,7 @@ export class DshSession {
    * skipped.
    */
   async replayHistory(): Promise<void> {
+    this.#prefetchedChildren.clear();
     let history: Awaited<ReturnType<DshProcess["history"]>>;
     try {
       history = await this.#require().history(this.#dshSessionId);
@@ -2054,6 +2115,9 @@ export class DshSession {
     };
     for (const event of events) {
       const data = isRecord(event.data) ? event.data : {};
+      if (event.type === "goal/change" && this.#options.agentId) {
+        this.#goalObserver?.change(this.#options.agentId, data, event.seq, true);
+      }
       const seq = typeof event.seq === "number" ? event.seq : this.#replaySeq++;
       const timestamp = replayTimestamp(event);
       if (timestamp !== undefined) lastTimestamp = timestamp;
@@ -2311,6 +2375,7 @@ export class DshSession {
     if (process === undefined || typeof process.history !== "function") return;
 
     const deadline = Date.now() + SUBAGENT_TELEMETRY_REPLAY_BUDGET_MS;
+    let budget = CHILD_PREFETCH_BYTES;
     let cursor = 0;
     const worker = async (): Promise<void> => {
       while (!this.#closed) {
@@ -2333,6 +2398,14 @@ export class DshSession {
             history.events,
             history.inheritedEventCount,
           );
+          if (this.#subsession && !this.#rootReady && !this.#childBufferWarned && budget > 0
+            && this.#prefetchedChildren.size < 64 && history.events.length <= 8192) {
+            const bytes = Buffer.byteLength(JSON.stringify(history));
+            if (bytes <= budget) {
+              budget -= bytes;
+              this.#prefetchedChildren.set(childId, history);
+            }
+          }
           // Match `DshChildSession.replay()`'s exact cold-start proof: on a cold
           // reopen (not joined to a live shared process and not announced live),
           // a readable child log without a terminal `turn/end` (killed mid-turn
@@ -2392,6 +2465,83 @@ export class DshSession {
    * Live children that appear after this are handled by {@link #onChildOpened}.
    */
   async replaySubagents(): Promise<void> {
+    try {
+      await this.#replayChildTree();
+    } finally {
+      this.#prefetchedChildren.clear();
+    }
+  }
+
+  #takeChildHistory(nativeId: string): ChildHistory | undefined {
+    const history = this.#prefetchedChildren.get(nativeId);
+    this.#prefetchedChildren.delete(nativeId);
+    if (!history || this.#childBufferWarned || this.#children.has(nativeId)) return undefined;
+    return history;
+  }
+
+  #reconcileChildBuffer(nativeId: string, history: ChildHistory): void {
+    const pending = this.#pendingChildEvents.filter(item => item.sessionId === nativeId);
+    if (pending.length === 0) return;
+    const sequences = new Set(pending.flatMap(item =>
+      item.kind === "event" && typeof item.event.seq === "number" ? [item.event.seq] : []));
+    if (sequences.size === 0) return;
+    const seen = new Map<number, string>();
+    let lastEnd = -1;
+    for (const event of history.events) {
+      if (typeof event.seq !== "number") continue;
+      if (sequences.has(event.seq)) seen.set(event.seq, event.type);
+      if (event.type === "turn/end" && event.seq >= history.inheritedEventCount) lastEnd = event.seq;
+    }
+    const covered = new Set<typeof pending[number]>();
+    const running: typeof pending = [];
+    const outputErrors: typeof pending = [];
+    const finishCoveredTurn = () => {
+      for (const error of outputErrors) covered.add(error);
+      outputErrors.length = 0;
+    };
+    let ended = false;
+    for (const item of pending) {
+      if (item.kind === "output-error") {
+        outputErrors.push(item);
+        continue;
+      }
+      if (item.kind === "status") {
+        if (item.status === "running") running.push(item);
+        else {
+          if (ended) {
+            covered.add(item);
+            finishCoveredTurn();
+          }
+          outputErrors.length = 0;
+          running.length = 0;
+        }
+        ended = false;
+        continue;
+      }
+      const { seq, type } = item.event;
+      if (typeof seq === "number" && seen.get(seq) === type) {
+        if (type === "turn/end" && seq <= lastEnd) finishCoveredTurn();
+        if (type === "turn/start" && seq > lastEnd && seq >= history.inheritedEventCount) {
+          ended = false;
+          running.length = 0;
+          continue;
+        }
+        covered.add(item);
+        if ((type === "turn/start" || type === "turn/end") && seq <= lastEnd) {
+          for (const status of running) covered.add(status);
+          running.length = 0;
+          ended = true;
+        }
+      } else if (type === "turn/start" || type === "turn/end") {
+        if (type === "turn/end") outputErrors.length = 0;
+        running.length = 0;
+        ended = false;
+      }
+    }
+    this.#pendingChildEvents = this.#pendingChildEvents.filter(item => !covered.has(item));
+  }
+
+  async #replayChildTree(): Promise<void> {
     if (this.#closed || !this.#subsession) return;
     const process = this.#process;
     if (process === undefined) return;
@@ -2461,15 +2611,9 @@ export class DshSession {
         // the provider stops reporting, and re-announcing it is precisely what
         // made "archive all" look like it did nothing after a restart.
         if (row.archived === true) continue;
-        let history: {
-          events: Array<{ type: string; seq?: number; time?: number; data: unknown }>;
-          inheritedEventCount: number;
-          /** False when the log exists but could not be read. */
-          available: boolean;
-          error?: string;
-        };
+        let history: ChildHistory;
         try {
-          history = await process.history(row.sessionId);
+          history = this.#takeChildHistory(row.sessionId) ?? await process.history(row.sessionId);
         } catch (error) {
           // The same user-visible failure class as the `available:false` branch
           // below, and it used to be the one shape that stayed stderr-only: the
@@ -2539,6 +2683,7 @@ export class DshSession {
           this.#replayPending.delete(row.sessionId);
           continue;
         }
+        this.#reconcileChildBuffer(row.sessionId, history);
         child.replay(
           history.events,
           history.inheritedEventCount,
@@ -2652,8 +2797,6 @@ export class DshSession {
     // values must not be written on open (see `#pendingDshSettings`). Failures
     // are a timeline warning inside the method — they never block the turn.
     await this.applyPendingDshSettings();
-    const process = this.#require();
-
     // A slash-menu pick arrives as a command, not a message. DSH commands and
     // skills share the menu but not the execution path, so branch on the kind
     // the catalog recorded rather than on the name.
@@ -2668,34 +2811,7 @@ export class DshSession {
       // A skill (or an unrecognized name): hand DSH the bare `/name` line. Its
       // skill tool injects a user-invocable skill from exactly that token.
       const line = slashLine(prompt.input.name, args);
-      const issuedTurn = this.#openTurnId(prompt.clientMessageId, prompt.delivery);
-      let reply: { messageId?: string; sourceKind?: string };
-      try {
-        reply = await process.prompt(this.#dshSessionId, line, [{ type: "text", text: line }], prompt.delivery);
-      } catch (error) {
-        // Same rule as the message branch below: a turn that already started
-        // keeps its id so its terminal can still be emitted.
-        if (issuedTurn && !this.#turnStarted) this.#turnId = null;
-        this.#emitPromptFailed(prompt.clientMessageId, error);
-        return;
-      }
-      // One row, emitted once it carries its revert token: splitting the row into
-      // "shown now, token later" left a window where the rewind button appeared
-      // on a row the daemon could not map to a provider token.
-      //
-      // Emitted only for the human's own source kind — see {@link isUserSource}
-      // for why a host envelope gets its row from the daemon's projection here
-      // but from the replay on reopen.
-      if (isUserSource(reply.sourceKind)) {
-        this.#emitUserMessage(
-          prompt.clientMessageId,
-          line,
-          reply.messageId === undefined ? undefined : { messageId: reply.messageId },
-        );
-      }
-      if (prompt.clearPendingPermissions === true) this.#clearPendingPermissionsForSteer();
-      this.#emitPromptAccepted(prompt.clientMessageId, prompt.delivery);
-      return;
+      return this.#submitPrompt(prompt, line, [{ type: "text", text: line }]);
     }
 
     // Paseo and the bridge already agree on the text/image block shape, so the
@@ -2722,47 +2838,70 @@ export class DshSession {
     // kinds of the blocks that have no text (an image-only prompt). The live row
     // and the replayed row are built by the same rule, so a reopened
     // conversation shows the same messages the live one did.
-    const label = messageRowText(blocks);
+    return this.#submitPrompt(prompt, messageRowText(blocks), blocks);
+  }
 
+  async #submitPrompt(prompt: ProviderPrompt, label: string, blocks: Array<Record<string, unknown>>): Promise<void> {
+    const process = this.#require();
+    const delivery = prompt.delivery === "steer" && this.#turnId !== null ? "steer" : "auto";
     const issuedTurn = this.#openTurnId(prompt.clientMessageId, prompt.delivery);
-    let reply: { messageId?: string; sourceKind?: string };
+    const turnId = this.#turnId ?? `turn:${prompt.clientMessageId}`;
+    if (this.#admission && this.#admission.turnId !== turnId) this.#releaseAdmission();
+    const admission = this.#admission ??= { turnId, pending: 0, events: [], bytes: 0, decodedBytes: 0, rows: 0, ended: false };
+    admission.pending++;
     try {
-      reply = await process.prompt(this.#dshSessionId, label, blocks.length === 0 ? undefined : blocks, prompt.delivery);
-    } catch (error) {
-      // Only the id this prompt issued may be discarded, and only while no
-      // `session.turn started` has been emitted for it. DSH enters the running
-      // phase synchronously inside `followup()`, so a prompt RPC can fail (a
-      // 120 s transport timeout, a torn channel) *after* the started event has
-      // already reached Paseo. Clearing the id then left an open turn with no
-      // terminal: the host keeps its turn id active forever and treats a
-      // finished conversation as interrupted. Keeping the id lets the idle
-      // status close the turn it already opened.
-      if (issuedTurn && !this.#turnStarted) this.#turnId = null;
-      this.#emitPromptFailed(prompt.clientMessageId, error);
-      return;
+      let reply: { messageId?: string; sourceKind?: string };
+      try {
+        reply = await process.prompt(this.#dshSessionId, label, blocks.length === 0 ? undefined : blocks, prompt.delivery);
+      } catch (error) {
+        if (issuedTurn && !this.#turnStarted && this.#turnId === turnId) this.#turnId = null;
+        this.#emitPromptFailed(prompt.clientMessageId, error);
+        return;
+      }
+      if (this.#closed || this.#admission !== admission) {
+        this.#emitPromptFailed(prompt.clientMessageId, new Error("turn ended before prompt admission"));
+        return;
+      }
+      if (isUserSource(reply.sourceKind)) {
+        this.#emitUserMessage(
+          prompt.clientMessageId,
+          label,
+          reply.messageId === undefined ? undefined : { messageId: reply.messageId },
+        );
+      }
+      if (prompt.clearPendingPermissions === true) this.#clearPendingPermissionsForSteer();
+      this.#emitPromptAccepted(prompt.clientMessageId, delivery, turnId);
+    } finally {
+      if (--admission.pending === 0 && this.#admission === admission) this.#releaseAdmission();
     }
-    // One row, emitted once it carries its revert token: splitting the row into
-    // "shown now, token later" left a window where the rewind button appeared on
-    // a row the daemon could not map to a provider token.
-    //
-    // Paseo's own prompts — a schedule fire, a notify-on-finish notice, another
-    // agent's message — arrive wrapped in a `<paseo-system>` envelope and the
-    // bridge records them under a non-`user` source kind, because they are the
-    // host talking to the agent, not the human. Emitting the row anyway printed
-    // the envelope XML as if the user had typed it, and the daemon already
-    // projects that same prompt into an `agent_message` / `heartbeat` row of its
-    // own — so the row would also be duplicated. On reopen the provider *is* the
-    // only source of that row, so the replay emits it (see `replayRowSource`).
-    if (isUserSource(reply.sourceKind)) {
-      this.#emitUserMessage(
-        prompt.clientMessageId,
-        label,
-        reply.messageId === undefined ? undefined : { messageId: reply.messageId },
-      );
-    }
+  }
 
-    if (prompt.clearPendingPermissions === true) this.#clearPendingPermissionsForSteer();
-    this.#emitPromptAccepted(prompt.clientMessageId, prompt.delivery);
+  #releaseAdmission(): void {
+    const admission = this.#admission;
+    this.#admission = undefined;
+    if (!admission) return;
+    let incomplete = false;
+    for (const held of admission.events) {
+      let event: ProviderEvent;
+      if (Buffer.isBuffer(held)) {
+        try {
+          event = JSON.parse(inflateRawSync(held, { maxOutputLength: ADMISSION_DECODE_BYTES }).toString());
+        } catch {
+          incomplete = true;
+          continue;
+        }
+      } else event = held;
+      if (incomplete && event.type === "session.turn" && event.state !== "started") {
+        if (event.state !== "canceled") event = { ...event, state: "failed", error: { message: "Incomplete buffered output" } };
+        incomplete = false;
+      }
+      this.#options.emit(event);
+    }
+    if (incomplete) this.#onOutputError("Incomplete buffered output", this.#dshSessionId);
+    if (admission.controlsFull) this.#options.emit({
+      type: "session.runtime_failed", sessionId: this.id,
+      error: { message: "Turn boundary buffer exhausted while waiting for prompt receipt" },
+    });
   }
 
   /**
@@ -2871,19 +3010,18 @@ export class DshSession {
    * the honest answer is still `turn`: reporting `steer` there would claim a turn
    * that does not exist.
    */
-  #emitPromptAccepted(clientMessageId: string, delivery: "auto" | "steer"): void {
-    if (delivery === "steer" && this.#turnId !== null) {
+  #emitPromptAccepted(clientMessageId: string, delivery: "auto" | "steer", turnId: string): void {
+    if (delivery === "steer") {
       this.#options.emit({
         type: "session.prompt_result",
         sessionId: this.id,
         clientMessageId,
-        result: { type: "steer", turnId: this.#turnId },
+        result: { type: "steer", turnId },
       });
       return;
     }
     // A steer with no running turn, or a turn-opening prompt whose id was not
     // pre-issued: fall back to a fresh id of its own.
-    const turnId = this.#turnId ?? `turn:${clientMessageId}`;
     this.#options.emit({
       type: "session.prompt_result",
       sessionId: this.id,
@@ -2895,6 +3033,19 @@ export class DshSession {
   /** Apply a composer change: model, mode, thinking option or settings. */
   async configure(changes: ProviderConfigChanges): Promise<void> {
     const process = this.#require();
+    const requestedOptions = changes.providerOptions ?? {};
+    const toggles = new Map(this.#dshSettings.map(item => [dshSettingId(item), item]));
+    for (const [id, value] of Object.entries(requestedOptions)) {
+      if (id === OPTION_PERMISSION || id === OPTION_PRESET) {
+        if (value !== null && typeof value !== "string") {
+          throw new Error(`option "${id}" must be a string; got ${JSON.stringify(value)}`);
+        }
+      } else if (!toggles.has(id)) {
+        throw new Error(`unknown provider option "${id}"`);
+      } else if (value !== null && dshSettingBooleanValue(value) === undefined) {
+        throw new Error(dshSettingUnexpectedValueMessage(id));
+      }
+    }
 
     if (changes.model !== undefined && changes.model !== null) {
       const next = parseRoute(changes.model, this.#route);
@@ -2989,17 +3140,7 @@ export class DshSession {
     // nothing of ours to clear. A `null` is therefore skipped, with one log line;
     // the config emitted after this call carries the runtime's value back and the
     // composer snaps to it instead of showing a default that does not exist.
-    const requestedOptions = changes.providerOptions ?? {};
-
     const requestedPermission = requestedOptions[OPTION_PERMISSION];
-    if (requestedPermission !== undefined && requestedPermission !== null) {
-      if (typeof requestedPermission !== "string") {
-        throw new Error(
-          `option "${OPTION_PERMISSION}" must be a permission preset key; `
-            + `got ${JSON.stringify(requestedPermission)}`,
-        );
-      }
-    }
     if (
       typeof requestedPermission === "string" &&
       requestedPermission !== "" &&
@@ -3014,14 +3155,6 @@ export class DshSession {
     }
 
     const requestedPreset = requestedOptions[OPTION_PRESET];
-    if (requestedPreset !== undefined && requestedPreset !== null) {
-      if (typeof requestedPreset !== "string") {
-        throw new Error(
-          `option "${OPTION_PRESET}" must be an agent preset id; `
-            + `got ${JSON.stringify(requestedPreset)}`,
-        );
-      }
-    }
     if (
       typeof requestedPreset === "string" &&
       requestedPreset !== "" &&
@@ -3087,12 +3220,7 @@ export class DshSession {
       this.#clearPendingDshSetting(id);
       const item = this.#dshSettings.find((candidate) => dshSettingId(candidate) === id);
       if (item === undefined) {
-        // The row disappeared between the composer read and the click (the
-        // plugin was uninstalled, or the profile no longer exposes it). Ignore
-        // it and let the re-emitted config drop the row; throwing would turn an
-        // already-gone switch into a failed configure.
-        this.#options.log(`ignoring unknown DSH setting "${id}"; the runtime no longer exposes it`);
-        continue;
+        throw new Error(`DSH setting "${id}" is no longer available`);
       }
       if (requestedValue === item.field.value) continue;
       // Send the value the composer displayed as the value-layer precondition on
@@ -3126,7 +3254,14 @@ export class DshSession {
   /** Answer a pending question card. */
   resolvePermission(permissionId: string, response: ProviderPermissionResponse): void {
     const entry = this.#pendingPermissions.get(permissionId);
-    if (entry === undefined) return;
+    if (entry === undefined) {
+      if (!this.#closed && permissionId.includes(":question-card:")) {
+        this.#options.emit({ type: "session.notice", sessionId: this.id, notice: {
+          id: `${permissionId}:expired`, severity: "warning", title: "问题已失效", description: "这次回答未送达，请使用当前待答卡片。",
+        } });
+      }
+      return;
+    }
     this.#pendingPermissions.delete(permissionId);
     // Attribute the resolution to the session that asked: a native subagent's
     // card must resolve on the child, not the parent.
@@ -3203,6 +3338,12 @@ export class DshSession {
     }
   }
 
+  #withdrawQuestions(error: Error, turnId?: string): void {
+    for (const entry of [...this.#pendingPermissions.values()]) {
+      if (turnId === undefined || entry.turnId === turnId) entry.cancel?.(error);
+    }
+  }
+
   #clearPendingPermissionsForSteer(): void {
     this.#clearPendingPermissions("The user answered with a message instead of approving. Their message follows.");
   }
@@ -3214,44 +3355,19 @@ export class DshSession {
    * The bridge's ack is bounded: a reloaded/unresponsive bridge can leave
    * `session/cancel` unanswered for the transport's 120 s default, which is
    * beyond the daemon's 2 s run-settlement window and made a replace fail with
-   * "active run cancellation was not acknowledged". After 1.5 s (or an immediate
-   * rejection) the turn is settled **locally** with the same terminal event a
-   * real `turn/end` would produce, and this method returns normally so the
-   * provider answers `request.completed` instead of `request.failed`; the
-   * daemon's own force-cancel remains the second net.
+   * "active run cancellation was not acknowledged".
    */
   async interrupt(): Promise<void> {
     const process = this.#require();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false;
+    const turnId = this.#turnId;
+    const cancel = process.cancel(this.#dshSessionId, INTERRUPT_ACK_TIMEOUT_MS);
     try {
-      await Promise.race([
-        process.cancel(this.#dshSessionId, INTERRUPT_ACK_TIMEOUT_MS),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            resolve();
-          }, INTERRUPT_ACK_TIMEOUT_MS);
-          timer.unref?.();
-        }),
-      ]);
+      await cancel;
     } catch (error) {
-      // The bridge answered with an error (or the request failed before any
-      // turn existed). Settle an open turn locally so the run ledger cannot stay
-      // live; with no turn open there is nothing this method can honestly
-      // acknowledge, so the original failure stays visible.
-      if (this.#cancelTurnLocally()) {
-        this.#clearPendingPermissions("The turn was interrupted, so this question is no longer waiting for an answer.");
-        return;
-      }
-      throw error;
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      if (isRecord(error) && error.delivery === "not_sent") throw error;
+      if (turnId === null || this.#turnId !== turnId || !this.#cancelTurnLocally()) throw error;
     }
-    // Timed out: the bridge never acknowledged. A locally emitted terminal is
-    // the only signal the daemon's run ledger will ever get from this process;
-    // the underlying request may still answer later, which is harmless.
-    if (timedOut) this.#cancelTurnLocally();
+    if (this.#turnId !== null && this.#turnId !== turnId) return;
     // A cancelled turn's pending question cards can never be answered: DSH aborts
     // the question with the turn, and the bridge drops its pending request without
     // telling this process, so a later click would answer nobody. Deny them here —
@@ -3287,11 +3403,13 @@ export class DshSession {
     // nothing else will arrive after this process detaches — so settle it here,
     // before the close, with the same `canceled` signal a real interrupt uses.
     this.#cancelTurnLocally();
+    this.#withdrawQuestions(new Error("question session closed"));
     this.#closed = true;
     this.#clearDeferredDuringStream();
     this.#subagentCallTurns.clear();
     this.#subagentCardListeners.clear();
     this.#childTelemetry.clear();
+    this.#prefetchedChildren.clear();
     clearTimeout(this.#usageRefreshTimer);
     this.#clearUsageReplays();
     const process = this.#process;
@@ -3349,6 +3467,28 @@ export class DshSession {
     return this.#process;
   }
 
+  #onOutputError(message: string, sessionId: string): void {
+    if (this.#closed) return;
+    const child = this.#children.get(sessionId);
+    if (child) child.outputError(message);
+    else if (sessionId === this.#dshSessionId || sessionId === "") {
+      if (this.#turnId !== null) this.#outputError = message;
+    } else if (this.#subsession && (!this.#rootReady || this.#childReplayWindow || this.#replayPending.has(sessionId) || this.#isPendingChild(sessionId))) {
+      this.#bufferChildEvent({ kind: "output-error", sessionId, message });
+      return;
+    }
+    this.#options.emit({
+      type: "session.notice",
+      sessionId: child?.id ?? this.id,
+      notice: {
+        id: `output-incomplete-${randomUUID()}`,
+        severity: "error",
+        title: LOCALE === "zh-CN" ? "会话输出不完整" : "Session output incomplete",
+        description: message,
+      },
+    });
+  }
+
   #onStatus(status: string, sessionId: string): void {
     if (this.#closed) return;
     // A native subagent child runs in the same process; its lifecycle must not
@@ -3385,26 +3525,24 @@ export class DshSession {
       // the previous turn's tool counters and stats row: the second turn's
       // `toolCalls` accumulated both turns' tools, and a cancelled second turn
       // rewrote the first turn's already-shown stats row in place.
-      if (!this.#turnStarted) {
-        this.#clearDeferredDuringStream();
-        this.#toolStarts.clear();
-        this.#subagentCallTurns.clear();
-        this.#turnTool = { count: 0, ms: 0 };
-        this.#turnMeter.begin(Date.now());
-        // A later usage refresh must not rewrite the previous turn's row.
-        this.#lastStats = undefined;
-        // A live window left un-consumed by a cancelled step belongs to the
-        // previous turn; reusing it would fabricate this turn's 首字 from an
-        // unrelated start. The next step's own snapshot sets a fresh window.
-        this.#streamStats = undefined;
-        this.#turnStarted = true;
-      }
-      const turnId = this.#turnId ?? `turn:${Date.now()}`;
+      if (this.#turnStarted) return;
+      this.#clearDeferredDuringStream();
+      this.#toolStarts.clear();
+      this.#subagentCallTurns.clear();
+      this.#turnTool = { count: 0, ms: 0 };
+      this.#turnMeter.begin(Date.now());
+      this.#lastStats = undefined;
+      this.#streamStats = undefined;
+      this.#turnStarted = true;
+      const admission = this.#admission;
+      const turnId = this.#turnId ?? (admission && !admission.ended ? admission.turnId : `turn:${randomUUID()}`);
       this.#turnId = turnId;
       // A new turn has no `turn/end` yet; a stale state from the previous one
       // must not colour its terminal event.
       this.#turnEndState = null;
-      this.#options.emit({ type: "session.turn", sessionId: this.id, turnId, state: "started" });
+      const started: ProviderEvent = { type: "session.turn", sessionId: this.id, turnId, state: "started" };
+      if (admission?.ended) this.#emitTurnEvent(started);
+      else this.#options.emit(started);
       return;
     }
     this.#completeTurn();
@@ -3423,6 +3561,8 @@ export class DshSession {
    * @returns whether an open turn was settled.
    */
   #cancelTurnLocally(): boolean {
+    this.#releaseAdmission();
+    this.#outputError = undefined;
     if (this.#turnId === null) return false;
     this.#clearDeferredDuringStream();
     const turnId = this.#turnId;
@@ -3455,7 +3595,9 @@ export class DshSession {
       // and never leak into the next turn.
       this.#flushDeferredDuringStream();
       const turnId = this.#turnId;
-      const ended = this.#turnEndState;
+      const ended = this.#outputError && this.#turnEndState?.state !== "canceled"
+        ? { state: "failed" as const, error: this.#outputError } : this.#turnEndState;
+      this.#outputError = undefined;
       const state = ended?.state ?? "completed";
       const turnMetrics =
         state === "completed" && this.#metricsEnabled
@@ -3465,14 +3607,17 @@ export class DshSession {
       this.#turnId = null;
       this.#turnEndState = null;
       this.#turnStarted = false;
-      this.#options.emit({
+      this.#withdrawQuestions(new Error("question turn ended"), turnId);
+      const terminal: ProviderEvent = {
         type: "session.turn",
         sessionId: this.id,
         turnId,
         state,
         ...(ended?.error === undefined ? {} : { error: { message: ended.error } }),
         ...(state === "completed" && turnMetrics.length > 0 ? { metrics: turnMetrics } : {}),
-      });
+      };
+      this.#emitTurnEvent(terminal);
+      if (this.#admission) this.#admission.ended = true;
       this.#emitSessionMetrics();
       // The turn's request reported fresh provider usage; refresh the occupancy
       // now so the readout is current even when no further turn arrives.
@@ -3675,6 +3820,7 @@ export class DshSession {
   /** Mark the root ready and release every child held on that gate. */
   markRootReady(): void {
     if (this.#rootReady) return;
+    this.#prefetchedChildren.clear();
     this.#rootReady = true;
     this.#flushPendingChildren();
   }
@@ -3707,7 +3853,7 @@ export class DshSession {
     this.#flushPendingChildren();
   }
 
-  #bufferChildEvent(item: { kind: "event"; sessionId: string; event: { type: string; [key: string]: unknown } } | { kind: "status"; sessionId: string; status: string }): void {
+  #bufferChildEvent(item: PendingChildFrame): void {
     this.#trimChildBuffer();
     this.#pendingChildEvents.push(item);
     // A label-less notice is held so the child still opens with its real title,
@@ -3794,6 +3940,7 @@ export class DshSession {
             continue;
           }
           if (item.kind === "event") child.event(item.event);
+          else if (item.kind === "output-error") this.#onOutputError(item.message, item.sessionId);
           else child.status(item.status);
         }
         this.#pendingChildEvents = stillHeld;
@@ -3862,6 +4009,9 @@ export class DshSession {
       return;
     }
     const event = payload.event;
+    if (event.type === "goal/change" && this.#options.agentId && isRecord(event.data)) {
+      this.#goalObserver?.change(this.#options.agentId, event.data, event.seq, false);
+    }
     // DSH says how the turn ended; the root's terminal `session.turn` is emitted
     // when the agent goes idle, so the reason has to be remembered here or a
     // stopped turn would reach Paseo as a finished one. `aborted` is what
@@ -4245,7 +4395,48 @@ export class DshSession {
 
   /** Publish one timeline item for this session. */
   #emitItem(item: ProviderTimelineItem): void {
-    this.#options.emit({ type: "timeline.item", sessionId: this.id, item });
+    const event: ProviderEvent = { type: "timeline.item", sessionId: this.id, item };
+    if (this.#admission && !this.#admission.ended && this.#admission.turnId !== this.#turnId) this.#options.emit(event);
+    else this.#emitTurnEvent(event);
+  }
+
+  #emitTurnEvent(event: ProviderEvent): void {
+    const admission = this.#admission;
+    if (!admission) {
+      this.#options.emit(event);
+      return;
+    }
+    if (admission.controlsFull) return;
+    const control = event.type === "session.turn";
+    if (!control && admission.rows >= ADMISSION_LIMIT) {
+      if (!this.#outputError) this.#onOutputError("Prompt receipt pending, output buffer full", this.#dshSessionId);
+      return;
+    }
+    const json = JSON.stringify(event);
+    const bytes = Buffer.byteLength(json) + 2;
+    const remaining = ADMISSION_BYTES - admission.bytes - (control ? 0 : ADMISSION_CONTROL_BYTES);
+    if (bytes <= remaining) {
+      admission.events.push(event);
+      admission.bytes += bytes;
+    } else if (control) {
+      admission.controlsFull = true;
+      return;
+    } else {
+      try {
+        if (remaining <= 0 || admission.decodedBytes + bytes > ADMISSION_DECODE_BYTES) {
+          throw new Error("output buffer full");
+        }
+        const compressed = deflateRawSync(json, { level: 1, maxOutputLength: remaining });
+        admission.events.push(compressed);
+        admission.bytes += compressed.length;
+      } catch {
+        if (!this.#outputError) this.#onOutputError("Prompt receipt pending, output buffer full", this.#dshSessionId);
+        return;
+      }
+    }
+    admission.decodedBytes += bytes;
+    if (control) admission.rows = 0;
+    else admission.rows++;
   }
 
   /** Current `callId -> DshSubagentMetadata` snapshot for live card subscribers. */
@@ -4434,7 +4625,9 @@ export class DshSession {
    * answers together, so splitting questions across cards forced one submission
    * each. Its own providers bundle them the same way.
    */
-  async #onQuestion(request: DshQuestionRequest, sessionId: string): Promise<DshAnswer> {
+  async #onQuestion(request: DshQuestionRequest, sessionId: string, signal?: AbortSignal): Promise<DshAnswer> {
+    if (this.#closed) throw new Error("question session closed");
+    if (signal?.aborted) throw questionCancellation(signal);
     const target = this.#parentScopedId(sessionId === "" ? this.#dshSessionId : sessionId) ?? this.id;
     // One answer key per question: Paseo collects `updatedInput.answers` keyed by
     // these headers, while DSH does not require a header to be unique — see
@@ -4443,8 +4636,9 @@ export class DshSession {
     const planIndex = request.questions.findIndex((question) => question.intent?.kind === "plan-review");
     const response =
       planIndex < 0
-        ? await this.#askQuestions(target, request, headers)
-        : await this.#reviewPlan(target, request, request.questions[planIndex] as DshQuestion);
+        ? await this.#askQuestions(target, request, headers, signal)
+        : await this.#reviewPlan(target, request, request.questions[planIndex] as DshQuestion, signal);
+    if (signal?.aborted) throw questionCancellation(signal);
 
     const answers = request.questions.map((question, index) => {
       if (index === planIndex) {
@@ -4471,6 +4665,7 @@ export class DshSession {
     sessionId: string,
     request: DshQuestionRequest,
     headers: string[],
+    signal?: AbortSignal,
   ): Promise<ProviderPermissionResponse> {
     const permission: ProviderPermissionRequest = {
       // Session-scoped so a parent and a child that share a tool-call id never
@@ -4496,7 +4691,7 @@ export class DshSession {
       } as unknown as Readonly<Record<string, JsonValue>>,
     };
 
-    return this.#openCard(sessionId, permission);
+    return this.#openCard(sessionId, permission, signal);
   }
 
   /**
@@ -4508,6 +4703,7 @@ export class DshSession {
     sessionId: string,
     request: DshQuestionRequest,
     question: DshQuestion,
+    signal?: AbortSignal,
   ): Promise<ProviderPermissionResponse> {
     const permission: ProviderPermissionRequest = {
       id: this.#nextCardId(`${sessionId}:${request.callId ?? "question"}:${question.id}`),
@@ -4537,7 +4733,7 @@ export class DshSession {
       ],
     };
 
-    return this.#openCard(sessionId, permission);
+    return this.#openCard(sessionId, permission, signal);
   }
 
   async #onPermission(request: DshApprovalRequest, sessionId: string, signal: DshApprovalSignal): Promise<DshApprovalAnswer> {
@@ -4599,14 +4795,32 @@ export class DshSession {
    * the abort path resolves it by that exact id.
    */
   #nextCardId(id: string): string {
-    const picked = uniqueCardId(id, new Set(this.#pendingPermissions.keys()), this.#cardSeq);
+    const picked = uniqueCardId(`${id}:question-card:${randomUUID()}`, new Set(this.#pendingPermissions.keys()), this.#cardSeq);
     this.#cardSeq = picked.seq;
     return picked.id;
   }
 
-  #openCard(sessionId: string, permission: ProviderPermissionRequest): Promise<ProviderPermissionResponse> {
-    return new Promise<ProviderPermissionResponse>((resolve) => {
-      this.#pendingPermissions.set(permission.id, { sessionId, resolve });
+  #openCard(sessionId: string, permission: ProviderPermissionRequest, signal?: AbortSignal): Promise<ProviderPermissionResponse> {
+    return new Promise<ProviderPermissionResponse>((resolve, reject) => {
+      const cancel = (error: Error) => {
+        if (!this.#pendingPermissions.delete(permission.id)) return;
+        signal?.removeEventListener("abort", onAbort);
+        reject(error);
+        this.#options.emit({ type: "session.permission_resolved", sessionId, permissionId: permission.id });
+      };
+      const onAbort = () => cancel(questionCancellation(signal));
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.#pendingPermissions.set(permission.id, {
+        sessionId,
+        resolve: response => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(response);
+        },
+        ...(permission.kind === "tool" ? {} : {
+          cancel,
+          ...(this.#turnStarted && this.#turnId && sessionId === this.id ? { turnId: this.#turnId } : {}),
+        }),
+      });
       this.#options.emit({ type: "session.permission", sessionId, request: permission });
     });
   }
@@ -4800,9 +5014,6 @@ export class DshChildSession {
     const data = isRecord(event.data) ? event.data : {};
     if (event.type === "subagent/descriptor") {
       if (data.mode === "continuable" || data.mode === "one-shot") this.#telemetryMode = data.mode;
-      if (typeof data.agentPreset === "string" && data.agentPreset.trim() !== "") {
-        this.#telemetryPreset = data.agentPreset.trim();
-      }
       const model = formatSubagentModel(data.agentProvider, data.agentModel);
       if (model !== undefined) this.#telemetryModel = model;
       const label = subagentLabel(data);
@@ -4810,6 +5021,11 @@ export class DshChildSession {
       return true;
     }
     if (!inOwnSuffix) return false;
+    const selected = selectedSubagentPreset(event);
+    if (selected !== undefined) {
+      this.#telemetryPreset = selected;
+      return true;
+    }
     const eventTime = typeof event.time === "number" && Number.isFinite(event.time) && event.time >= 0
       ? event.time
       : undefined;
@@ -4847,7 +5063,7 @@ export class DshChildSession {
       }
       const message = isRecord(data.message) ? data.message : undefined;
       if (message !== undefined) {
-        const text = textBlocks(message.content);
+        const text = textBlocks(message.content).trim();
         if (text !== "") this.#telemetryReport = text;
       }
       return true;
@@ -4897,6 +5113,7 @@ export class DshChildSession {
     this.#observedLive = true;
     // The real turn terminal comes from `turn/end`, not from an idle status:
     // a failed, aborted, or token-capped turn must not read as completed.
+    const outputError = this.#outputError;
     if (event.type === "turn/end") {
       const data = isRecord(event.data) ? event.data : {};
       this.#endTurn(childTurnState(data.reason));
@@ -4924,6 +5141,7 @@ export class DshChildSession {
       }
     }
     if (this.#observeTelemetryEvent(event, true)) {
+      if (event.type === "turn/end" && outputError && this.#telemetryStatus === "completed") this.#telemetryStatus = "failed";
       this.#notifyTelemetry();
     }
     for (const item of this.#timeline.consume(event)) {
@@ -4943,9 +5161,11 @@ export class DshChildSession {
     // rather than leaving the child stuck "running" forever, and notify the
     // parent's subagent card telemetry so live cards settle promptly too.
     const closedTurn = this.#turnId !== null && !this.#turnEnded;
+    const state = this.#outputError ? "failed" : "completed";
     if (closedTurn) this.#endTurn("completed");
-    if (this.#telemetryStatus === "running" || (closedTurn && this.#telemetryStatus === undefined)) {
-      this.#telemetryStatus = "completed";
+    else this.#outputError = undefined;
+    if (this.#telemetryStatus === "running" || closedTurn) {
+      this.#telemetryStatus = state;
       this.#notifyTelemetry();
     }
   }
@@ -4964,7 +5184,7 @@ export class DshChildSession {
    */
   #announceTurnStarted(): void {
     if (this.#turnEnded || this.#turnId === null) {
-      this.#turnId = `turn:${Date.now()}`;
+      this.#turnId = `turn:${randomUUID()}`;
       this.#turnEnded = false;
       this.#turnAnnounced = false;
     }
@@ -4973,12 +5193,24 @@ export class DshChildSession {
     this.#options.emit({ type: "session.turn", sessionId: this.id, turnId: this.#turnId, state: "started" });
   }
 
+  #outputError?: string;
+
+  outputError(message: string): void {
+    this.#outputError = message;
+  }
+
   #endTurn(state: "completed" | "canceled" | "failed"): void {
     const turnId = this.#turnId ?? `turn:${Date.now()}`;
+    const error = state === "canceled" ? undefined : this.#outputError;
+    this.#outputError = undefined;
     this.#turnId = null;
     this.#turnEnded = true;
     this.#turnAnnounced = false;
-    this.#options.emit({ type: "session.turn", sessionId: this.id, turnId, state });
+    this.#options.emit({
+      type: "session.turn", sessionId: this.id, turnId,
+      state: error ? "failed" : state,
+      ...(error ? { error: { message: error } } : {}),
+    });
   }
 
   /**
@@ -5591,10 +5823,10 @@ function readMultiSelect(text: string, labels: readonly string[]): QuestionAnswe
   let rest = text;
   for (;;) {
     const label = longestFirst.find(
-      (candidate) => rest === candidate || rest.startsWith(`${candidate}, `),
+      (candidate) => !selected.includes(candidate) && (rest === candidate || rest.startsWith(`${candidate}, `)),
     );
     if (label === undefined) break;
-    if (!selected.includes(label)) selected.push(label);
+    selected.push(label);
     rest = rest.slice(label.length + ", ".length);
   }
   const custom = rest.trim();

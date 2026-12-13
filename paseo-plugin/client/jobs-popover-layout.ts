@@ -40,7 +40,7 @@ export const ROW_MARGIN_HORIZONTAL = 4;
 export const ROW_BORDER_RADIUS = 6;
 
 /** The height floor, so a taller mark cannot resize the row. = host `MENU_ITEM_HEIGHT.xs` / 32. */
-export const ROW_MIN_HEIGHT_COMPACT = 40;
+export const ROW_MIN_HEIGHT_COMPACT = 44;
 export const ROW_MIN_HEIGHT_WIDE = 32;
 
 /* -------------------------------------------------------------------------- */
@@ -170,6 +170,7 @@ export const FACTS_FONT_SIZE = 12;
 /** Which of the two vertical paddings and height floors a row uses. */
 export interface RowDensity {
   readonly compact: boolean;
+  readonly touchPrimary?: boolean;
 }
 
 /** The row's own box, as a plain style object (no React Native import needed). */
@@ -188,15 +189,24 @@ export interface RowBox {
  * One row's box, and the note's: every field is a constant above, so the harness
  * can assert the assembled result rather than the pieces.
  */
+function touchPrimaryPointer(): boolean {
+  const host = globalThis as {
+    navigator?: { product?: string };
+    window?: { matchMedia?: (query: string) => { matches: boolean } | null };
+  };
+  return host.navigator?.product === "ReactNative" || host.window?.matchMedia?.("(pointer: coarse)")?.matches === true;
+}
+
 export function rowBox(density: RowDensity): RowBox {
+  const touch = density.compact || (density.touchPrimary ?? touchPrimaryPointer());
   return {
     flexDirection: "row",
     alignItems: "center",
     gap: ROW_GAP,
-    minHeight: density.compact ? ROW_MIN_HEIGHT_COMPACT : ROW_MIN_HEIGHT_WIDE,
+    minHeight: touch ? ROW_MIN_HEIGHT_COMPACT : ROW_MIN_HEIGHT_WIDE,
     marginHorizontal: ROW_MARGIN_HORIZONTAL,
     paddingHorizontal: ROW_PADDING_HORIZONTAL,
-    paddingVertical: density.compact ? ROW_PADDING_VERTICAL_COMPACT : ROW_PADDING_VERTICAL_WIDE,
+    paddingVertical: touch ? ROW_PADDING_VERTICAL_COMPACT : ROW_PADDING_VERTICAL_WIDE,
     borderRadius: ROW_BORDER_RADIUS,
   };
 }

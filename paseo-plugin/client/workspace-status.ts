@@ -86,12 +86,20 @@ export interface WorkspaceStatusStore {
 /** A host-local store. Unchanged workspace snapshots retain identity for useSyncExternalStore. */
 export function createWorkspaceStatusStore(): WorkspaceStatusStore {
   const entries = new Map<string, WorkspaceAgentStatus & { sources: Set<WorkspaceBadgeKind> }>();
+  const byWorkspace = new Map<string, Set<WorkspaceAgentStatus>>();
+  const detach = (entry: WorkspaceAgentStatus) => {
+    const workspaceId = entry.agent.workspaceId;
+    if (!workspaceId) return;
+    const members = byWorkspace.get(workspaceId);
+    members?.delete(entry);
+    if (members?.size === 0) byWorkspace.delete(workspaceId);
+  };
   const snapshots = new Map<string, WorkspaceStatus>();
   const listeners = new Map<string, Set<() => void>>();
   let disposed = false;
   const refresh = (workspaceId: string | null | undefined): void => {
     if (!workspaceId || disposed) return;
-    const next = aggregateWorkspaceStatus([...entries.values()].filter((entry) => entry.agent.workspaceId === workspaceId));
+    const next = aggregateWorkspaceStatus(Array.from(byWorkspace.get(workspaceId) ?? []));
     const previous = snapshots.get(workspaceId) ?? EMPTY;
     if (JSON.stringify(previous) === JSON.stringify(next)) return;
     if (next !== EMPTY) {
@@ -112,12 +120,24 @@ export function createWorkspaceStatusStore(): WorkspaceStatusStore {
           const previous = entries.get(agent.id);
           const oldWorkspace = previous?.agent.workspaceId;
           if (!agent.workspaceId || agent.status === "closed" || (agent.provider !== undefined && agent.provider !== PROVIDER_ID)) {
+            if (previous) detach(previous);
             entries.delete(agent.id);
-          } else if (previous !== undefined) {
-            previous.agent = agent;
-            previous.sources.add(kind);
-          } else entries.set(agent.id, { agent, state: {}, sources: new Set([kind]) });
-          refresh(oldWorkspace);
+            refresh(oldWorkspace);
+            return;
+          }
+          const entry = previous ?? { agent, state: {}, sources: new Set<WorkspaceBadgeKind>() };
+          if (previous && oldWorkspace !== agent.workspaceId) detach(previous);
+          const visibilityChanged = entry.agent.background !== agent.background;
+          entry.agent = agent;
+          entry.sources.add(kind);
+          if (oldWorkspace !== agent.workspaceId) {
+            entries.set(agent.id, entry);
+            const members = byWorkspace.get(agent.workspaceId) ?? new Set<WorkspaceAgentStatus>();
+            members.add(entry);
+            byWorkspace.set(agent.workspaceId, members);
+            if (previous === undefined) return;
+            refresh(oldWorkspace);
+          } else if (!visibilityChanged) return;
           refresh(agent.workspaceId);
         },
         state(agentId, state) {
@@ -134,7 +154,10 @@ export function createWorkspaceStatusStore(): WorkspaceStatusStore {
           if (entry === undefined) return;
           delete entry.state[kind];
           entry.sources.delete(kind);
-          if (entry.sources.size === 0) entries.delete(agentId);
+          if (entry.sources.size === 0) {
+            detach(entry);
+            entries.delete(agentId);
+          }
           refresh(entry.agent.workspaceId);
         },
       };
@@ -150,6 +173,7 @@ export function createWorkspaceStatusStore(): WorkspaceStatusStore {
     dispose() {
       if (disposed) return;
       entries.clear();
+      byWorkspace.clear();
       snapshots.clear();
       disposed = true;
       for (const set of listeners.values()) for (const listener of set) listener();

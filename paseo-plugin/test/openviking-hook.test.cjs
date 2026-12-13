@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
+const { execSync } = require("node:child_process");
 const { pathToFileURL } = require("node:url");
 
 require("./register-typescript.cjs");
@@ -21,6 +22,25 @@ const {
 function fmtPaseo(kind, id, text, extra = "") {
   return `${text}\n\n<paseo-message kind="${kind}" message-id="${id}"${extra} length="${text.length}"/>`;
 }
+
+test("OpenViking hook commands preserve literal POSIX filenames and event arguments", { skip: process.platform === "win32" }, (context) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ov-shell-"));
+  context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "hookX.mjs"), "process.exit(3)");
+  for (const name of ["hook?.mjs", "hook\\name.mjs", "hook*.mjs", "hook[X].mjs", "a 'quote' $HOME.mjs"]) {
+    const script = path.join(dir, name);
+    fs.writeFileSync(script, "console.log(JSON.stringify(process.argv.slice(1)))");
+    for (const [event, commands] of Object.entries(buildOpenVikingHooksEntry(script))) {
+      const output = execSync(commands[0].command, { shell: "/bin/sh", encoding: "utf8" });
+      assert.deepEqual(JSON.parse(output), [script, event]);
+    }
+  }
+});
+
+test("OpenViking hook Windows command keeps backslashes and quotes spaces", () => {
+  const script = String.raw`C:\Fake Home\app\hook.mjs`;
+  assert.equal(buildOpenVikingHooksEntry(script, "win32").Stop[0].command, `node "${script}" Stop`);
+});
 
 test("openviking-hook: resolveRealHome ignores Paseo profile-isolated HOME", async () => {
   const hook = await import(pathToFileURL(HOOK_MODULE_PATH).href);

@@ -72,7 +72,9 @@ function normalizeAnswer(result) {
 }
 
 function startBridge(ctx, config = {}) {
-  const transport = new PaseoTransport(process.stdin, process.stdout);
+  const transport = new PaseoTransport(process.stdin, process.stdout, {
+    onFailure: () => { void disposeAndExit(1); },
+  });
   const server = new PaseoHarnessServer(ctx, transport, { adapters: config.adapters ?? {} });
   registerSessionHeader(ctx);
   // Per-session Paseo identity as managed `DSH_*` shell facts. `ctx.shellEnv` is

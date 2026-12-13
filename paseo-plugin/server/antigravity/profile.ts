@@ -28,7 +28,6 @@ import {
 export const CREDENTIAL_NAME = /(auth|token|cred|oauth|keyring|secret|account)/i;
 
 const locks = new Map<string, Promise<unknown>>();
-const lastSettingsBody = new Map<string, string>();
 let settingsSeq = 0;
 
 function withLock<T>(key: string, task: () => Promise<T>): Promise<T> {
@@ -270,25 +269,16 @@ async function syncSettings(cli: string, orchestratorOverride?: OrchestratorChoi
   }
   if (body === null) {
     // No settings of its own: a stale copy must not keep an old choice alive.
-    lastSettingsBody.delete(target);
     await fs.rm(target, { force: true });
     return;
   }
-  if (lastSettingsBody.get(target) === body) {
-    const stat = await fs.lstat(target).catch(() => null);
-    if (stat?.isFile()) return;
-  } else {
-    const existing = await fs.readFile(target, "utf8").catch(() => null);
-    if (existing === body) {
-      lastSettingsBody.set(target, body);
-      return;
-    }
-  }
+  const stat = await fs.lstat(target).catch(() => null);
+  if (stat?.isFile() && stat.size === Buffer.byteLength(body) &&
+      await fs.readFile(target, "utf8").catch(() => null) === body) return;
   const temp = `${target}.paseo-${process.pid}-${Date.now()}-${++settingsSeq}.tmp`;
   try {
     await fs.writeFile(temp, body, { mode: 0o600 });
     await fs.rename(temp, target);
-    lastSettingsBody.set(target, body);
   } catch (error) {
     await fs.rm(temp, { force: true }).catch(() => undefined);
     throw error;
@@ -790,7 +780,6 @@ export function removeProfile(
     const gemini = path.join(home, ".gemini");
     const cli = profileCliDir(accountId);
     const recorded = normalizeRecordedCredentials(home, cli, credentialFiles);
-    lastSettingsBody.delete(path.join(cli, "settings.json"));
     let folder: string | null = null;
     const moved: string[] = [];
     const movedSoFar = () => (folder ? ` Files moved so far are in ${displayPath(folder)}.` : "");

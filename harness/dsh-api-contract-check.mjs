@@ -111,6 +111,14 @@ const EXPECTED = {
  * DSH's own stop entry, the same one `dsh-tool-jobs`' `job_kill` uses.
  */
 const EXPECTED_SERVICE_SURFACE = {
+  'dsh-goal': {
+    implementationClass: 'GoalService',
+    prototypeOps: ['get', 'clear'],
+  },
+  'dsh-agent-preset-registry': {
+    implementationClass: 'AgentPresetRegistry',
+    prototypeOps: ['mount', 'select', 'presetForSession'],
+  },
   // The bridge registers per-session Paseo identity as managed DSH_* shell
   // facts through `ctx.shellEnv.register` (the public extension point the
   // web app uses for DSH_WEB_URL). `collect` is what the bash tool calls for

@@ -60,7 +60,7 @@ Read docs/ADOPTION.md completely before changing anything. Do not edit files by
 guesswork.
 
 ■ Step 1: check prerequisites
-Confirm that dsh, paseo and node are on PATH, that paseo is >= 0.16.0 stable and that
+Confirm that dsh, paseo and node are on PATH, that paseo is >= 0.19.0 stable and that
 dsh is >= 0.2.1. If anything is missing, stop and tell me; do not install it for
 me.
 
@@ -419,7 +419,7 @@ a false diagnosis).
 
 ## Requirements
 
-- **Paseo ≥ 0.16.0 stable**: host floor is `>=0.16.0` (test/dev SDK version follows `paseo-plugin/package.json` `devDependencies`), with `server.addHook` and the stable workspace badge API. App and daemon versions can differ; an older App without the badge API skips that contribution. Composer settings still use `controls` / `providerOptions`. See the [0.16 adaptation matrix](docs/PASEO-016-ADAPTATION.md) for each capability decision.
+- **Paseo host ≥ 0.19.0 stable**. See `requirements.paseo` in `paseo-plugin/paseo-plugin.json` for the host floor and `devDependencies` in `paseo-plugin/package.json` for the SDK versions. App and daemon versions can differ. An older app without the badge API skips that contribution. Composer settings still use `controls` / `providerOptions`. The [0.16 adaptation matrix](docs/PASEO-016-ADAPTATION.md) records the earlier capability decisions.
 - **DSH ≥ 0.2.1** (on the 0.2.x line): the bridge imports nine DSH internal
   packages directly (`@deepseek-ai/dsh-cmdline` / `dsh-brand` / `dsh-llm` /
   `dsh-attachment` / `dsh-agent` / `dsh-tools` / `dsh-subprocess` / `dsh-host-plugin-inventory` /

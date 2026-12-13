@@ -31,6 +31,36 @@ import { StringDecoder } from 'node:string_decoder';
  * it is a bound, not an exact byte count.
  */
 export const DEFAULT_MAX_PENDING_BYTES = 256 * 1024 * 1024;
+const CONTROL_RESERVE_BYTES = 1024 * 1024;
+const MAX_RESERVED_RECEIPT_BYTES = 16 * 1024;
+const RESERVED_RECEIPTS = new Set([
+  'initialize', 'session/prompt', 'session/cancel', 'session/close', 'shutdown',
+  'paseo/command/run', 'paseo/revert', 'paseo/permission/set', 'paseo/jobs/stop',
+  'paseo/archive', 'paseo/unarchive', 'paseo/plan/set', 'paseo/config/set',
+  'paseo/mcp/set', 'paseo/settings/set',
+]);
+const MAX_QUEUED_FRAMES = 65536;
+
+function boundedChildAnnouncement(frame, limit) {
+  const { sessionId, parentSessionId, label, mode, cwd } = frame.params;
+  const params = { sessionId, parentSessionId };
+  const bytes = () => Buffer.byteLength(JSON.stringify({ ...frame, params })) + 1;
+  if (typeof label === 'string') {
+    if (label.length <= limit) params.label = label;
+    if (label.length > limit || bytes() > limit) {
+      params.label = '…';
+      const room = limit - bytes();
+      if (room < 0) delete params.label;
+      else params.label = label.slice(0, Math.floor(room / 6)).toWellFormed() + '…';
+    }
+  }
+  for (const [key, value] of [['mode', mode], ['cwd', cwd]]) {
+    if (typeof value !== 'string' || value.length > limit) continue;
+    params[key] = value;
+    if (bytes() > limit) delete params[key];
+  }
+  return { ...frame, params };
+}
 
 /**
  * A JSON-RPC error response, preserving the wire `code` and optional `data`.
@@ -91,6 +121,18 @@ export class PaseoTransport {
   #partial = [];
   #started = false;
   #closed = false;
+  #failure;
+  #onFailure;
+  #maxPendingRequests;
+  #maxOutboundQueueBytes;
+  #flushTimeoutMs;
+  #barriers = new Set();
+  #queue = new Set();
+  #queuedBytes = 0;
+  #overloaded = new Map();
+  #draining = false;
+  #writing = false;
+  #awaitingStreamError = false;
   #requestHandler;
   #pending = new Map();
   #nextId = 1;
@@ -117,6 +159,13 @@ export class PaseoTransport {
     this.#output = output;
     this.#maxPendingBytes = options.maxPendingBytes ?? DEFAULT_MAX_PENDING_BYTES;
     this.#onOverflow = options.onOverflow;
+    this.#onFailure = options.onFailure;
+    this.#maxPendingRequests = options.maxPendingRequests ?? 256;
+    this.#maxOutboundQueueBytes = options.maxOutboundQueueBytes ?? 64 * 1024 * 1024;
+    this.#flushTimeoutMs = options.flushTimeoutMs ?? 2000;
+    output.on?.('error', this.#onError);
+    output.on?.('close', this.#onOutputClose);
+    output.on?.('finish', this.#onOutputClose);
   }
 
   /** Attach stream listeners and begin reading frames. Idempotent. */
@@ -126,6 +175,8 @@ export class PaseoTransport {
     this.#input.on('data', this.#onData);
     this.#input.on('error', this.#onError);
     this.#input.on('end', this.#onEnd);
+    this.#input.on('close', this.#onEnd);
+    if (this.#input.readableEnded || this.#input.destroyed) this.#onEnd();
   }
 
   /**
@@ -140,13 +191,32 @@ export class PaseoTransport {
    * pending-request drain still matters.
    */
   close() {
+    this.#stop(new Error('paseo bridge transport closed'));
+  }
+
+  #stop(error) {
     if (this.#closed) return;
+    this.#failure = error;
     this.#closed = true;
     this.#started = false;
     this.#input.off('data', this.#onData);
     this.#input.off('error', this.#onError);
     this.#input.off('end', this.#onEnd);
-    this.#failPending(new Error('paseo bridge transport closed'));
+    this.#input.off('close', this.#onEnd);
+    this.#output.off?.('drain', this.#onDrain);
+    this.#output.off?.('finish', this.#onOutputClose);
+    this.#output.off?.('close', this.#onOutputClose);
+    if (!this.#awaitingStreamError) this.#output.off?.('error', this.#onError);
+    this.#partial = [];
+    this.#queue.clear();
+    this.#queuedBytes = 0;
+    this.#overloaded.clear();
+    for (const barrier of this.#barriers) {
+      clearTimeout(barrier.timer);
+      barrier.reject(error);
+    }
+    this.#barriers.clear();
+    this.#failPending(error);
   }
 
   /** Install the handler for client -> server requests, replacing any prior one. */
@@ -156,14 +226,79 @@ export class PaseoTransport {
 
   /** Wait for prior frame write callbacks; the empty barrier emits no bytes. */
   flush() {
-    return new Promise((resolve) => {
-      this.#output.write('', () => resolve());
+    if (this.#closed) return Promise.reject(this.#failure);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.#onError(new Error('paseo bridge flush timed out')), this.#flushTimeoutMs);
+      const barrier = { resolve, reject, timer };
+      this.#barriers.add(barrier);
+      this.#enqueue('', barrier);
     });
   }
 
   /** Send a notification; omitted params produce no `params` member. */
   notify(method, params) {
-    this.#write(params === undefined ? { jsonrpc: '2.0', method } : { jsonrpc: '2.0', method, params });
+    if (this.#closed) return false;
+    const frame = params === undefined ? { jsonrpc: '2.0', method } : { jsonrpc: '2.0', method, params };
+    const sessionId = params?.sessionId;
+    const eventType = method === 'session.event' ? params?.event?.type : undefined;
+    if (eventType === 'turn/start' || eventType === 'turn/end') {
+      return this.#turnBoundary(frame);
+    }
+    const control = method === 'session.status' || method === 'paseo/permission-cancelled'
+      || method === 'paseo/question-cancelled' || method === 'paseo/settings/changed';
+    const error = method === 'session.child-opened' && params != null
+      ? this.#write(boundedChildAnnouncement(frame, Math.min(MAX_RESERVED_RECEIPT_BYTES, this.#maxOutboundQueueBytes)), 'receipt')
+      : this.#write(frame, control ? 'control' : 'ordinary');
+    if (this.#closed) return false;
+    if (!error) {
+      if (method === 'session.status' && params?.status !== 'running') this.#overloaded.delete(sessionId);
+      return true;
+    }
+    this.#reportOutputError(method, sessionId, error.message);
+    return false;
+  }
+
+  #turnBoundary(frame) {
+    const { sessionId, event } = frame.params;
+    const starting = event.type === 'turn/start';
+    if (starting) this.#overloaded.delete(sessionId);
+    const error = this.#write(frame, 'receipt');
+    if (this.#closed) return false;
+    if (error) {
+      const message = `Incomplete ${event.type}: ${String(error.message).slice(0, 256)}`;
+      const data = {};
+      if (Number.isSafeInteger(event.data?.turn)) data.turn = event.data.turn;
+      if (!starting) {
+        this.#reportOutputError(event.type, sessionId, message);
+        const kind = event.data?.reason?.kind;
+        data.reason = kind === 'aborted' || kind === 'abandoned'
+          ? { kind } : { kind: 'error', error: { code: 'UNKNOWN', message: 'Incomplete turn/end' } };
+      }
+      const boundary = { type: event.type, data };
+      if (Number.isSafeInteger(event.seq)) boundary.seq = event.seq;
+      if (Number.isFinite(event.time)) boundary.time = event.time;
+      const rejected = this.#write({ ...frame, params: { sessionId, event: boundary } }, 'control');
+      if (rejected) this.#onError(rejected);
+      if (this.#closed) return false;
+      if (starting) this.#reportOutputError(event.type, sessionId, message);
+    }
+    if (!starting) this.#overloaded.delete(sessionId);
+    return !this.#closed;
+  }
+
+  #reportOutputError(method, sessionId, message) {
+    if (this.#overloaded.has(sessionId)) return;
+    process.stderr.write(`[bridge] ${method} unavailable: ${message}\n`);
+    if (typeof sessionId !== 'string' || !sessionId || Buffer.byteLength(sessionId) > 4096) return;
+    const marker = Symbol();
+    this.#overloaded.set(sessionId, marker);
+    this.#write({
+      jsonrpc: '2.0',
+      method: 'paseo/output-error',
+      params: { sessionId, message },
+    }, 'control', () => {
+      if (this.#overloaded.get(sessionId) === marker) this.#overloaded.delete(sessionId);
+    });
   }
 
   /**
@@ -173,24 +308,36 @@ export class PaseoTransport {
    * @param signal - optional abandonment signal; aborting drops the pending entry.
    */
   request(method, params, signal) {
-    if (this.#closed) return Promise.reject(new Error('paseo bridge transport closed'));
+    if (this.#closed) return Promise.reject(this.#failure);
     if (signal?.aborted === true) return Promise.reject(signal.reason ?? new Error('aborted'));
+    if (this.#pending.size >= this.#maxPendingRequests) {
+      return Promise.reject(new Error(`paseo bridge pending request limit ${this.#maxPendingRequests} reached`));
+    }
     const id = this.#nextId++;
+    const question = method === 'paseo/question';
+    const requestId = String(id);
     return new Promise((resolve, reject) => {
       const entry = { resolve, reject, signal, onAbort: undefined };
       if (signal !== undefined) {
         entry.onAbort = () => {
-          if (this.#pending.delete(id)) reject(signal.reason ?? new Error('aborted'));
+          if (!this.#pending.delete(id)) return;
+          this.#release(entry);
+          reject(signal.reason ?? new Error('aborted'));
+          if (question) this.notify('paseo/question-cancelled', { sessionId: params?.sessionId, requestId });
         };
         signal.addEventListener('abort', entry.onAbort, { once: true });
       }
       this.#pending.set(id, entry);
-      this.#write({
+      const error = this.#write({
         jsonrpc: '2.0',
         id,
         method,
-        ...(params === undefined ? {} : { params }),
+        ...(params === undefined ? {} : { params: question ? { ...params, requestId } : params }),
       });
+      if (error && this.#pending.delete(id)) {
+        this.#release(entry);
+        reject(error);
+      }
     });
   }
 
@@ -210,12 +357,78 @@ export class PaseoTransport {
     }
   }
 
-  #write(frame) {
+  #write(frame, budget = 'ordinary', onSent) {
     if (this.#closed) return;
     try {
-      void this.#output.write(`${JSON.stringify(frame)}\n`);
-    } catch {
-      /* a dead stdout surface must not take the runtime down */
+      return this.#enqueue(`${JSON.stringify(frame)}\n`, undefined, budget, onSent);
+    } catch (error) {
+      return error;
+    }
+  }
+
+  #enqueue(text, barrier, budget = 'ordinary', onSent) {
+    const bytes = Buffer.byteLength(text);
+    const control = budget === 'control' || (budget === 'receipt'
+      && bytes <= MAX_RESERVED_RECEIPT_BYTES && bytes <= this.#maxOutboundQueueBytes);
+    const waiting = this.#queuedBytes + (this.#output.writableLength ?? 0);
+    if (control && bytes > CONTROL_RESERVE_BYTES) return new Error('paseo bridge oversized control frame');
+    if (!control && !barrier && (waiting + bytes > this.#maxOutboundQueueBytes || this.#queue.size >= MAX_QUEUED_FRAMES)) {
+      return new Error(`paseo bridge outbound queue full (${waiting} + ${bytes} bytes, limit ${this.#maxOutboundQueueBytes}, ${this.#queue.size} frames)`);
+    }
+    if (waiting + bytes > this.#maxOutboundQueueBytes + CONTROL_RESERVE_BYTES || this.#queue.size >= MAX_QUEUED_FRAMES + 4096) {
+      this.#onError(new Error('paseo bridge cannot deliver control frames: output reserve exhausted'));
+      return;
+    }
+    this.#queue.add({ text, bytes, barrier, onSent });
+    this.#queuedBytes += bytes;
+    this.#pump();
+  }
+
+  #onDrain = () => {
+    this.#draining = false;
+    this.#pump();
+  };
+
+  #pump() {
+    if (this.#writing || this.#closed) return;
+    this.#writing = true;
+    try {
+      for (const item of this.#queue) {
+        if (this.#output.destroyed || this.#output.writableEnded || this.#output.writable === false) {
+          this.#onOutputClose();
+          return;
+        }
+        if (this.#draining) return;
+        this.#queue.delete(item);
+        this.#queuedBytes -= item.bytes;
+        const { barrier, onSent } = item;
+        const ready = this.#output.write(item.text, error => {
+          if (error) {
+            if (!this.#awaitingStreamError) {
+              this.#awaitingStreamError = true;
+              if (this.#closed) this.#output.on?.('error', this.#onError);
+              setImmediate(() => this.#output.off?.('error', this.#onError));
+            }
+            this.#onError(error);
+          } else {
+            onSent?.();
+            if (barrier && this.#barriers.delete(barrier)) {
+              clearTimeout(barrier.timer);
+              barrier.resolve();
+            }
+          }
+        });
+        if (this.#closed) return;
+        if (ready === false) {
+          this.#draining = true;
+          this.#output.once('drain', this.#onDrain);
+          return;
+        }
+      }
+    } catch (error) {
+      this.#onError(error);
+    } finally {
+      this.#writing = false;
     }
   }
 
@@ -248,6 +461,7 @@ export class PaseoTransport {
       }
       start = newline + 1;
       this.#dispatchLine(line);
+      if (this.#closed) return;
     }
     // Whatever follows the last newline starts the next frame. Deliberately no
     // trailing-`\r` strip: `trim()` in `#dispatchLine` covers it, and stripping
@@ -318,11 +532,16 @@ export class PaseoTransport {
   }
 
   #onError = (error) => {
-    this.#failPending(error);
+    if (this.#closed) return;
+    this.#stop(error);
+    process.stderr.write(`[bridge] transport failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    this.#onFailure?.(error);
   };
 
+  #onOutputClose = () => this.#onError(new Error('paseo bridge output closed'));
+
   #onEnd = () => {
-    this.#failPending(new Error('paseo bridge input ended'));
+    this.#stop(new Error('paseo bridge input ended'));
   };
 
   async #handleFrame(frame) {
@@ -348,13 +567,16 @@ export class PaseoTransport {
         throw new Error(`no request handler for ${frame.method}`);
       }
       const result = await this.#requestHandler(frame.method, frame.params ?? {});
-      this.#write({ jsonrpc: '2.0', id: frame.id, result: result === undefined ? null : result });
+      const error = this.#write({ jsonrpc: '2.0', id: frame.id, result: result === undefined ? null : result },
+        RESERVED_RECEIPTS.has(frame.method) ? 'receipt' : 'ordinary');
+      if (error) throw error;
     } catch (error) {
-      this.#write({
+      const rejected = this.#write({
         jsonrpc: '2.0',
         id: frame.id,
         error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
       });
+      if (rejected) this.#write({ jsonrpc: '2.0', id: frame.id, error: { code: -32603, message: rejected.message } }, 'control');
     }
   }
 

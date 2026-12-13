@@ -160,7 +160,9 @@ export type RewindReportFallback = (report: RewindReport) => void;
 let paseo: PaseoApi | null = null;
 
 /** Reports waiting for the first handle capture, at most one per agent. */
-const pending = new Map<string, { report: RewindReport; fallback?: RewindReportFallback }>();
+const pending = new Map<string, () => void>();
+const current = new Map<string, RewindReportDelivery>();
+const writes = new Map<string, Promise<void>>();
 
 /** Distinguishes appends that share a millisecond. */
 let appendSeq = 0;
@@ -187,17 +189,13 @@ export function hasPaseoHandle(): boolean {
 /** Append every report that was waiting for a handle. */
 function flushPending(): void {
   if (paseo === null || pending.size === 0) return;
-  const reports = [...pending.values()];
+  const reports = [...pending.entries()];
   pending.clear();
-  for (const entry of reports) {
+  for (const [agentId, resume] of reports) {
     process.stderr.write(
-      `[${PROVIDER_ID}] rewind report for agent ${entry.report.agentId} waited for the plugin API handle `
-        + "(no hook or RPC had fired yet); appending it now — the rewind itself already finished, so the "
-        + "timeline replacement is not awaited\n",
+      `[${PROVIDER_ID}] rewind report for agent ${agentId} waited for the plugin API handle. Resuming delivery\n`,
     );
-    void appendReport(entry.report).catch((error: unknown) => {
-      fail(entry.report, entry.fallback, error);
-    });
+    resume();
   }
 }
 
@@ -238,23 +236,27 @@ function noticePayload(report: RewindReport): RewindNoticePayload {
  * identity (a new `noticeId` would read as a new live arrival to the client's
  * one-shot capsule).
  */
-async function appendPayload(report: RewindReport, payload: RewindNoticePayload): Promise<void> {
+async function appendPayload(report: RewindReport, payload: RewindNoticePayload, owner: RewindReportDelivery): Promise<void> {
   const api = paseo;
   if (api === null) throw new Error("the plugin API handle is not available yet");
-  await api.agents.ref(report.agentId).timeline.append({
-    type: "plugin",
-    id: REWIND_NOTICE_ITEM_ID,
-    kind: REWIND_NOTICE_KIND,
-    version: REWIND_NOTICE_VERSION,
-    data: payload,
-  });
-}
-
-/** Append one report row, generating its payload. */
-async function appendReport(report: RewindReport): Promise<RewindNoticePayload> {
-  const payload = noticePayload(report);
-  await appendPayload(report, payload);
-  return payload;
+  const previous = writes.get(report.agentId);
+  const write = (async () => {
+    if (previous) await previous.catch(() => undefined);
+    if (current.get(report.agentId) !== owner) return;
+    await api.agents.ref(report.agentId).timeline.append({
+      type: "plugin",
+      id: REWIND_NOTICE_ITEM_ID,
+      kind: REWIND_NOTICE_KIND,
+      version: REWIND_NOTICE_VERSION,
+      data: payload,
+    });
+  })();
+  writes.set(report.agentId, write);
+  try {
+    await write;
+  } finally {
+    if (writes.get(report.agentId) === write) writes.delete(report.agentId);
+  }
 }
 
 /** Whether one fetched timeline page still holds the report row we appended. */
@@ -307,6 +309,7 @@ async function verifyReportSurvived(
   report: RewindReport,
   payload: RewindNoticePayload,
   watch: ReplacementWatch | null,
+  owner: RewindReportDelivery,
 ): Promise<void> {
   const api = paseo;
   if (api === null) return;
@@ -314,6 +317,7 @@ async function verifyReportSurvived(
   let presentAtLastCheck: boolean | undefined;
   for (let attempt = 1; attempt <= REWIND_REPLACEMENT_VERIFY_ATTEMPTS; attempt += 1) {
     await delay(REWIND_REPLACEMENT_VERIFY_DELAY_MS);
+    if (current.get(report.agentId) !== owner) return;
     try {
       presentAtLastCheck = await rowSurvived(api, report.agentId, payload.noticeId);
     } catch (error) {
@@ -323,12 +327,13 @@ async function verifyReportSurvived(
       );
       continue;
     }
+    if (current.get(report.agentId) !== owner) return;
     if (!presentAtLastCheck) {
       process.stderr.write(
         `[${PROVIDER_ID}] the rewind report for agent ${report.agentId} was wiped by a timeline rebuild; `
           + `appending it again (check ${String(attempt)}/${attempts})\n`,
       );
-      await appendPayload(report, payload);
+      await appendPayload(report, payload, owner);
       presentAtLastCheck = true;
       continue;
     }
@@ -350,6 +355,7 @@ async function verifyReportSurvived(
     ]);
     if (late) {
       await delay(REWIND_REPLACEMENT_VERIFY_DELAY_MS);
+      if (current.get(report.agentId) !== owner) return;
       try {
         presentAtLastCheck = await rowSurvived(api, report.agentId, payload.noticeId);
       } catch (error) {
@@ -359,12 +365,13 @@ async function verifyReportSurvived(
         );
         presentAtLastCheck = undefined;
       }
+      if (current.get(report.agentId) !== owner) return;
       if (presentAtLastCheck === false) {
         process.stderr.write(
           `[${PROVIDER_ID}] the rewind report for agent ${report.agentId} was wiped by a rebuild that finished `
             + "after the replacement timeout; appending it again\n",
         );
-        await appendPayload(report, payload);
+        await appendPayload(report, payload, owner);
         return;
       }
       if (presentAtLastCheck === true) {
@@ -375,6 +382,7 @@ async function verifyReportSurvived(
       }
     }
   }
+  if (current.get(report.agentId) !== owner) return;
   process.stderr.write(
     `[${PROVIDER_ID}] the rewind report for agent ${report.agentId} could not be confirmed: `
       + `${
@@ -454,16 +462,16 @@ function replacementWatch(api: PaseoApi, agentId: string): ReplacementWatch {
     readySettled = true;
     resolveReady();
   };
-  const readyTimer = setTimeout(markReady, REWIND_SUBSCRIBE_READY_TIMEOUT_MS);
-  (readyTimer as { unref?: () => void }).unref?.();
   const subscription = api.agents.ref(agentId).timeline.subscribe((message) => {
-    if (message.event.type === "replacement") {
+    if (message.event.type === "replacement" || message.event.type === "rewind") {
       sawReplacement = true;
       settle(true);
     } else if (message.event.type === "error") {
       settle(false);
     }
   });
+  const readyTimer = setTimeout(markReady, REWIND_SUBSCRIBE_READY_TIMEOUT_MS);
+  (readyTimer as { unref?: () => void }).unref?.();
   subscription.ready.then(
     () => {
       clearTimeout(readyTimer);
@@ -481,12 +489,16 @@ function replacementWatch(api: PaseoApi, agentId: string): ReplacementWatch {
   );
   const timer = setTimeout(() => settle(false), REWIND_REPLACEMENT_TIMEOUT_MS);
   (timer as { unref?: () => void }).unref?.();
+  let released = false;
   return {
     ready,
     replaced,
     lateReplaced,
     sawReplacement: () => sawReplacement,
     release: () => {
+      if (released) return;
+      released = true;
+      markReady();
       clearTimeout(readyTimer);
       clearTimeout(timer);
       // Settle anything still pending so a concurrent `deliver` cannot await a
@@ -514,6 +526,7 @@ export class RewindReportDelivery {
   readonly #fallback: RewindReportFallback | undefined;
   #watch: ReplacementWatch | null;
   #cancelled = false;
+  #started = false;
 
   constructor(
     agentId: string,
@@ -544,25 +557,34 @@ export class RewindReportDelivery {
 
   /** Append the report once the timeline is ready for it. */
   deliver(report: Pick<RewindReport, "message" | "tone">): void {
-    void this.#deliver(report).catch((error: unknown) => {
-      fail({ ...this.#report, ...report }, this.#fallback, error);
-    });
-  }
-
-  async #deliver(report: Pick<RewindReport, "message" | "tone">): Promise<void> {
-    if (this.#cancelled) return;
+    if (this.#cancelled || this.#started) return;
+    this.#started = true;
     const full: RewindReport = { ...this.#report, ...report };
+    current.get(full.agentId)?.cancel();
+    current.set(full.agentId, this);
+    const resume = () => {
+      void this.#deliver(full).catch((error: unknown) => {
+        if (!this.#cancelled) fail(full, this.#fallback, error);
+      }).finally(() => {
+        if (current.get(full.agentId) === this) current.delete(full.agentId);
+      });
+    };
     if (paseo === null) {
       // The handle can only come from a hook/RPC callback; queue and let
       // `capturePaseo` flush. Not silent: the queue is logged on capture and a
       // later failure is logged too.
-      pending.set(full.agentId, { report: full, fallback: this.#fallback });
+      pending.set(full.agentId, resume);
       process.stderr.write(
         `[${PROVIDER_ID}] rewind report for agent ${full.agentId} is queued: the plugin API handle has `
           + "not been captured yet (no hook or RPC has fired in this plugin process)\n",
       );
       return;
     }
+    resume();
+  }
+
+  async #deliver(full: RewindReport): Promise<void> {
+    if (this.#cancelled || paseo === null) return;
     let watch = this.#watch;
     if (watch === null && needsReplacementWatch(full.agentId, full.scope)) {
       // The handle was captured **after** this delivery was created — an arm RPC
@@ -588,6 +610,7 @@ export class RewindReportDelivery {
     let replaced = true;
     if (watch !== null) {
       replaced = await watch.replaced;
+      if (this.#cancelled) return;
       if (!replaced) {
         process.stderr.write(
           `[${PROVIDER_ID}] agent ${full.agentId} sent no timeline replacement within `
@@ -602,8 +625,8 @@ export class RewindReportDelivery {
     }
     if (this.#cancelled) return;
     try {
-      await appendPayload(full, payload);
-      if (!replaced) await verifyReportSurvived(full, payload, watch);
+      await appendPayload(full, payload, this);
+      if (!replaced && !this.#cancelled) await verifyReportSurvived(full, payload, watch, this);
     } finally {
       // Release even when the append threw: the fallback notice is handled by
       // `deliver`'s catch, and a thrown append must not leave the subscription
@@ -615,6 +638,10 @@ export class RewindReportDelivery {
   /** Drop the delivery (the revert failed, so there is nothing to report). */
   cancel(): void {
     this.#cancelled = true;
+    if (current.get(this.#report.agentId) === this) {
+      current.delete(this.#report.agentId);
+      pending.delete(this.#report.agentId);
+    }
     this.#watch?.release();
   }
 }

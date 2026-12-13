@@ -34,6 +34,8 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const { createHash } = require("node:crypto");
+const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -44,11 +46,13 @@ const { resolvePluginBuild } = require("../../harness/plugin-build.cjs");
 const compiled = resolvePluginBuild(undefined, ".dbg-plugins-test");
 const {
   DshPlugins,
+  LOCK_WAIT_MS,
   ManagerError,
   failureOf,
   readProfileManifestIfPresent,
   withPackageLock,
 } = require(path.join(compiled, "server/dsh-plugins.js"));
+const { registerDshPluginsRpc } = require(path.join(compiled, "server/dsh-plugins-rpc.js"));
 const {
   jobStatusSchema,
   startJobInputSchema,
@@ -136,6 +140,119 @@ test("waits for a live foreign holder and reports lock-timeout", async () => {
     holder.kill("SIGKILL");
     space.cleanup();
   }
+});
+
+test("a competing DSH takeover claim and its replacement lock both exclude the page", async (context) => {
+  const space = scratch();
+  context.after(space.cleanup);
+  fs.mkdirSync(space.dir);
+  const lock = path.join(space.dir, "package.json.lock");
+  const record = "99999999\n";
+  const claim = `${lock}.takeover-${createHash("sha256").update(record).digest("hex").slice(0, 16)}`;
+  fs.writeFileSync(lock, record);
+  fs.writeFileSync(claim, `${process.pid}\n`);
+  let writes = 0;
+  const write = () => { writes += 1; };
+  await assert.rejects(withPackageLock(space.dir, write, 20), /lock-timeout/);
+  assert.equal(readLock(space.dir), record);
+  fs.unlinkSync(claim);
+  const read = fs.readFileSync;
+  let replaced = false;
+  context.mock.method(fs, "readFileSync", (file, ...args) => {
+    const value = read(file, ...args);
+    if (file === lock && !replaced) {
+      replaced = true;
+      fs.unlinkSync(lock);
+      writeLock(space.dir, process.pid);
+    }
+    return value;
+  });
+  await assert.rejects(withPackageLock(space.dir, write, 20), /lock-timeout/);
+  assert.ok(replaced);
+  assert.equal(writes, 0);
+  assert.equal(readLock(space.dir), `${process.pid}\n`);
+  assert.equal(fs.existsSync(claim), false);
+});
+
+test("takeover requires a complete record and ESRCH again under the matching claim", async (context) => {
+  const space = scratch();
+  context.after(space.cleanup);
+  fs.mkdirSync(space.dir);
+  const lock = path.join(space.dir, "package.json.lock");
+  const record = "99999999\n";
+  const claim = `${lock}.takeover-${createHash("sha256").update(record).digest("hex").slice(0, 16)}`;
+  const probes = [];
+  context.mock.method(process, "kill", (pid, signal) => {
+    assert.equal(pid, 99999999);
+    assert.equal(signal, 0);
+    probes.push(fs.existsSync(claim));
+    throw Object.assign(new Error("probe"), { code: probes.length === 1 ? "ESRCH" : "EACCES" });
+  });
+  for (const contents of ["99999999", "99999999\njunk", record]) {
+    fs.writeFileSync(lock, contents);
+    await assert.rejects(withPackageLock(space.dir, () => assert.fail("unsafe takeover"), 0), /lock-timeout/);
+    assert.equal(readLock(space.dir), contents);
+    assert.equal(fs.existsSync(claim), false);
+  }
+  assert.deepEqual(probes, [false, true]);
+});
+
+function enableFixture(context) {
+  const space = scratch();
+  context.after(space.cleanup);
+  const name = "@example/dsh-demo";
+  writeManifest(space.dir, { dsh: { profile: { bundles: [name] } } });
+  const manager = new DshPlugins({ dir: space.dir, dshHome: space.root, profile: "fixture", installAnchor: null });
+  const handlers = new Map();
+  const dispose = registerDshPluginsRpc({ handle: (rpc, callback) => handlers.set(rpc.name, callback) }, manager);
+  const disable = () => handlers.get("dsh-plugins.set-enabled")({ name, enabled: false });
+  const read = () => fs.readFileSync(path.join(space.dir, "package.json"), "utf8");
+  return { dir: space.dir, dispose, disable, read, original: read() };
+}
+
+test("unload cancels waiting and future enables without needing the current holder to release", async (context) => {
+  const fixture = enableFixture(context);
+  writeLock(fixture.dir, process.pid);
+  const pending = fixture.disable();
+  fixture.dispose();
+  const release = setTimeout(() => fs.unlinkSync(path.join(fixture.dir, "package.json.lock")), 500);
+  try {
+    assert.equal((await pending).errorCode, "disposed");
+    assert.equal(readLock(fixture.dir), `${process.pid}\n`);
+  } finally {
+    clearTimeout(release);
+  }
+  fs.unlinkSync(path.join(fixture.dir, "package.json.lock"));
+  assert.equal((await fixture.disable()).errorCode, "disposed");
+  assert.equal(fixture.read(), fixture.original);
+  assert.equal(lockExists(fixture.dir), false);
+});
+
+for (const phase of ["acquire", "commit"]) {
+  test(`dispose during ${phase} prevents manifest replacement and releases owned files`, async (context) => {
+    const fixture = enableFixture(context);
+    const write = fs.writeFileSync;
+    context.mock.method(fs, "writeFileSync", (file, ...args) => {
+      write(file, ...args);
+      if (phase === "acquire" ? typeof file === "number" : String(file).endsWith(".tmp")) fixture.dispose();
+    });
+    assert.equal((await fixture.disable()).errorCode, "disposed");
+    assert.equal(fixture.read(), fixture.original);
+    assert.deepEqual(fs.readdirSync(fixture.dir), ["package.json"]);
+  });
+}
+
+test("set-enabled expires before Paseo's invoke timeout even if the lock is free on wakeup", async (context) => {
+  const fixture = enableFixture(context);
+  writeLock(fixture.dir, process.pid);
+  const now = Date.now();
+  const pending = fixture.disable();
+  context.mock.method(Date, "now", () => now + 30_000);
+  fs.unlinkSync(path.join(fixture.dir, "package.json.lock"));
+  assert.equal((await pending).errorCode, "lock-timeout");
+  assert.ok(LOCK_WAIT_MS < 30_000);
+  assert.equal(fixture.read(), fixture.original);
+  assert.equal((await fixture.disable()).changed, true);
 });
 
 test("a missing profile manifest is the pre-install state, not an error", () => {
@@ -537,6 +654,92 @@ async function waitForJob(plugins, id, timeoutMs = 10_000) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
+
+function outputFixture(context, run) {
+  const layout = batchUpdateLayout();
+  context.after(layout.cleanup);
+  const notices = [];
+  const manager = new DshPlugins({
+    dir: layout.profileDir,
+    profile: "fixture",
+    dshHome: layout.root,
+    installAnchor: layout.installAnchor,
+    onJobFinished: (event) => notices.push(event),
+    spawn(args) {
+      const child = new EventEmitter();
+      for (const channel of ["stdout", "stderr"]) {
+        child[channel] = new EventEmitter();
+        child[channel].setEncoding = () => {};
+      }
+      queueMicrotask(() => {
+        if (args.includes("--version")) child.emit("close", 0);
+        else run(child, args);
+      });
+      return child;
+    },
+  });
+  context.after(() => manager.dispose());
+  return { manager, notices };
+}
+
+for (const kind of ["update", "update-all"]) {
+  test(`${kind} scrubs split secrets before live polling, tail clipping and notification`, async (context) => {
+    const snapshots = [];
+    const { manager, notices } = outputFixture(context, (child, args) => {
+      child.stderr.emit("data", "ERROR registry\nAuthoriza");
+      child.stderr.emit("data", "tion: Bearer SYNTHETIC_FIRST");
+      child.stdout.emit("data", "progress\nhttps://user:SYNTHETIC_USER");
+      snapshots.push(manager.status(id).output);
+      child.stderr.emit("data", "_SYNTHETIC_LAST\n//registry.invalid/:_authTo");
+      child.stderr.emit("data", "ken=SYNTHETIC_CONFIG\n");
+      child.stdout.emit("data", "@registry.invalid/path?token=SYNTHETIC_QUERY\nnpm_");
+      child.stdout.emit("data", "SYNTHETIC_NPM\n");
+      snapshots.push(manager.status(id).output);
+      child.stderr.emit("data", `Bearer SYNTHETIC_PREFIX${"x".repeat(32_768)}`);
+      child.stderr.emit("data", "SYNTHETIC_SUFFIX\nE_REGISTRY Authorization: Basic SYNTHETIC_BASIC");
+      child.emit("close", args.at(-1).includes("bad-bundle") ? 1 : 0);
+    });
+    const target = { name: "@example/bad-bundle", version: "1.2.3" };
+    const { id } = manager.startJob(kind === "update" ? { kind, ...target } : {
+      kind, targets: [{ ...target, name: "@example/ok-bundle" }, target],
+    });
+    const status = jobStatusSchema.parse(await waitForJob(manager, id));
+    assert.equal(status.errorCode, "command-failed");
+    assert.equal(notices[0].kind, kind);
+    assert.match(snapshots[0], /progress/);
+    assert.doesNotMatch(JSON.stringify({ snapshots, status, notices }), /SYNTHETIC/);
+    assert.match(kind === "update" ? status.errorDetail : status.updateResults[1].errorDetail, /exit 1[\s\S]*E_REGISTRY/);
+    assert.ok(status.output.length <= 16 * 1024);
+    if (kind === "update-all") assert.equal(status.updateResults[0].ok, true);
+  });
+}
+
+test("success, registry metadata and spawn errors use the same output redaction", async (context) => {
+  const { manager, notices } = outputFixture(context, (child, args) => {
+    if (args.includes("view")) {
+      child.stdout.emit("data", JSON.stringify({ name: "fixture", description: "Bearer SYNTHETIC_DESC", dsh: { bundle: {} } }));
+    } else if (args.includes("remove")) {
+      child.emit("error", new Error("EACCES token=SYNTHETIC_SPAWN"));
+      return;
+    } else {
+      child.stdout.emit("data", "installed npm_SYNTHETIC_SUCCESS");
+    }
+    child.emit("close", 0);
+  });
+  const name = "@example/ok-bundle";
+  const inspected = await manager.inspectSpec("fixture");
+  assert.equal(inspected.ok, true);
+  const success = await waitForJob(manager, manager.startJob({ kind: "update", name, version: "1.2.3" }).id);
+  assert.equal(success.state, "succeeded");
+  assert.match(success.output, /installed/);
+  const failure = await waitForJob(manager, manager.startJob({ kind: "remove", name }).id);
+  assert.equal(failure.errorCode, "spawn-failed");
+  assert.match(failure.errorDetail, /EACCES/);
+  assert.equal(notices.length, 2);
+  const thrown = new ManagerError("command-failed", "Bearer SYNTHETIC_THROW");
+  const unknown = failureOf(new Error("password=SYNTHETIC_UNKNOWN"));
+  assert.doesNotMatch(JSON.stringify({ inspected, success, failure, notices, thrown, unknown }), /SYNTHETIC/);
+});
 
 test("update-all updates every target in one job and succeeds", async () => {
   const layout = batchUpdateLayout();

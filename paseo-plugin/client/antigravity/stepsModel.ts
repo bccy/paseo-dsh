@@ -350,8 +350,9 @@ export function createStepsStore(): StepsStore {
       return latest ? latest.callId === callId : false;
     },
     deleteAgent(agentId) {
-      const had = byAgent.delete(agentId) || latestByAgent.delete(agentId);
-      if (had) emit(agentId);
+      const hadCalls = byAgent.delete(agentId);
+      const hadLatest = latestByAgent.delete(agentId);
+      if (hadCalls || hadLatest) emit(agentId);
     },
     subscribe(listener) {
       listeners.add(listener);

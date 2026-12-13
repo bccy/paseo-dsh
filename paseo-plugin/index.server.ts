@@ -18,7 +18,7 @@ import { DiagnosticsService, registerDiagnosticsRpc } from "./server/diagnostics
 import { resolveDshCommand } from "./server/dsh-command.mjs";
 import { DshPlugins } from "./server/dsh-plugins";
 import { registerDshPluginsRpc } from "./server/dsh-plugins-rpc";
-import { createGoalNotificationObserver, createNotificationDispatcher } from "./server/notifications";
+import { createNotificationDispatcher } from "./server/notifications";
 import { createPillFeed } from "./server/pill-feed";
 import { PricingStore, registerPricingRpc } from "./server/pricing";
 import { capturePaseo } from "./server/rewind-notice-append";
@@ -218,12 +218,10 @@ export default function contribute(server: PluginServerContext) {
   };
   const cleanups = CAPTURE_HOOKS.map((name) => server.addHook(name, async (_event: unknown, context: PluginHandlerContext) => capture(context)));
 
-  server.registerProvider(createDshProvider());
+  const notifications = createNotificationDispatcher(server.notifications);
+  server.registerProvider(createDshProvider({ goalNotifications: notifications }));
   server.registerSettings(timelineStyleSettings);
   server.registerSettings(languageSettings);
-
-  const notifications = createNotificationDispatcher(server.notifications);
-  const goalNotifications = createGoalNotificationObserver(notifications);
 
   // The DSH Plugins page manages the profile this provider drives. One manager
   // for the whole plugin process: its in-flight job is the page's serialization
@@ -320,11 +318,7 @@ export default function contribute(server: PluginServerContext) {
     },
   });
   const goalFeed = createPillFeed<GoalAnswer>({
-    read: async (agentId) => {
-      const answer = await readAgentGoal(agentId);
-      goalNotifications.observe(agentId, answer);
-      return answer;
-    },
+    read: readAgentGoal,
     isTerminal: (answer) => !answer.available && isTerminalGoalErrorCode(answer.error?.code),
     onError: (message, error) => {
       process.stderr.write(
@@ -377,13 +371,10 @@ export default function contribute(server: PluginServerContext) {
     return await stopAgentJob(agentId, jobId);
   });
 
-  server.handle(goalControl, async ({ agentId, action, objective }, context) => {
+  server.handle(goalControl, async ({ agentId, action, objective, expected }, context) => {
     capture(context);
-    const result = await controlAgentGoal(agentId, action, objective);
-    // A refused command changed nothing, so only a success is worth a re-read.
-    // The read is the feed's, so the pill and the popover see the new phase
-    // through their own subscription instead of this answer.
-    if (result.ok) goalFeed.refresh(agentId);
+    const result = await controlAgentGoal(agentId, action, objective, expected);
+    if (result.ok || action === "clear") goalFeed.refresh(agentId);
     // DSH's own answer travels verbatim in both directions: a refused command
     // (a paused goal at its round cap rejects `resume`) must reach the popover as
     // the runtime's sentence, never as a success.
@@ -533,16 +524,16 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  return () => {
-    thinkingTranslator.dispose();
-    antigravity.dispose();
+  return async () => {
+    const stopped = [thinkingTranslator.dispose(), antigravity.dispose()];
     disposeUsageStats();
     disposePricing();
     disposeDiagnostics();
     disposeDshPlugins();
-    for (const cleanup of cleanups) cleanup();
+    for (const cleanup of cleanups) stopped.push(Promise.resolve(cleanup()));
     jobsFeed.dispose();
     goalFeed.dispose();
     teamFeed.dispose();
+    await Promise.all(stopped);
   };
 }

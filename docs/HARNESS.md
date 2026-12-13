@@ -4,7 +4,7 @@
 拆出去是因为 AGENTS.md 会作为工作区指令整份注入 DSH 会话，而 DSH 的工作区指令总预算是 64 KiB，
 超出时会整份丢弃更外层的 `~/.dsh/AGENTS.md`（FIELD-NOTES 第 77 条）。往这里加条目不占那份预算。
 
-## 统一 portable CI（宿主 ≥ 0.16.0；测试 SDK 见 `paseo-plugin/package.json` `devDependencies`）
+## 统一 portable CI（宿主 ≥ 0.19.0，测试 SDK 见 `paseo-plugin/package.json` `devDependencies`）
 
 ```bash
 cd paseo-plugin && npm ci --no-audit --no-fund
@@ -26,6 +26,37 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
 没有安装对应运行时是未验证，不能当成通过。
 其中 `mcp-stdio-check` 虽然不需要网络、profile 或模型，但仍加载 DSH 安装中的
 `dsh-subprocess` 环境策略；修改 MCP stdio 路径时必须另跑，不能只交付 portable CI 结果。
+
+### 2026-12-13 增补
+
+在仓库根目录执行 `node harness/offline-checks.cjs --keep-going`。实际入口以 `--list` 为准。
+`paseo-plugin/test/*.test.cjs` 自动纳入，单独复跑可执行 `node --test paseo-plugin/test/<文件名>`。
+
+| 入口 | 关键断言 |
+| --- | --- |
+| `harness/harness-gates-check.mjs`、`harness/plugin-build-check.mjs` | 链接物化、带注释及空格的 YAML 路径、流式旧帧和终态归属、工具定义随时间变化、非对象参数、运行资产删除及改名。`session-calls.mjs` 完整通过返回 0，参数违规返回 1，缺少可验样本、定义或日志损坏返回 2 |
+| `harness-isolation.test.cjs` | 外层设置哨兵程序和目录，分别验证成功和失败退出时不会调用外部 DSH 或污染调用方目录 |
+| `harness/bridge-assets-check.mjs`、`harness/bridge-entry-check.mjs` | 桥、OpenViking 钩子及策略与生成文件一致，输出失败只触发一次运行时释放 |
+| `harness/goal-state-order-check.cjs`、`goal-tool-rows-check.cjs`、`p003-timeline-check.cjs` | 目标命令在状态行之前出现，真实工具和投影各自可见，工作流和目标重放一致 |
+| `harness/context-usage-check.cjs`、`p003-permission-check.cjs`、`agent-message-check.cjs`、`jobs-timeout-check.cjs`、`sweep-check.cjs` | 用量、审批、兼容通知、后台超时及动画几何。后三项由 runner 复制到编译目录执行 |
+| `process.test.cjs`、`process-lifecycle.test.cjs`、`shared-dsh-record.test.cjs` | 显式隔离 `DSH_HOME` 和浏览器数据。启动路径、配置名、初始化失效、排队超时、跨会话撤卡、失效进程记录与归属不明的对照 |
+| `bridge-transport.test.cjs`、`session-protocol.test.cjs` | 真实管道关闭、背压、64 MiB 超限和另一个会话继续重放。取消未发送时保留回合。覆盖同一数据块内连续回合、子会话重叠历史、消息信封、撤卡和配置预检 |
+| `notification-delivery.test.cjs` | 旧报告延迟回读、拿到句柄前后的两种重建顺序、通知语言和无客户端时的目标推送。`p003-live-check.mjs` 另用真实模型及模拟通知出口检查离线完成与重放 |
+| `antigravity-accounts.test.cjs`、`antigravity-runtime.test.cjs`、`antigravity-fallback.test.cjs` | 合成 CLI、配额前后独立取样、销毁等待、切换确认和批量迁移复核、元数据恢复、延迟重定向及自动重试与人工切换交错 |
+| `openviking-capture.test.cjs`、`openviking-hook.test.cjs` | 回环服务验证落盘前断连、落盘后丢回执、持续拒收、会话过期和队首隔离。核对长回合的停止边界、同文输入、未完成行、大文件及 POSIX 特殊路径 |
+| `console-pricing.test.cjs`、`pricing.test.cjs`、`usage-stats.test.cjs`、`antigravity.test.cjs` | 草稿和币种切换、区域覆盖价、模型变体、损坏日志、数据库序号复用及早期步骤时间修正。跨切价边界用实际统计读取器核对周估算和逐条总计 |
+| `agent-directory.test.cjs`、`subagent-live.test.cjs` | 共享订阅、首读失败恢复、分页期间增删、最后一个消费者卸载、订阅断流以及超过缓存上限时的活跃引用 |
+| `install.test.cjs`、`diagnostics.test.cjs`、`dsh-plugins.test.cjs` | 相对安装路径、错误输入零写入、版本和凭据结构、竞争接管锁、页面销毁以及跨分块脱敏 |
+
+以下专项使用本机安装的包，单列于 portable CI 之外。替换 `HOME` 时先设置
+`DSH_INSTALL_DIR`、`DSH_PACKAGES_DIR` 和 `PASEO_CLI_ROOT` 指向原安装目录。
+
+- `node harness/bridge-creation-check.mjs` 使用真实 DSH 工厂和注册表验证预设恢复、创建与关闭、失败重试和写租约释放。`BC-C01` 在命令加载降级后切换模型，比较发布时的实际路由、模型和用量镜像。
+- `node harness/bridge-misc-check.mjs` 使用本机 DSH 及 Paseo 检查活动子树、归档诊断和宿主消息来源。
+- `paseo-plugin/test/catalog-cache.test.cjs` 的旧句柄迁移用例需要 `PASEO_CLI_ROOT` 指向本机 CLI 包根目录。它使用真实 `AgentManager`、插件适配器和假桥验证重开时的持久化更新。未设置变量时此子例跳过，双环境归档的插件层用例仍会执行。
+- `node harness/rewind-notice-delivery-check.mjs` 用宿主的实际时间线和客户端事件转换路径覆盖 `rewind`、`replacement`、延迟和重复投递。若宿主升级，先核对异步 `getTimelineRows`、`fetchTimeline` 与撤回目标仍有效。
+- `node harness/mcp-gateway-guard-check.mjs`、`node harness/mcp-stdio-check.mjs` 和 `node harness/mcp-gateway-call-check.mjs` 检查取消、目录刷新、双向请求、容量和跨服务并发。`mcp_list_tools` 可通过 `refresh: true` 主动更新，服务端未推送变化时需显式刷新。
+- `node harness/goal-bridge-check.mjs` 验证清除目标时的版本核对、失效确认和旧桥拒绝。`node harness/dsh-api-contract-check.mjs` 检查本机 `GoalService` 和 `AgentPresetRegistry` 对应方法。
 
 - `harness/lifecycle-hook-check.cjs`：真实编译 `index.server`，fake server **只有 addHook**，
   没有旧 `on/before` 兼容口。精确断言六个 hook（create.after、turn.before/after、
@@ -83,13 +114,14 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   `dsh.pricing.get` / `dsh.pricing.update` / `dsh.pricing.sync` RPC 契约与启动定时同步 `dispose()` 清理；
   以及 `shared/pricing.ts` Hermes 安全与 lifecycle-hook 红线断言。运行：`cd paseo-plugin && node --test test/pricing.test.cjs`。
   **动了 `shared/pricing.ts`、`server/pricing.ts`、`client/console-pricing.tsx` 或 `index.server.ts` 的定价 RPC 接线必跑。**
-- `paseo-plugin/test/usage-stats.test.cjs` — DSH 会话日志用量引擎与落盘增量缓存回归
-  （**5 条**；已登记在 `offline-checks.cjs` 的 `pluginTests`，纳入 portable CI）：解析
-  `.v4.jsonl.zstd` 与未压缩 `.jsonl` 会话日志；`$DSH_HOME/.cache/paseo-dsh-usage-v1.json` 原子增量缓存的
-  命中、mtime/size 变动失效与已删文件自动清理；损坏/截断文件容错；主/子代理拆分（`all`/`main`/`subagent`）
+- `paseo-plugin/test/usage-stats.test.cjs` 验证 DSH 会话日志用量引擎，随 `offline-checks.cjs` 自动运行。
+  同时测试 `.v4.jsonl.zstd` 与未压缩 `.jsonl`，核验 `$DSH_HOME/.cache/paseo-dsh-usage-v1.json`
+  的原子更新、缓存命中与已删文件自动清理。固定文件大小和时间戳，覆盖连续改写、损坏、重开后保留旧值及修复后重读。
+  另测主/子代理拆分（`all`/`main`/`subagent`）
   与按 `provider` / `model` 交叉筛选；首字延迟 TTFT `0..300s` 钳制与输出速度 `<=3000 tok/s` 边界过滤；
   371 天每日汇总与连续活跃天数（streak）；以及异步后台预热（background prewarm）与实时
-  `indexing: { active, done, total }` 状态上报。运行：`cd paseo-plugin && node --test test/usage-stats.test.cjs`。
+  `indexing` 进度上报。不可用的目录、过期值和缺失文件由 `indexing.incomplete` 分别统计。
+  在 `paseo-plugin` 运行 `node --test test/usage-stats.test.cjs`。
   **动了 `shared/usage.ts`、`server/stats-bins.ts`、`server/usage-stats.ts`、`server/antigravity/stats.ts` 或 `index.server.ts` 的用量统计 RPC / 分桶 / 预热接线必跑。**
 - `paseo-plugin/test/subagent-card.test.cjs` — 时间线子代理卡片服务端元数据、跨回合实时推送与状态摘要解析回归
   （**17 条**；已登记在 `offline-checks.cjs` 的 `pluginTests`，纳入 portable CI）：

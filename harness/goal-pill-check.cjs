@@ -92,7 +92,7 @@ const {
   projectGoalAnswer,
 } = require("./client/goal-polling.js");
 const { allText } = require("./client/locale.js");
-const { createAgentSubscriptions } = require("./client/agent-subscriptions.js");
+const { createAgentSubscriptions, createAgentDirectory } = require("./client/agent-subscriptions.js");
 const { PROVIDER_ID } = require("./shared/provider.js");
 const { createSeenMetadataStore } = require("./client/seen-metadata.js");
 const {
@@ -221,6 +221,13 @@ console.log("the goal contract (phases, activations, error codes)");
   check("a control success parses", controlOk.success, true);
   const controlFailed = goalControl.output.safeParse({ ok: false, error: "not valid" });
   check("a control refusal parses", controlFailed.success, true);
+  const clear = { agentId: "agent-1", action: "clear" };
+  for (const expected of [undefined, {}, { id: "", revision: 1 }, { id: "a" }, { id: "a", revision: 0 }, { id: "a", revision: 1.5 }]) {
+    check(`clear rejects ${JSON.stringify(expected)}`, goalControl.input.safeParse({ ...clear, expected }).success, false);
+  }
+  const confirmed = { ...clear, expected: { id: "goal-a", revision: 3 } };
+  equal("the wire keeps the exact confirmation", goalControl.input.parse(confirmed), confirmed);
+  check("pause does not require confirmation", goalControl.input.safeParse({ ...clear, action: "pause" }).success, true);
 }
 
 /* The command grammar ------------------------------------------------------- */
@@ -381,7 +388,18 @@ console.log("\nthe panel rows use the host's track geometry");
   const wide = goalTrackRow(false);
   const compact = goalTrackRow(true);
   equal("the wide row is the host's 32px row", wide.minHeight, 32);
-  equal("the phone row meets the host's 40px row", compact.minHeight, 40);
+  equal("the phone row meets the host's 44px row", compact.minHeight, 44);
+  const originalWindow = globalThis.window;
+  try {
+    globalThis.window = { matchMedia: query => ({ matches: query === "(pointer: coarse)" }) };
+    equal("wide touch devices still get a finger-sized row", goalTrackRow(false).minHeight, 44);
+    equal("wide touch rows have the host's touch padding", goalTrackRow(false).paddingVertical, 8);
+    equal("wide touch actions match compact actions", goalIconButton(false), goalIconButton(true));
+    equal("wide touch confirmation matches compact confirmation", goalConfirmControls(false), goalConfirmControls(true));
+  } finally {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+  }
   equal("the row insets 4 from the surface", wide.marginHorizontal, 4);
   equal("the row pads 8 horizontally", wide.paddingHorizontal, 8);
   equal("the wide row pads 4 vertically", wide.paddingVertical, 4);
@@ -816,7 +834,8 @@ async function runControllerChecks() {
       pillLabel: "goal pill",
       publishOnTransientError: false,
     };
-    const subscriptions = createAgentSubscriptions(host);
+    const subscriptions = createAgentDirectory(host);
+    subscriptions.subscribe(createAgentSubscriptions(host));
     const answerFor = async (agentId) => {
       calls.reads += 1;
       try {
@@ -1085,7 +1104,7 @@ async function seenMetadataChecks() {
     const serverEntry = readRepo("paseo-plugin/index.server.ts");
     assert("the server registers no goal-seen settings", !/registerSettings\([^)]*(?:goal|seen)/i.test(serverEntry));
     assert("the server serves the goal subscription", /server\.handle\(goalSnapshot/.test(serverEntry));
-    assert("the goal control action refreshes the feed", /if \(result\.ok\) goalFeed\.refresh\(agentId\)/.test(serverEntry));
+    assert("success and refused clears refresh the feed", /if \(result\.ok \|\| action === "clear"\) goalFeed\.refresh\(agentId\)/.test(serverEntry));
     const metadata = readRepo("paseo-plugin/shared/pill-metadata.ts");
     assert("the keys live in the shared metadata module", /GOAL_SEEN_METADATA_KEY = "dsh\.goalSeen"/.test(metadata) && /TEAM_SEEN_METADATA_KEY = "dsh\.teamSeen"/.test(metadata));
   }

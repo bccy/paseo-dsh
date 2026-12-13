@@ -129,51 +129,16 @@ const VENDOR_OWNERSHIP_RULES: ReadonlyArray<{
   { owners: new Set(["perplexity"]), prefixes: [], boundaryPrefixes: ["sonar"] },
 ];
 
-/**
- * Distinct model-tier / modality qualifiers that must not be folded onto a
- * shorter base model prefix during fuzzy synced lookup (for example `o3-mini`
- * must never fall onto `o3`, and `gpt-4.1-nano` must never fall onto `gpt-4.1`).
- */
-const DISTINCT_MODEL_QUALIFIERS = new Set([
-  "mini",
-  "nano",
-  "pro",
-  "ultra",
-  "flash",
-  "lite",
-  "air",
-  "max",
-  "plus",
-  "turbo",
-  "haiku",
-  "sonnet",
-  "opus",
-  "coder",
-  "codex",
-  "image",
-  "audio",
-  "tts",
-  "video",
-  "embed",
-  "embedding",
-  "realtime",
-  "search",
-  "research",
-  "highspeed",
-  "fast",
-  "spot",
-  "reasoning",
-  "thinking",
-  "vision",
-  "vl",
-  "omni",
-  "live",
-  "translate",
-  "prime",
-  "flashx",
-]);
-
 const rateNumberSchema = z.number().finite().min(0).max(MAX_RATE_PER_MILLION);
+const contextThresholdSchema = z.number().int().positive().max(MAX_LONG_CONTEXT_THRESHOLD);
+const contextTierSchema = z.object({
+  threshold: contextThresholdSchema,
+  input: rateNumberSchema,
+  cached: rateNumberSchema,
+  cacheWrite: rateNumberSchema.optional(),
+  output: rateNumberSchema,
+}).strict();
+type ContextTier = z.infer<typeof contextTierSchema>;
 
 export const exchangeRateSchema = z
   .number()
@@ -194,15 +159,29 @@ export const modelRatesSchema = z
     /** Output tokens (including thinking/reasoning tokens), native currency per 1M tokens. */
     output: rateNumberSchema,
     /** Optional prompt-token threshold above which long-context tier rates apply. */
-    longContextThreshold: z.number().int().positive().max(MAX_LONG_CONTEXT_THRESHOLD).optional(),
+    longContextThreshold: contextThresholdSchema.optional(),
     longInput: rateNumberSchema.optional(),
     longCached: rateNumberSchema.optional(),
     longCacheWrite: rateNumberSchema.optional(),
     longOutput: rateNumberSchema.optional(),
+    contextTiers: z.array(contextTierSchema).nonempty().refine(
+      (tiers) => tiers.every((tier, index) => index === 0 || tier.threshold > tiers[index - 1].threshold),
+      "Context thresholds must be strictly increasing.",
+    ).optional(),
   })
   .strict();
 
 export type ModelRates = z.infer<typeof modelRatesSchema>;
+
+function pricingRecordSchema<Value>(value: z.ZodType<Value>) {
+  const key = z.string().trim().min(1).max(MODEL_KEY_MAX_LENGTH);
+  return z.preprocess(
+    (record) => isPlainRecord(record) ? Object.entries(record) : null,
+    z.array(z.tuple([key, value])).transform((entries) => Object.fromEntries<Value>(entries)),
+  );
+}
+
+const overridesSchema = pricingRecordSchema(modelRatesSchema);
 
 export const pricingConfigSchema = z
   .object({
@@ -210,9 +189,7 @@ export const pricingConfigSchema = z
     displayCurrency: currencySchema.default(DEFAULT_DISPLAY_CURRENCY),
     usdToCnyRate: exchangeRateSchema.default(DEFAULT_USD_TO_CNY_RATE),
     autoSync: z.boolean().default(DEFAULT_PRICING_AUTO_SYNC),
-    overrides: z
-      .record(z.string().trim().min(1).max(MODEL_KEY_MAX_LENGTH), modelRatesSchema)
-      .default({}),
+    overrides: overridesSchema.default({}),
     /** Set to true once legacy `antigravity-accounts/pricing.json` overrides have been imported. */
     legacyAntigravityImported: z.boolean().optional(),
   })
@@ -242,11 +219,9 @@ export const syncedPricingCatalogSchema = z
     /** ISO timestamp when this catalog was synced. */
     syncedAt: z.string().min(1),
     /** Canonical bare model entries keyed by normalized bare model ID (first-party priority). */
-    models: z.record(z.string().min(1).max(MODEL_KEY_MAX_LENGTH), syncedCatalogEntrySchema),
+    models: pricingRecordSchema(syncedCatalogEntrySchema),
     /** Provider-scoped entries keyed by `${provider}/${bareModelId}` for exact provider routing. */
-    providerModels: z
-      .record(z.string().min(1).max(MODEL_KEY_MAX_LENGTH), syncedCatalogEntrySchema)
-      .default({}),
+    providerModels: pricingRecordSchema(syncedCatalogEntrySchema).default({}),
   })
   .strict();
 
@@ -259,7 +234,7 @@ export interface ReferencePricingEntry {
   readonly label: string;
   /** Generic public model family grouping. */
   readonly family: ModelFamily;
-  /** Lowercase prefixes matched against the stripped model ID (longest boundary match wins). */
+  /** Lowercase aliases matched against the model ID after removing known release suffixes. */
   readonly prefixes: readonly string[];
   /** Reference rates in their native currency (per 1M tokens). */
   readonly rates: ModelRates;
@@ -267,6 +242,10 @@ export interface ReferencePricingEntry {
   readonly note?: string;
   /** Whether this entry is included in closest-official suggestions (defaults to `true`). */
   readonly suggestable?: boolean;
+}
+
+function referenceMinorAliases(prefix: string, minor: number): string[] {
+  return [prefix, `${prefix}.${minor}`, `${prefix}-${minor}`];
 }
 
 /**
@@ -279,7 +258,7 @@ export const REFERENCE_PRICING: readonly ReferencePricingEntry[] = [
     key: "deepseek-chat",
     label: "DeepSeek Chat / V3",
     family: "DeepSeek",
-    prefixes: ["deepseek-chat", "deepseek-v3"],
+    prefixes: ["deepseek-chat", ...referenceMinorAliases("deepseek-v3", 2)],
     rates: { currency: "CNY", input: 2, cached: 0.2, output: 3 },
   },
   {
@@ -309,7 +288,7 @@ export const REFERENCE_PRICING: readonly ReferencePricingEntry[] = [
     key: "claude-sonnet-4",
     label: "Claude Sonnet 4",
     family: "Claude",
-    prefixes: ["claude-sonnet-4", "claude-4-sonnet"],
+    prefixes: [...referenceMinorAliases("claude-sonnet-4", 5), "claude-4-sonnet"],
     rates: {
       currency: "USD",
       input: 3,
@@ -328,7 +307,7 @@ export const REFERENCE_PRICING: readonly ReferencePricingEntry[] = [
     key: "claude-haiku-4",
     label: "Claude Haiku 4",
     family: "Claude",
-    prefixes: ["claude-haiku-4", "claude-4-haiku"],
+    prefixes: [...referenceMinorAliases("claude-haiku-4", 5), "claude-4-haiku"],
     rates: { currency: "USD", input: 1, cached: 0.1, cacheWrite: 1.25, output: 5 },
   },
   {
@@ -351,7 +330,7 @@ export const REFERENCE_PRICING: readonly ReferencePricingEntry[] = [
     key: "gpt-5",
     label: "GPT-5",
     family: "OpenAI",
-    prefixes: ["gpt-5"],
+    prefixes: referenceMinorAliases("gpt-5", 2),
     rates: { currency: "USD", input: 1.25, cached: 0.125, output: 10 },
   },
   {
@@ -576,11 +555,12 @@ const ANTIGRAVITY_REFERENCE_BY_KEY = new Map<string, AntigravityDefaultPricingEn
   ANTIGRAVITY_DEFAULT_PRICING.map((entry) => [entry.key, entry]),
 );
 
-/** Flattened `(prefix, entry)` list sorted longest-prefix-first for unambiguous matching. */
-const SORTED_PREFIX_INDEX: readonly { readonly prefix: string; readonly entry: ReferencePricingEntry }[] =
-  REFERENCE_PRICING.flatMap((entry) =>
-    entry.prefixes.map((prefix) => ({ prefix: prefix.toLowerCase(), entry })),
-  ).sort((left, right) => right.prefix.length - left.prefix.length);
+const REFERENCE_BY_ALIAS = new Map<string, ReferencePricingEntry>();
+for (const entry of REFERENCE_PRICING) {
+  for (const alias of entry.prefixes) {
+    if (!REFERENCE_BY_ALIAS.has(alias)) REFERENCE_BY_ALIAS.set(alias, entry);
+  }
+}
 
 export function defaultPricingConfig(): PricingConfig {
   return {
@@ -639,43 +619,24 @@ export function matchAntigravityReferenceEntry(
   model: string,
   at?: number,
 ): ReferencePricingEntry | null {
-  const trimmed = model.trim();
-  if (!trimmed) return null;
-  const canonicalKey = resolveAntigravityPricingKey(trimmed);
-  const rawEntry = ANTIGRAVITY_REFERENCE_BY_KEY.get(canonicalKey) ?? getAntigravityDefaultPricingEntry(canonicalKey);
-  if (!rawEntry) return null;
-  return toReferenceEntryFromAntigravity(rawEntry, at);
+  const entry = getAntigravityDefaultPricingEntry(resolveAntigravityPricingKey(model));
+  return entry ? toReferenceEntryFromAntigravity(entry, at) : null;
 }
 
 /**
  * Matches a raw model ID (with or without `provider/` prefix) against the built-in
- * generic public model family reference table. Longest boundary-aligned prefix wins.
+ * generic public model family reference table by alias or known release suffix.
  */
 export function matchReferenceEntry(model: string, at?: number): ReferencePricingEntry | null {
   const bare = stripProviderPrefix(model);
   if (!bare) return null;
-  for (const item of SORTED_PREFIX_INDEX) {
-    if (matchesPrefixWithBoundary(bare, item.prefix)) {
-      if (at !== undefined) {
-        const scheduledSource = ANTIGRAVITY_REFERENCE_BY_KEY.get(item.entry.key);
-        if (scheduledSource?.scheduled?.length) {
-          return toReferenceEntryFromAntigravity(scheduledSource, at);
-        }
-      }
-      return item.entry;
-    }
+  const entry = REFERENCE_BY_ALIAS.get(bare) ?? REFERENCE_BY_ALIAS.get(stripReleaseSuffixes(bare));
+  if (!entry) return null;
+  if (at !== undefined) {
+    const scheduledSource = ANTIGRAVITY_REFERENCE_BY_KEY.get(entry.key);
+    if (scheduledSource?.scheduled?.length) return toReferenceEntryFromAntigravity(scheduledSource, at);
   }
-  return null;
-}
-
-function matchReferencePrefixLength(bare: string): number {
-  if (!bare) return 0;
-  for (const item of SORTED_PREFIX_INDEX) {
-    if (matchesPrefixWithBoundary(bare, item.prefix)) {
-      return item.prefix.length;
-    }
-  }
-  return 0;
+  return entry;
 }
 
 /** Infers a coarse UI family grouping for known public model families. */
@@ -707,25 +668,20 @@ export function officialProviderRank(provider: string | null | undefined): numbe
 
 /** Formats a concise long-context tier note (e.g. `">200K prompts: $2.5/$15 ($0.25 cached)"`). */
 export function formatLongContextNote(rates: ModelRates): string | null {
-  if (
-    typeof rates.longContextThreshold !== "number" ||
-    rates.longContextThreshold <= 0 ||
-    rates.longInput === undefined ||
-    rates.longOutput === undefined
-  ) {
-    return null;
-  }
   const sym = rates.currency === "CNY" ? "¥" : "$";
   const fmtRate = (value: number): string => String(Number(value.toFixed(4)));
-  const threshold =
-    rates.longContextThreshold >= 1_000_000 && rates.longContextThreshold % 1_000_000 === 0
-      ? `${rates.longContextThreshold / 1_000_000}M`
-      : rates.longContextThreshold >= 1_000
-        ? `${Math.round(rates.longContextThreshold / 1_000)}K`
-        : String(rates.longContextThreshold);
-  const cachedPart =
-    rates.longCached !== undefined ? ` (${sym}${fmtRate(rates.longCached)} cached)` : "";
-  return `>${threshold} prompts: ${sym}${fmtRate(rates.longInput)}/${sym}${fmtRate(rates.longOutput)}${cachedPart}`;
+  const format = (size: number, input: number, output: number, cached?: number): string => {
+    const threshold = size % ONE_MILLION === 0 ? `${size / ONE_MILLION}M`
+      : size % 1_000 === 0 ? `${size / 1_000}K` : String(size);
+    const cachedPart = cached !== undefined ? ` (${sym}${fmtRate(cached)} cached)` : "";
+    return `>${threshold} prompts: ${sym}${fmtRate(input)}/${sym}${fmtRate(output)}${cachedPart}`;
+  };
+  if (rates.contextTiers?.length) {
+    return rates.contextTiers.map((tier) => format(tier.threshold, tier.input, tier.output, tier.cached)).join("; ");
+  }
+  const { longContextThreshold, longInput, longOutput, longCached } = rates;
+  if (!longContextThreshold || longContextThreshold <= 0 || longInput === undefined || longOutput === undefined) return null;
+  return format(longContextThreshold, longInput, longOutput, longCached);
 }
 
 // ---- Official Registry (`models.dev`) Parsing & Indexing -----------------------------------
@@ -748,83 +704,43 @@ function canPopulateCanonicalModel(bareId: string, providerId: string): boolean 
   return true;
 }
 
-function extractContextTier(
-  cost: Record<string, unknown>,
-): {
-  readonly longContextThreshold: number;
-  readonly longInput: number;
-  readonly longCached: number;
-  readonly longCacheWrite?: number;
-  readonly longOutput: number;
-} | null {
+function extractContextTiers(cost: Record<string, unknown>): Partial<ModelRates> {
+  const candidates = new Map<number, ContextTier>();
+  const add = (rawTier: Record<string, unknown>, threshold: number): void => {
+    if (candidates.has(threshold)) return;
+    const input = parseOptionalRateNumber(rawTier.input);
+    const output = parseOptionalRateNumber(rawTier.output);
+    if (input === undefined || output === undefined) return;
+    const cached = parseOptionalRateNumber(rawTier.cache_read) ?? input;
+    const cacheWrite = parseOptionalRateNumber(rawTier.cache_write);
+    candidates.set(threshold, {
+      threshold, input, cached, output,
+      ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+    });
+  };
   if (Array.isArray(cost.tiers)) {
-    const candidates: Array<{
-      threshold: number;
-      input: number;
-      cached: number;
-      cacheWrite?: number;
-      output: number;
-    }> = [];
-
     for (const rawTier of cost.tiers) {
       if (!isPlainRecord(rawTier)) continue;
       const tierMeta = rawTier.tier;
       if (!isPlainRecord(tierMeta) || tierMeta.type !== "context") continue;
-      const size = tierMeta.size;
-      if (
-        typeof size !== "number" ||
-        !Number.isFinite(size) ||
-        !Number.isInteger(size) ||
-        size <= 0 ||
-        size > MAX_LONG_CONTEXT_THRESHOLD
-      ) {
-        continue;
-      }
-      const tierInput = parseOptionalRateNumber(rawTier.input);
-      const tierOutput = parseOptionalRateNumber(rawTier.output);
-      if (tierInput === undefined || tierOutput === undefined) continue;
-      const tierCached = parseOptionalRateNumber(rawTier.cache_read) ?? tierInput;
-      const tierCacheWrite = parseOptionalRateNumber(rawTier.cache_write);
-      candidates.push({
-        threshold: size,
-        input: tierInput,
-        cached: tierCached,
-        ...(tierCacheWrite !== undefined ? { cacheWrite: tierCacheWrite } : {}),
-        output: tierOutput,
-      });
-    }
-
-    if (candidates.length > 0) {
-      candidates.sort((left, right) => left.threshold - right.threshold);
-      const picked = candidates[0]!;
-      return {
-        longContextThreshold: picked.threshold,
-        longInput: picked.input,
-        longCached: picked.cached,
-        ...(picked.cacheWrite !== undefined ? { longCacheWrite: picked.cacheWrite } : {}),
-        longOutput: picked.output,
-      };
+      const threshold = contextThresholdSchema.safeParse(tierMeta.size);
+      if (threshold.success) add(rawTier, threshold.data);
     }
   }
-
-  const over200k = cost.context_over_200k;
-  if (isPlainRecord(over200k)) {
-    const tierInput = parseOptionalRateNumber(over200k.input);
-    const tierOutput = parseOptionalRateNumber(over200k.output);
-    if (tierInput !== undefined && tierOutput !== undefined) {
-      const tierCached = parseOptionalRateNumber(over200k.cache_read) ?? tierInput;
-      const tierCacheWrite = parseOptionalRateNumber(over200k.cache_write);
-      return {
-        longContextThreshold: 200_000,
-        longInput: tierInput,
-        longCached: tierCached,
-        ...(tierCacheWrite !== undefined ? { longCacheWrite: tierCacheWrite } : {}),
-        longOutput: tierOutput,
-      };
-    }
+  if (!candidates.size && isPlainRecord(cost.context_over_200k)) {
+    add(cost.context_over_200k, 200_000);
   }
-
-  return null;
+  const contextTiers = [...candidates.values()].sort((left, right) => left.threshold - right.threshold);
+  const first = contextTiers[0];
+  if (!first) return {};
+  return {
+    longContextThreshold: first.threshold,
+    longInput: first.input,
+    longCached: first.cached,
+    ...(first.cacheWrite !== undefined ? { longCacheWrite: first.cacheWrite } : {}),
+    longOutput: first.output,
+    ...(contextTiers.length > 1 ? { contextTiers } : {}),
+  };
 }
 
 function extractModelsDevRates(rawCost: unknown): ModelRates | null {
@@ -837,7 +753,6 @@ function extractModelsDevRates(rawCost: unknown): ModelRates | null {
   // the uncached input rate rather than assuming free ($0) reads.
   const cached = parseOptionalRateNumber(rawCost.cache_read) ?? input;
   const cacheWrite = parseOptionalRateNumber(rawCost.cache_write);
-  const tier = extractContextTier(rawCost);
 
   const candidate: ModelRates = {
     currency: "USD",
@@ -845,7 +760,7 @@ function extractModelsDevRates(rawCost: unknown): ModelRates | null {
     cached,
     ...(cacheWrite !== undefined ? { cacheWrite } : {}),
     output,
-    ...(tier ?? {}),
+    ...extractContextTiers(rawCost),
   };
 
   const checked = modelRatesSchema.safeParse(candidate);
@@ -867,8 +782,8 @@ export function parseModelsDevCatalog(
     throw new Error("Invalid models.dev payload: expected a top-level JSON object.");
   }
 
-  const models: Record<string, SyncedCatalogEntry> = {};
-  const providerModels: Record<string, SyncedCatalogEntry> = {};
+  const models: Record<string, SyncedCatalogEntry> = Object.create(null);
+  const providerModels: Record<string, SyncedCatalogEntry> = Object.create(null);
 
   for (const providerId of OFFICIAL_PROVIDER_PRIORITY) {
     const providerNode = rawPayload[providerId];
@@ -920,19 +835,20 @@ export function parseModelsDevCatalog(
 interface SyncedCatalogIndex {
   readonly byBare: ReadonlyMap<string, SyncedCatalogEntry>;
   readonly byProviderModel: ReadonlyMap<string, SyncedCatalogEntry>;
-  readonly sortedBareEntries: readonly { readonly id: string; readonly entry: SyncedCatalogEntry }[];
+  readonly scopedIds: ReadonlySet<string>;
 }
 
 const EMPTY_SYNCED_INDEX: SyncedCatalogIndex = {
   byBare: new Map(),
   byProviderModel: new Map(),
-  sortedBareEntries: [],
+  scopedIds: new Set(),
 };
 
 function buildSyncedCatalogIndex(catalog?: SyncedPricingCatalog | null): SyncedCatalogIndex {
   if (!catalog) return EMPTY_SYNCED_INDEX;
   const byBare = new Map<string, SyncedCatalogEntry>();
   const byProviderModel = new Map<string, SyncedCatalogEntry>();
+  const scopedIds = new Set<string>();
 
   for (const [rawKey, entry] of Object.entries(catalog.models)) {
     const key = normalizeModelKey(rawKey);
@@ -941,13 +857,10 @@ function buildSyncedCatalogIndex(catalog?: SyncedPricingCatalog | null): SyncedC
   for (const [rawKey, entry] of Object.entries(catalog.providerModels ?? {})) {
     const key = normalizeModelKey(rawKey);
     if (key) byProviderModel.set(key, entry);
+    if (byBare.get(entry.id)?.provider !== entry.provider) scopedIds.add(entry.id);
   }
 
-  const sortedBareEntries = Array.from(byBare.entries())
-    .map(([id, entry]) => ({ id, entry }))
-    .sort((left, right) => right.id.length - left.id.length || left.id.localeCompare(right.id));
-
-  return { byBare, byProviderModel, sortedBareEntries };
+  return { byBare, byProviderModel, scopedIds };
 }
 
 /**
@@ -1003,16 +916,6 @@ function lookupExactInSynced(
   return index.byBare.get(candidate) ?? null;
 }
 
-function suffixHasDistinctQualifier(suffix: string): boolean {
-  const cleaned = suffix.replace(/^[-._:@ ]+/, "");
-  if (!cleaned) return false;
-  const segments = cleaned.split(/[-._:@ ]+/);
-  for (const segment of segments) {
-    if (DISTINCT_MODEL_QUALIFIERS.has(segment)) return true;
-  }
-  return false;
-}
-
 function matchSyncedWithIndex(
   model: string,
   provider: string | null | undefined,
@@ -1048,25 +951,13 @@ function matchSyncedWithIndex(
     }
   }
 
-  // 4. Conservative longest boundary-aligned prefix match, guarding against
-  // distinct tier/modality suffixes (e.g. `o3-mini` != `o3`) and against
-  // shadowing a more specific built-in reference family.
-  const refPrefixLen = matchReferencePrefixLength(bare);
-  for (const item of index.sortedBareEntries) {
-    if (!matchesPrefixWithBoundary(bare, item.id)) continue;
-    if (item.id.length < refPrefixLen) continue;
-    const remainder = bare.slice(item.id.length);
-    if (suffixHasDistinctQualifier(remainder)) continue;
-    return item.entry;
-  }
-
   return null;
 }
 
 /**
  * Matches a raw model ID (with optional provider hint) against a synced
  * official catalog, preferring exact `(provider, model)` and canonical official
- * IDs before version-alias, date-stripped, or safe prefix matches.
+ * IDs before version-alias or release-suffix matches.
  */
 export function matchSyncedCatalogEntry(
   model: string,
@@ -1610,13 +1501,21 @@ export function suggestClosestPricing(
   syncedCatalog?: SyncedPricingCatalog | null,
   maxSuggestions: number = 3,
 ): PricingSuggestion[] {
+  return suggestFromPool(model, () => buildSuggestionCandidatePool(syncedCatalog), maxSuggestions);
+}
+
+function suggestFromPool(
+  model: string,
+  getPool: () => readonly CandidatePoolItem[],
+  maxSuggestions: number,
+): PricingSuggestion[] {
   const limit = Math.floor(maxSuggestions);
   if (!Number.isFinite(limit) || limit <= 0) return [];
 
   const query = parseModelFeatures(model);
   if (!query.bare) return [];
 
-  const pool = buildSuggestionCandidatePool(syncedCatalog);
+  const pool = getPool();
   if (pool.length === 0) return [];
 
   const scored: PricingSuggestion[] = [];
@@ -1706,6 +1605,30 @@ export function suggestClosestPricing(
 
   scored.sort(compareSuggestions);
   return scored.slice(0, limit);
+}
+
+export function createPricingTableLookup(
+  overrides: Readonly<Record<string, ModelRates>>,
+  catalog: SyncedPricingCatalog | null,
+) {
+  let overrideMap: Map<string, ModelRates> | undefined;
+  let index: SyncedCatalogIndex | undefined;
+  let pool: CandidatePoolItem[] | undefined;
+  const getIndex = () => index ??= buildSyncedCatalogIndex(catalog);
+  const getPool = () => pool ??= buildSuggestionCandidatePool(catalog);
+  return {
+    resolveKey(model: string, provider?: string): string {
+      overrideMap ??= buildOverrideMap(overrides);
+      return resolveKeyWithIndexes(model, provider, overrideMap, getIndex());
+    },
+    resolveRates(model: string, at: number): ResolvedModelRates | null {
+      overrideMap ??= buildOverrideMap(overrides);
+      return resolveWithIndexes(model, undefined, overrideMap, getIndex(), at);
+    },
+    suggest(model: string, limit: number): PricingSuggestion[] {
+      return suggestFromPool(model, getPool, limit);
+    },
+  };
 }
 
 // ---- Rate Resolution & Cost Calculation ----------------------------------------------------
@@ -1809,6 +1732,7 @@ function candidateOverrideKeys(
   normModel: string,
   bare: string,
   normProvider: string,
+  scope: { modelKey: string; canonicalKey: string; conflictingProvider: boolean } | undefined,
   synced: SyncedCatalogEntry | null,
   ref: ReferencePricingEntry | null,
   extraCanonicalKeys?: readonly string[],
@@ -1824,10 +1748,12 @@ function candidateOverrideKeys(
   if (normProvider && bare && bare !== normModel) {
     push(`${normProvider}/${bare}`);
   }
-  push(normModel);
-  if (bare && bare !== normModel) {
-    push(bare);
+  if (normModel !== bare && !scope?.conflictingProvider) push(normModel);
+  if (scope) {
+    push(scope.modelKey);
+    push(scope.canonicalKey);
   }
+  push(bare);
   if (extraCanonicalKeys) {
     for (const extra of extraCanonicalKeys) {
       push(extra);
@@ -1857,16 +1783,35 @@ function resolveWithIndexes(
   const agRef = antigravity ? matchAntigravityReferenceEntry(normModel, at) : null;
   const genericRef = matchReferenceEntry(bare, at);
   const ref = agRef ?? genericRef;
-  const synced = matchSyncedWithIndex(agRef ? agRef.key : normModel, normProvider, syncedIndex);
+  const qualifier = antigravity && !agRef ? /\(([^()]+)\)$/.exec(bare)?.[1] : undefined;
+  const canonical = antigravity && !agRef ? resolveAntigravityPricingKey(normModel) : undefined;
+  const variantKey = canonical && canonical !== bare && (
+    (qualifier && canonical.endsWith(`-${qualifier.replace(/\s+/g, "-")}`)) ||
+    ANTIGRAVITY_DEFAULT_PRICING.some(entry => canonical.startsWith(`${entry.key}-`))
+  ) ? canonical : undefined;
+  const synced = matchSyncedWithIndex(agRef ? agRef.key : normModel, normProvider, syncedIndex) ??
+    (variantKey ? syncedIndex.byBare.get(variantKey) ?? null : null);
+  const embedded = synced && syncedIndex.scopedIds.has(synced.id) ? extractEmbeddedProvider(normModel) : "";
+  const scope = synced && syncedIndex.scopedIds.has(synced.id) &&
+    (synced.provider === normProvider || synced.provider === embedded)
+    ? {
+        modelKey: `${synced.provider}/${bare}`,
+        canonicalKey: `${synced.provider}/${synced.id}`,
+        conflictingProvider: embedded !== "" && embedded !== synced.provider &&
+          syncedIndex.byProviderModel.has(`${embedded}/${synced.id}`),
+      }
+    : undefined;
   const extraKeys: string[] = [];
   if (agRef) extraKeys.push(agRef.key);
+  if (variantKey) extraKeys.push(variantKey);
   if (genericRef && genericRef.key !== agRef?.key) extraKeys.push(genericRef.key);
 
-  for (const key of candidateOverrideKeys(normModel, bare, normProvider, synced, ref, extraKeys)) {
+  for (const key of candidateOverrideKeys(normModel, bare, normProvider, scope, synced, ref, extraKeys)) {
     const override = overrideMap.get(key);
     if (override) {
+      const inheritedKey = key === synced?.id ? scope?.canonicalKey : scope?.modelKey;
       return {
-        pricingKey: key,
+        pricingKey: inheritedKey && !key.includes("/") ? inheritedKey : key,
         rates: override,
         source: "override",
         reference: ref,
@@ -1876,7 +1821,7 @@ function resolveWithIndexes(
   }
   if (synced) {
     return {
-      pricingKey: synced.id,
+      pricingKey: scope?.canonicalKey ?? synced.id,
       rates: synced.rates,
       source: "synced",
       reference: ref,
@@ -1901,27 +1846,17 @@ function resolveKeyWithIndexes(
   overrideMap: ReadonlyMap<string, ModelRates>,
   syncedIndex: SyncedCatalogIndex,
 ): string {
+  const resolved = resolveWithIndexes(model, provider, overrideMap, syncedIndex);
+  if (resolved) return resolved.pricingKey;
   const normModel = normalizeModelKey(model);
   if (!normModel) return "unknown";
   const normProvider = provider ? normalizeModelKey(provider) : "";
   const bare = stripProviderPrefix(normModel);
-  const antigravity = isAntigravityRequest(normModel, normProvider);
-  const agRef = antigravity ? matchAntigravityReferenceEntry(normModel) : null;
-  const genericRef = matchReferenceEntry(bare);
-  const ref = agRef ?? genericRef;
-  const synced = matchSyncedWithIndex(agRef ? agRef.key : normModel, normProvider, syncedIndex);
-  const extraKeys: string[] = [];
-  if (agRef) extraKeys.push(agRef.key);
-  if (genericRef && genericRef.key !== agRef?.key) extraKeys.push(genericRef.key);
-
-  for (const key of candidateOverrideKeys(normModel, bare, normProvider, synced, ref, extraKeys)) {
-    if (overrideMap.has(key)) return key;
-  }
-  if (synced) return synced.id;
-  if (ref) return ref.key;
-  if (antigravity) {
+  if (isAntigravityRequest(normModel, normProvider)) {
     const fallbackKey = resolveAntigravityPricingKey(normModel);
-    if (fallbackKey && fallbackKey !== "unknown") return fallbackKey;
+    if (fallbackKey && fallbackKey !== "unknown" && !ANTIGRAVITY_REFERENCE_BY_KEY.has(fallbackKey)) {
+      return fallbackKey;
+    }
   }
   return bare || normModel;
 }
@@ -2007,26 +1942,30 @@ export function calculateNativeCost(
   const output = sanitizeTokens(tokens.output);
 
   const promptTokens = input + cached + cacheWrite;
-  const longContext =
+  let tier: ContextTier | undefined;
+  if (rates.contextTiers) {
+    for (const candidate of rates.contextTiers) {
+      if (promptTokens <= candidate.threshold) break;
+      tier = candidate;
+    }
+  }
+  const legacyLong =
+    !rates.contextTiers?.length &&
     typeof rates.longContextThreshold === "number" &&
     rates.longContextThreshold > 0 &&
     promptTokens > rates.longContextThreshold;
 
-  const inputRate = longContext && rates.longInput !== undefined ? rates.longInput : rates.input;
-  const cachedRate = longContext && rates.longCached !== undefined ? rates.longCached : rates.cached;
-  const cacheWriteRate =
-    longContext && rates.longCacheWrite !== undefined
-      ? rates.longCacheWrite
-      : rates.cacheWrite !== undefined
-        ? rates.cacheWrite
-        : inputRate;
-  const outputRate = longContext && rates.longOutput !== undefined ? rates.longOutput : rates.output;
+  const inputRate = tier?.input ?? (legacyLong ? rates.longInput ?? rates.input : rates.input);
+  const cachedRate = tier?.cached ?? (legacyLong ? rates.longCached ?? rates.cached : rates.cached);
+  const cacheWriteRate = tier ? tier.cacheWrite ?? tier.input
+    : (legacyLong ? rates.longCacheWrite : undefined) ?? rates.cacheWrite ?? inputRate;
+  const outputRate = tier?.output ?? (legacyLong ? rates.longOutput ?? rates.output : rates.output);
 
   const cost =
     (input * inputRate + cached * cachedRate + cacheWrite * cacheWriteRate + output * outputRate) /
     ONE_MILLION;
 
-  return { cost, longContext };
+  return { cost, longContext: tier !== undefined || legacyLong };
 }
 
 function priceCallWithIndexes(
@@ -2209,7 +2148,7 @@ export const pricingStateSchema = z.object({
   autoSync: z.boolean(),
   sync: pricingSyncStatusSchema,
   models: z.array(pricingModelRowSchema),
-  overrides: z.record(z.string(), modelRatesSchema),
+  overrides: overridesSchema,
   hasCustomOverrides: z.boolean(),
   /**
    * Summary of the persisted-config read failure that forced built-in defaults

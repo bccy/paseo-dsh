@@ -35,6 +35,7 @@
  */
 import type { PillReadResult } from "./agent-subscriptions";
 import type { GoalAnswer, GoalState } from "../shared/goal";
+import { ROW_MIN_HEIGHT_COMPACT, rowBox, type RowBox } from "./jobs-popover-layout";
 
 /** One agent's state as the popover store keeps it. */
 export interface GoalViewState {
@@ -295,37 +296,11 @@ export function goalCompleteSeenStep(state: GoalSeenState, event: GoalCompleteEv
 /* The panel's row geometry (the host's numbers, value for value)              */
 /* -------------------------------------------------------------------------- */
 
-/**
- * The rail every panel row sits on: `composer/tracks.tsx:347-379`'s `trackRow`,
- * value for value. The compact breakpoint is the phone sheet (40px row, 8px
- * vertical padding), the wide one the desktop popover (32 / 4). The 4px
- * horizontal margin is what makes a row a rounded block inside the surface
- * instead of a full-width stripe — the single geometric reason the old panel
- * read as "not Paseo".
- */
-export interface GoalTrackRow {
-  readonly flexDirection: "row";
-  readonly alignItems: "center";
-  readonly gap: number;
-  readonly minHeight: number;
-  readonly marginHorizontal: number;
-  readonly paddingHorizontal: number;
-  readonly paddingVertical: number;
-  readonly borderRadius: number;
-}
+export type GoalTrackRow = RowBox;
 
 /** `trackRow` at one density. */
 export function goalTrackRow(compact: boolean): GoalTrackRow {
-  return {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    minHeight: compact ? 40 : 32,
-    marginHorizontal: 4,
-    paddingHorizontal: 8,
-    paddingVertical: compact ? 8 : 4,
-    borderRadius: 6,
-  };
+  return rowBox({ compact });
 }
 
 /**
@@ -341,7 +316,8 @@ export interface GoalIconButton {
 
 /** The icon button's box at one density. */
 export function goalIconButton(compact: boolean): GoalIconButton {
-  return { size: compact ? 32 : 20, glyph: compact ? 18 : 14, borderRadius: 6 };
+  const touch = goalTrackRow(compact).minHeight === ROW_MIN_HEIGHT_COMPACT;
+  return { size: touch ? 32 : 20, glyph: touch ? 18 : 14, borderRadius: 6 };
 }
 
 /** The whale mark's edge: the host's 16px icon slot (`task-list-row.tsx:15-25`). */
@@ -424,9 +400,10 @@ export interface GoalConfirmControls {
  * gap), so the objective keeps all but 8px of its width there.
  */
 export function goalConfirmControls(compact: boolean): GoalConfirmControls {
+  const button = goalIconButton(compact);
   return {
-    dangerSize: compact ? 32 : 24,
-    dangerGlyph: compact ? 18 : 14,
+    dangerSize: Math.max(24, button.size),
+    dangerGlyph: button.glyph,
     cancelPaddingHorizontal: 8,
     gap: 4,
   };

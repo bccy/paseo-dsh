@@ -34,14 +34,16 @@ const {
   writeFileSync,
 } = require("node:fs");
 const { tmpdir } = require("node:os");
-const { delimiter, join, resolve } = require("node:path");
-const { test } = require("node:test");
+const { delimiter, dirname, join, resolve } = require("node:path");
+const { beforeEach, test } = require("node:test");
 
 const build = require("../../harness/plugin-build.cjs");
 // `PASEO_PROCESS_BUILD_DIR` keeps parallel regression work from sharing one build
 // tree; the default is the path docs/HARNESS.md documents.
-const buildDir = build.buildPlugin({ dir: process.env.PASEO_PROCESS_BUILD_DIR ?? ".dbg-process-test", quiet: false });
+const sharedBuild = build.buildDirFromEnv();
+const buildDir = sharedBuild ?? build.buildPlugin({ dir: process.env.PASEO_PROCESS_BUILD_DIR ?? ".dbg-process-test", quiet: false });
 process.on("exit", () => {
+  if (sharedBuild) return;
   try {
     rmSync(buildDir, { recursive: true, force: true });
   } catch {
@@ -64,14 +66,29 @@ const { resolveDshCommand } = require(join(buildDir, "server", "dsh-command.mjs"
  */
 const WINDOWS_INSTALL_ROOT_ENV = ["APPDATA", "FNM_DIR", "NVM_SYMLINK", "LOCALAPPDATA", "USERPROFILE"];
 
+beforeEach((context) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "paseo dsh 中文 ")));
+  const prior = process.env;
+  context.after(() => {
+    process.env = prior;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env = {
+    ...prior,
+    DSH_HOME: join(dir, "dsh-home"),
+    PASEO_SERVER_BROWSER_DATA: join(dir, "browser-data"),
+    BASH_ENV: "",
+  };
+  delete process.env.DSH_BINARY;
+});
+
 /**
  * A throwaway npm-style DSH install: `node_modules/@deepseek-ai/dsh` plus a
  * `dsh.cmd` shim beside it (the Windows npm layout), a POSIX `dsh` script for
  * the same directory, and a fake CLI that speaks just enough JSON-RPC.
  */
-function fixture(t) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "paseo dsh 中文 ")));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+function fixture() {
+  const dir = dirname(process.env.DSH_HOME);
   const pkg = join(dir, "node_modules", "@deepseek-ai", "dsh");
   mkdirSync(pkg, { recursive: true });
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh", bin: { dsh: "cli.cjs" } }));
@@ -83,7 +100,8 @@ function fixture(t) {
     readline.createInterface({ input: process.stdin }).on("line", line => {
       const frame = JSON.parse(line);
       const result = frame.method === "paseo/catalog"
-        ? { providers: [], models: [], cwd: process.cwd(), argv: process.argv.slice(2), marker: process.env.TEST_MARKER, pid: process.pid }
+        ? { providers: [], models: [], cwd: process.cwd(), argv: process.argv.slice(2), marker: process.env.TEST_MARKER,
+            home: process.env.DSH_HOME, bashEnv: process.env.BASH_ENV, browserData: process.env.PASEO_SERVER_BROWSER_DATA, pid: process.pid }
         : {};
       send({ jsonrpc: "2.0", id: frame.id, result });
       if (frame.method === "session/cancel") send({ jsonrpc: "2.0", method: "session.status", params: { status: "idle", sessionId: "fixture" } });
@@ -93,13 +111,17 @@ function fixture(t) {
   writeFileSync(join(dir, "dsh.cmd"), `@"${process.execPath}" "%~dp0node_modules\\@deepseek-ai\\dsh\\cli.cjs" %*\r\n`);
   writeFileSync(join(dir, "dsh"), '#!/usr/bin/env node\nrequire("./node_modules/@deepseek-ai/dsh/cli.cjs");\n');
   chmodSync(join(dir, "dsh"), 0o755);
-  const env = { ...process.env, TEST_MARKER: "session environment", DSH_PASEO_PROFILE: "profile 空白 & %PATH% ! ^ (test)" };
+  const env = {
+    ...process.env,
+    TEST_MARKER: "session environment",
+    DSH_PASEO_PROFILE: "profile 空白 & %PATH% ! ^ (test)",
+    PASEO_CLI: process.execPath,
+  };
   for (const key of Object.keys(env)) {
     if (WINDOWS_INSTALL_ROOT_ENV.includes(key.toUpperCase())) env[key] = "";
   }
   for (const key of Object.keys(env)) if (key.toLowerCase() === "path") delete env[key];
-  env.PATH = dir + delimiter + (process.env.PATH ?? process.env.Path ?? "");
-  delete env.DSH_BINARY;
+  env.PATH = dir + delimiter + dirname(process.execPath);
   const cwd = join(dir, "working directory");
   mkdirSync(cwd);
   return { dir, pkg, env, cwd };
@@ -145,6 +167,10 @@ test("npm-installed DSH preserves cwd, argv, env and streamed JSON-RPC; cancel k
   assert.equal(first.cwd, f.cwd);
   assert.deepEqual(first.argv, ["--profile", f.env.DSH_PASEO_PROFILE]);
   assert.equal(first.marker, f.env.TEST_MARKER);
+  assert.equal(first.home, join(f.dir, "dsh-home"));
+  assert.equal(first.browserData, join(f.dir, "browser-data"));
+  assert.equal(dirname(first.bashEnv), join(first.home, "paseo", "bash-env"));
+  assert.ok(existsSync(first.bashEnv));
   await s.child.cancel("fixture");
   const next = await s.child.catalog();
   assert.equal(next.pid, first.pid);
@@ -391,7 +417,7 @@ test("doctor detects npm DSH and treats an unavailable Windows Paseo CLI as opti
       LOCALAPPDATA: join(f.dir, "no-local-appdata"),
       DSH_HOME: f.dir,
       DSH_PASEO_PROFILE: "paseo",
-      PASEO_CLI: "missing-paseo",
+      PASEO_CLI: process.platform === "win32" ? "missing-paseo" : process.execPath,
     },
     encoding: "utf8",
     timeout: 15000,

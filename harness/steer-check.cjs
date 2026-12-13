@@ -54,7 +54,8 @@ const path = require("node:path");
 
 const fakeBridge = path.join(__dirname, "fake-dsh-bridge.mjs");
 fs.chmodSync(fakeBridge, 0o755);
-const frameLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "steer-check-")), "frames.jsonl");
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "steer-check-"));
+const frameLog = path.join(scratch, "frames.jsonl");
 process.env.DSH_BINARY = fakeBridge;
 process.env.DSH_FAKE_MODE = "steer";
 process.env.DSH_FAKE_LOG = frameLog;
@@ -63,20 +64,18 @@ process.env.DSH_FAKE_LOG = frameLog;
 // `ensurePaseoProfile()`, which rewrites `$DSH_HOME/profiles/<name>/
 // node_modules/dsh-paseo-bridge` from the bridge embedded in the plugin. The
 // fake `dsh` needs no profile, so point DSH_HOME at a throwaway tree.
-process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-steer-check-"));
-// `DSH_FAKE_MODE` is fixed at spawn, but the plugin may reuse a pooled fake
-// child between connections. The file is re-read on every mode access, so each
-// scenario retargets the child it actually talks to.
-const MODE_FILE = path.join(process.env.DSH_HOME, "fake-dsh-mode");
+process.env.DSH_HOME = fs.mkdtempSync(path.join(scratch, "home-"));
+const MODE_FILE = path.join(scratch, "fake-dsh-mode");
 process.env.DSH_FAKE_MODE_FILE = MODE_FILE;
 fs.writeFileSync(MODE_FILE, "steer\n");
 const setMode = (value) => {
+  process.env.DSH_HOME = fs.mkdtempSync(path.join(scratch, "home-"));
   process.env.DSH_FAKE_MODE = value;
   fs.writeFileSync(MODE_FILE, `${value}\n`);
 };
 process.on("exit", () => {
   try {
-    fs.rmSync(process.env.DSH_HOME, { recursive: true, force: true });
+    fs.rmSync(scratch, { recursive: true, force: true });
   } catch {
     /* best-effort cleanup */
   }
@@ -415,6 +414,32 @@ let conn;
   while (cancelOutput(cancelMark) < 3 && Date.now() - cancelWaitStart < 30000) await sleep(20);
   const outputBeforeCancel = cancelOutput(cancelMark);
   check("the turn is demonstrably producing output before the cancel", outputBeforeCancel >= 3, `${outputBeforeCancel} item(s) before the cancel`);
+
+  const { DshProcess } = require("./server/dsh-process.js");
+  const originalCancel = DshProcess.prototype.cancel;
+  const refusedId = `interrupt-unwritten-${Date.now()}`;
+  const unwrittenMark = events4.length;
+  try {
+    DshProcess.prototype.cancel = async function (sessionId, timeoutMs) {
+      if (sessionId !== cancelSessionId) return originalCancel.call(this, sessionId, timeoutMs);
+      await sleep(timeoutMs + 25);
+      throw Object.assign(new Error("cancel expired before write"), { delivery: "not_sent" });
+    };
+    await conn4.send({ type: "session.interrupt", sessionId: cancelSessionId, requestId: refusedId });
+  } finally {
+    DshProcess.prototype.cancel = originalCancel;
+  }
+  const unwritten = events4.slice(unwrittenMark).filter(event => event.requestId === refusedId);
+  check(
+    "the transport alone decides delivery and an unsent cancel fails its request",
+    unwritten.length === 1 && unwritten[0].type === "request.failed" && unwritten[0].error.message === "cancel expired before write",
+    JSON.stringify(unwritten),
+  );
+  check(
+    "an unsent cancel preserves the streaming turn without any terminal",
+    cancelOutput(unwrittenMark) > 0 && !events4.slice(unwrittenMark).some(event =>
+      event.sessionId === cancelSessionId && (event.type === "session.turn" || event.type === "session.runtime_failed")),
+  );
 
   const interruptRequestId = `interrupt-cancel-${Date.now()}`;
   await conn4.send({ type: "session.interrupt", sessionId: cancelSessionId, requestId: interruptRequestId });

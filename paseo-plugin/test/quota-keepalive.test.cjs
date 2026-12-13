@@ -23,6 +23,10 @@ const {
 const { AccountStore } = require("../server/antigravity/store.ts");
 const { registerAntigravityServer } = require("../server/antigravity/index.ts");
 
+function backgroundAccess() {
+  return { current: () => true, run: (work) => work() };
+}
+
 function makeTempDir(t, prefix = "paseo-keepalive-test-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -259,6 +263,7 @@ test("QuotaKeepaliveController refreshes expired windows, pings unstarted pools,
   let refreshCount = 0;
 
   const fakeService = {
+    backgroundAccess,
     async init() {},
     async agy() {
       return "/fake/agy";
@@ -414,6 +419,7 @@ test("QuotaKeepaliveController computes precise wake timestamp and respects fail
     ]),
   ];
   const fakeService = {
+    backgroundAccess,
     async init() {},
     async agy() {
       return "/fake/agy";
@@ -508,6 +514,7 @@ test("QuotaKeepaliveController reports live progress and runs up to concurrency 
   let controller;
 
   const fakeService = {
+    backgroundAccess,
     async init() {},
     async agy() {
       return "/fake/agy";

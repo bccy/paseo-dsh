@@ -179,7 +179,7 @@ function makeHealthyRunner(counters = { exec: 0, dump: 0, paseo: 0 }) {
       if (args.includes("--version") && String(cmd).includes("dsh")) return "0.2.2-rc.5";
       if (args.includes("--version")) {
         counters.paseo += 1;
-        return "0.17.4";
+        return "0.21.2";
       }
       if (args[0] === "plugin" && args[1] === "ls") {
         counters.paseo += 1;
@@ -431,6 +431,112 @@ test("credential redaction never leaks raw secrets even on malformed YAML, bad v
 
 // ---- 3. File permission checks ---------------------------------------------
 
+test("invalid apiKeyEnv never becomes provider metadata, a credential name, or a check id", async (t) => {
+  const doctor = await loadDoctor();
+  for (const raw of ["sk-INVALID_MARKER", "ghp_INVALID_MARKER!", "INVALID_MARKER.dot", " INVALID_MARKER ", "", null, 123]) {
+    const patch = VALID_PATCH.replace("    providers:", `    providers:\n      extra:\n        apiKeyEnv: ${JSON.stringify(raw)}`);
+    const box = makeSandbox(t, { patch });
+    const options = {
+      dshHome: box.dshHome, profile: PROFILE, binary: makeFakePackageDsh(box.root).link,
+      runner: makeHealthyRunner(), checkBundledPaseo: false,
+    };
+    const service = new DiagnosticsService(options);
+    const overview = diagnosticsOverviewSchema.parse(await service.overview());
+    const report = doctorReportSchema.parse(await service.runDoctor());
+    const cli = captureCliRun(doctor.runDoctor, options);
+    assert.doesNotMatch(JSON.stringify([overview, report, cli]), /INVALID_MARKER/);
+    assert.equal(overview.hasIssues, true);
+    assert.match(overview.route.issue, /invalid apiKeyEnv/);
+    assert.equal(overview.providers.find((provider) => provider.id === "extra").apiKeyEnv, undefined);
+    assert.deepEqual(overview.credentials.referencedRefs, [{ name: "ACME_TEST_KEY", present: true }]);
+    assert.deepEqual(overview.credentials.missingRefs, []);
+    assert.equal(report.summary.blocking, true);
+    assert.equal(cli.exitCode, 1);
+    assert.match(cli.stdout, /invalid apiKeyEnv/);
+    service.dispose();
+  }
+});
+
+test("valid apiKeyEnv names match exactly even when hidden in diagnostics", async (t) => {
+  const doctor = await loadDoctor();
+  const longName = `LONG_${"X".repeat(60)}`;
+  const hidden = ["SK_API_KEY", longName, "ghp_INVALID_MARKER"];
+  const patch = VALID_PATCH.replace("    providers:", [
+    "    providers:",
+    ...[...hidden, hidden[0]].map((name, index) => `      extra-${index}:\n        apiKeyEnv: ${name}`),
+  ].join("\n"));
+  for (const complete of [false, true]) {
+    const credentials = VALID_CREDS + hidden.map((name, index) =>
+      `  ${complete || index === 0 ? name : name.toLowerCase()}: VALUE_MARKER\n`).join("");
+    const box = makeSandbox(t, { patch, credentials });
+    const options = {
+      dshHome: box.dshHome, profile: PROFILE, binary: makeFakePackageDsh(box.root).link,
+      runner: makeHealthyRunner(), checkBundledPaseo: false,
+    };
+    const service = new DiagnosticsService(options);
+    t.after(() => service.dispose());
+    const overview = diagnosticsOverviewSchema.parse(await service.overview());
+    const report = doctorReportSchema.parse(await service.runDoctor());
+    const cli = captureCliRun(doctor.runDoctor, options);
+    const files = doctor.inspectInstallFiles(options);
+    const output = JSON.stringify([files, overview, report, cli]);
+    for (const marker of [...hidden, "VALUE_MARKER"]) assert.equal(output.includes(marker), false);
+    assert.equal(overview.route.status, "configured");
+    assert.equal(overview.credentials.status, complete ? "ready" : "missing-refs");
+    const refs = overview.credentials.referencedRefs;
+    assert.equal(refs.length, 4);
+    assert.deepEqual(files.referencedApiKeyEnvs, refs.map((ref) => ref.name));
+    assert.equal(new Set(refs.map((ref) => ref.name)).size, 4);
+    assert.deepEqual(refs.map((ref) => ref.present), [true, complete, complete, true]);
+    assert.deepEqual(overview.credentials.missingRefs, complete ? [] : [refs[1].name, refs[2].name]);
+    if (!complete) {
+      assert.match(overview.credentials.fixHint, /apiKeyEnv/);
+      assert.doesNotMatch(output, /<redacted>#\d+: <your-key>/);
+    }
+    assert.deepEqual(overview.providers.map((provider) => provider.credentialReady), [true, complete, complete, true, true]);
+    assert.deepEqual(overview.providers.map((provider) => provider.apiKeyEnv),
+      [refs[0].name, refs[1].name, refs[2].name, refs[0].name, "ACME_TEST_KEY"]);
+    const checks = report.checks.filter((check) => check.id.startsWith("credential-ref-"));
+    assert.equal(new Set(checks.map((check) => check.id)).size, 4);
+    assert.deepEqual(checks.map((check) => check.level), complete ? ["ok", "ok", "ok", "ok"] : ["ok", "fail", "fail", "ok"]);
+    assert.equal(report.summary.blocking, !complete);
+    assert.equal(cli.exitCode, complete ? 0 : 1);
+  }
+});
+
+test("credentials records reject malformed entries without exposing keys, fields or values", async (t) => {
+  const doctor = await loadDoctor();
+  const box = makeSandbox(t);
+  const options = {
+    dshHome: box.dshHome, profile: PROFILE, binary: makeFakePackageDsh(box.root).link,
+    runner: makeHealthyRunner(), checkBundledPaseo: false,
+  };
+  const service = new DiagnosticsService(options);
+  for (const [records, valid] of [
+    ["null", true], ["{}", true],
+    ["{scope/id: {kind: api-key, key: RECORD_MARKER, env: {KEY: RECORD_MARKER}}}", true],
+    ["{scope/id: {kind: api-key}, scope/another: {kind: grant, payload: [null, {nested: true}]}}", true],
+    ["[]", false], ["RECORD_MARKER", false], ["{RECORD_MARKER: {kind: api-key}}", false],
+    ["{scope/id: RECORD_MARKER}", false], ["{scope/id: {kind: RECORD_MARKER}}", false],
+    ["{scope/id: {kind: api-key, key: 12}}", false], ["{scope/id: {kind: api-key, env: {INVALID.NAME: RECORD_MARKER}}}", false],
+    ["{scope/id: {kind: api-key, env: {KEY: ''}}}", false], ["{scope/id: {kind: grant}}", false],
+    ["{scope/id: {kind: grant, payload: null, RECORD_MARKER: true}}", false],
+    ["{scope/id: {kind: grant, payload: [.inf]}}", false], ["{scope/id: {kind: grant, payload: &cycle [*cycle]}}", false],
+  ]) {
+    fs.writeFileSync(box.credPath, `${VALID_CREDS}records: ${records}\n`);
+    const overview = diagnosticsOverviewSchema.parse(await service.overview());
+    const report = doctorReportSchema.parse(await service.runDoctor());
+    const cli = captureCliRun(doctor.runDoctor, options);
+    assert.doesNotMatch(JSON.stringify([overview, report, cli]), /RECORD_MARKER|scope\/id|INVALID\.NAME/);
+    assert.equal(overview.credentials.status, valid ? "ready" : "invalid-contract", records);
+    assert.equal(overview.hasIssues, !valid);
+    assert.equal(report.summary.blocking, !valid);
+    assert.equal(cli.exitCode, valid ? 0 : 1);
+    if (!valid) assert.match(cli.stdout, /credentials records/);
+  }
+  service.dispose();
+});
+
 test("credentials file permissions reject group/other readable modes on POSIX", async (t) => {
   if (process.platform === "win32") return;
 
@@ -665,6 +771,78 @@ test("fast overview avoids slow subprocesses, caches wrapper version, and full d
 
 // ---- 6. Single-flight concurrency & timeout behavior -----------------------
 
+test("DSH wrapper failure, empty output, malformed output and skipped probes stay distinguishable", async (t) => {
+  const box = makeSandbox(t);
+  const wrapper = makeFakeWrapperDsh(box.root, 'case "$MODE" in fail) exit 1;; empty) exit 0;; bad) echo INVALID_MARKER;; *) echo 0.2.2;; esac');
+  const env = { PATH: wrapper.binDir, MODE: "ok" };
+  const options = { dshHome: box.dshHome, profile: PROFILE, binary: wrapper.bin, env };
+  const service = new DiagnosticsService(options);
+  for (const [mode, reason] of [["fail", /failed/], ["empty", /empty/], ["bad", /parse/]]) {
+    assert.equal((await service.overview()).hasIssues, false);
+    env.MODE = mode;
+    for (const refreshVersion of [true, false]) {
+      const overview = diagnosticsOverviewSchema.parse(await service.overview({ refreshVersion }));
+      assert.equal(overview.hasIssues, true);
+      assert.match(overview.dsh.error, reason);
+      assert.equal(overview.dsh.cached, false);
+      assert.equal(overview.dsh.version, undefined);
+      assert.doesNotMatch(JSON.stringify(overview), /INVALID_MARKER/);
+    }
+    env.MODE = "ok";
+    assert.equal((await service.overview()).dsh.versionOk, true);
+  }
+  service.dispose();
+  const skipped = new DiagnosticsService({ ...options, probeVersionOnCacheMiss: false });
+  const overview = await skipped.overview();
+  assert.equal(overview.hasIssues, true);
+  assert.match(overview.dsh.error, /not checked/);
+  skipped.dispose();
+});
+
+test("failed full doctor probe evicts a previously healthy version", async (t) => {
+  const box = makeSandbox(t);
+  const wrapper = makeFakeWrapperDsh(box.root, "exit 1");
+  const runner = makeHealthyRunner();
+  const service = new DiagnosticsService({
+    dshHome: box.dshHome, profile: PROFILE, binary: wrapper.bin, runner, checkBundledPaseo: false,
+  });
+  assert.equal((await service.overview()).hasIssues, false);
+  runner.exec = () => undefined;
+  assert.equal((await service.runDoctor()).ok, false);
+  assert.equal((await service.overview()).hasIssues, true);
+  runner.exec = () => { throw new Error("INVALID_MARKER"); };
+  assert.match((await service.overview()).dsh.error, /failed/);
+  service.dispose();
+});
+
+test("a cleared in-flight probe cannot restore stale health after a failed refresh", async (t) => {
+  const box = makeSandbox(t);
+  const wrapper = makeFakeWrapperDsh(box.root, "exit 1");
+  let finishFirst;
+  let started;
+  const startedProbe = new Promise((resolve) => { started = resolve; });
+  let calls = 0;
+  const service = new DiagnosticsService({
+    dshHome: box.dshHome, profile: PROFILE, binary: wrapper.bin,
+    runner: {
+      exec() {
+        calls += 1;
+        if (calls !== 1) return undefined;
+        started();
+        return new Promise((resolve) => { finishFirst = resolve; });
+      },
+    },
+  });
+  const pending = service.overview();
+  await startedProbe;
+  service.clearVersionCache();
+  assert.equal((await service.overview({ refreshVersion: true })).hasIssues, true);
+  finishFirst("0.2.2");
+  await pending;
+  assert.equal((await service.overview()).hasIssues, true);
+  service.dispose();
+});
+
 test("runDoctor enforces single-flight mutex for concurrent callers", async (t) => {
   const box = makeSandbox(t);
   const dshPkg = makeFakePackageDsh(box.root);
@@ -684,7 +862,7 @@ test("runDoctor enforces single-flight mutex for concurrent callers", async (t) 
     runner: {
       async exec(cmd, args) {
         if (args.includes("--version") && String(cmd).includes("dsh")) return "0.2.2-rc.5";
-        if (args.includes("--version")) return "0.17.4";
+        if (args.includes("--version")) return "0.21.2";
         if (args[0] === "plugin" && args[1] === "ls") return "dsh-paseo  0.2.16  running\n";
         return undefined;
       },
@@ -750,7 +928,7 @@ test("runDoctor times out cleanly on hung runner and releases mutex for recovery
     runner: {
       async exec(cmd, args) {
         if (args.includes("--version") && String(cmd).includes("dsh")) return "0.2.2-rc.5";
-        if (args.includes("--version")) return "0.17.4";
+        if (args.includes("--version")) return "0.21.2";
         if (args[0] === "plugin" && args[1] === "ls") return "dsh-paseo  0.2.16  running\n";
         return undefined;
       },
@@ -811,7 +989,7 @@ test("runDoctor kills a real hanging --dump-config subprocess within timeout", a
     fakePaseo,
     [
       `#!${process.execPath}`,
-      'if (process.argv.includes("--version")) { console.log("0.17.4"); process.exit(0); }',
+      'if (process.argv.includes("--version")) { console.log("0.21.2"); process.exit(0); }',
       'if (process.argv[2] === "plugin" && process.argv[3] === "ls") { console.log("dsh-paseo  0.2.16  running"); process.exit(0); }',
       "process.exit(1);",
       "",
@@ -983,7 +1161,7 @@ test("bundled DiagnosticsService runs from isolated /tmp with zero lib/doctor.mj
     fakePaseo,
     [
       `#!${process.execPath}`,
-      'if (process.argv.includes("--version")) { console.log("0.17.4"); process.exit(0); }',
+      'if (process.argv.includes("--version")) { console.log("0.21.2"); process.exit(0); }',
       'if (process.argv[2] === "plugin" && process.argv[3] === "ls") { console.log("dsh-paseo  running  yes"); process.exit(0); }',
       "process.exit(1);",
       "",
@@ -1145,6 +1323,18 @@ test("eval-wrapped Paseo bundle shape (import.meta.url === undefined, no __dirna
   service.dispose();
 });
 
+test("URL host redaction matches the shared doctor implementation", async () => {
+  const doctor = await loadDoctor();
+  for (const [raw, expected] of [
+    ["https://user:pass@example.invalid:9443/x?token=abc#frag", "https://example.invalid:9443"],
+    [" http://[::1]:1234/path ", "http://[::1]:1234"], ["ftp://example.invalid", undefined],
+    ["not a URL", undefined], ["", undefined], [null, undefined],
+  ]) {
+    assert.equal(redactBaseUrlHost(raw), expected);
+    assert.equal(redactBaseUrlHost(raw), doctor.redactBaseUrlHost(raw));
+  }
+});
+
 test("options.doctorModule and options.doctorModulePath overrides remain supported", async (t) => {
   const box = makeSandbox(t);
   const dshPkg = makeFakePackageDsh(box.root, "0.2.2-rc.5");
@@ -1202,4 +1392,15 @@ test("options.doctorModule and options.doctorModulePath overrides remain support
   assert.equal(badReport.ok, false);
   assert.match(badReport.error ?? "", /could not locate doctor module/);
   badService.dispose();
+
+  const invalidPath = path.join(box.root, "invalid.mjs");
+  fs.writeFileSync(invalidPath, "export default {};\n");
+  for (const override of [{ doctorModulePath: invalidPath }, { doctorModule: {} }]) {
+    const invalid = new DiagnosticsService(override);
+    await assert.rejects(() => invalid.overview(), /doctor module/);
+    const report = doctorReportSchema.parse(await invalid.runDoctor());
+    assert.equal(report.ok, false);
+    assert.equal(report.checks[0].id, "doctor-loader");
+    invalid.dispose();
+  }
 });

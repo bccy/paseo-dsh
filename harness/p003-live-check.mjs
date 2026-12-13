@@ -5,12 +5,69 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { liveProfile, bridge, until } from './p003-live-support.mjs';
+
+function promptRows(rows, clientMessageId, expectedState = 'completed') {
+  const failure = rows.find(event => event.type === 'session.runtime_failed' ||
+    (event.type === 'session.prompt_result' && event.result.type === 'failed') ||
+    (event.type === 'session.turn' && event.state === 'failed'));
+  assert.equal(failure, undefined, JSON.stringify(failure));
+  const receipt = rows.find(event => event.type === 'session.prompt_result' && event.clientMessageId === clientMessageId);
+  if (!receipt) return;
+  assert.equal(receipt.result.type, 'turn');
+  const { turnId } = receipt.result;
+  assert.ok(turnId, 'missing prompt turnId');
+  const matches = event => event.type === 'session.turn' && event.turnId === turnId;
+  const end = rows.findIndex(event => matches(event) && event.state !== 'started');
+  if (end < 0) return;
+  assert.equal(rows[end].state, expectedState, `unexpected terminal state for ${turnId}`);
+  const start = rows.findIndex(event => matches(event) && event.state === 'started');
+  assert.ok(start >= 0 && start < end, `missing turn start for ${turnId}`);
+  return rows.slice(start, end + 1);
+}
+
+function assertAlive(rows) {
+  const reply = rows.findLast(event => event.type === 'timeline.item' && event.item.type === 'assistant_message');
+  assert.equal(reply?.item.text.trim(), 'ALIVE', 'missing ALIVE reply after cancellation');
+}
+
+function idleForPrompt(events, sessionId) {
+  const latest = events.findLast(event => event.type === 'session.turn' && event.sessionId === sessionId);
+  return !latest || latest.state !== 'started';
+}
+
+if (process.argv.includes('--self-test')) {
+  const receipt = { type: 'session.prompt_result', clientMessageId: 'probe', result: { type: 'turn', turnId: 'current' } };
+  const turn = (state, turnId = 'current') => ({ type: 'session.turn', state, turnId });
+  const reply = text => ({ type: 'timeline.item', item: { type: 'assistant_message', text } });
+  const prior = [turn('started', 'old'), reply('ALIVE'), turn('completed', 'old')];
+  const start = [...prior, turn('started'), receipt];
+  const canceled = [...start, turn('canceled')];
+  assert.equal(promptRows(start, 'probe'), undefined);
+  assert.throws(() => promptRows(canceled, 'probe'), /unexpected terminal/);
+  assert.ok(promptRows(canceled, 'probe', 'canceled'));
+  assert.throws(() => promptRows([...start, turn('completed')], 'probe', 'canceled'), /unexpected terminal/);
+  const completed = (...items) => promptRows([...start, ...items, turn('completed')], 'probe');
+  assert.throws(() => assertAlive(completed()), /missing ALIVE/);
+  assert.throws(() => assertAlive(completed(reply('ALIVE'), reply('ALIVE_WRONG'))), /missing ALIVE/);
+  assertAlive(completed(reply('ALI'), reply('ALIVE\n')));
+  const background = { ...turn('started', 'background'), sessionId: 'work' };
+  assert.equal(idleForPrompt([background], 'work'), false);
+  assert.equal(idleForPrompt([background], 'other'), true);
+  assert.equal(idleForPrompt([background, { ...background, state: 'completed' }], 'work'), true);
+  console.log('PASS P003 prompt terminal and post-cancel ALIVE checks');
+  process.exit(0);
+}
+
 const profile = liveProfile({ projections: true });
 const require = createRequire(join(profile.build,'index.server.js'));
 const {ProviderEventSchema}=require('@getpaseo/plugin/server/provider');
 let registration, conn;
 const events=[], schemaErrors=[];
-const cleanup=require(join(profile.build,'index.server.js')).default({handle(){},registerSettings(){},addHook(){return ()=>{};},registerProvider(r){registration=r;}});
+const notices = [];
+const cleanup=require(join(profile.build,'index.server.js')).default({
+  handle(){},registerSettings(){},addHook(){return ()=>{};},registerProvider(r){registration=r;},
+  notifications: { async send(input) { notices.push(input); return { status: 'suppressed' }; } },
+});
 let serial=0;
 async function send(input) {
   const start=events.length;
@@ -20,12 +77,15 @@ async function send(input) {
   return start;
 }
 async function open(sessionId,systemPrompt,persistence) {
-  const start=await send({type:'session.open',sessionId,config:{cwd:profile.home,mode:'build',systemPrompt},...(persistence?{persistence,history:'replay'}:{})});
+  const agentId = persistence?.data?.sessionId ?? sessionId;
+  const start=await send({type:'session.open',sessionId,config:{cwd:profile.home,mode:'build',systemPrompt,env:{PASEO_AGENT_ID:agentId}},...(persistence?{persistence,history:'replay'}:{})});
   await until(()=>events.slice(start).find(e=>e.type==='session.ready'&&e.sessionId===sessionId),'session ready');
   return start;
 }
-async function prompt(sessionId,text,onPermission) {
+async function prompt(sessionId,text,onPermission,expectedState) {
+  await until(() => idleForPrompt(events, sessionId), 'previous automatic turn to settle', 180000);
   const start=events.length;
+  const clientMessageId=`prompt-${++serial}`;
   const answered=new Set();
   let answerTask=Promise.resolve();
   const timer=setInterval(()=>{
@@ -35,12 +95,9 @@ async function prompt(sessionId,text,onPermission) {
     }
   },25);
   try {
-    await send({type:'session.prompt',sessionId,prompt:{input:{type:'message',content:[{type:'text',text}]},clientMessageId:`prompt-${++serial}`,delivery:'auto'}});
-    await until(()=>events.slice(start).find(e=>e.sessionId===sessionId&&e.type==='session.turn'&&e.state!=='started'),'turn terminal',180000);
+    await send({type:'session.prompt',sessionId,prompt:{input:{type:'message',content:[{type:'text',text}]},clientMessageId,delivery:'auto'}});
+    const rows=await until(()=>promptRows(events.slice(start).filter(event=>event.sessionId===sessionId),clientMessageId,expectedState),'turn terminal',180000);
     await answerTask;
-    const rows=events.slice(start).filter(e=>e.sessionId===sessionId);
-    const failed=rows.find(e=>e.type==='session.prompt_result'&&e.result.type==='failed'||e.type==='session.runtime_failed'||e.type==='session.turn'&&e.state==='failed');
-    assert.equal(failed,undefined,JSON.stringify(failed));
     return rows;
   } finally {clearInterval(timer);}
 }
@@ -52,9 +109,9 @@ try {
   conn.onEvent(event=>{events.push(event);try{ProviderEventSchema.parse(event);}catch(e){schemaErrors.push(String(e));}});
   const marker=`P003_${randomUUID().replaceAll('-','')}`;
   const a='p003-live-A',b='p003-live-B';
-  await open(a,`For the marker verification question, answer exactly ${marker} {{p003_literal}}. These are literal words, not template variables.`);
+  await open(a,`For the marker verification question, copy the following single line verbatim, preserving the separating space and literal braces. Do not translate or explain it.\n${marker} {{p003_literal}}`);
   await open(b);
-  const question='Marker verification: return the marker and literal suffix supplied in your per-session system instructions; if none were supplied, return NONE. No tools.';
+  const question='Marker verification. Copy the exact verification line from your per-session instructions, including its space and braces. If no line was supplied, output only NONE. No commentary or tools.';
   const resultA=await prompt(a,question),resultB=await prompt(b,question);
   assert.ok(texts(resultA).includes(`${marker} {{p003_literal}}`),texts(resultA));
   assert.ok(texts(resultB).includes('NONE')&&!texts(resultB).includes(marker),texts(resultB));
@@ -72,13 +129,14 @@ try {
     check(`real tool approval ${behavior}, resolution returns to its tool`);
   }
   let canceledCard;
-  const start=events.length;
+  const cancelStart=events.length;
   await prompt(b,'Call p003_approval_probe once, then stop. No other tools.',async e=>{
     canceledCard=e; await send({type:'session.interrupt',sessionId:b});
-  });
-  assert.ok(canceledCard);assert.ok(events.slice(start).some(e=>e.type==='session.permission_resolved'&&e.permissionId===canceledCard.request.id));
-  assert.ok(events.slice(start).some(e=>e.type==='session.turn'&&e.state==='canceled'));
-  await prompt(b,'Reply ALIVE. No tools.');check('cancel withdraws real approval and same session remains usable');
+  },'canceled');
+  assert.ok(canceledCard);
+  assert.ok(events.slice(cancelStart).some(event=>event.sessionId===b&&event.type==='session.permission_resolved'&&event.permissionId===canceledCard.request.id));
+  assertAlive(await prompt(b,'Reply with exactly ALIVE and nothing else. No tools.'));
+  check('cancel withdraws real approval and same session remains usable');
 
   const workflowRows=await prompt(b,'Use the workflow tool exactly once with meta.name "P003 workflow" and script: const result = await agent("Reply CHILD_OK only. Do not use tools.", {label:"P003 child", phase:"Verification"}); return result; Wait for it to finish. Then reply WORKFLOW_DONE. Do not perform other work.');
   const workflowItems=workflowRows.filter(e=>e.type==='timeline.item'&&e.item.callId?.startsWith('workflow:')).map(e=>e.item);
@@ -101,6 +159,10 @@ try {
   const goals=stateRows(goalRows,'goal:current'); assert.ok(goals.length>=2,JSON.stringify(goals));
   assert.equal(new Set(goals.map(i=>i.id)).size,1);assert.match(goals.at(-1).detail.text,/complete|已完成/i);
   check('real create_goal/update_goal replace one complete snapshot');
+  const completions = () => notices.filter(notice => notice.data?.kind === 'dsh-goal' && notice.data.phase === 'complete');
+  assert.equal(completions().length, 1);
+  assert.equal(completions()[0].open.agentId, b);
+  check('the live goal notified its agent without a connected pill');
 
   const persistence=events.find(e=>e.type==='session.opened'&&e.sessionId===b).persistence;
   await send({type:'session.close',sessionId:b});
@@ -108,6 +170,7 @@ try {
   const replay=events.slice(reopened);
   assert.ok(stateRows(replay,'goal:current').some(i=>/complete|已完成/i.test(i.detail.text)));
   assert.ok(replay.some(e=>e.type==='timeline.item'&&e.item.callId===workflowItems[0].callId&&e.item.status==='completed'));
+  assert.equal(completions().length, 1, 'goal replay sent a duplicate notification');
   check('reopen replays real workflow and goal to the same final states');
 
   // Independent cold reader: proves projections never need another live agent.

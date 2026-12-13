@@ -163,10 +163,10 @@ function sumAll(values: readonly (number | null)[]): number | null {
 }
 
 function sumTokens(steps: readonly MeasuredStep[]): MeasuredTokens | null {
-  const withUsage = steps.filter((step): step is MeasuredStep & { tokens: MeasuredTokens } => step.tokens !== null);
-  if (withUsage.length === 0) return null;
+  if (steps.length === 0) return null;
   const total: MeasuredTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  for (const step of withUsage) {
+  for (const step of steps) {
+    if (!step.tokens) return null;
     total.input += step.tokens.input;
     total.output += step.tokens.output;
     total.cacheRead += step.tokens.cacheRead;

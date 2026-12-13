@@ -42,6 +42,7 @@ import { useEffect, useRef, useState } from "react";
 import { teamSnapshot, isTerminalTeamErrorCode, type TeamAnswer, type TeamView } from "../shared/team";
 import { TEAM_SEEN_METADATA_KEY } from "../shared/pill-metadata";
 import { createAgentSubscriptions, createPillObserver, type PillObserver } from "./agent-subscriptions";
+import { observeAgentDirectory } from "./agent-directory";
 import { localeText } from "./locale";
 import { CornerRingIcon } from "./corner-ring";
 import { createSeenCloseGate } from "./seen-close-gate";
@@ -149,9 +150,6 @@ export function makeTeamPopover(store: TeamStore, agentId: string, onClosed: (te
   }
   return TeamPopover;
 }
-
-/** The daemon's page limit for the agent directory. */
-const AGENT_DIRECTORY_PAGE_SIZE = 200;
 
 /** One agent's registration and the state its last `update` published. */
 interface PillEntry {
@@ -270,10 +268,6 @@ export function contributeTeamPill(client: PluginClientContext, observer?: PillO
         onEnd(error instanceof Error ? error : new Error(String(error)));
       });
     },
-    listAgentPage: async (cursor) => {
-      const page = await client.paseo.agents.list({ filter: { includeBackground: true }, page: { limit: AGENT_DIRECTORY_PAGE_SIZE, cursor }, signal: lifetime.signal });
-      return { entries: page.entries, pageInfo: page.pageInfo };
-    },
     addAgent: (agent) => {
       const text = localeText().team;
       // The durable "seen" value arrives with the agent; taking it before the
@@ -365,37 +359,11 @@ export function contributeTeamPill(client: PluginClientContext, observer?: PillO
     publishOnTransientError: false,
   });
 
-  // Background agents contribute running workspace badges through these streams.
-  void client.paseo.agents
-    .list({ filter: { includeBackground: true }, subscribe: {}, signal: lifetime.signal })
-    .then(({ subscription }) => {
-      subscription.subscribe({
-        snapshot: (page) => {
-          void subscriptions.applySnapshot(page);
-        },
-        update: (message) => {
-          if (message.type !== "agent_update") return;
-          const update = message.payload;
-          if (update.kind === "upsert") {
-            // Also the channel the "seen" key arrives on: `updateAgent`
-            // re-presents the pill when the metadata says something changed.
-            subscriptions.upsert(update.agent);
-            return;
-          }
-          subscriptions.drop(update.agentId);
-        },
-      });
-      return undefined;
-    })
-    .catch((error) => {
-      if (!lifetime.signal.aborted) {
-        console.error(`[dsh-paseo] team pill could not observe agents: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    });
+  const release = observeAgentDirectory(client.paseo, subscriptions);
 
   return () => {
     lifetime.abort();
-    subscriptions.dispose();
+    release();
     seen.dispose();
   };
 }

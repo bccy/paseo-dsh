@@ -14,7 +14,7 @@ const { resolvePluginBuild } = require("./plugin-build.cjs");
 const build = resolvePluginBuild(process.argv[2], ".dbg-pill-contribution");
 let effects;
 const react = {
-  useState: value => [typeof value === "function" ? value() : value, () => {}],
+  useState: value => [typeof value === "function" ? value() : value, next => react.onState?.(next)],
   useRef: value => ({ current: value }),
   useEffect: callback => effects.push(callback),
   useLayoutEffect: callback => effects.push(callback),
@@ -44,9 +44,10 @@ const provider = require(path.join(build, "shared/provider.js")).PROVIDER_ID;
 let checks = 0;
 const check = (label, actual, expected) => { checks++; assert.deepEqual(actual, expected, label); };
 const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
-function makeHost(kind, observer) {
+function makeHost(kind, observer, bootstrapErrors = []) {
   const registrations = [], streams = [], writes = [], errors = [], directoryRequests = [];
-  let directory, directoryOptions, nextPageAgents = [], failUpdate = false, failWrite = false;
+  const directories = new Set();
+  let directoryOptions, nextPageAgents = [], failUpdate = false, failWrite = false;
   // Match the host's opt-in background visibility on both subscription and pages.
   const entries = (agents, options) => agents
     .filter(agent => !agent.background || options?.filter?.includeBackground === true)
@@ -63,8 +64,9 @@ function makeHost(kind, observer) {
       list: async options => {
         directoryRequests.push(options);
         if (options.subscribe) {
+          if (bootstrapErrors.length) throw bootstrapErrors.shift();
           directoryOptions = options;
-          return { subscription: { subscribe: value => { directory = value; } } };
+          return { subscription: { subscribe: value => { directories.add(value); return () => directories.delete(value); } } };
         }
         return { entries: entries(nextPageAgents, options), pageInfo: { hasMore: false, nextCursor: null } };
       },
@@ -74,17 +76,18 @@ function makeHost(kind, observer) {
   const cleanup = contributions[kind](client, observer);
   const agent = { id: "agent-a", workspaceId: "workspace-a", provider, status: "idle", background: true };
   return {
-    registrations, streams, writes, errors, directoryRequests, cleanup, agent,
+    registrations, streams, writes, errors, directoryRequests, cleanup, agent, client,
+    remove() { for (const directory of directories) directory.update({ type: "agent_update", payload: { kind: "remove", agentId: agent.id } }); },
     setFailUpdate(value) { failUpdate = value; },
     setFailWrite(value) { failWrite = value; },
     snapshot(metadata = {}, pageAgents = []) {
       nextPageAgents = pageAgents;
-      directory.snapshot({ entries: entries([{ ...agent, metadata }], directoryOptions),
+      for (const directory of directories) directory.snapshot({ entries: entries([{ ...agent, metadata }], directoryOptions),
         pageInfo: { hasMore: pageAgents.length > 0, nextCursor: pageAgents.length > 0 ? "next-page" : null } });
     },
     upsert(metadata = {}) {
       for (const entry of entries([{ ...agent, metadata }], directoryOptions)) {
-        directory.update({ type: "agent_update", payload: { kind: "upsert", agent: entry.agent } });
+        for (const directory of directories) directory.update({ type: "agent_update", payload: { kind: "upsert", agent: entry.agent } });
       }
     },
     push(answer) { streams.at(-1).onAnswer(answer); },
@@ -110,6 +113,127 @@ const value = (kind, id) => kind === "goal" ? goal(id) : team(id);
 const key = (kind, item) => kind === "goal" ? `${item.id}:${item.revision}` : teamAllDoneKey(item);
 const answer = (kind, item) => ({ available: true, [kind]: item });
 async function main() {
+  {
+    const host = makeHost("jobs"); await flush(); host.snapshot();
+    host.push(answer("jobs", [{ id: "stop", status: "running", canStop: true, label: "test", startedAt: 1 }]));
+    const requests = [], timers = new Map(), updates = [];
+    host.client.rpc = () => new Promise((resolve, reject) => requests.push({ resolve, reject }));
+    const originalTimeout = global.setTimeout, originalClear = global.clearTimeout, originalNow = Date.now;
+    let now = 0;
+    global.setTimeout = (callback, delay) => { assert.equal(delay, 5000); timers.set(callback, now + delay); return callback; };
+    global.clearTimeout = callback => timers.delete(callback);
+    Date.now = () => now;
+    react.onState = state => { if (state?.stop) updates.push(state.stop); };
+    const findButton = node => {
+      if (Array.isArray(node)) return node.map(findButton).find(Boolean);
+      if (!node?.props) return undefined;
+      return node.props.stop?.onPress ?? findButton(node.props.children);
+    };
+    try {
+      effects = [];
+      const press = findButton(host.current.behavior.Content({ theme: { colors: {} }, layout: { compact: false, platform: "web" } }));
+      const cleanup = effects.map(effect => effect()).filter(Boolean);
+      press(); now += 5000; timers.keys().next().value();
+      check("stop window restores the button", updates.at(-1).note.kind, "timeout");
+      press(); requests[0].reject(new Error("stale refusal")); await flush();
+      check("late rejection cannot cancel a second attempt", [updates.at(-1).pending, timers.size], [true, 1]);
+      now += 5001; requests[1].resolve({ ok: true }); await flush();
+      check("deadline also wins when timer dispatch is delayed", [updates.at(-1).note.kind, timers.size], ["timeout", 0]);
+      press(); now += 5000; timers.keys().next().value(); press();
+      requests[2].resolve({ ok: false, error: { message: "old refusal" } }); await flush();
+      check("old refusal cannot replace a newer request", [updates.at(-1).pending, timers.size], [true, 1]);
+      requests[3].resolve({ ok: true }); await flush();
+      check("a timely success retains its timer until the push", [updates.at(-1).pending, timers.size], [true, 1]);
+      for (const unmount of cleanup) unmount();
+      check("unmount releases the current timer", timers.size, 0);
+    } finally {
+      delete react.onState;
+      global.setTimeout = originalTimeout; global.clearTimeout = originalClear; Date.now = originalNow;
+      host.cleanup();
+    }
+  }
+  for (const order of [[0, 1, 2], [1, 2, 0], [2, 0, 1]]) {
+    const store = createWorkspaceStatusStore();
+    const host = makeHost("jobs", store.observer("jobs"));
+    const release = [host.cleanup, contributions.goal(host.client, store.observer("goal")), contributions.team(host.client, store.observer("team"))];
+    await flush();
+    host.snapshot({}, [{ ...host.agent, id: "second" }]);
+    await flush();
+    const counts = () => [true, false].map(subscribed => host.directoryRequests.filter(request => !!request.subscribe === subscribed).length);
+    console.log(JSON.stringify({ directoryRequests: counts() }));
+    check("one subscription, one page read", counts(), [1, 1]);
+    check("all three consumers see both pages", host.streams.length, 6);
+    for (const stream of host.streams) {
+      const kind = stream.contract.name.split(".")[0];
+      const data = kind === "goal" ? { ...goal("live"), phase: "active", activation: "armed" }
+        : kind === "team" ? { enabled: true, members: [{ role: "member", running: true }], tasks: [] }
+        : [{ id: "live", status: "running", createdAt: 1 }];
+      stream.onAnswer(answer(kind, data));
+    }
+    check("every badge sees both pages", Object.values(store.getSnapshot(host.agent.workspaceId)).map(value => value?.counts.info), [2, 2, 2]);
+    host.snapshot({}, [{ ...host.agent, id: "second" }]);
+    await flush();
+    check("reconnect reads the cursor afresh once", counts(), [1, 2]);
+    check("reconnect reuses existing streams", host.streams.length, 6);
+    for (const [index, consumer] of order.entries()) {
+      release[consumer]();
+      check("only the final release aborts the directory", host.directoryRequests[0].signal.aborted, index === 2);
+      check("only released pill streams stop", host.streams.filter(stream => !stream.options.signal.aborted).length, 4 - index * 2);
+    }
+    store.dispose();
+  }
+  {
+    const originalTimeout = global.setTimeout, originalClear = global.clearTimeout;
+    const timers = new Map();
+    global.setTimeout = (callback, delay) => { timers.set(callback, delay); return callback; };
+    global.clearTimeout = callback => timers.delete(callback);
+    try {
+      const store = createWorkspaceStatusStore();
+      const host = makeHost("goal", store.observer("goal"), [new Error("temporary"), new Error("temporary")]);
+      const disposeTeam = contributions.team(host.client, store.observer("team"));
+      const disposeJobs = contributions.jobs(host.client, store.observer("jobs"));
+      await flush();
+      let previous = 0;
+      for (const attempt of [1, 2]) {
+        check("one bootstrap retry for all consumers", timers.size, 1);
+        check("no parallel bootstrap requests", host.directoryRequests.length, attempt);
+        const [[retry, delay]] = timers;
+        assert.ok(delay > previous && delay <= 30000);
+        previous = delay;
+        timers.delete(retry); retry(); await flush();
+      }
+      host.snapshot();
+      check("all three recover", host.streams.length, 3);
+      for (const stream of host.streams) {
+        const kind = stream.contract.name.split(".")[0];
+        const data = kind === "goal" ? { ...goal("recovered"), phase: "active", activation: "armed" }
+          : kind === "team" ? { enabled: true, members: [{ role: "member", running: true }], tasks: [] }
+          : [{ id: "recovered", status: "running", startedAt: 1 }];
+        stream.onAnswer(answer(kind, data));
+      }
+      check("all three badges recover with the real streams", Object.values(store.getSnapshot(host.agent.workspaceId)).map(value => value?.counts.info), [1, 1, 1]);
+      check("no poll after success", timers.size, 0);
+      host.cleanup(); disposeTeam(); disposeJobs(); store.dispose();
+      for (const error of [Object.assign(new Error("refused"), { code: "access_denied" }), new Error("Update the host to use background workspaces.")]) {
+        const denied = makeHost("team", undefined, [error]); await flush();
+        check("a permanent refusal is not retried", timers.size, 0);
+        denied.cleanup();
+      }
+      const offline = makeHost("jobs", undefined, [new Error("offline")]); await flush();
+      check("temporary failure schedules a retry", timers.size, 1);
+      offline.cleanup();
+      check("final disposal cancels bootstrap", timers.size, 0);
+    } finally { global.setTimeout = originalTimeout; global.clearTimeout = originalClear; }
+  }
+  {
+    const host = makeHost("jobs"); await flush(); host.snapshot();
+    const push = status => host.push(answer("jobs", [{ id: "reused", status, description: "test", createdAt: 1 }]));
+    push("completed"); host.end(); host.snapshot(); push("running");
+    check("reconnect preserves settlement", host.current.visible, false);
+    host.remove(); host.upsert(); push("running");
+    check("final removal forgets the old settlement", host.current.visible, true);
+    host.cleanup();
+  }
   for (const kind of ["goal", "team", "jobs"]) {
     const store = createWorkspaceStatusStore();
     const h = makeHost(kind, store.observer(kind));

@@ -445,9 +445,9 @@ export function apply(ctx, config = {}) {
    */
   ctx.effect(() => () => Promise.allSettled([...clients.values()].map((client) => client.dispose?.())));
 
-  const listOneServer = async (server, query, signal) => {
+  const listOneServer = async (server, query, signal, refresh) => {
     const client = clientFor(server);
-    const all = await client.listTools({ signal });
+    const all = await client.listTools({ signal, refresh });
     // Browser tools are registered whether or not a host is attached, so prove
     // the host before promising them: an unreachable listing is cheap to learn
     // here and expensive to discover as a failed model turn. Paseo answers the
@@ -498,6 +498,7 @@ export function apply(ctx, config = {}) {
     parameters: {
       server: { type: 'string', description: 'Server name; omit to list across all configured servers.' },
       query: { type: 'string', description: 'Case-insensitive substring matched against tool name and description.' },
+      refresh: { type: 'boolean', description: 'Fetch a fresh tool catalog from the selected server or servers.' },
     },
     output: {
       schema: {
@@ -554,32 +555,45 @@ export function apply(ctx, config = {}) {
       const signal = exec?.signal;
       if (signal?.aborted) throw new Error('mcp: mcp_list_tools canceled');
       const query = String(args.query ?? '').trim().toLowerCase();
+      const refresh = args.refresh === true;
       const requested = typeof args.server === 'string' ? args.server.trim() : args.server;
       if ((requested !== undefined && requested !== null && requested !== '') || serverNames.length === 1) {
         const server = serverFor(requested);
-        return listOneServer(server, query, signal);
+        return listOneServer(server, query, signal, refresh);
       }
+      const listings = new Array(serverNames.length);
+      let next = 0;
+      const worker = async () => {
+        while (next < serverNames.length) {
+          if (signal?.aborted) throw new Error('mcp: mcp_list_tools canceled');
+          const index = next++;
+          try {
+            listings[index] = await listOneServer(serverNames[index], query, signal, refresh);
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            listings[index] = { server: serverNames[index], error: error instanceof Error ? error.message : String(error) };
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, serverNames.length) }, worker));
+      if (signal?.aborted) throw new Error('mcp: mcp_list_tools canceled');
       let total = 0;
       let succeeded = 0;
       const tools = [];
       const unavailable = [];
       const errors = [];
-      for (const name of serverNames) {
-        if (signal?.aborted) throw new Error('mcp: mcp_list_tools canceled');
-        try {
-          const listing = await listOneServer(name, query, signal);
-          succeeded += 1;
-          total += listing.total;
-          for (const tool of listing.tools) {
-            tools.push({ server: name, name: tool.name, description: tool.description });
-          }
-          for (const item of listing.unavailable) {
-            unavailable.push(`${name}/${item}`);
-          }
-        } catch (error) {
-          if (signal?.aborted) throw error;
-          const message = error instanceof Error ? error.message : String(error);
-          errors.push({ server: name, error: message });
+      for (const listing of listings) {
+        if (listing.error !== undefined) {
+          errors.push(listing);
+          continue;
+        }
+        succeeded += 1;
+        total += listing.total;
+        for (const tool of listing.tools) {
+          tools.push({ server: listing.server, name: tool.name, description: tool.description });
+        }
+        for (const item of listing.unavailable) {
+          unavailable.push(`${listing.server}/${item}`);
         }
       }
       if (succeeded === 0) {

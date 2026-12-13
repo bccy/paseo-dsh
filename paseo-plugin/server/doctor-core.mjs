@@ -33,13 +33,7 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveDshCommand } from "./dsh-command.mjs";
 
-/**
- * This build requires Paseo >= 0.16.0 and uses the stable workspace row badge
- * API (dev/test SDK version follows `paseo-plugin/package.json`). A beta
- * whose core digits are 0.16.0 does not satisfy the package/manifest >=0.16.0
- * floor. App and daemon versions can differ; the client guards its badge API.
- */
-export const MINIMUM_PASEO = "0.16.0";
+export const MINIMUM_PASEO = "0.19.0";
 
 /**
  * The DSH compatibility floor; the latest tracked runtime is `0.2.2-rc.3`.
@@ -547,6 +541,37 @@ function isFlatLayout(text, root) {
   return true;
 }
 
+function isMapping(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isJsonPayload(value, ancestors = new Set()) {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return true;
+  if (typeof value !== "object") return Number.isFinite(value);
+  if (ancestors.has(value) || (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype)) return false;
+  ancestors.add(value);
+  const valid = Object.values(value).every((nested) => isJsonPayload(nested, ancestors));
+  ancestors.delete(value);
+  return valid;
+}
+
+function validCredentialRecords(records) {
+  if (records == null) return true;
+  if (!isMapping(records)) return false;
+  return Object.entries(records).every(([name, record]) => {
+    if (!/^[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*$/.test(name) || !isMapping(record)) return false;
+    if (record.kind === "grant") {
+      return Object.keys(record).every((field) => field === "kind" || field === "payload") &&
+        Object.hasOwn(record, "payload") && isJsonPayload(record.payload);
+    }
+    if (record.kind !== "api-key" || !Object.keys(record).every((field) => ["kind", "key", "env"].includes(field))) return false;
+    if (record.key !== undefined && (typeof record.key !== "string" || record.key.length === 0)) return false;
+    return record.env === undefined || (isMapping(record.env) && Object.entries(record.env).every(
+      ([ref, value]) => CREDENTIAL_REF.test(ref) && typeof value === "string" && value.length > 0,
+    ));
+  });
+}
+
 /**
  * Check a parsed credentials document against the contract DSH enforces.
  *
@@ -595,6 +620,13 @@ export function credentialContract(document, text, path) {
       label: `credentials document declares version ${versionDisplay}`,
       detail: `${path} must say "version: 1" (a number, unquoted); this DSH build reads version 1 only.`,
       fixHint: `Set "version: 1" (unquoted integer) at the top of ${path}.`,
+    });
+  }
+  if (!legacy && !validCredentialRecords(root.records)) {
+    problems.push({
+      label: "credentials records are invalid",
+      detail: `DSH requires a mapping of <scope>/<id> to api-key or grant records in ${path}.`,
+      fixHint: `Check the record names, kinds and allowed fields under "records:" in ${path}.`,
     });
   }
   const section = legacy ? root : root.refs;
@@ -1067,21 +1099,24 @@ export function redactBaseUrlHost(rawUrl) {
  * and models from `llm-pi-ai.config.providers`.
  */
 function extractRedactedProviders(providers, defaultProviderId) {
-  if (providers === undefined) return { providers: [], referencedApiKeyEnvs: [] };
   const redacted = [];
-  const referenced = [];
-  for (const [id, rawProfile] of Object.entries(providers)) {
+  const refLabels = new Map();
+  let invalidApiKeyEnv = false;
+  for (const [id, rawProfile] of Object.entries(providers ?? {})) {
     if (rawProfile === null || typeof rawProfile !== "object" || Array.isArray(rawProfile)) continue;
     const displayName =
       typeof rawProfile.displayName === "string" && rawProfile.displayName.trim() !== ""
         ? rawProfile.displayName.trim()
         : undefined;
     const api = typeof rawProfile.api === "string" && rawProfile.api.trim() !== "" ? rawProfile.api.trim() : undefined;
-    const apiKeyEnv =
-      typeof rawProfile.apiKeyEnv === "string" && rawProfile.apiKeyEnv.trim() !== ""
-        ? rawProfile.apiKeyEnv.trim()
-        : undefined;
-    if (apiKeyEnv !== undefined) referenced.push(apiKeyEnv);
+    const ref = rawProfile.apiKeyEnv;
+    if (typeof ref === "string" && CREDENTIAL_REF.test(ref)) {
+      if (!refLabels.has(ref)) {
+        const label = safeCredentialRefNameForDisplay(ref);
+        refLabels.set(ref, label === ref ? label : `${label}#${refLabels.size + 1}`);
+      }
+    } else if (ref !== undefined) invalidApiKeyEnv = true;
+    const apiKeyEnv = refLabels.get(ref);
     const baseUrlHost = redactBaseUrlHost(rawProfile.baseURL ?? rawProfile.baseUrl);
     const models = [];
     if (Array.isArray(rawProfile.models)) {
@@ -1107,7 +1142,11 @@ function extractRedactedProviders(providers, defaultProviderId) {
       models,
     });
   }
-  return { providers: redacted, referencedApiKeyEnvs: [...new Set(referenced)] };
+  return { providers: redacted, refLabels, invalidApiKeyEnv };
+}
+
+function credentialEntryHint(label) {
+  return CREDENTIAL_REF.test(label) ? `"${label}: <your-key>"` : `the exact apiKeyEnv name for ${label} with its key`;
 }
 
 /**
@@ -1343,7 +1382,7 @@ export function inspectInstallFiles(options = {}) {
   let patchYamlError;
   let patchListError;
   let redactedProviders = [];
-  let referencedApiKeyEnvs = [];
+  let refLabels = new Map();
 
   if (!patchExists) {
     routeStatus = "missing-patch";
@@ -1440,7 +1479,13 @@ export function inspectInstallFiles(options = {}) {
 
         const extracted = extractRedactedProviders(providers, defaultProvider);
         redactedProviders = extracted.providers;
-        referencedApiKeyEnvs = extracted.referencedApiKeyEnvs;
+        refLabels = extracted.refLabels;
+        if (extracted.invalidApiKeyEnv) {
+          routeStatus = "invalid-patch";
+          routeLabel = "invalid apiKeyEnv in provider configuration";
+          routeDetail = "apiKeyEnv must contain an environment variable name, never the key itself.";
+          routeFixHint = "Use a POSIX variable name in apiKeyEnv and store the value under refs in .credentials.yaml.";
+        }
       }
     }
   }
@@ -1524,8 +1569,8 @@ export function inspectInstallFiles(options = {}) {
       } else {
         const refsObject = contract.refs;
         const refMap = new Map();
-        for (const name of referencedApiKeyEnvs) {
-          const value = refsObject[name];
+        for (const [ref, name] of refLabels) {
+          const value = refsObject[ref];
           const present = typeof value === "string" && value.trim() !== "";
           refMap.set(name, present);
           referencedRefs.push({ name, present });
@@ -1541,12 +1586,12 @@ export function inspectInstallFiles(options = {}) {
         if (ownerOnly === false) {
           credentialStatus = "bad-permissions";
           credentialFixHint = `Run "chmod 600 ${credentialPath}" — DSH refuses to start with a credentials document other users can read.`;
-        } else if (referencedApiKeyEnvs.length === 0) {
+        } else if (refLabels.size === 0) {
           credentialStatus = "no-refs-needed";
         } else if (missingRefs.length > 0) {
           credentialStatus = "missing-refs";
           credentialFixHint =
-            `Add ${missingRefs.map((n) => `"${n}: <your-key>"`).join(", ")} ${refLocation} in ${credentialPath} ` +
+            `Add ${missingRefs.map(credentialEntryHint).join(", ")} ${refLocation} in ${credentialPath} ` +
             `(with "version: 1" and mode 0600).`;
         } else {
           credentialStatus = "ready";
@@ -1597,7 +1642,7 @@ export function inspectInstallFiles(options = {}) {
       fixHint: routeFixHint,
     },
     providers: redactedProviders,
-    referencedApiKeyEnvs,
+    referencedApiKeyEnvs: [...refLabels.values()],
     credentials: {
       path: credentialPath,
       exists: credentialExists,
@@ -1733,7 +1778,7 @@ function evaluateDoctorChecks({
       "cli",
       "fail",
       `paseo ${paseo.version}`,
-      `needs Paseo >= ${MINIMUM_PASEO} stable (this build uses the stable workspace badge API; 0.16.0 prerelease hosts do not satisfy this floor)`,
+      `needs Paseo >= ${MINIMUM_PASEO} stable (a prerelease of ${MINIMUM_PASEO} does not satisfy this floor)`,
       `Upgrade Paseo to >= ${MINIMUM_PASEO} stable and restart the daemon.`,
     );
   } else {
@@ -2012,9 +2057,9 @@ function evaluateDoctorChecks({
           "credentials",
           "fail",
           `credential ${ref.name} missing`,
-          `add "${ref.name}: <your-key>" ${refLocation} in ${cred.path}; the document needs "version: 1" at the ` +
+          `add ${credentialEntryHint(ref.name)} ${refLocation} in ${cred.path}; the document needs "version: 1" at the ` +
             `top and mode 0600 (chmod 600 ${cred.path}).`,
-          `Add "${ref.name}: <your-key>" ${refLocation} in ${cred.path} (with "version: 1" and mode 0600).`,
+          `Add ${credentialEntryHint(ref.name)} ${refLocation} in ${cred.path} (with "version: 1" and mode 0600).`,
         );
       }
     }

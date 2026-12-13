@@ -25,21 +25,15 @@ import type {
 } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import type { CapabilitiesSnapshot } from "../shared/capabilities";
-import {
-  DEFAULT_USD_TO_CNY_RATE,
-  pricingGetRpc,
-  pricingUpdateRpc,
-  type Currency,
-  type PricingState,
-} from "../shared/pricing";
-import { PricingDialog } from "./console-pricing";
+import type { Currency, PricingState } from "../shared/pricing";
+import { PricingDialog, pricingReadOnly, pricingWarning, readPricing, updatePricing } from "./console-pricing";
 import {
   ConsoleSettingsTab,
   type ConsoleSettingsEnvironmentProps,
   type PricingPreferencesSlot,
 } from "./console-settings";
 import { font, radius, space, tint, type Colors } from "./console-theme";
-import { Avatar, Badge, Card, Divider, Muted, SegmentedControl } from "./console-ui";
+import { Avatar, Badge, Button, Callout, Card, Divider, Muted, SegmentedControl } from "./console-ui";
 import { ConsoleUsageTab } from "./console-usage";
 import { DEEPSEEK_MARK_SVG } from "./deepseek-mark-svg";
 import { PluginsBoundary, PluginsFailedCard, formatBoundaryError, report } from "./dsh-plugins-guard";
@@ -264,6 +258,7 @@ function DshConsoleBody({
   // Shared dual-currency & pricing modal state across Tab 1 (Usage) and Tab 3 (Settings).
   const mountedRef = useRef(true);
   const pricingSeqRef = useRef(0);
+  const confirmed = useMemo(() => ({ state: null as PricingState | null }), [client]);
   const [pricingState, setPricingState] = useState<PricingState | null>(null);
   const [currencyOverride, setCurrencyOverride] = useState<Currency | undefined>(undefined);
   const [pricingSaving, setPricingSaving] = useState(false);
@@ -279,21 +274,30 @@ function DshConsoleBody({
     };
   }, []);
 
-  useEffect(() => {
+  const loadPricing = useCallback(() => {
     if (!client) return;
     const seq = ++pricingSeqRef.current;
-    void client
-      .rpc(pricingGetRpc, {})
+    setPricingError(null);
+    setPricingState(null);
+    setCurrencyOverride(undefined);
+    setPricingSaving(false);
+    void readPricing(client)
       .then((state) => {
         if (!mountedRef.current || seq !== pricingSeqRef.current) return;
+        confirmed.state = state;
         setPricingState(state);
-        setCurrencyOverride(undefined);
-        setPricingError(null);
       })
       .catch((error) => {
+        if (!mountedRef.current || seq !== pricingSeqRef.current) return;
+        setPricingError(error instanceof Error ? error.message : String(error));
         report("pricing get", error);
       });
-  }, [client]);
+  }, [client, confirmed]);
+
+  useEffect(() => {
+    loadPricing();
+    return () => { pricingSeqRef.current += 1; };
+  }, [loadPricing]);
 
   const openPricingModal = useCallback((focusModel?: string | null) => {
     setPricingFocusModel(focusModel ?? null);
@@ -305,95 +309,56 @@ function DshConsoleBody({
     setPricingFocusModel(null);
   }, []);
 
-  const handleUsageCurrencyChange = useCallback((next: Currency) => {
-    pricingSeqRef.current += 1;
-    setCurrencyOverride(next);
-    setPricingState((prev) => (prev ? { ...prev, displayCurrency: next } : prev));
-    setPricingError(null);
-  }, []);
-
   const handlePricingDialogUpdated = useCallback((next: PricingState) => {
     pricingSeqRef.current += 1;
+    confirmed.state = next;
     setPricingState(next);
     setCurrencyOverride(undefined);
+    setPricingSaving(false);
     setPricingError(null);
     setPricingRevision((rev) => rev + 1);
-  }, []);
+  }, [confirmed]);
 
-  const handleSettingsCurrencyChange = useCallback(
-    async (next: Currency) => {
-      if (!client) return;
+  const canEditPricing = pricingState !== null && !pricingReadOnly(pricingState);
+  const savePreference = useCallback(
+    async (input: { displayCurrency: Currency } | { usdToCnyRate: number }) => {
+      if (!client || !canEditPricing) return;
       const seq = ++pricingSeqRef.current;
+      if ("displayCurrency" in input) setCurrencyOverride(input.displayCurrency);
       setPricingSaving(true);
       setPricingError(null);
       try {
-        const updated = await client.rpc(pricingUpdateRpc, { displayCurrency: next });
-        if (!mountedRef.current || seq !== pricingSeqRef.current) return;
-        setPricingState(updated);
-        setCurrencyOverride(undefined);
-        setPricingRevision((rev) => rev + 1);
-      } catch (error) {
-        if (mountedRef.current && seq === pricingSeqRef.current) {
-          setPricingError(error instanceof Error ? error.message : String(error));
+        confirmed.state = await updatePricing(client, input);
+        if ("usdToCnyRate" in input && mountedRef.current && seq === pricingSeqRef.current) {
+          setPricingRevision((rev) => rev + 1);
         }
-        throw error;
+      } catch (error) {
+        if (!mountedRef.current || seq !== pricingSeqRef.current) return;
+        setPricingError(error instanceof Error ? error.message : String(error));
+        if ("usdToCnyRate" in input) throw error;
       } finally {
-        if (mountedRef.current) setPricingSaving(false);
+        if (mountedRef.current && seq === pricingSeqRef.current) {
+          setPricingState(confirmed.state);
+          setCurrencyOverride(undefined);
+          setPricingSaving(false);
+        }
       }
     },
-    [client],
+    [client, canEditPricing, confirmed],
   );
 
-  const handleSettingsExchangeRateChange = useCallback(
-    async (rate: number) => {
-      if (!client) return;
-      const seq = ++pricingSeqRef.current;
-      setPricingSaving(true);
-      setPricingError(null);
-      try {
-        const updated = await client.rpc(pricingUpdateRpc, { usdToCnyRate: rate });
-        if (!mountedRef.current || seq !== pricingSeqRef.current) return;
-        setPricingState(updated);
-        setCurrencyOverride(undefined);
-        setPricingRevision((rev) => rev + 1);
-      } catch (error) {
-        if (mountedRef.current && seq === pricingSeqRef.current) {
-          setPricingError(error instanceof Error ? error.message : String(error));
-        }
-        throw error;
-      } finally {
-        if (mountedRef.current) setPricingSaving(false);
-      }
-    },
-    [client],
-  );
-
+  const changeCurrency = (displayCurrency: Currency) => savePreference({ displayCurrency });
   const effectiveDisplayCurrency = currencyOverride ?? pricingState?.displayCurrency;
-  const resolvedPricingSlot = useMemo<PricingPreferencesSlot | undefined>(() => {
-    if (pricing) return pricing;
-    if (!client) return undefined;
-    return {
-      currency: effectiveDisplayCurrency ?? "USD",
-      usdToCnyRate: pricingState?.usdToCnyRate ?? DEFAULT_USD_TO_CNY_RATE,
-      hasCustomOverrides: pricingState?.hasCustomOverrides ?? false,
-      saving: pricingSaving,
-      error: pricingError,
-      onChangeCurrency: handleSettingsCurrencyChange,
-      onChangeExchangeRate: handleSettingsExchangeRateChange,
-      onOpenPricingModal: () => openPricingModal(null),
-    };
-  }, [
-    pricing,
-    client,
-    effectiveDisplayCurrency,
-    pricingState?.usdToCnyRate,
-    pricingState?.hasCustomOverrides,
-    pricingSaving,
-    pricingError,
-    handleSettingsCurrencyChange,
-    handleSettingsExchangeRateChange,
-    openPricingModal,
-  ]);
+  const warning = pricingWarning(pricingState, locale);
+  const resolvedPricingSlot: PricingPreferencesSlot | undefined = pricing ?? (client && pricingState ? {
+    currency: currencyOverride ?? pricingState.displayCurrency,
+    usdToCnyRate: pricingState.usdToCnyRate,
+    hasCustomOverrides: pricingState.hasCustomOverrides,
+    saving: pricingSaving,
+    onChangeCurrency: canEditPricing ? changeCurrency : undefined,
+    onChangeExchangeRate: canEditPricing ? (usdToCnyRate) => savePreference({ usdToCnyRate }) : undefined,
+    onOpenPricingModal: () => openPricingModal(null),
+  } : undefined);
 
   const dshVisible = capabilities ? capabilities.dshVisible : true;
   const antigravityVisible = capabilities ? capabilities.antigravityVisible : false;
@@ -557,6 +522,27 @@ function DshConsoleBody({
         }}
       >
         <View style={{ width: contentWidth || "100%", maxWidth: 980 }}>
+          {client && (effectiveTab === "usage" || (effectiveTab === "settings" && !pricing)) ? (
+            <>
+              {pricingError !== null ? (
+                <Callout
+                  colors={colors}
+                  tone="danger"
+                  title={pricingState
+                    ? (locale === "zh-CN" ? "单价设置保存失败" : "Could not save pricing preferences")
+                    : (locale === "zh-CN" ? "单价配置读取失败，下方默认值仅供参考" : "Pricing unavailable. Defaults are for reference only.")}
+                  action={!pricingState ? (
+                    <Button colors={colors} label={locale === "zh-CN" ? "重试" : "Retry"} onPress={loadPricing} />
+                  ) : undefined}
+                >
+                  <Muted colors={colors}>{pricingError}</Muted>
+                </Callout>
+              ) : !pricingState ? (
+                <Muted colors={colors}>{locale === "zh-CN" ? "正在读取单价配置…" : "Loading pricing…"}</Muted>
+              ) : null}
+              {warning ? <Callout colors={colors} tone="warning" title={warning} /> : null}
+            </>
+          ) : null}
           {effectiveTab === "usage" ? (
             renderUsage ? (
               renderUsage(tabContext)
@@ -567,8 +553,8 @@ function DshConsoleBody({
                 capabilities={capabilities}
                 displayCurrency={effectiveDisplayCurrency}
                 pricingRevision={pricingRevision}
-                onCurrencyChange={handleUsageCurrencyChange}
-                onOpenPricing={openPricingModal}
+                onCurrencyChange={canEditPricing ? changeCurrency : undefined}
+                onOpenPricing={pricingState && !pricingSaving ? openPricingModal : undefined}
               />
             ) : (
               <UsagePlaceholder colors={colors} compact={compact} />
