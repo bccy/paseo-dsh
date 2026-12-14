@@ -190,8 +190,15 @@ export function profileName(env: Readonly<Record<string, string | undefined>> = 
 }
 
 export function validateProfileName(name: string): string {
-  if (name === "" || name === "." || name === ".." || name === "node_modules" || /[/\\\0]/.test(name)) {
-    throw new Error(`dsh: invalid profile name ${JSON.stringify(name)} in DSH_PASEO_PROFILE`);
+  if (
+    name === "" ||
+    name === "." ||
+    name === ".." ||
+    name === "node_modules" ||
+    name.toLowerCase() === "desktop" ||
+    /[/\\\0]/.test(name)
+  ) {
+    throw new Error(`dsh: invalid or reserved profile name ${JSON.stringify(name)} in DSH_PASEO_PROFILE`);
   }
   return name;
 }
@@ -277,7 +284,10 @@ function hasInlineModelRoute(text: string): boolean {
     .split(/\r?\n/)
     .filter((line) => !/^\s*#/.test(line))
     .join("\n");
-  return active.includes("llm-pi-ai") && /^\s*providers\s*:/m.test(active);
+  return (
+    (active.includes("llm-pi-ai") && /^\s*providers\s*:/m.test(active)) ||
+    active.includes("@deepseek-ai/dsh-llm-pi-ai/provider")
+  );
 }
 
 /**

@@ -1122,6 +1122,119 @@ console.log("high-frequency tools get their own cards (L2)");
     { name: "reviewer", status: "running" },
   ]));
   equal("list_agents: a mixed array is neither generation → raw JSON", mixedList.fields?.result?.[0]?.kind, "json");
+  const objList = row("list_agents", {}, JSON.stringify({
+    running: 1,
+    limit: 5,
+    agents: [
+      { name: "lead", status: "running", description: "root agent" },
+      { name: "worker", status: "inactive", description: "分析模块" },
+    ],
+  }));
+  equal("list_agents (0.3.0 object): excludes Lead and formats receipt", objList.summary, "1 名成员");
+  equal("list_agents (0.3.0 object): reports capacity receipt", objList.fields?.receipt, "1/5");
+
+  // --- apply_patch (DSH 0.3.0+) ---------------------------------------------
+  const patchRow = toolCallData({
+    name: "apply_patch",
+    status: "completed",
+    detail: {
+      type: "unknown",
+      input: {
+        input: [
+          "*** Begin Patch",
+          "*** Update File: src/a.ts",
+          "@@",
+          "-old",
+          "+new",
+          "*** Add File: src/b.ts",
+          "+hello",
+          "*** End Patch",
+        ].join("\n"),
+      },
+      output: "Success. Updated the following files:\nM src/a.ts\nA src/b.ts",
+    },
+    metadata: {
+      locale: "zh-CN",
+      presentationMeta: {
+        diffs: [{ path: "src/a.ts", oldText: "old\n", newText: "new\n" }],
+        stopped: false,
+      },
+    },
+  });
+  equal("apply_patch: renders as structured diff block", patchRow.kind, "diff");
+  equal("apply_patch: uses Pencil icon and localized title", [patchRow.icon, patchRow.label], ["Pencil", "应用补丁"]);
+  equal("apply_patch: multi-file summary", patchRow.summary, "src/a.ts (+1)");
+  equal("apply_patch: diffBlock populated and generic fields suppressed", [patchRow.diffBlock !== null, patchRow.fields], [true, null]);
+  const stoppedPatchRow = toolCallData({
+    name: "apply_patch",
+    status: "completed",
+    detail: {
+      type: "unknown",
+      input: {
+        input: [
+          "*** Begin Patch",
+          "*** Update File: src/a.ts",
+          "@@",
+          " *** Delete File: not-a-header.ts",
+          "-old",
+          "+new",
+          "*** End Patch",
+        ].join("\n"),
+      },
+      output: "Patch stopped after 1 of 2 operations.\nFailed:\n- operation 2 (delete src/b.ts): not found",
+    },
+    metadata: {
+      locale: "zh-CN",
+      presentationMeta: {
+        diffs: [{ path: "src/a.ts", oldText: "old\n", newText: "new\n" }],
+        stopped: true,
+      },
+    },
+  });
+  equal("apply_patch (stopped): ignores spaced context lines and marks stopped", stoppedPatchRow.summary, "src/a.ts · 已中止");
+  equal("apply_patch (stopped): keeps failure diagnostics in body instead of hiding behind diffBlock", [stoppedPatchRow.diffBlock, stoppedPatchRow.body.includes("Patch stopped after 1 of 2")], [null, true]);
+  equal("apply_patch (stopped): maps row status away from green completed checkmark (F07)", stoppedPatchRow.status, "canceled");
+  const multiAddPatchRow = toolCallData({
+    callId: "ap-multi-add",
+    name: "apply_patch",
+    status: "completed",
+    detail: {
+      type: "unknown",
+      input: {
+        input: [
+          "*** Begin Patch",
+          "*** Update File: src/a.ts",
+          "@@",
+          "-old",
+          "+new",
+          "*** Add File: src/added.ts",
+          "+export const x = 1;",
+          "*** End Patch",
+        ].join("\n"),
+      },
+      output: "Success. Updated the following files:\nA src/added.ts\nM src/a.ts",
+    },
+    metadata: {
+      presentationMeta: {
+        diffs: [{ path: "src/a.ts", oldText: "old\n", newText: "new\n" }],
+      },
+    },
+  });
+  equal(
+    "apply_patch (F06/F26): surfaces added file without diff and avoids fake @@ -1 header",
+    [
+      multiAddPatchRow.diffBlock?.rows.some((r) => r.kind === "path" && r.text === "src/added.ts"),
+      multiAddPatchRow.diffBlock?.rows.some((r) => r.kind === "hunk" && r.text === "@@ ... @@"),
+      multiAddPatchRow.diffBlock?.body.includes("A src/added.ts"),
+    ],
+    [true, true, true],
+  );
+  const capTextRow = row("list_agents", {}, "Subagent capacity: running=2, limit=4\nlead [running]\nworker [running] - audit");
+  equal("list_agents (F39): capacity from 0.3.0 text header reaches subagentChips", capTextRow.subagentChips?.kind === "list_agents" ? capTextRow.subagentChips.list.capacity : undefined, { running: 2, limit: 4 });
+  const prefixedPatch = row("dev_apply_patch", { input: "*** Begin Patch\n*** End Patch" }, "Success.");
+  equal("exec-host prefix tool (F47): inherits base icon and keeps host prefix in label", [prefixedPatch.icon, prefixedPatch.label.startsWith("dev:")], ["Pencil", true]);
+  const badCapObj = row("list_agents", {}, JSON.stringify({ running: -1, limit: 5, agents: [{ name: "lead", status: "running" }] }));
+  equal("list_agents: negative capacity object fails closed to L1 fields without card receipt", [badCapObj.fields?.receipt, badCapObj.fields?.result?.[0]?.kind, badCapObj.fields?.result?.[0]?.label], ["", "fact", "running"]);
 
   // --- job_output / job_kill ------------------------------------------------
   const jobOut = row(
@@ -3856,11 +3969,12 @@ console.log("team task tools: field cards, raw JSON fallback, translated refusal
   // tools keep that card's documented fallback — the raw output in the body (L1
   // only claims the results of tools with no card of their own, see
   // `buildFields`) — so the assertion is "the output survives whole".
+  const deletedCard = row("team_task_update", { task_id: "task-2", action: "delete" }, JSON.stringify(view({ status: "deleted" })));
+  check("team_task_update (F44): deleted task receipt renders a card instead of falling back to raw JSON", deletedCard.team !== null && deletedCard.team.kind === "task", JSON.stringify(deletedCard.team));
   for (const [what, output] of [
     ["not JSON", "task created"],
     ["an extra key (DSH's schema is additionalProperties:false)", JSON.stringify({ ...view(), extra: 1 })],
     ["a missing key", JSON.stringify({ ...view(), ready: undefined })],
-    ["a deleted task", JSON.stringify(view({ status: "deleted" }))],
     ["a list with one bad task", JSON.stringify({ tasks: [view(), { id: "task-9" }] })],
     ["a list with an unknown key", JSON.stringify({ tasks: [], total: 0 })],
   ]) {

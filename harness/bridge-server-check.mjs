@@ -321,8 +321,12 @@ console.log('bridge server: usage gate and archive-state reporting\n');
 }
 
 {
-  const { Session } = await import('@deepseek-ai/dsh-session');
-  const session = Session.create('turn-child');
+  const { buildSessionHeader, checkSessionLog } = await import('@deepseek-ai/dsh-session');
+  const { Session } = await import('@deepseek-ai/dsh-session-store');
+  const { ArraySessionData } = await import('@deepseek-ai/dsh-session-data');
+  const header = buildSessionHeader('turn-child');
+  const log = checkSessionLog('turn-child', header, [], undefined, 'snapshot');
+  const session = Session.fromData(new ArraySessionData(log, {}), { mode: 'create' });
   const { server, handlers } = makeServer();
   const frames = [];
   const callbacks = [];
@@ -1484,9 +1488,9 @@ const present = () => ({
   const namedRow = listed.subagents.find((row) => row.sessionId === 'named-child');
   const namedGrand = listed.subagents.find((row) => row.sessionId === 'named-grand');
   check(
-    "the subagent listing keeps DSH's name for the team roster and drops path",
-    namedRow?.name === 'named-c' && !('path' in namedRow) &&
-      namedGrand?.name === 'named-g' && !('path' in namedGrand),
+    "the subagent listing keeps DSH's name and path for the team roster",
+    namedRow?.name === 'named-c' && namedRow?.path === 'named-c' &&
+      namedGrand?.name === 'named-g' && namedGrand?.path === 'named-c/named-g',
     JSON.stringify({ namedRow, namedGrand }),
   );
   // The child was never observed directly: the catalog registration is what
@@ -1977,23 +1981,22 @@ console.log("bridge server: the job title tables survive a refresh (close -> reo
     String(treeCalls),
   );
 
-  let childrenArgument;
-  const children = makeServer({
-    subagents: { waitForChildren: async (agent) => { childrenArgument = agent; } },
+  let childrenCalled = false;
+  const legacyOnly = makeServer({
+    subagents: { waitForChildren: async () => { childrenCalled = true; } },
   }).server;
-  const root = { id: 'root-1' };
-  await children.settleDelegatedWork(root, ['child-1']);
+  const legacyStderr = await captureStderr(() => legacyOnly.settleDelegatedWork({ id: 'root-1' }, ['child-1']));
   check(
-    'the older waitForChildren (DSH <= 0.2.2-rc.1) is still accepted',
-    childrenArgument === root,
-    JSON.stringify(childrenArgument),
+    'legacy waitForChildren is not called on 0.3.x-only bridge and logs missing waitForTreeWork',
+    !childrenCalled && legacyStderr.lines.some((line) => /no waitForTreeWork/.test(line)),
+    JSON.stringify({ childrenCalled, lines: legacyStderr.lines }),
   );
 
   const neither = makeServer({ subagents: {} }).server;
   const { lines } = await captureStderr(() => neither.settleDelegatedWork({ id: 'root-1' }, ['child-1']));
   check(
-    'a subagent service with neither wait is logged, not silently skipped',
-    lines.some((line) => /neither waitForTreeWork/.test(line)),
+    'a subagent service without waitForTreeWork is logged, not silently skipped',
+    lines.some((line) => /no waitForTreeWork/.test(line)),
     JSON.stringify(lines),
   );
   // A live `agents` service keeps its identity join; the fallback must not be
@@ -2475,6 +2478,88 @@ const childRow = (id, parentId, label) => ({ kind: 'child', id, parentId, label,
   check('unchanged revisions do not pin a transient diagnostic', reads === 3 && recovered.subagents?.[0]?.sessionId === 'recover-child', JSON.stringify({ reads, recovered }));
   await server.subagents({ sessionId: 'recover-root' });
   check('the recovered successful tree is cached normally', reads === 3, String(reads));
+}
+
+// F01 + DS-04: apply_patch partial failure discards skipped/failed paths without
+// probing disk (preventing deletion of concurrent files created by other
+// processes) while preserving `unknown` operations unconditionally.
+{
+  const { mkdtemp: mkTmp, writeFile: wf, rm: rmDir } = await import('node:fs/promises');
+  const { tmpdir: osTmp } = await import('node:os');
+  const { join: pathJoin } = await import('node:path');
+  const workDir = await mkTmp(pathJoin(osTmp(), 'paseo-f01-check-'));
+  const snapDir = await mkTmp(pathJoin(osTmp(), 'paseo-f01-snap-'));
+  try {
+    const mine = pathJoin(workDir, 'mine.txt');
+    const other = pathJoin(workDir, 'other.txt');
+    const maybe = pathJoin(workDir, 'maybe.txt');
+    await wf(maybe, 'BEFORE_UNKNOWN', 'utf8');
+    const sessionObj = {
+      id: 'f01-root',
+      header: { origin: 'root' },
+      surface: { nodes: [1] },
+      eventAt: (seq) => (seq === 1 ? { seq: 1, type: 'user/message', data: { id: 'u-1', source: { kind: 'user' } } } : undefined),
+    };
+    const { server } = makeServer({
+      sessions: { get: (id) => (id === 'f01-root' ? sessionObj : undefined) },
+      workingDirectory: { ensure: async () => workDir },
+    });
+    server.fileSnapshots.rootDir = snapDir;
+    server.sessionCwd.set('f01-root', workDir);
+    const patchInput = [
+      '*** Begin Patch',
+      '*** Add File: mine.txt',
+      '+from patch',
+      '*** Update File: maybe.txt',
+      '@@',
+      '-BEFORE_UNKNOWN',
+      '+AFTER_UNKNOWN',
+      '*** Add File: other.txt',
+      '+skipped op',
+      '*** End Patch',
+    ].join('\n');
+    const exec = {
+      name: 'apply_patch',
+      callId: 'patch-f01',
+      token: Symbol('f01'),
+      arguments: { input: patchInput },
+      agent: { session: sessionObj },
+    };
+    await server.captureFileBeforeTool(exec);
+    // Simulate: mine.txt was created by patch, maybe.txt is `unknown` (unchanged
+    // at stat time, could land later), and other.txt was created by an EXTERNAL
+    // process while the patch skipped operation 3.
+    await wf(mine, 'from patch', 'utf8');
+    await wf(other, 'EXTERNAL_PROCESS_FILE', 'utf8');
+    await server.commitFileTool(exec, {
+      isError: false,
+      value: {
+        phase: 'commit',
+        cancelled: false,
+        affectedPaths: [mine],
+        operations: [
+          { index: 0, kind: 'add', path: mine, status: 'completed', changes: [{ path: mine }] },
+          { index: 1, kind: 'update', path: maybe, status: 'unknown' },
+          { index: 2, kind: 'add', path: other, status: 'skipped' },
+        ],
+      },
+    });
+    const planned = await server.fileSnapshots.planRestore('f01-root', 1);
+    const plannedPaths = planned.actions.map((a) => a.path);
+    check(
+      'F01: skipped apply_patch path created by external process is NEVER scheduled for deletion',
+      !plannedPaths.includes(other) && plannedPaths.includes(mine),
+      JSON.stringify(plannedPaths),
+    );
+    check(
+      'DS-04: unknown apply_patch path keeps its pre-image even when disk appears unchanged at commit',
+      plannedPaths.includes(maybe),
+      JSON.stringify(plannedPaths),
+    );
+  } finally {
+    await rmDir(workDir, { recursive: true, force: true });
+    await rmDir(snapDir, { recursive: true, force: true });
+  }
 }
 
 const failedCount = results.filter((result) => !result.pass).length;

@@ -83,7 +83,9 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
+import * as syncFs from 'node:fs';
+const fsConstants = syncFs.constants;
+const realpathSync = typeof syncFs.realpathSync === 'function' ? syncFs.realpathSync : undefined;
 import { appendFile, lstat, mkdir, open, readdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
@@ -117,6 +119,159 @@ const STR_REPLACE_EDITOR = 'str_replace_editor';
  * nothing had changed. An unknown command is treated the same way (not a write).
  */
 const STR_REPLACE_EDITOR_WRITES = new Set(['create', 'str_replace', 'insert']);
+
+/**
+ * `@deepseek-ai/dsh-tool-fs`'s multi-file patch tool (enabled by default from
+ * DSH 0.3.0 / 0.2.3-alpha.2 whenever `edit` is enabled). Its sole required
+ * argument is `input` (Codex-style `*** Begin Patch` … `*** End Patch` text),
+ * which can create, update, delete, or move multiple files in one call.
+ */
+const APPLY_PATCH = 'apply_patch';
+const PATCH_BEGIN = '*** Begin Patch';
+const PATCH_END = '*** End Patch';
+const PATCH_ADD = '*** Add File: ';
+const PATCH_DELETE = '*** Delete File: ';
+const PATCH_UPDATE = '*** Update File: ';
+const PATCH_MOVE = '*** Move to: ';
+const PATCH_EOF = '*** End of File';
+const PATCH_ENV_ID = '*** Environment ID:';
+const PATCH_HEREDOC_OPEN = new Set(['<<EOF', "<<'EOF'", '<<"EOF"']);
+/** Match `@deepseek-ai/dsh-fs-patch` (Unicode White_Space, not JS trim's BOM stripping). */
+const PATCH_WHITE_SPACE = /\p{White_Space}/u;
+
+function patchTrimEnd(value) {
+  let end = value.length;
+  while (end > 0 && PATCH_WHITE_SPACE.test(value.charAt(end - 1))) end -= 1;
+  return value.slice(0, end);
+}
+
+function patchTrim(value) {
+  let start = 0;
+  while (start < value.length && PATCH_WHITE_SPACE.test(value.charAt(start))) start += 1;
+  return patchTrimEnd(value.slice(start));
+}
+
+function isEmptyPatchHunk(hunk) {
+  return hunk.oldLines.length === 0 && hunk.newLines.length === 0;
+}
+
+function validateFinishedUpdate(operation) {
+  if (operation?.kind !== 'update') return true;
+  const last = operation.hunks.at(-1);
+  return last !== undefined && !isEmptyPatchHunk(last);
+}
+
+/**
+ * Extract every target file path from an `apply_patch` text payload.
+ *
+ * Follows `@deepseek-ai/dsh-fs-patch`'s complete grammar and Unicode
+ * `White_Space` trimming without importing the package, keeping
+ * `file-snapshots.js` dependency-free for offline checks. Any syntax error
+ * (including malformed hunks, trailing content after `*** End Patch`, or
+ * unsupported `*** Environment ID:` headers) returns `[]` so the bridge never
+ * reads or snapshots files before `apply_patch` rejects with `PATCH_SYNTAX`.
+ *
+ * @param {unknown} input
+ * @returns {string[]}
+ */
+export function parseApplyPatchPaths(input) {
+  if (typeof input !== 'string') return [];
+  const trimmed = patchTrim(input);
+  if (trimmed === '') return [];
+  let lines = trimmed.split(/\r?\n/u);
+  if (lines.length >= 4 && PATCH_HEREDOC_OPEN.has(lines[0]) && lines[lines.length - 1].endsWith('EOF')) {
+    lines = lines.slice(1, -1);
+  }
+  if (lines.length < 2 || patchTrim(lines[0]) !== PATCH_BEGIN || patchTrim(lines[lines.length - 1]) !== PATCH_END) {
+    return [];
+  }
+  lines = lines.map((line, index) => (index < lines.length - 1 ? line.replace(/\r$/u, '') : line));
+  const operations = [];
+  let ended = false;
+  for (let i = 1; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    const isLast = i === lines.length - 1;
+    const operation = operations.at(-1);
+    const header = operation?.kind === 'update' && !isLast ? patchTrimEnd(rawLine) : patchTrim(rawLine);
+    if (ended && !isLast) {
+      if (patchTrim(rawLine) !== '') return [];
+      continue;
+    }
+    if (header === PATCH_END) {
+      if (!validateFinishedUpdate(operation)) return [];
+      ended = true;
+      continue;
+    }
+    if (header.startsWith(PATCH_ADD)) {
+      if (!validateFinishedUpdate(operation)) return [];
+      operations.push({ kind: 'add', path: header.slice(PATCH_ADD.length) });
+      continue;
+    }
+    if (header.startsWith(PATCH_DELETE)) {
+      if (!validateFinishedUpdate(operation)) return [];
+      operations.push({ kind: 'delete', path: header.slice(PATCH_DELETE.length) });
+      continue;
+    }
+    if (header.startsWith(PATCH_UPDATE)) {
+      if (!validateFinishedUpdate(operation)) return [];
+      operations.push({ kind: 'update', path: header.slice(PATCH_UPDATE.length), moveTo: undefined, hunks: [] });
+      continue;
+    }
+    if (operations.length === 0 && header.startsWith(PATCH_ENV_ID)) return [];
+    if (operation?.kind === 'add' && rawLine.startsWith('+')) continue;
+    if (operation?.kind === 'update') {
+      const text = patchTrimEnd(rawLine);
+      const previous = operation.hunks.at(-1);
+      const marker = text === '@@' || text.startsWith('@@ ');
+      if (previous?.isEndOfFile) {
+        if (text === '') continue;
+        if (!marker) return [];
+      }
+      if (previous === undefined && operation.moveTo === undefined && text.startsWith(PATCH_MOVE)) {
+        operation.moveTo = text.slice(PATCH_MOVE.length);
+        continue;
+      }
+      if (marker) {
+        if (previous !== undefined && isEmptyPatchHunk(previous)) return [];
+        operation.hunks.push({ oldLines: [], newLines: [], isEndOfFile: false });
+        continue;
+      }
+      if (text === PATCH_EOF) {
+        if (previous !== undefined) {
+          if (isEmptyPatchHunk(previous)) return [];
+          previous.isEndOfFile = true;
+        }
+        continue;
+      }
+      const prefix = rawLine[0];
+      if (rawLine !== '' && prefix !== ' ' && prefix !== '+' && prefix !== '-') return [];
+      const hunk = previous ?? { oldLines: [], newLines: [], isEndOfFile: false };
+      if (previous === undefined) operation.hunks.push(hunk);
+      const content = rawLine.slice(1);
+      if (prefix === '+') hunk.newLines.push(content);
+      else if (prefix === '-') hunk.oldLines.push(content);
+      else {
+        hunk.oldLines.push(content);
+        hunk.newLines.push(content);
+      }
+      continue;
+    }
+    return [];
+  }
+  if (!ended) return [];
+  const paths = [];
+  const seen = new Set();
+  const push = (raw) => {
+    if (typeof raw !== 'string' || raw === '' || seen.has(raw)) return;
+    seen.add(raw);
+    paths.push(raw);
+  };
+  for (const op of operations) {
+    push(op.path);
+    if (op.moveTo !== undefined) push(op.moveTo);
+  }
+  return paths;
+}
 
 /** Default cap for one snapshot; larger files are skipped and reported. */
 const DEFAULT_MAX_FILE_BYTES = 8 * 1024 * 1024;
@@ -216,55 +371,170 @@ const MAX_UNRECORDED = 1000;
 let rescueSeq = 0;
 
 /**
- * The path a tracked tool is about to mutate.
+ * All paths a tracked tool is about to mutate, in first-seen order.
  *
  * DSH's `write`/`edit` take `file_path`; `str_replace_editor` takes `path` and
- * only its three writing commands count — a `view` (or an unknown command) is not
- * a mutation this module can checkpoint, and journaling it would let a rewind
- * treat a read as an edit. Anything else returns `undefined`, which the caller
- * treats as "nothing to snapshot".
+ * only its three writing commands count; `apply_patch` takes `input` and can
+ * touch multiple files (including both source and destination of a move).
+ * Anything else returns `[]`, which the caller treats as "nothing to snapshot".
+ *
+ * @param {{name?: string, arguments?: unknown}} exec
+ * @returns {string[]}
+ */
+export function mutationPathsOf(exec) {
+  const args = exec?.arguments;
+  if (typeof args !== 'object' || args === null) return [];
+  if (exec?.name === APPLY_PATCH) {
+    return parseApplyPatchPaths(/** @type {{input?: unknown}} */ (args).input);
+  }
+  if (exec?.name === STR_REPLACE_EDITOR) {
+    const command = /** @type {{command?: unknown}} */ (args).command;
+    if (typeof command !== 'string' || !STR_REPLACE_EDITOR_WRITES.has(command)) return [];
+    const editorPath = /** @type {{path?: unknown}} */ (args).path;
+    return typeof editorPath === 'string' && editorPath !== '' ? [editorPath] : [];
+  }
+  if (!TRACKED_TOOLS.has(exec?.name)) return [];
+  const path = /** @type {{file_path?: unknown}} */ (args).file_path;
+  return typeof path === 'string' && path !== '' ? [path] : [];
+}
+
+/**
+ * The primary path a tracked tool is about to mutate, or `undefined`.
+ *
+ * Kept for single-path callers and tests; multi-file tools (`apply_patch`)
+ * expose their full list via {@link mutationPathsOf}.
  *
  * @param {{name?: string, arguments?: unknown}} exec
  * @returns {string | undefined}
  */
 export function mutationPathOf(exec) {
-  const args = exec?.arguments;
-  if (typeof args !== 'object' || args === null) return undefined;
-  if (exec?.name === STR_REPLACE_EDITOR) {
-    const command = /** @type {{command?: unknown}} */ (args).command;
-    if (typeof command !== 'string' || !STR_REPLACE_EDITOR_WRITES.has(command)) return undefined;
-    const editorPath = /** @type {{path?: unknown}} */ (args).path;
-    return typeof editorPath === 'string' && editorPath !== '' ? editorPath : undefined;
-  }
-  if (!TRACKED_TOOLS.has(exec?.name)) return undefined;
-  const path = /** @type {{file_path?: unknown}} */ (args).file_path;
-  return typeof path === 'string' && path !== '' ? path : undefined;
+  return mutationPathsOf(exec)[0];
 }
 
 /**
  * Whether one tool *name* is one whose mutations a rewind restores.
  *
  * Name-level only: the argument-level check (which command of
- * `str_replace_editor`, whether the path is present at all) lives in
- * {@link mutationPathOf}, and a tracked name with no usable path simply yields
- * no snapshot.
+ * `str_replace_editor`, whether `apply_patch` carries valid file headers,
+ * whether the path is present at all) lives in {@link mutationPathsOf}, and a
+ * tracked name with no usable path simply yields no snapshot.
  *
  * @param {{name?: string}} exec
  * @returns {boolean}
  */
 export function isTrackedTool(exec) {
-  return TRACKED_TOOLS.has(exec?.name) || exec?.name === STR_REPLACE_EDITOR;
+  return TRACKED_TOOLS.has(exec?.name) || exec?.name === STR_REPLACE_EDITOR || exec?.name === APPLY_PATCH;
 }
 
 /**
- * Resolve a tool's `file_path` against the session cwd.
+ * Whether a tool execution targets a non-local execution host.
+ *
+ * In DSH 0.3.x (`dsh-tool-exec-host`), local executions leave `exec.host`
+ * undefined while remote executions populate `exec.host` with the bound
+ * execution-host target. Local filesystem snapshots must never touch local
+ * `node:fs` paths or schedule local deletes for remote-host writes.
+ *
+ * @param {{host?: unknown}} exec
+ * @returns {boolean}
+ */
+export function isRemoteExecutionHost(exec) {
+  const host = exec?.host;
+  if (host === undefined || host === null) return false;
+  if (typeof host === 'object') {
+    if (/** @type {{isLocal?: unknown, kind?: unknown}} */ (host).isLocal === true) return false;
+    if (/** @type {{kind?: unknown}} */ (host).kind === 'local') return false;
+  }
+  return true;
+}
+
+/**
+ * Human-readable label for a non-local execution host.
+ *
+ * @param {{host?: unknown}} exec
+ * @returns {string}
+ */
+export function remoteHostLabel(exec) {
+  const host = exec?.host;
+  if (typeof host === 'string' && host.trim() !== '') return host.trim();
+  if (host !== null && typeof host === 'object') {
+    for (const key of ['alias', 'name', 'label', 'id', 'hostId']) {
+      const value = /** @type {Record<string, unknown>} */ (host)[key];
+      if (typeof value === 'string' && value.trim() !== '') return value.trim();
+    }
+    const nested = /** @type {{host?: Record<string, unknown>}} */ (host).host;
+    if (nested !== null && typeof nested === 'object') {
+      for (const key of ['alias', 'name', 'label', 'id']) {
+        const value = nested[key];
+        if (typeof value === 'string' && value.trim() !== '') return value.trim();
+      }
+    }
+  }
+  return 'remote';
+}
+
+/** Expand leading `~` / `~/` / `~\` consistently with `dsh-fs-local`. */
+function expandHomePrefix(filePath) {
+  if (filePath === '~') return homedir();
+  if (filePath.startsWith('~/') || filePath.startsWith('~\\')) {
+    return join(homedir(), filePath.slice(2));
+  }
+  return filePath;
+}
+
+/**
+ * Resolve intermediate symlinks along a POSIX-style path before folding `..`,
+ * matching `dsh-fs-local` / OS path resolution (`link/../name` resolves against
+ * `realpath(link)`'s parent rather than lexically collapsing `link/..`).
+ * The final path component itself is preserved so symlink targets are not
+ * silently swapped out from under `lstat`/`O_NOFOLLOW` safety checks.
+ */
+function resolveSymlinkAwarePath(baseCwd, rawPath) {
+  const expanded = expandHomePrefix(rawPath);
+  const absolute = isAbsolute(expanded);
+  const segments = expanded.split(/[\\/]+/u).filter((segment) => segment !== '' && segment !== '.');
+  if (segments.length === 0) return absolute ? resolvePath(expanded) : resolvePath(baseCwd);
+  let current = absolute ? (expanded.startsWith('/') ? '/' : resolvePath(expanded.slice(0, expanded.indexOf(sep) + 1) || '/')) : resolvePath(baseCwd);
+  try {
+    if (realpathSync !== undefined) current = realpathSync(current);
+  } catch {
+    /* keep lexical base when cwd itself is absent */
+  }
+  const lastIndex = segments.length - 1;
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i];
+    if (segment === '..') {
+      try {
+        if (realpathSync !== undefined) current = realpathSync(current);
+      } catch {
+        /* parent may not exist yet */
+      }
+      current = dirname(current);
+      continue;
+    }
+    const next = join(current, segment);
+    if (i < lastIndex) {
+      try {
+        current = realpathSync !== undefined ? realpathSync(next) : next;
+      } catch {
+        current = next;
+      }
+    } else {
+      current = next;
+    }
+  }
+  return current;
+}
+
+/**
+ * Resolve a tool's `file_path` against the session cwd, expanding `~` and
+ * following intermediate directory symlinks before folding `..`.
  *
  * @param {string} cwd
  * @param {string} filePath
  * @returns {string}
  */
 export function resolveMutationPath(cwd, filePath) {
-  return isAbsolute(filePath) ? resolvePath(filePath) : resolvePath(cwd, filePath);
+  return resolveSymlinkAwarePath(cwd, filePath);
 }
 
 /** @returns {string} the per-tool-operation pending key. */
@@ -390,6 +660,7 @@ function journalLine(entry) {
     ...(entry.callId === undefined ? {} : { callId: entry.callId }),
     ...(entry.origin === undefined ? {} : { origin: entry.origin }),
     path: entry.path,
+    ...(typeof entry.remoteHost === 'string' && entry.remoteHost !== '' ? { remoteHost: entry.remoteHost } : {}),
     ...(entry.skip === undefined
       ? {
           backup: entry.backup,
@@ -678,11 +949,24 @@ export class FileSnapshots {
    * be a bare stderr line and let a rewind report "no files changed" (BF-01).
    * If neither durable record can be created, `ok: false` blocks dispatch.
    *
-   * @param {{sessionId: string, anchorSeq: number, callId: string, path: string, pendingKey?: string}} input
+   * When `remoteHost` is set, local `node:fs` is never consulted: the path is
+   * staged directly as a durable `skip` so a later rewind reports it as
+   * unrecoverable rather than mutating or deleting a local file of the same name.
+   *
+   * @param {{sessionId: string, anchorSeq: number, callId: string, path: string, pendingKey?: string, remoteHost?: string}} input
    * @returns {Promise<{ok: true, skipped?: string} | {ok: false, error: string}>}
    */
   async capture(input) {
     const key = pendingKeyOf(input);
+    if (typeof input.remoteHost === 'string' && input.remoteHost !== '') {
+      const displayPath = `[${input.remoteHost}] ${input.path}`;
+      return this.#observe(input.sessionId, displayPath, async () =>
+        this.#recordSkippedCapture(
+          key,
+          { ...input, path: displayPath },
+          `remote execution host (${input.remoteHost}) is not restored locally`,
+        ));
+    }
     try {
       // Serialised per path, and the number is allocated *after* the bytes were
       // read: two captures of one path must rank the state each actually
@@ -818,6 +1102,7 @@ export class FileSnapshots {
       callId: input.callId,
       path: input.path,
       skip: reason,
+      ...(typeof input.remoteHost === 'string' && input.remoteHost !== '' ? { remoteHost: input.remoteHost } : {}),
       ...(fingerprint === undefined ? {} : { fingerprint }),
     });
   }
@@ -827,9 +1112,18 @@ export class FileSnapshots {
   }
 
   async #stageCapture(key, pending) {
-    const { ownerSessionId, path, anchorSeq, captureSeq, callId, backup } = pending;
+    const { ownerSessionId, path, anchorSeq, captureSeq, callId, backup, remoteHost } = pending;
     const intentId = randomUUID();
-    const record = { intentId, path, anchorSeq, captureSeq, callId, backup, origin: 'tool' };
+    const record = {
+      intentId,
+      path,
+      ...(typeof remoteHost === 'string' && remoteHost !== '' ? { remoteHost } : {}),
+      anchorSeq,
+      captureSeq,
+      callId,
+      backup,
+      origin: 'tool',
+    };
     return this.#enqueue(ownerSessionId, async () => {
       try {
         await mkdir(this.sessionDir(ownerSessionId), { recursive: true });
@@ -909,8 +1203,9 @@ export class FileSnapshots {
     for (const name of intents) {
       const marker = join(this.sessionDir(sessionId), name);
       const record = JSON.parse(await readFile(marker, 'utf8'));
+      const isRemotePending = typeof record?.remoteHost === 'string' && record.remoteHost !== '';
       if (typeof record?.intentId !== 'string' || name !== `pending-${record.intentId}.json`
-        || typeof record.path !== 'string' || !isAbsolute(record.path) || record.origin !== 'tool'
+        || typeof record.path !== 'string' || (!isAbsolute(record.path) && !isRemotePending) || record.origin !== 'tool'
         || !Number.isSafeInteger(record.anchorSeq) || record.anchorSeq < 0
         || (record.captureSeq !== undefined && (!Number.isSafeInteger(record.captureSeq) || record.captureSeq < 1))
         || (record.backup != null && !/^[0-9a-f]{64}$/.test(record.backup))) {
@@ -1408,10 +1703,11 @@ export class FileSnapshots {
       // have none), but a malformed one is a corrupt line, not a guess.
       const sizeValid = parsed?.size === undefined
         || (Number.isSafeInteger(parsed.size) && parsed.size >= 0);
+      const isRemoteSkip = skipValid && typeof parsed?.remoteHost === 'string' && parsed.remoteHost !== '';
       if (typeof parsed?.anchorSeq !== 'number'
         || !Number.isSafeInteger(parsed.anchorSeq) || parsed.anchorSeq < 0
         || typeof parsed?.path !== 'string'
-        || !isAbsolute(parsed.path)
+        || (!isAbsolute(parsed.path) && !isRemoteSkip)
         || !kindValid
         || !dirValid
         || !sizeValid
@@ -1438,6 +1734,7 @@ export class FileSnapshots {
         // is preserved so prune/trim rewrites and tests can see it.
         origin: typeof parsed.origin === 'string' ? parsed.origin : undefined,
         path: parsed.path,
+        ...(isRemoteSkip ? { remoteHost: parsed.remoteHost } : {}),
         ...(skipValid
           ? { skip: parsed.skip }
           : {

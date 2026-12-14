@@ -161,8 +161,8 @@ const doctorEnv = {
  * sandbox, and doctor's rows for them are not read by this check.
  *
  * Keep the versions in step with doctor's constants: `dsh` reports the build
- * this repository was verified against, on the plugin's 0.2.x line and >=
- * MINIMUM_DSH (0.2.1); `paseo` is >= MINIMUM_PASEO. If doctor raises a
+ * this repository tracks, on the plugin's 0.3.x line and >=
+ * MINIMUM_DSH (0.3.0); `paseo` is >= MINIMUM_PASEO. If doctor raises a
  * minimum past these, raise the stubs with it or case 6 turns red wherever the
  * stub is consulted.
  */
@@ -185,7 +185,7 @@ function stubHostClis() {
     [
       "#!/bin/sh",
       'if [ "$1" = "--version" ]; then',
-      '  echo "0.2.1-rc.2"',
+      '  echo "0.3.0-rc.2"',
       "  exit 0",
       "fi",
       'if [ "$1" = "--profile" ] && [ "$3" = "--dump-config" ]; then',
@@ -728,12 +728,12 @@ const check = (name, pass, detail) => {
   const fakeBin = join(FAKE_DSH, "lib", "bin.js");
   mkdirSync(join(FAKE_DSH, "lib"), { recursive: true });
   mkdirSync(join(FAKE_DSH, "node_modules"), { recursive: true });
-  writeFileSync(join(FAKE_DSH, "package.json"), '{"name":"@deepseek-ai/dsh","version":"0.2.1"}\n');
+  writeFileSync(join(FAKE_DSH, "package.json"), '{"name":"@deepseek-ai/dsh","version":"0.3.0-rc.2"}\n');
   writeFileSync(
     fakeBin,
     [
       "#!/bin/sh",
-      'if [ "$1" = "--version" ]; then echo "0.2.1-rc.2"; exit 0; fi',
+      'if [ "$1" = "--version" ]; then echo "0.3.0-rc.2"; exit 0; fi',
       // The composition check is not what this case is about; a clean dump keeps
       // the run on the parser-fallback path it was built for.
       'if [ "$1" = "--profile" ] && [ "$3" = "--dump-config" ]; then exit 0; fi',

@@ -335,6 +335,32 @@ export function withImageHostPaths(ctx, event) {
  * @param {{type?: string, data?: unknown}} event - one stored event.
  * @returns {unknown} the same `data` reference, or a copy without `stream`.
  */
+/** Extract first-token timestamp from compact `data.stream` before dropping chunks. */
+function streamFirstTokenTime(stream) {
+  if (!Array.isArray(stream)) return undefined;
+  for (const candidate of stream) {
+    if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+    if (candidate.type === 'chunk') {
+      if (typeof candidate.time !== 'number') continue;
+      const chunk = candidate.chunk;
+      if (chunk !== null && typeof chunk === 'object') {
+        if ((chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') && chunk.text !== '') return candidate.time;
+        if (chunk.type === 'tool-call-delta' && (chunk.argumentsDelta !== '' || chunk.name !== undefined)) return candidate.time;
+      }
+      continue;
+    }
+    if (typeof candidate.type !== 'string' || typeof candidate.time0 !== 'number' || !Array.isArray(candidate.dt)) continue;
+    if (candidate.type === 'tool-call-chunks' && candidate.name !== undefined) return candidate.time0;
+    const fragments = candidate.type === 'tool-call-chunks' ? (candidate.args ?? []) : (candidate.texts ?? []);
+    let time = candidate.time0;
+    for (let index = 0; index < fragments.length; index += 1) {
+      if (index > 0) time += candidate.dt[index - 1] ?? 0;
+      if (fragments[index] !== '') return time;
+    }
+  }
+  return undefined;
+}
+
 export function withoutAssistantStream(event) {
   if (event === null || typeof event !== 'object') return event;
   if (event.type !== 'assistant/message') return event.data;
@@ -344,8 +370,9 @@ export function withoutAssistantStream(event) {
   // a key this projection invented, and a log written by another producer may
   // legitimately carry `stream: null`. Both are "has no stream chunks".
   if (!('stream' in data)) return data;
+  const firstTokenTime = streamFirstTokenTime(data.stream);
   const { stream: _stream, ...rest } = data;
-  return rest;
+  return firstTokenTime === undefined ? rest : { ...rest, firstTokenTime };
 }
 
 /**
@@ -403,6 +430,8 @@ export const REPLAYED_EVENT_TYPES = new Set([
   'tool-workflow/run-end',
   'goal/change',
   'assistant/message',
+  'assistant/attempt',
+  'model/selection',
   'tool/call',
   'tool/result',
   'command/run',

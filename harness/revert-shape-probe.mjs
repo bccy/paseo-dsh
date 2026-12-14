@@ -18,12 +18,18 @@
  * Usage: node harness/revert-shape-probe.mjs
  * Set `DSH_SESSION_MODULE` to override the default install location.
  */
+import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 
-const DEFAULT_MODULE = `${homedir()}/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-session/lib/index.js`;
-const modulePath = process.env.DSH_SESSION_MODULE ?? DEFAULT_MODULE;
-const { Session } = await import(pathToFileURL(modulePath).href);
+const DEFAULT_PACKAGES = `${homedir()}/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai`;
+const DEFAULT_MODULE = `${DEFAULT_PACKAGES}/dsh-session/lib/index.js`;
+const modulePath = process.env.DSH_SESSION_MODULE
+  ?? (process.env.DSH_PACKAGES_DIR ? join(process.env.DSH_PACKAGES_DIR, 'dsh-session', 'lib', 'index.js') : DEFAULT_MODULE);
+const pkgRoot = process.env.DSH_PACKAGES_DIR ?? resolve(dirname(modulePath), '..', '..');
+const { buildSessionHeader, checkSessionLog } = await import(pathToFileURL(modulePath).href);
+const { Session } = await import(pathToFileURL(join(pkgRoot, 'dsh-session-store', 'lib', 'index.js')).href);
+const { ArraySessionData } = await import(pathToFileURL(join(pkgRoot, 'dsh-session-data', 'lib', 'index.js')).href);
 
 const results = [];
 const check = (name, pass, detail) => {
@@ -40,7 +46,19 @@ const markerMessage = (id) => ({ id, role: 'user', content: [{ type: 'text', tex
 
 /** Build a two-turn session with real surface-append events. */
 function makeSession() {
-  const session = Session.create('rewind-shape-probe');
+  const session = Session.fromData(
+    new ArraySessionData(
+      checkSessionLog(
+        'rewind-shape-probe',
+        buildSessionHeader('rewind-shape-probe'),
+        [],
+        undefined,
+        'snapshot',
+      ),
+      {},
+    ),
+    { mode: 'create' },
+  );
   session.append('system/message', system(), { surfaceOp: 'append' });
   session.append('user/message', user('1', 'one'), { surfaceOp: 'append' });
   session.append('assistant/message', assistant('1', 'reply one'), { surfaceOp: 'append' });
@@ -64,17 +82,25 @@ console.log('the previous write shape is rejected by real DSH');
   const session = makeSession();
   const nodes = session.surface.nodes;
   const target = nodes[3]; // user "two"
+  const shadowed = nodes.slice(3);
   let error;
   try {
     session.append(
       'assistant/message',
       { message: { id: 'bad-marker', role: 'assistant', content: [], source: { kind: 'model', provider: 'p', model: 'm' } } },
-      { surfaceOp: { op: 'replace', startSeq: target, endSeq: nodes[nodes.length - 1] } },
+      {
+        surfaceOp: { op: 'replace', startSeq: target, endSeq: nodes[nodes.length - 1] },
+        sourceEventSeqs: [...shadowed],
+      },
     );
   } catch (caught) {
     error = caught;
   }
-  check('assistant/message replacement is refused', error !== undefined, error?.message);
+  check(
+    'assistant/message replacement outside an open turn/step is refused for that reason',
+    error !== undefined && /turn|step|assistant/i.test(String(error.message ?? error)),
+    error?.message,
+  );
   check('and the log was not mutated', session.seq === 7, String(session.seq));
 }
 

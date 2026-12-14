@@ -157,7 +157,14 @@ export interface DshQuestion {
   header?: string;
   options?: Array<{ label: string; description?: string }>;
   multiSelect?: boolean;
-  intent?: { kind: string; approve?: string; callId?: string };
+  intent?: {
+    kind: string;
+    approve?: string;
+    callId?: string;
+    detail?: string;
+    subject?: string;
+    remember?: unknown;
+  };
 }
 
 /** One answer batch returned to DSH. */
@@ -3916,7 +3923,16 @@ export class DshProcess {
     options: { register?: boolean } = {},
   ): Promise<{
     available: boolean;
-    subagents: Array<{ sessionId: string; parentSessionId: string; mode?: string; label?: string; name?: string; archived?: boolean }>;
+    subagents: Array<{
+      sessionId: string;
+      parentSessionId: string;
+      mode?: string;
+      label?: string;
+      name?: string;
+      path?: string;
+      depth?: number;
+      archived?: boolean;
+    }>;
     diagnostics?: unknown[];
     error?: { message: string };
   }> {
@@ -3927,7 +3943,16 @@ export class DshProcess {
       60000,
     )) as {
       available?: boolean;
-      subagents?: Array<{ sessionId: string; parentSessionId: string; mode?: string; label?: string; name?: string }>;
+      subagents?: Array<{
+        sessionId: string;
+        parentSessionId: string;
+        mode?: string;
+        label?: string;
+        name?: string;
+        path?: string;
+        depth?: number;
+        archived?: boolean;
+      }>;
       diagnostics?: unknown[];
       error?: { message?: string };
     };

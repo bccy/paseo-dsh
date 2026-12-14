@@ -397,8 +397,16 @@ export function subagentStatusChipItems(
 ): StatusChipItem[] {
   const copy = SUBAGENT_COPY[locale].chips;
   if (chips.kind === "list_agents") {
-    const { counts, leadOnly } = chips.list;
+    const { counts, leadOnly, capacity } = chips.list;
     const items: StatusChipItem[] = [];
+    if (capacity !== undefined) {
+      const full = capacity.limit > 0 && capacity.running >= capacity.limit;
+      items.push({
+        key: "capacity",
+        label: `${String(capacity.running)}/${String(capacity.limit)}`,
+        tone: full ? "warning" : "neutral",
+      });
+    }
     if (counts.running > 0) {
       items.push({ key: "running", label: copy.running(counts.running), tone: "accent", dot: true });
     }

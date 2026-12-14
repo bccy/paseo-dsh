@@ -108,7 +108,7 @@ register(`data:text/javascript,${encodeURIComponent(
 )}`);
 
 const require = createRequire(join(dshPackages, 'dsh-agent', 'package.json'));
-const load = (name) => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
+const load = async (name) => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
 
 const repo = resolve(import.meta.dirname, '..');
 const { FileSnapshots } = await import(pathToFileURL(join(repo, 'dsh-bridge/lib/file-snapshots.js')).href);
@@ -127,13 +127,19 @@ const [
   { Context },
   { AgentRegistry },
   { SessionStore },
+  { PersistedSessionDataService },
   { SessionProjectionRegistry },
   { AgentLoop },
   { SessionPersistence },
-] = await Promise.all(
-  ['cordis', 'dsh-agent', 'dsh-session', 'dsh-session-projection', 'dsh-agent-loop', 'dsh-session-persistence']
-    .map(load),
-);
+] = await Promise.all([
+  load('cordis'),
+  load('dsh-agent'),
+  load('dsh-session-store'),
+  load('dsh-session-data-persisted'),
+  load('dsh-session-projection'),
+  load('dsh-agent-loop'),
+  load('dsh-session-persistence'),
+]);
 
 let passed = 0;
 const pass = (label, detail) => {
@@ -224,6 +230,7 @@ class MemoryPersistence extends SessionPersistence {
 
 const ctx = new Context();
 new SessionStore(ctx);
+new PersistedSessionDataService(ctx);
 new SessionProjectionRegistry(ctx);
 await ctx.plugin(AgentRegistry);
 ctx.provide('systemPrompt', {
@@ -241,7 +248,7 @@ ctx.provide('llm', new Proxy({}, {
 }));
 ctx.provide('tools', { register() { return () => {}; } });
 const persistence = new MemoryPersistence(ctx);
-await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 });
+await ctx.plugin(AgentLoop, { maxParallelToolCalls: 10 });
 
 const server = new PaseoHarnessServer(
   ctx,

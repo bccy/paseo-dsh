@@ -55,6 +55,7 @@ export interface DoctorModule {
     a: { major: number; minor: number; patch: number },
     b: { major: number; minor: number; patch: number },
   ): number;
+  isSupportedDshVersion?(version: unknown): boolean;
   resolveDshHome(env?: Readonly<Record<string, string | undefined>>, cwd?: string): string;
   redactBaseUrlHost(rawUrl: unknown): string | undefined;
   inspectInstallFiles(options?: Record<string, unknown>): DoctorFileInspection;
@@ -716,9 +717,10 @@ export class DiagnosticsService {
         error = "dsh --version returned empty output";
       } else {
         const got = doctor.parseVersion(version);
-        const min = doctor.parseVersion(doctor.MINIMUM_DSH);
-        if (got !== undefined && min !== undefined) {
-          versionOk = doctor.compareCore(got, min) >= 0;
+        if (got !== undefined) {
+          versionOk = typeof doctor.isSupportedDshVersion === "function"
+            ? doctor.isSupportedDshVersion(version)
+            : doctor.compareCore(got, doctor.parseVersion(doctor.MINIMUM_DSH) ?? got) >= 0;
         } else {
           error = "could not parse the DSH version";
         }
@@ -860,6 +862,7 @@ export class DiagnosticsService {
       files.bridge.status === "incomplete" ||
       files.bridge.status === "missing" ||
       files.bridge.status === "unverified" ||
+      files.bridge.status === "shadowed" ||
       files.patch.status !== "configured" ||
       (files.credentials.status !== "ready" && files.credentials.status !== "no-refs-needed");
 

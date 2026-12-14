@@ -510,15 +510,15 @@ console.log('bridge server: live model-route switching (DSH 0.2.1/0.2.2 contract
 
   const source = readFileSync(serverPath, 'utf8');
   check(
-    'installModelSelection is arity-gated: 0.2.1 two-arg ref vs 0.2.2 single-arg',
-    /installModelSelection\.length\s*>=\s*2/.test(source)
-      && /installModelSelection\(agentCtx,\s*control\.selection\)/.test(source)
+    'installModelSelection uses the single-arg 0.3.x contract without legacy arity branching',
+    !/installModelSelection\.length\s*>=\s*2/.test(source)
+      && !/installModelSelection\(agentCtx,\s*control\.selection\)/.test(source)
       && /installModelSelection\(agentCtx\)/.test(source),
-    'source-level guard: 0.2.2 silently ignores an extra argument, so the branch shape is only visible in source',
+    'source-level guard: 0.3.x-only bridge calls single-arg installModelSelection(agentCtx)',
   );
   check(
-    `the installed installModelSelection matches the ${LEGACY_MODEL_SELECTION ? '0.2.1' : '0.2.2'} contract`,
-    installModelSelection.length === (LEGACY_MODEL_SELECTION ? 2 : 1),
+    'the installed installModelSelection matches the single-arg contract',
+    installModelSelection.length === 1,
     `Function.length = ${String(installModelSelection.length)}`,
   );
 }
@@ -677,10 +677,7 @@ if (!LEGACY_MODEL_SELECTION) {
 
 } // end modern-contract-only blocks
 
-// ===== 10. the 0.2.1 live path works without agent.model ====================
-// 0.2.1 has no AgentModel/agent.model: the installed two-argument listener
-// reads the caller-owned `control.selection` ref. configSet/initialize must
-// update that ref and must not depend on `agent.model.select` existing.
+// ===== 10. live selection without agent.model fails loudly on 0.3.x =========
 {
   const agent = { id: 'agent-legacy-1', session: { id: 'legacy-1' } };
   const llm = {
@@ -688,33 +685,40 @@ if (!LEGACY_MODEL_SELECTION) {
     resolveCallConfig: async () => ({}),
   };
   const server = makeServer({ llm });
-  const control = attachLiveSession(server, 'legacy-1', agent, {
+  attachLiveSession(server, 'legacy-1', agent, {
     provider: 'provider-a',
     model: 'model-a',
     reasoningEffort: 'low',
   });
 
-  const out = await server.configSet({ sessionId: 'legacy-1', model: 'model-b', reasoningEffort: 'high' });
+  let configErr;
+  try {
+    await server.configSet({ sessionId: 'legacy-1', model: 'model-b', reasoningEffort: 'high' });
+  } catch (error) {
+    configErr = error;
+  }
   check(
-    'config/set without agent.model updates the 0.2.1 caller-owned selection ref',
-    control.selection.current?.model === 'model-b'
-      && control.selection.current?.reasoningEffort === 'high'
-      && out?.model === 'model-b',
-    JSON.stringify({ ref: control.selection.current, out }),
+    'config/set without agent.model fails loudly instead of silently updating only the mirror',
+    configErr instanceof Error && /agent\.model\.select is unavailable/.test(configErr.message),
+    configErr instanceof Error ? configErr.message : 'did not throw',
   );
 
-  await server.initialize({
-    cwd: process.cwd(),
-    sessionId: 'legacy-1',
-    provider: 'provider-a',
-    model: 'model-c',
-    reasoningEffort: 'low',
-  });
+  let initErr;
+  try {
+    await server.initialize({
+      cwd: process.cwd(),
+      sessionId: 'legacy-1',
+      provider: 'provider-a',
+      model: 'model-c',
+      reasoningEffort: 'low',
+    });
+  } catch (error) {
+    initErr = error;
+  }
   check(
-    'initialize without agent.model updates the 0.2.1 caller-owned selection ref',
-    control.selection.current?.model === 'model-c'
-      && control.selection.current?.reasoningEffort === 'low',
-    JSON.stringify(control.selection.current),
+    'initialize without agent.model fails loudly instead of silently updating only the mirror',
+    initErr instanceof Error && /agent\.model\.select is unavailable/.test(initErr.message),
+    initErr instanceof Error ? initErr.message : 'did not throw',
   );
 }
 

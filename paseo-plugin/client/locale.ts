@@ -1070,9 +1070,22 @@ const TEXT: Record<Locale, UiText> = {
       cordis_undefine: "Remove Cordis Plugin",
       cordis_package_inspect: "Query Cordis environment",
       cordis_runtime_inspect: "Query Cordis environment",
+      cordis_inspect: "Query Cordis environment",
       cordis_inspect_list: "Inspect providers",
       cordis_inspect_query: "Query runtime",
       cordis_inspect_self: "Inspect plugins",
+      apply_patch: "Apply patch",
+      str_replace_editor: "Edit file",
+      document_render: "Render document",
+      document_convert: "Convert document",
+      document_recalculate: "Recalculate workbook",
+      enter_worktree: "Enter worktree",
+      exit_worktree: "Exit worktree",
+      session_send_message: "Send session message",
+      cua_run_code: "Run computer use code",
+      change_host: "Switch execution host",
+      list_host: "List execution hosts",
+      load_workspace_dependencies: "Load workspace dependencies",
       // Tools a different profile mounts (`ralph`/`plugin-manager` are disabled
       // in the paseo profile's base, the team tools need the agent-team bundle).
       lsp: "Query code symbols",
@@ -1580,6 +1593,38 @@ const TEXT: Record<Locale, UiText> = {
         short: "No such tool is registered",
         hint: "The model asked for a tool name that is not available, so DSH did not run it.",
       },
+      TOOL_REGISTRY_UNAVAILABLE: {
+        short: "Tool registry is unavailable",
+        hint: "This DSH runtime has no active tool registry root, so the tool call could not be resolved.",
+      },
+      HOST_UNSUPPORTED: {
+        short: "Tool is unsupported on this execution host",
+        hint: "This tool cannot run on the session's current execution host.",
+      },
+      HOST_UNAVAILABLE: {
+        short: "Execution host is unavailable",
+        hint: "The execution host required by this tool is currently unreachable or not mounted.",
+      },
+      PATCH_SYNTAX: {
+        short: "Invalid patch syntax",
+        hint: "The apply_patch input did not match the expected patch format, so no files were changed.",
+      },
+      PATCH_SYMLINK_SOURCE: {
+        short: "Refused to delete or move a symbolic link",
+        hint: "apply_patch refuses to delete or move symlinks directly; target the underlying file instead.",
+      },
+      INVALID_ARGS: {
+        short: "Invalid tool arguments",
+        hint: "The tool rejected one or more arguments that did not satisfy its parameter schema.",
+      },
+      INVALID_TOOL_ARGUMENTS: {
+        short: "Invalid tool arguments",
+        hint: "The model produced tool arguments that were not a valid JSON object.",
+      },
+      MODEL_DOES_NOT_SUPPORT_IMAGES: {
+        short: "Current model does not support images",
+        hint: "This call requires image input support, which the selected model route does not provide.",
+      },
     },
     // The DSH Plugins page. Every failure code the server can send has words
     // here (the interface makes a missing one a compile error); the detail half
@@ -1885,9 +1930,22 @@ const TEXT: Record<Locale, UiText> = {
       cordis_undefine: "移除 Cordis 插件",
       cordis_package_inspect: "查询 Cordis 环境",
       cordis_runtime_inspect: "查询 Cordis 环境",
+      cordis_inspect: "查询 Cordis 环境",
       cordis_inspect_list: "检查提供方",
       cordis_inspect_query: "查询运行时",
       cordis_inspect_self: "检查动态插件",
+      apply_patch: "应用补丁",
+      str_replace_editor: "编辑文件",
+      document_render: "渲染文档",
+      document_convert: "转换文档",
+      document_recalculate: "重算工作簿",
+      enter_worktree: "进入工作树",
+      exit_worktree: "退出工作树",
+      session_send_message: "跨会话发消息",
+      cua_run_code: "执行桌面操作代码",
+      change_host: "切换执行宿",
+      list_host: "列出执行宿",
+      load_workspace_dependencies: "加载工作区依赖",
       lsp: "查询代码符号",
       spawn_teammate: "创建队友",
       team_task_create: "创建团队任务",
@@ -2381,6 +2439,38 @@ const TEXT: Record<Locale, UiText> = {
       UNKNOWN_TOOL: {
         short: "工具不存在或没有注册",
         hint: "模型请求了一个当前不可用的工具名，DSH 没有执行它。",
+      },
+      TOOL_REGISTRY_UNAVAILABLE: {
+        short: "工具注册表不可用",
+        hint: "当前 DSH 运行时没有可用的工具根注册表，无法解析并执行这次调用。",
+      },
+      HOST_UNSUPPORTED: {
+        short: "当前执行宿不支持该工具",
+        hint: "这个工具不能在当前会话所绑定的执行宿上运行。",
+      },
+      HOST_UNAVAILABLE: {
+        short: "执行宿不可用",
+        hint: "工具所需的执行宿未挂载或当前不可达。",
+      },
+      PATCH_SYNTAX: {
+        short: "补丁格式无效",
+        hint: "apply_patch 的输入不符合补丁语法，本次调用未修改任何文件。",
+      },
+      PATCH_SYMLINK_SOURCE: {
+        short: "拒绝删除或移动符号链接",
+        hint: "apply_patch 不允许直接删除或移动符号链接，请改为操作真实目标文件。",
+      },
+      INVALID_ARGS: {
+        short: "工具参数校验失败",
+        hint: "工具拒绝了不符合参数约束的输入，请检查调用参数。",
+      },
+      INVALID_TOOL_ARGUMENTS: {
+        short: "工具参数无效",
+        hint: "模型生成的工具参数不是合法的 JSON 对象。",
+      },
+      MODEL_DOES_NOT_SUPPORT_IMAGES: {
+        short: "当前模型不支持图片输入",
+        hint: "该操作需要模型支持图片输入，但当前所选模型路由不支持图片模态。",
       },
     },
     plugins: {

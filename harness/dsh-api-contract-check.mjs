@@ -117,7 +117,7 @@ const EXPECTED_SERVICE_SURFACE = {
   },
   'dsh-agent-preset-registry': {
     implementationClass: 'AgentPresetRegistry',
-    prototypeOps: ['mount', 'select', 'presetForSession'],
+    prototypeOps: ['mount', 'select', 'presetForSession', 'serviceFor'],
   },
   // The bridge registers per-session Paseo identity as managed DSH_* shell
   // facts through `ctx.shellEnv.register` (the public extension point the
@@ -156,15 +156,20 @@ const EXPECTED_SERVICE_SURFACE = {
   // `waitForTreeWork(root)` (`dsh-subagent` 0.2.2-rc.2+). The bridge accepts
   // either, so the contract is "at least one is still declared" — both missing
   // makes the settle step a logged no-op on every rewind.
+  'dsh-session-store': {
+    implementationClass: 'SessionStore',
+    prototypeOps: ['get', 'flush'],
+  },
+  'dsh-session-data-persisted': {
+    implementationClass: 'PersistedSessionDataService',
+    prototypeOps: [],
+  },
+  'dsh-session-projection': {
+    implementationClass: 'SessionProjectionRegistry',
+    prototypeOps: ['getProjections', 'getProjectionsFromCache'],
+  },
   'dsh-subagent': {
-    oneOfAbstractOps: ['waitForTreeWork', 'waitForChildren'],
-    // 0.2.2-rc.2+ also names children: `namesOf`/`rootOf` are what the bridge
-    // duck-types to tell the plugin whether a held child notice may wait for a
-    // catalog name. The rc.1 generation has neither and is expected to miss them;
-    // but a build that declares the newer tree wait while declaring no naming
-    // method would silently turn that report off (the plugin then keeps opening
-    // label-only children), so the two are asserted together.
-    namesGate: { whenDeclared: 'waitForTreeWork', ops: ['namesOf', 'rootOf'] },
+    declaredOps: ['waitForTreeWork', 'namesOf', 'rootOf', 'listDescendants', 'interrupt'],
   },
 };
 
@@ -398,7 +403,7 @@ for (const [pkg, spec] of Object.entries(EXPECTED_SERVICE_SURFACE)) {
     );
   }
 
-  if (spec.oneOfAbstractOps !== undefined) {
+  if (spec.declaredOps !== undefined) {
     const typesFile = join(pkgDir, manifest.types ?? manifest.main?.replace(/\.js$/, '.d.ts') ?? 'lib/index.d.ts');
     let text;
     try {
@@ -407,33 +412,11 @@ for (const [pkg, spec] of Object.entries(EXPECTED_SERVICE_SURFACE)) {
       check(`${pkg} type surface is readable`, false, `${typesFile} (${error.code ?? error.message})`);
       continue;
     }
-    // `abstract waitForTreeWork(...)` in the abstract service class. Either name
-    // satisfies the bridge's two-generation fallback; neither is a break.
-    const declared = spec.oneOfAbstractOps.filter((op) => new RegExp(`\\b${op}\\s*\\(`).test(text));
+    const missing = spec.declaredOps.filter((op) => !new RegExp(`\\b${op}\\s*\\(`).test(text));
     check(
-      `${pkg}@${manifest.version ?? '?'} still declares one of ${spec.oneOfAbstractOps.join(', ')}`,
-      declared.length > 0,
-      declared.length > 0 ? `declared: ${declared.join(', ')}` : `none of them are declared`,
-    );
-  }
-
-  if (spec.namesGate !== undefined) {
-    const typesFile = join(pkgDir, manifest.types ?? manifest.main?.replace(/\.js$/, '.d.ts') ?? 'lib/index.d.ts');
-    let text;
-    try {
-      text = readFileSync(typesFile, 'utf8');
-    } catch (error) {
-      check(`${pkg} type surface is readable for naming`, false, `${typesFile} (${error.code ?? error.message})`);
-      continue;
-    }
-    const newerGeneration = new RegExp(`\\b${spec.namesGate.whenDeclared}\\s*\\(`).test(text);
-    const naming = spec.namesGate.ops.filter((op) => new RegExp(`\\b${op}\\s*\\(`).test(text));
-    check(
-      `${pkg}@${manifest.version ?? '?'} declares ${spec.namesGate.ops.join(' or ')} when it declares ${spec.namesGate.whenDeclared}`,
-      !newerGeneration || naming.length > 0,
-      newerGeneration
-        ? (naming.length > 0 ? `declared: ${naming.join(', ')}` : 'the newer tree wait is declared but no naming method is')
-        : 'rc.1 generation: no naming is expected, and the bridge reports none',
+      `${pkg}@${manifest.version ?? '?'} still declares ${spec.declaredOps.join(', ')}`,
+      missing.length === 0,
+      missing.length === 0 ? `declared in ${relative(dshPackages, typesFile)}` : `not declared: ${missing.join(', ')}`,
     );
   }
 
@@ -475,15 +458,9 @@ for (const [pkg, spec] of Object.entries(EXPECTED_SERVICE_SURFACE)) {
 const TEAM_PROJECTION_PACKAGES = [
   {
     pkg: 'dsh-agent-team',
-    generation: '0.2.2-rc.2+ {enabled, tasks, failure?}',
+    generation: '0.3.x {enabled, tasks, failure?}',
     required: ['enabled', 'tasks'],
     forbidden: ['members'],
-  },
-  {
-    pkg: 'dsh-experimental-agent-team',
-    generation: '<= 0.2.2-rc.1 {members, tasks, failure?}',
-    required: ['members', 'tasks'],
-    forbidden: ['enabled'],
   },
 ];
 
@@ -703,22 +680,36 @@ function installedEntrySource(pkg) {
   }
 }
 
-// ---- 4. the version the bridge was verified against ------------------------
-//
-// Not an assertion about correctness — the bridge tracks DSH at `major.minor`
-// (README "版本策略"), and doctor's `compareCore` deliberately ignores the
-// prerelease suffix so `0.2.1-rc.5` counts as `0.2.1`. This line exists so the
-// report says which DSH the symbols above came from; comparing it against
-// `dsh --version` is what tells you whether this run covers the daemon you have.
-let dshVersion = '(unknown)';
+// Verify DSH 0.3.x two-arg `readPluginInventory(ctx, metaOf)` signature directly
+// (an arity regression would throw TypeError and silently blank plugin titles).
 try {
-  const manifest = JSON.parse(
-    readFileSync(join(dshPackages, '..', '..', 'package.json'), 'utf8'),
+  const invPkgDir = join(dshPackages, 'dsh-host-plugin-inventory');
+  const invManifest = JSON.parse(readFileSync(join(invPkgDir, 'package.json'), 'utf8'));
+  const invMod = await import(pathToFileURL(join(invPkgDir, invManifest.main ?? 'lib/index.js')).href);
+  check(
+    `dsh-host-plugin-inventory@${invManifest.version ?? '?'} readPluginInventory takes 2 arguments (ctx, metaOf)`,
+    typeof invMod.readPluginInventory === 'function' && invMod.readPluginInventory.length === 2,
+    `Function.length = ${String(invMod.readPluginInventory?.length)}`,
   );
-  dshVersion = manifest.version ?? dshVersion;
-} catch {
-  // The packages directory may be pointed somewhere without the umbrella
-  // package; the per-package versions above still identify the install.
+} catch (error) {
+  check('dsh-host-plugin-inventory readPluginInventory arity check', false, error instanceof Error ? error.message : String(error));
+}
+
+// ---- 4. the version the bridge was verified against ------------------------
+let dshVersion = '(unknown)';
+for (const candidate of [
+  join(dshPackages, 'dsh', 'package.json'),
+  join(dshPackages, '..', '..', 'package.json'),
+]) {
+  try {
+    const manifest = JSON.parse(readFileSync(candidate, 'utf8'));
+    if (manifest?.name === '@deepseek-ai/dsh' && typeof manifest.version === 'string') {
+      dshVersion = manifest.version;
+      break;
+    }
+  } catch {
+    /* try next */
+  }
 }
 
 // ---- report --------------------------------------------------------------

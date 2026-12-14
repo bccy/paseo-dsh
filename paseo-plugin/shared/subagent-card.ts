@@ -157,6 +157,8 @@ export interface ListAgentsSummary {
   leadOnly: boolean;
   /** Observed status of the root `lead` row, when present. */
   leadStatus?: string;
+  /** Shared subagent capacity reported by DSH 0.2.2-rc.5+ / 0.3.0 (`running`/`limit`). */
+  capacity?: { running: number; limit: number };
 }
 
 /** Structured summary parsed from an `archive_subagents` tool output. */
@@ -325,13 +327,24 @@ export function parseSubagentSettlementMessage(data: unknown): SubagentSettlemen
     const joined = blocks.slice(closingIndex + 1).join("\n").trim();
     if (joined !== "") report = joined;
   } else {
-    for (const block of blocks) {
-      const trimmed = block.trim();
+    const diagnostics: string[] = [];
+    for (let idx = 0; idx < blocks.length; idx += 1) {
+      const trimmed = blocks[idx].trim();
       if (trimmed === OMITTED_FOR_AGENT_MESSAGE_MARKER) {
         omittedForAgentMessage = true;
       } else if (trimmed.startsWith("Structured result:") && report === undefined) {
         report = trimmed;
+      } else if (
+        idx > 0 &&
+        trimmed !== "" &&
+        trimmed !== NO_CLOSING_MESSAGE_MARKER &&
+        !trimmed.startsWith("Subagent ")
+      ) {
+        diagnostics.push(trimmed);
       }
+    }
+    if (report === undefined && !omittedForAgentMessage && diagnostics.length > 0) {
+      report = diagnostics.join("\n");
     }
     // Single-block fallback if a transport concatenated the blocks together.
     if (report === undefined && !omittedForAgentMessage && blocks.length === 1) {
@@ -343,7 +356,8 @@ export function parseSubagentSettlementMessage(data: unknown): SubagentSettlemen
       } else if (text.includes(OMITTED_FOR_AGENT_MESSAGE_MARKER)) {
         omittedForAgentMessage = true;
       } else if (text.includes(NO_CLOSING_MESSAGE_MARKER)) {
-        report = undefined;
+        const tail = text.slice(text.indexOf(NO_CLOSING_MESSAGE_MARKER) + NO_CLOSING_MESSAGE_MARKER.length).trim();
+        report = tail !== "" ? tail : undefined;
       }
     }
   }
@@ -431,9 +445,19 @@ export function extractSubagentTelemetryFromEvents(
       continue;
     }
 
+    if (event.type === "model/selection") {
+      const selectedModel = formatSubagentModel(data.provider, data.model);
+      if (selectedModel !== undefined) model = selectedModel;
+      continue;
+    }
+
     if (event.type === "turn/start") {
       turnOpen = true;
       activeTurnStart = nonNegativeFiniteNumber(event.time);
+      // Reset the previous activation's report/status so a continuable subagent
+      // that fails on a follow-up turn never displays stale success text.
+      report = undefined;
+      lastTurnStatus = undefined;
       continue;
     }
 
@@ -463,6 +487,9 @@ export function extractSubagentTelemetryFromEvents(
       }
       const message = isRecord(data.message) ? data.message : undefined;
       if (message !== undefined) {
+        const msgSource = isRecord(message.source) ? message.source : undefined;
+        const runtimeModel = formatSubagentModel(msgSource?.provider, msgSource?.model);
+        if (runtimeModel !== undefined) model = runtimeModel;
         const text = textBlockStrings(message.content).join("").trim();
         if (text !== "") report = text;
       }
@@ -667,6 +694,7 @@ function emptyListCounts(): ListAgentsCounts {
 function summarizeListEntries(
   format: ListAgentsSummary["format"],
   entries: ListAgentsEntry[],
+  capacity?: { running: number; limit: number },
 ): ListAgentsSummary {
   const counts = emptyListCounts();
   const byStatus: Record<string, number> = {};
@@ -692,8 +720,16 @@ function summarizeListEntries(
     byStatus,
     leadOnly: hasLead && counts.total === 0,
     ...(leadStatus === undefined ? {} : { leadStatus }),
+    ...(capacity === undefined ? {} : { capacity }),
   };
 }
+
+/**
+ * Header line emitted by DSH 0.2.2-rc.5+ / 0.3.0's `list_agents` tool
+ * (`@deepseek-ai/dsh-tool-subagent-control/lib/index.js:80`):
+ * `Subagent capacity: running=<n>, limit=<m>`.
+ */
+const LIST_AGENTS_CAPACITY_LINE = /^Subagent capacity:\s*running=(\d+),\s*limit=(\d+)$/u;
 
 /**
  * Line shape emitted by DSH 0.2.2-rc.3+'s `list_agents` tool
@@ -702,8 +738,11 @@ function summarizeListEntries(
  */
 const LIST_AGENTS_TEXT_LINE = /^([^\s[\]]+)\s+\[([^\]]+)\](?:\s+(?:—|--|-)\s+(.*))?$/u;
 
-function parseListAgentsArray(value: unknown[]): ListAgentsSummary | null {
-  if (value.length === 0) return summarizeListEntries("empty", []);
+function parseListAgentsArray(
+  value: unknown[],
+  capacity?: { running: number; limit: number },
+): ListAgentsSummary | null {
+  if (value.length === 0) return summarizeListEntries("empty", [], capacity);
   const items: Record<string, unknown>[] = [];
   for (const item of value) {
     if (!isRecord(item)) return null;
@@ -737,7 +776,7 @@ function parseListAgentsArray(value: unknown[]): ListAgentsSummary | null {
         ...(description === undefined ? {} : { description }),
       };
     });
-    return summarizeListEntries("tree-json", entries);
+    return summarizeListEntries("tree-json", entries, capacity);
   }
 
   const entries: ListAgentsEntry[] = items.map((item) => {
@@ -754,7 +793,19 @@ function parseListAgentsArray(value: unknown[]): ListAgentsSummary | null {
       ...(description === undefined ? {} : { description }),
     };
   });
-  return summarizeListEntries("roster-json", entries);
+  return summarizeListEntries("roster-json", entries, capacity);
+}
+
+function parseListAgentsObject(value: Record<string, unknown>): ListAgentsSummary | null {
+  if (!Array.isArray(value.agents)) return null;
+  const running = nonNegativeInt(value.running);
+  const limit = nonNegativeInt(value.limit);
+  if ((value.running !== undefined && running === undefined) || (value.limit !== undefined && limit === undefined)) {
+    return null;
+  }
+  if ((running === undefined) !== (limit === undefined)) return null;
+  const capacity = running !== undefined && limit !== undefined ? { running, limit } : undefined;
+  return parseListAgentsArray(value.agents, capacity);
 }
 
 /**
@@ -762,10 +813,12 @@ function parseListAgentsArray(value: unknown[]): ListAgentsSummary | null {
  * for inline status chips.
  *
  * Supports all observed DSH generations:
- * 1. DSH 0.2.2-rc.3+ plain-text lines (`lead [running] — root agent`);
- * 2. DSH 0.2.2-rc.2 JSON tree (`[{ name, status, description? }]`);
- * 3. DSH <= 0.2.1 JSON roster (`[{ target, role, status, description? }]`);
- * 4. Empty output (`"[]"` or `"(no subagents)"`).
+ * 1. DSH 0.2.2-rc.5+ / 0.3.0 plain-text lines with optional `Subagent capacity: running=…, limit=…` header;
+ * 2. DSH 0.2.2-rc.5+ / 0.3.0 structured JSON `{ running, limit, agents: [...] }`;
+ * 3. DSH 0.2.2-rc.3+ plain-text lines (`lead [running] — root agent`);
+ * 4. DSH 0.2.2-rc.2 JSON tree (`[{ name, status, description? }]`);
+ * 5. DSH <= 0.2.1 JSON roster (`[{ target, role, status, description? }]`);
+ * 6. Empty output (`"[]"` or `"(no subagents)"`).
  *
  * Returns `null` on failed calls or unrecognized/mixed shapes.
  */
@@ -775,16 +828,20 @@ export function parseListAgentsOutput(output: unknown, failed = false): ListAgen
   if (Array.isArray(output)) {
     return parseListAgentsArray(output);
   }
+  if (isRecord(output)) {
+    return parseListAgentsObject(output);
+  }
 
   if (typeof output !== "string") return null;
   const trimmed = output.trim();
   if (trimmed === "") return null;
   if (trimmed === "(no subagents)") return summarizeListEntries("empty", []);
 
-  if (trimmed.startsWith("[")) {
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
     try {
       const parsed: unknown = JSON.parse(trimmed);
       if (Array.isArray(parsed)) return parseListAgentsArray(parsed);
+      if (isRecord(parsed)) return parseListAgentsObject(parsed);
     } catch {
       return null;
     }
@@ -793,10 +850,35 @@ export function parseListAgentsOutput(output: unknown, failed = false): ListAgen
 
   const lines = trimmed.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line !== "");
   if (lines.length === 0) return null;
+  let startIndex = 0;
+  let capacity: { running: number; limit: number } | undefined;
+  const capMatch = LIST_AGENTS_CAPACITY_LINE.exec(lines[0]);
+  if (capMatch !== null) {
+    const running = Number.parseInt(capMatch[1], 10);
+    const limit = Number.parseInt(capMatch[2], 10);
+    if (Number.isSafeInteger(running) && Number.isSafeInteger(limit)) {
+      capacity = { running, limit };
+      startIndex = 1;
+    }
+  }
+  if (startIndex >= lines.length) {
+    return capacity !== undefined ? summarizeListEntries("empty", [], capacity) : null;
+  }
   const entries: ListAgentsEntry[] = [];
-  for (const line of lines) {
-    const match = LIST_AGENTS_TEXT_LINE.exec(line);
-    if (match === null) return null;
+  for (let i = startIndex; i < lines.length; i += 1) {
+    const match = LIST_AGENTS_TEXT_LINE.exec(lines[i]);
+    if (match === null) {
+      // Allow multi-line descriptions emitted verbatim by DSH 0.3.x only after
+      // a valid member row that already carries a description separator, and
+      // fail closed on malformed headers or trailing non-member junk when no
+      // description exists.
+      const prev = entries.at(-1);
+      if (prev !== undefined && prev.description !== undefined && !/^\S+\s+\[/.test(lines[i])) {
+        prev.description = `${prev.description}\n${lines[i]}`;
+        continue;
+      }
+      return null;
+    }
     const name = match[1];
     const status = match[2].trim();
     if (status === "") return null;
@@ -809,7 +891,7 @@ export function parseListAgentsOutput(output: unknown, failed = false): ListAgen
       ...(description === undefined ? {} : { description }),
     });
   }
-  return summarizeListEntries("text", entries);
+  return summarizeListEntries("text", entries, capacity);
 }
 
 const ARCHIVE_HEADER_LINE = /^(all stored subagent sessions|children of this session):\s*(\d+)\s+candidate\(s\)$/u;

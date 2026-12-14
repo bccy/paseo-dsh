@@ -19,19 +19,20 @@ await test('controller projection result and AbortSignal are forwarded unchanged
   const context=ctx({sessionController:{projections:async(request,received)=>{assert.deepEqual(request,{sessionId:'s'});assert.equal(received,s);return value;}}});
   assert.equal(await readSessionProjections(context,'s',s),value);
 });
-await test('base live projections use real snapshot semantics without creating agents or caching',async()=>{
+await test('base live projections use getProjections semantics without creating agents or caching',async()=>{
   let n=0;const session={id:'s'};
-  const context=ctx({sessions:{get:id=>id==='s'?session:undefined},sessionProjections:{snapshot:actual=>{assert.equal(actual,session);return {asOfSeq:++n,values:{tokenUsage:n}};}}});
+  const context=ctx({sessions:{get:id=>id==='s'?session:undefined},sessionProjections:{getProjections:actual=>{assert.equal(actual,session);return {asOfSeq:++n,values:{tokenUsage:n}};}}});
   assert.equal((await readSessionProjections(context,'s',signal())).asOfSeq,1);
   assert.equal((await readSessionProjections(context,'s',signal())).values.tokenUsage,2);
+  await assert.rejects(readSessionProjections(ctx({sessions:{get:id=>id==='s'?{id:'s'}:undefined},sessionProjections:{getProjections:()=>({asOfSeq:4,values:{},error:'projection broke'})}}),'s',signal()),/projection broke/);
 });
 await test('cold read closes observation; missing sessions return null; migration stays non-exact',async()=>{
   let disposed=0;
   const context=ctx({sessionPersistence:{stat:async()=>({header:{id:'s'}})},sessionQuery:{observeSession:async()=>({projections:{asOfSeq:9,values:{sessionStats:{turns:1}}},[Symbol.dispose](){disposed++;}})}});
   assert.equal((await readSessionProjections(context,'s',signal())).asOfSeq,9);assert.equal(disposed,1);
   assert.equal(await readSessionProjections(ctx({sessionPersistence:{stat:async()=>undefined}}),'missing',signal()),null);
-  const migration=await readSessionProjections(ctx({sessionPersistence:{stat:async()=>({formatStatus:'migration-required',header:{id:'s'}})},sessionProjectionCache:{cachedSnapshot:()=>({values:{tokenUsage:8}})}}),'s',signal());
-  assert.deepEqual(migration,{kind:'migration-required',values:{tokenUsage:8}});
+  const migration=await readSessionProjections(ctx({sessionPersistence:{stat:async()=>({formatStatus:'migration-required',header:{id:'s'}})},sessionProjections:{getProjectionsFromCache:()=>({values:{tokenUsage:12}})}}),'s',signal());
+  assert.deepEqual(migration,{kind:'migration-required',values:{tokenUsage:12}});
 });
 await test('projection failures and cancellation are loud; observation is released even on failure',async()=>{
   await assert.rejects(readSessionProjections(ctx({}),'s',signal()),/not mounted/);

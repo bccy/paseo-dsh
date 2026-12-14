@@ -37,6 +37,7 @@ function archiveFixture(rows) {
     agents: { list: () => [...agents.values()], get: (id) => agents.get(id) },
     subagents: { listDescendants: async () => rows },
     tools: { register(definition) { tool = definition; } },
+    logger: () => ({ warn() {}, info() {}, error() {}, debug() {} }),
     get(name) { return this[name]; },
     on(name, handler) {
       if (!listeners.has(name)) listeners.set(name, []);
@@ -58,6 +59,7 @@ function archiveFixture(rows) {
     listStoredHeaders: async () => ctx.agents.list().map((agent) => agent.session.header),
     archiveSession: WorkspaceRegistry.prototype.archiveSession,
     stopSessionActivity: WorkspaceRegistry.prototype.stopSessionActivity,
+    admitArchiveFollowUp: WorkspaceRegistry.prototype.admitArchiveFollowUp,
     requireState: () => state,
     setState: async (updated) => { state = updated; },
     sessionKnown: async (id) => agents.has(id),
@@ -75,9 +77,28 @@ function archiveFixture(rows) {
   });
   ctx.on('workspace/session-stop', ({ sessionId }) => stops.push(`stop ${sessionId}`));
   registerSubagentArchiveTool(ctx);
-  const run = (args) => tool.execute(args, { agent: { session: { header: { id: 'root' } } } });
+  assert.equal(tool.host, 'independent', 'archive_subagents must declare host: independent');
+  const run = (args, extraExec = {}) => tool.execute(args, { agent: { session: { header: { id: 'root' } } }, ...extraExec });
   return { ctx, stops, run, tool };
 }
+
+test('archive_subagents honors exec.signal cancellation and skips external subagents', async () => {
+  const { ctx, run } = archiveFixture([
+    { kind: 'child', id: 'ext-1', mode: 'external' },
+    { kind: 'child', id: 'local-1', mode: 'one-shot' },
+  ]);
+  const preview = await run({ scope: 'session', dryRun: true });
+  assert.deepEqual(preview.archived, ['local-1']);
+  assert.equal(preview.total, 1);
+
+  const ac = new AbortController();
+  ac.abort(new Error('cancelled-by-test'));
+  await assert.rejects(
+    run({ scope: 'session', dryRun: false }, { signal: ac.signal }),
+    /cancelled-by-test|abort/i,
+  );
+  assert.deepEqual(ctx.workspaceRegistry.archivedSessionIds, []);
+});
 
 for (const scope of ['session', 'all']) {
   test(`archive_subagents ${scope} respects descendant, job and schedule activity`, async () => {

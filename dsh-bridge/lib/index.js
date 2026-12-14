@@ -98,7 +98,7 @@ function startBridge(ctx, config = {}) {
       resolve: (execution) => server.identityEnvForExecution(execution),
     });
   });
-  const rootFiber = (Context.root === undefined ? ctx.root : ctx[Context.root]).fiber;
+  const rootFiber = ctx[Context.root].fiber;
 
   // File snapshots for the rewind's file rollback. DSH dispatches the tool
   // lifecycle through the same event bus plugins use; these listeners only read
@@ -107,6 +107,9 @@ function startBridge(ctx, config = {}) {
   // can run, and each listener defers to `next()` exactly as the shipped tool
   // policies do.
   ctx.inject(['fs'], (scope) => {
+    scope.on('fs/observed', (target, _state, exec) => {
+      server.recordObservedFsMutation(target, exec);
+    });
     scope.on('tools/execute', async (exec, next) => {
       // The ticket is taken BEFORE the snapshot so a rewind that starts in this
       // window either waits for this write or refuses to plan without it. Every

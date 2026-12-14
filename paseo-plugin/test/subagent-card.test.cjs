@@ -1031,6 +1031,39 @@ test("parseListAgentsOutput handles all DSH generations and fails closed on malf
   assert.equal(parsedRoster.counts.archived, 1);
   assert.equal(parsedRoster.counts.canceled, 1);
 
+  // 3b. DSH 0.2.2-rc.5+ / 0.3.0 plain-text with leading capacity header
+  const textWithCapacity = [
+    "Subagent capacity: running=1, limit=5",
+    "lead [running] — root agent",
+    "reviewer [inactive] — code review",
+    "tester [running] — run checks",
+  ].join("\n");
+  const parsedCapText = parseListAgentsOutput(textWithCapacity);
+  assert.ok(parsedCapText !== null);
+  assert.equal(parsedCapText.format, "text");
+  assert.deepEqual(parsedCapText.capacity, { running: 1, limit: 5 });
+  assert.equal(parsedCapText.counts.total, 2);
+  assert.equal(parsedCapText.counts.running, 1);
+  assert.equal(parsedCapText.counts.inactive, 1);
+
+  // 3c. DSH 0.2.2-rc.5+ / 0.3.0 structured JSON object { running, limit, agents }
+  const objJson = JSON.stringify({
+    running: 2,
+    limit: 6,
+    agents: [
+      { name: "lead", status: "running", description: "root agent" },
+      { name: "alpha", status: "running", description: "worker" },
+      { name: "beta", status: "inactive" },
+    ],
+  });
+  const parsedCapObj = parseListAgentsOutput(objJson);
+  assert.ok(parsedCapObj !== null);
+  assert.equal(parsedCapObj.format, "tree-json");
+  assert.deepEqual(parsedCapObj.capacity, { running: 2, limit: 6 });
+  assert.equal(parsedCapObj.counts.total, 2);
+  assert.equal(parsedCapObj.counts.running, 1);
+  assert.equal(parsedCapObj.counts.inactive, 1);
+
   // 4. Empty variants
   assert.equal(parseListAgentsOutput("[]")?.format, "empty");
   assert.equal(parseListAgentsOutput("(no subagents)")?.format, "empty");
@@ -1041,6 +1074,8 @@ test("parseListAgentsOutput handles all DSH generations and fails closed on malf
     parseListAgentsOutput(JSON.stringify([{ target: "lead", role: "lead", status: "running" }, { name: "x", status: "running" }])),
     null,
   );
+  assert.equal(parseListAgentsOutput(JSON.stringify({ running: 1, agents: [] })), null);
+  assert.equal(parseListAgentsOutput(JSON.stringify({ running: -1, limit: 5, agents: [] })), null);
   assert.equal(parseListAgentsOutput("some random error text"), null);
   assert.equal(parseListAgentsOutput(""), null);
 

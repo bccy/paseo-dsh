@@ -26,9 +26,21 @@
  * @module paseo-dsh/server/doctor-core
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+} from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveDshCommand } from "./dsh-command.mjs";
@@ -36,15 +48,66 @@ import { resolveDshCommand } from "./dsh-command.mjs";
 export const MINIMUM_PASEO = "0.19.0";
 
 /**
- * The DSH compatibility floor; the latest tracked runtime is `0.2.2-rc.3`.
+ * The DSH compatibility floor; this plugin tracks the 0.3.x DSH line directly.
  *
- * The bridge imports nine internal/runtime packages (the authoritative list is
- * in `harness/dsh-api-contract-check.mjs`), and 0.2.1 changed both
- * the prompt-variable registry and catalog materialization. An older line is a
- * blocking issue, not a warning: the plugin's version line tracks DSH only at
- * `major.minor`, which cannot tell `0.2.0` from `0.2.1`.
+ * The bridge imports internal/runtime packages (the authoritative list is
+ * in `harness/dsh-api-contract-check.mjs`), and 0.3.0 introduced Cordis 4.2,
+ * split session packages, `getProjections` / `getProjectionsFromCache`, and
+ * two-arg `readPluginInventory`. An older line is a blocking issue.
  */
-export const MINIMUM_DSH = "0.2.1";
+export const MINIMUM_DSH = "0.3.0-rc.2";
+
+/**
+ * DSH major.minor lines verified with this plugin.
+ */
+export const SUPPORTED_DSH_LINES = ["0.3"];
+
+/**
+ * Full semver comparison including prerelease identifiers (numeric segments
+ * compared numerically so `rc.10 > rc.2`, and stable > prerelease).
+ */
+export function compareSemver(a, b) {
+  const core = compareCore(a, b);
+  if (core !== 0) return core;
+  if (a.prerelease === b.prerelease) return 0;
+  if (a.prerelease === undefined) return 1;
+  if (b.prerelease === undefined) return -1;
+  const left = a.prerelease.split(".");
+  const right = b.prerelease.split(".");
+  const len = Math.max(left.length, right.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= left.length) return -1;
+    if (i >= right.length) return 1;
+    const l = left[i];
+    const r = right[i];
+    if (l === r) continue;
+    const lNum = /^\d+$/.test(l);
+    const rNum = /^\d+$/.test(r);
+    if (lNum && rNum) return Number(l) > Number(r) ? 1 : -1;
+    if (lNum !== rNum) return lNum ? -1 : 1;
+    return l > r ? 1 : -1;
+  }
+  return 0;
+}
+
+/** Whether a DSH version satisfies `>= MINIMUM_DSH` and sits on `SUPPORTED_DSH_LINES`. */
+export function isSupportedDshVersion(version) {
+  const got = parseVersion(version);
+  const min = parseVersion(MINIMUM_DSH);
+  if (got === undefined || min === undefined) return false;
+  if (compareSemver(got, min) < 0) return false;
+  return SUPPORTED_DSH_LINES.includes(`${got.major}.${got.minor}`);
+}
+
+/** Node.js engine floor required by DSH 0.3.x (`^24.22.3 || >=26.13.1`), strict semver. */
+function satisfiesDsh03Node(version) {
+  const parsed = parseVersion(version);
+  if (parsed === undefined) return false;
+  if (parsed.prerelease !== undefined) return false;
+  if (parsed.major === 24) return compareCore(parsed, { major: 24, minor: 22, patch: 3 }) >= 0;
+  if (parsed.major === 26) return compareCore(parsed, { major: 26, minor: 13, patch: 1 }) >= 0;
+  return parsed.major > 26;
+}
 
 /** The bundle package `bootstrap.ts` writes into `dsh.profile.bundles`. */
 export const BRIDGE_PACKAGE = "dsh-paseo-bridge";
@@ -379,22 +442,74 @@ export function profileBundleVerdict(profileDir, profile) {
  * @param {{ env?: NodeJS.ProcessEnv, cwd?: string, timeoutMs?: number }} [opts]
  * @returns {{ status: number|null, stderr: string, error?: Error, timedOut?: boolean }}
  */
+/**
+ * Build a read-only scratch `$DSH_HOME` mirroring the real profile so
+ * `dsh --profile <name> --dump-config` never mutates the user's live
+ * `cordis.yml` / `package.json` during a diagnostic check (F52).
+ */
+function createDumpSandbox(profile, env) {
+  const realHome = env?.DSH_HOME;
+  if (typeof realHome !== "string" || realHome === "") return undefined;
+  const realProfileDir = join(realHome, "profiles", profile);
+  if (!existsSync(realProfileDir)) return undefined;
+  const scratch = mkdtempSync(join(tmpdir(), "paseo-dsh-dump-"));
+  const scratchProfiles = join(scratch, "profiles");
+  const scratchProfileDir = join(scratchProfiles, profile);
+  mkdirSync(scratchProfileDir, { recursive: true });
+  const linkIfPresent = (src, dst) => {
+    if (!existsSync(src)) return;
+    try {
+      symlinkSync(src, dst);
+    } catch {
+      /* best effort */
+    }
+  };
+  const copyIfPresent = (src, dst) => {
+    if (!existsSync(src)) return;
+    copyFileSync(src, dst);
+  };
+  copyIfPresent(join(realProfileDir, "package.json"), join(scratchProfileDir, "package.json"));
+  copyIfPresent(join(realProfileDir, "cordis.patch.yml"), join(scratchProfileDir, "cordis.patch.yml"));
+  copyIfPresent(join(realProfileDir, "cordis.yml"), join(scratchProfileDir, "cordis.yml"));
+  linkIfPresent(join(realProfileDir, "node_modules"), join(scratchProfileDir, "node_modules"));
+  linkIfPresent(join(realHome, "profiles", "node_modules"), join(scratchProfiles, "node_modules"));
+  linkIfPresent(join(realHome, "cordis.patch.yml"), join(scratch, "cordis.patch.yml"));
+  linkIfPresent(join(realHome, ".credentials.yaml"), join(scratch, ".credentials.yaml"));
+  return {
+    env: { ...env, DSH_HOME: scratch },
+    rewriteStderr: (text) => (typeof text === "string" ? text.replaceAll(scratch, realHome) : ""),
+    cleanup: () => {
+      try {
+        rmSync(scratch, { recursive: true, force: true });
+      } catch {
+        /* ignore cleanup errors */
+      }
+    },
+  };
+}
+
 function dumpProfileSync(profile, launcher, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? DUMP_TIMEOUT_MS;
-  const result = spawnSync(launcher.command, [...launcher.args, "--profile", profile, "--dump-config"], {
-    encoding: "utf8",
-    stdio: ["ignore", "ignore", "pipe"],
-    env: opts.env,
-    cwd: opts.cwd,
-    timeout: timeoutMs,
-    windowsHide: true,
-  });
-  return {
-    status: result.status,
-    stderr: typeof result.stderr === "string" ? result.stderr : "",
-    error: result.error,
-    timedOut: result.error?.code === "ETIMEDOUT",
-  };
+  const sandbox = createDumpSandbox(profile, opts.env);
+  try {
+    const result = spawnSync(launcher.command, [...launcher.args, "--profile", profile, "--dump-config"], {
+      encoding: "utf8",
+      stdio: ["ignore", "ignore", "pipe"],
+      env: sandbox ? sandbox.env : opts.env,
+      cwd: opts.cwd,
+      timeout: timeoutMs,
+      windowsHide: true,
+    });
+    const rawStderr = typeof result.stderr === "string" ? result.stderr : "";
+    return {
+      status: result.status,
+      stderr: sandbox ? sandbox.rewriteStderr(rawStderr) : rawStderr,
+      error: result.error,
+      timedOut: result.error?.code === "ETIMEDOUT",
+    };
+  } finally {
+    sandbox?.cleanup();
+  }
 }
 
 /**
@@ -417,15 +532,17 @@ function dumpProfileAsync(profile, launcher, opts = {}) {
       return;
     }
 
+    const sandbox = createDumpSandbox(profile, opts.env);
     let child;
     try {
       child = spawn(launcher.command, [...launcher.args, "--profile", profile, "--dump-config"], {
         stdio: ["ignore", "ignore", "pipe"],
-        env: opts.env,
+        env: sandbox ? sandbox.env : opts.env,
         cwd: opts.cwd,
         windowsHide: true,
       });
     } catch (error) {
+      sandbox?.cleanup();
       resolveDump({
         status: null,
         stderr: "",
@@ -442,7 +559,11 @@ function dumpProfileAsync(profile, launcher, opts = {}) {
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
-      resolveDump(outcome);
+      const rewritten = sandbox && typeof outcome.stderr === "string"
+        ? { ...outcome, stderr: sandbox.rewriteStderr(outcome.stderr) }
+        : outcome;
+      sandbox?.cleanup();
+      resolveDump(rewritten);
     };
 
     const failTimeout = () => {
@@ -995,6 +1116,123 @@ function entryById(entries, id) {
   return found;
 }
 
+/**
+ * Recursively flatten Cordis patch entries: expands `- insert: [...]` arrays
+ * and nested `group` (`children: [...]`) structures in declaration order, then
+ * folds same-`id` overlay rows matching DSH 0.3.x `applyPatches` semantics.
+ */
+function expandPatchEntries(entries, out = []) {
+  for (const entry of entries) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (Array.isArray(entry.insert)) {
+      expandPatchEntries(entry.insert, out);
+      continue;
+    }
+    out.push(entry);
+    if (entry.disabled !== true && Array.isArray(entry.children)) {
+      expandPatchEntries(entry.children, out);
+    }
+  }
+  return out;
+}
+
+function foldEntries(entries) {
+  const expanded = expandPatchEntries(entries);
+  const byId = new Map();
+  const order = [];
+  for (const entry of expanded) {
+    const id = typeof entry.id === "string" && entry.id !== "" ? entry.id : undefined;
+    if (id === undefined) {
+      order.push({ ...entry });
+      continue;
+    }
+    const existing = byId.get(id);
+    if (existing === undefined) {
+      const merged = { ...entry };
+      byId.set(id, merged);
+      order.push(merged);
+    } else {
+      // Respect Cordis `applyPatches` name guard when both entries name a plugin.
+      if (
+        typeof existing.name === "string" &&
+        typeof entry.name === "string" &&
+        existing.name !== entry.name
+      ) {
+        continue;
+      }
+      Object.assign(existing, entry);
+    }
+  }
+  return order;
+}
+
+/**
+ * Collect all provider definitions from a profile patch in effective loader
+ * order: both the multi-provider `llm-pi-ai` dict and DSH 0.3.0's standalone
+ * `@deepseek-ai/dsh-llm-pi-ai/provider` entries (including inside `- insert:`).
+ */
+function collectProviders(entries) {
+  const folded = foldEntries(entries);
+  const merged = {};
+  let hasAny = false;
+  for (const entry of folded) {
+    if (entry.disabled === true) continue;
+    if (entry.id === "llm-pi-ai") {
+      const fromBase = providerProfiles(entry);
+      if (fromBase !== undefined) {
+        for (const [key, value] of Object.entries(fromBase)) {
+          merged[key] = value;
+          hasAny = true;
+        }
+      }
+      continue;
+    }
+    if (entry.name === "@deepseek-ai/dsh-llm-pi-ai/provider") {
+      const cfg = entry.config;
+      if (cfg === null || typeof cfg !== "object" || Array.isArray(cfg)) continue;
+      const id = typeof cfg.provider === "string" ? cfg.provider.trim() : "";
+      if (id === "") continue;
+      merged[id] = cfg;
+      hasAny = true;
+    }
+  }
+  return hasAny ? merged : undefined;
+}
+
+/**
+ * Whether `providerName` is one of `dsh-base`'s built-in DeepSeek providers
+ * (`deepseek-official` via `llm-deepseek`, `deepseek-account` via
+ * `llm-deepseek-account`), requiring `@deepseek-ai/dsh-base` or an explicit
+ * plugin row, and not disabled after folding same-`id` overlays.
+ */
+function isBuiltinDeepseekProvider(entries, providerName, profileBundles) {
+  const folded = foldEntries(entries);
+  const hasBase = Array.isArray(profileBundles) && profileBundles.includes("@deepseek-ai/dsh-base");
+  if (providerName === "deepseek-official") {
+    const row = entryById(folded, "llm-deepseek");
+    const explicit = row !== undefined || folded.some((e) => e.name === "@deepseek-ai/dsh-llm-deepseek-api-key" && e.disabled !== true);
+    return (hasBase || explicit) && row?.disabled !== true;
+  }
+  if (providerName === "deepseek-account") {
+    const row = entryById(folded, "llm-deepseek-account");
+    const explicit = row !== undefined || folded.some((e) => e.name === "@deepseek-ai/dsh-llm-deepseek-account" && e.disabled !== true);
+    return (hasBase || explicit) && row?.disabled !== true;
+  }
+  return false;
+}
+
+/** Resolve the `apiKeyEnv` used by `deepseek-official` (`llm-deepseek` row, defaulting to `DEEPSEEK_API_KEY`). */
+function deepseekOfficialApiKeyEnv(entries) {
+  const folded = foldEntries(entries);
+  const row = entryById(folded, "llm-deepseek")
+    ?? folded.find((e) => e.name === "@deepseek-ai/dsh-llm-deepseek-api-key" && e.disabled !== true);
+  const raw = row?.config !== null && typeof row?.config === "object" && !Array.isArray(row?.config)
+    ? row.config.apiKeyEnv
+    : undefined;
+  if (raw === undefined) return "DEEPSEEK_API_KEY";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
 /** The `config.providers` dict of an `llm-pi-ai` entry, or undefined. */
 function providerProfiles(entry) {
   const config = entry?.config;
@@ -1058,7 +1296,7 @@ export function findReusableRouteProfiles({ dshHome, profile, yaml } = {}) {
     }
     const list = patchEntries(document);
     if (list.error !== undefined) continue;
-    const providers = providerProfiles(entryById(list.entries, "llm-pi-ai"));
+    const providers = collectProviders(list.entries);
     if (providers === undefined || Object.keys(providers).length === 0) continue;
     found.push({ profile: entry.name, path });
   }
@@ -1421,7 +1659,7 @@ export function inspectInstallFiles(options = {}) {
       } else {
         const entries = patchList.entries;
         const defaultEntry = entryById(entries, "agent-default-model");
-        const providers = providerProfiles(entryById(entries, "llm-pi-ai"));
+        const providers = collectProviders(entries);
 
         if (defaultEntry === undefined) {
           routeStatus = "missing-default";
@@ -1460,6 +1698,10 @@ export function inspectInstallFiles(options = {}) {
             routeLabel = "model route is incomplete";
             routeDetail = `set both provider: and model: under agent-default-model in ${patchPath}`;
             routeFixHint = `Set non-empty provider and model under agent-default-model.config in ${patchPath}, then restart the daemon.`;
+          } else if (isBuiltinDeepseekProvider(entries, providerName, profileBundle.bundles)) {
+            routeStatus = "configured";
+            routeLabel = "model route configured";
+            routeDetail = `default: ${providerName} / ${modelName}`;
           } else if (providers === undefined || Object.keys(providers).length === 0) {
             routeStatus = "unknown-provider";
             routeLabel = `model route references provider "${providerName}" but no providers are configured`;
@@ -1471,16 +1713,51 @@ export function inspectInstallFiles(options = {}) {
             routeDetail = `providers defined in ${patchPath}: ${Object.keys(providers).join(", ")}`;
             routeFixHint = `Set agent-default-model.config.provider in ${patchPath} to one of: ${Object.keys(providers).join(", ")}, or add "${providerName}" under llm-pi-ai.config.providers.`;
           } else {
-            routeStatus = "configured";
-            routeLabel = "model route configured";
-            routeDetail = `default: ${providerName} / ${modelName}`;
+            const targetCfg = providers[providerName];
+            const explicitModels = targetCfg !== null && typeof targetCfg === "object" && Array.isArray(targetCfg.models)
+              ? targetCfg.models
+              : undefined;
+            if (explicitModels !== undefined && explicitModels.length > 0) {
+              const validIds = explicitModels
+                .filter((item) => item !== null && typeof item === "object" && !Array.isArray(item) && typeof item.id === "string" && item.id.trim() !== "")
+                .map((item) => item.id.trim());
+              if (validIds.length !== explicitModels.length) {
+                routeStatus = "invalid-patch";
+                routeLabel = `provider "${providerName}" has invalid entries in models`;
+                routeDetail = `every entry in ${providerName}.models must be an object with a non-empty string "id"`;
+                routeFixHint = `Ensure every element of ${providerName}.models in ${patchPath} is an object with an "id" field.`;
+              } else if (!validIds.includes(modelName)) {
+                routeStatus = "unknown-model";
+                routeLabel = `default model "${modelName}" is not listed under provider "${providerName}"`;
+                routeDetail = `configured models for ${providerName}: ${validIds.join(", ")}`;
+                routeFixHint = `Set agent-default-model.config.model to one of: ${validIds.join(", ")}, or add "${modelName}" to ${providerName}.models in ${patchPath}.`;
+              } else {
+                routeStatus = "configured";
+                routeLabel = "model route configured";
+                routeDetail = `default: ${providerName} / ${modelName}`;
+              }
+            } else {
+              routeStatus = "configured";
+              routeLabel = "model route configured";
+              routeDetail = `default: ${providerName} / ${modelName}`;
+            }
           }
         }
 
         const extracted = extractRedactedProviders(providers, defaultProvider);
         redactedProviders = extracted.providers;
         refLabels = extracted.refLabels;
-        if (extracted.invalidApiKeyEnv) {
+        let invalidApiKeyEnv = extracted.invalidApiKeyEnv;
+        if (routeStatus === "configured" && defaultProvider === "deepseek-official") {
+          const officialEnv = deepseekOfficialApiKeyEnv(entries);
+          const safeDisplay = safeCredentialRefNameForDisplay(officialEnv);
+          if (officialEnv === "" || !CREDENTIAL_REF.test(officialEnv) || safeDisplay === "<redacted>") {
+            invalidApiKeyEnv = true;
+          } else {
+            refLabels.set(officialEnv, safeDisplay);
+          }
+        }
+        if (invalidApiKeyEnv) {
           routeStatus = "invalid-patch";
           routeLabel = "invalid apiKeyEnv in provider configuration";
           routeDetail = "apiKeyEnv must contain an environment variable name, never the key itself.";
@@ -1527,10 +1804,45 @@ export function inspectInstallFiles(options = {}) {
   let missingRefs = [];
   let credentialStatus;
   let credentialFixHint;
+  let accountGrantStatus = "absent";
+
+  const envHasRef = (ref) => typeof env[ref] === "string" && env[ref].trim() !== "";
+  const inspectAccountGrant = (parsedDoc) => {
+    const records = parsedDoc !== null && typeof parsedDoc === "object" && !Array.isArray(parsedDoc)
+      ? parsedDoc.records
+      : undefined;
+    if (records === null || typeof records !== "object" || Array.isArray(records)) return "absent";
+    const entry = records["deepseek-account-platform/default"];
+    if (entry === undefined) return "absent";
+    if (entry === null || typeof entry !== "object" || entry.kind !== "grant") return "invalid";
+    const token = entry.payload?.token;
+    if (typeof token !== "string" || token.trim() === "" || token.startsWith("dsh_mock_")) return "invalid";
+    return "present";
+  };
 
   if (!credentialExists) {
-    credentialStatus = "missing-file";
-    credentialFixHint = `Create ${credentialPath} with mode 0600 ("chmod 600 ${credentialPath}"), "version: 1", and your "refs:" entries.`;
+    // DSH 0.3.x treats an absent `.credentials.yaml` as an empty store and can
+    // still resolve credentials from the inherited environment.
+    const refMap = new Map();
+    for (const [ref, name] of refLabels) {
+      const present = envHasRef(ref);
+      refMap.set(name, present);
+      referencedRefs.push({ name, present });
+      if (!present) missingRefs.push(name);
+    }
+    redactedProviders = redactedProviders.map((provider) =>
+      provider.apiKeyEnv === undefined
+        ? provider
+        : { ...provider, credentialReady: refMap.get(provider.apiKeyEnv) === true },
+    );
+    if (refLabels.size === 0 && routeStatus === "configured" && defaultProvider === "deepseek-account") {
+      credentialStatus = "no-refs-needed";
+    } else if (refLabels.size > 0 && missingRefs.length === 0) {
+      credentialStatus = "ready";
+    } else {
+      credentialStatus = "missing-file";
+      credentialFixHint = `Create ${credentialPath} with mode 0600 ("chmod 600 ${credentialPath}"), "version: 1", and your "refs:" entries.`;
+    }
   } else if (!credentialReadable) {
     credentialStatus = "unreadable";
     credentialFixHint = `Check permissions on ${credentialPath} so the current user can read it (recommended mode 0600).`;
@@ -1567,11 +1879,12 @@ export function inspectInstallFiles(options = {}) {
             ? `Run "chmod 600 ${credentialPath}" and fix the credentials document format (${contract.problems[0].label}).`
             : contract.problems[0].fixHint;
       } else {
+        accountGrantStatus = inspectAccountGrant(parsedCreds);
         const refsObject = contract.refs;
         const refMap = new Map();
         for (const [ref, name] of refLabels) {
           const value = refsObject[ref];
-          const present = typeof value === "string" && value.trim() !== "";
+          const present = (typeof value === "string" && value.trim() !== "") || envHasRef(ref);
           refMap.set(name, present);
           referencedRefs.push({ name, present });
           if (!present) missingRefs.push(name);
@@ -1657,6 +1970,7 @@ export function inspectInstallFiles(options = {}) {
       contractProblems: credentialContractProblems,
       referencedRefs,
       missingRefs,
+      accountGrantStatus,
       status: credentialStatus,
       fixHint: credentialFixHint,
     },
@@ -1672,6 +1986,7 @@ function evaluateDoctorChecks({
   pluginVersion,
   files,
   dshVersion,
+  nodeVersion,
   paseo,
   paseoPluginsListed,
   dumped,
@@ -1735,28 +2050,39 @@ function evaluateDoctorChecks({
     const dshLine = firstLine(dshVersion);
     const got = parseVersion(dshLine);
     const minimum = parseVersion(MINIMUM_DSH);
-    const pluginMM = typeof pluginVersion === "string" ? pluginVersion.match(/^(\d+)\.(\d+)/) : null;
+    const dshMinor = got !== undefined ? `${got.major}.${got.minor}` : undefined;
     if (got === undefined) {
       add("dsh-cli", "cli", "warn", `dsh ${dshLine}`, `could not read a version; this plugin needs DSH >= ${MINIMUM_DSH}`);
-    } else if (minimum !== undefined && compareCore(got, minimum) < 0) {
+    } else if (minimum !== undefined && compareSemver(got, minimum) < 0) {
       add(
         "dsh-cli",
         "cli",
         "fail",
         `dsh ${dshLine}`,
-        `needs DSH >= ${MINIMUM_DSH}: the bridge imports @deepseek-ai/dsh-{cmdline,brand,llm,attachment,agent}, and 0.2.1 changed prompt variables and catalog materialization`,
+        `needs DSH >= ${MINIMUM_DSH}: the bridge tracks DSH 0.3.x (Cordis 4.2, getProjections/getProjectionsFromCache, two-arg readPluginInventory)`,
         `Upgrade DeepSeek Harness to >= ${MINIMUM_DSH} (npm install -g @deepseek-ai/dsh@latest) and restart the Paseo daemon.`,
       );
-    } else if (pluginMM && `${got.major}.${got.minor}` !== `${pluginMM[1]}.${pluginMM[2]}`) {
+    } else if (dshMinor !== undefined && !SUPPORTED_DSH_LINES.includes(dshMinor)) {
       add(
         "dsh-cli",
         "cli",
         "warn",
         `dsh ${dshLine}`,
-        `plugin ${pluginVersion} targets the ${pluginMM[1]}.${pluginMM[2]}.x DSH line; this line was not verified`,
+        `plugin ${pluginVersion} is verified on dsh ${SUPPORTED_DSH_LINES.map((minor) => `${minor}.x`).join(" and ")}; this line was not verified`,
       );
     } else {
       add("dsh-cli", "cli", "ok", `dsh ${dshLine}`);
+    }
+    const runtimeNode = typeof nodeVersion === "string" ? nodeVersion : process.versions.node;
+    if (!satisfiesDsh03Node(runtimeNode)) {
+      add(
+        "node-runtime",
+        "cli",
+        "warn",
+        `doctor runtime node v${runtimeNode}`,
+        `DSH >= ${MINIMUM_DSH} requires Node ^24.22.3 || >=26.13.1`,
+        "Upgrade Node.js to ^24.22.3 or >=26.13.1 and restart the Paseo daemon.",
+      );
     }
   }
 
@@ -1993,7 +2319,9 @@ function evaluateDoctorChecks({
 
   // 4. Credentials: DSH's document contract first, then every referenced apiKeyEnv
   const cred = files.credentials;
-  if (cred.readError !== undefined) {
+  const accountProvider = files.patch.status === "configured" && files.patch.defaultProvider === "deepseek-account";
+  const envSatisfiesAllRefs = !cred.exists && files.referencedApiKeyEnvs.length > 0 && cred.missingRefs.length === 0;
+  if (cred.readError !== undefined && (cred.exists || (!accountProvider && !envSatisfiesAllRefs))) {
     add("credentials-file", "credentials", "fail", `cannot read ${cred.path}`, cred.readError, cred.fixHint);
     return finalize();
   }
@@ -2039,14 +2367,43 @@ function evaluateDoctorChecks({
 
   const refLocation = cred.legacy ? "at the top level" : 'under "refs:"';
   if (files.referencedApiKeyEnvs.length === 0) {
-    add(
-      "credentials-refs",
-      "credentials",
-      "fail",
-      "no apiKeyEnv referenced",
-      "the route above should name the credential to use",
-      `Set "apiKeyEnv" on your provider under llm-pi-ai.config.providers in ${files.patch.path}.`,
-    );
+    if (accountProvider) {
+      if (cred.accountGrantStatus === "present") {
+        add(
+          "credentials-refs",
+          "credentials",
+          "ok",
+          "DeepSeek account authentication (grant present)",
+        );
+      } else if (cred.accountGrantStatus === "invalid") {
+        add(
+          "credentials-refs",
+          "credentials",
+          "warn",
+          "DeepSeek account grant looks invalid or expired",
+          `Sign in again with DSH so ${cred.path} stores a valid deepseek-account-platform/default grant.`,
+          "Run `dsh` and sign in to your DeepSeek account again.",
+        );
+      } else {
+        add(
+          "credentials-refs",
+          "credentials",
+          "warn",
+          "DeepSeek account authentication not signed in yet",
+          `No deepseek-account-platform/default grant found in ${cred.path}; requests will return ACCOUNT_SIGN_IN_REQUIRED until signed in.`,
+          "Sign in to your DeepSeek account in DSH before starting a session.",
+        );
+      }
+    } else {
+      add(
+        "credentials-refs",
+        "credentials",
+        "fail",
+        "no apiKeyEnv referenced",
+        "the route above should name the credential to use",
+        `Set "apiKeyEnv" on your provider under llm-pi-ai.config.providers in ${files.patch.path}.`,
+      );
+    }
   } else {
     for (const ref of cred.referencedRefs) {
       if (ref.present) {
@@ -2135,6 +2492,7 @@ export function runDoctorChecks(options = {}) {
     pluginVersion: pkg.version,
     files,
     dshVersion,
+    nodeVersion: options.nodeVersion,
     paseo,
     paseoPluginsListed,
     dumped,
@@ -2218,6 +2576,7 @@ export async function runDoctorChecksAsync(options = {}) {
     pluginVersion: pkg.version,
     files,
     dshVersion,
+    nodeVersion: options.nodeVersion,
     paseo,
     paseoPluginsListed,
     dumped,

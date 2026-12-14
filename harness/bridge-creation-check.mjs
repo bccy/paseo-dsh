@@ -23,7 +23,9 @@ registerHooks({
 const { PaseoHarnessServer } = await import('../dsh-bridge/lib/server.js');
 const { Context } = await import('@deepseek-ai/cordis');
 const { AgentRegistry } = await import('@deepseek-ai/dsh-agent');
-const { SessionStore } = await import('@deepseek-ai/dsh-session');
+const { SessionStore } = await import('@deepseek-ai/dsh-session-store');
+const { PersistedSessionDataService } = await import('@deepseek-ai/dsh-session-data-persisted');
+const nativeToolRegistryPkg = await import('@deepseek-ai/dsh-tool-registry-native');
 const { SessionProjectionRegistry } = await import('@deepseek-ai/dsh-session-projection');
 const { AgentLoop } = await import('@deepseek-ai/dsh-agent-loop');
 const { AgentPresetRegistry } = await import('@deepseek-ai/dsh-agent-preset-registry');
@@ -46,6 +48,7 @@ async function fixture(context) {
     await rm(root, { recursive: true, force: true });
   });
   new SessionStore(ctx);
+  new PersistedSessionDataService(ctx);
   new SessionProjectionRegistry(ctx);
   await ctx.plugin(AgentRegistry);
   ctx.provide('loader', { async await() {} });
@@ -60,8 +63,9 @@ async function fixture(context) {
     },
   });
   await ctx.plugin(ToolsService);
+  await ctx.plugin(nativeToolRegistryPkg);
   await ctx.plugin(persistence, { root, compression: 'none' });
-  await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 1 });
+  await ctx.plugin(AgentLoop, { maxParallelToolCalls: 1 });
   await ctx.plugin(AgentPresetRegistry, { default: 'A' });
   const presets = ctx.agentPresets;
   const remove = new Map();

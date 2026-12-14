@@ -117,7 +117,7 @@ export function planRewind(nodes, eventAt, token, options = {}) {
   // to its state under the first message is a well-defined operation (BSR-01).
   const rewindsConversation = options.rewindsConversation !== false;
   const firstHumanIndex = nodes.findIndex((seq) => isHumanUserMessage(eventAt(seq)));
-  if (rewindsConversation && targetIndex === firstHumanIndex) {
+  if (rewindsConversation && targetIndex === firstHumanIndex && options.hasEarlierHumanHistory !== true) {
     return { ok: false, reason: FIRST_MESSAGE_REFUSAL };
   }
   const shadowed = nodes.slice(targetIndex);

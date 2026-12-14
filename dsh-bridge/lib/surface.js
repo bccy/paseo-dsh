@@ -73,6 +73,14 @@ export function visibleEvents(events) {
   /** @type {number[]} */
   const nodes = [];
   const spans = [];
+  /**
+   * Model-context pruned copies of oversized `tool/result` events written by
+   * `dsh-compaction-tool-result-pruner` (`surfaceOp.op === 'replace'`). They
+   * update `nodes` for surface math, but must not re-enter the human timeline
+   * and overwrite the original full tool output.
+   * @type {Set<number>}
+   */
+  const prunedToolResults = new Set();
   for (let index = 0; index < events.length; index++) {
     const event = events[index];
     const seq = event?.seq;
@@ -96,6 +104,10 @@ export function visibleEvents(events) {
     } else {
       nodes.splice(from, to - from + 1, seq);
     }
+    if (event.type === 'tool/result') {
+      prunedToolResults.add(seq);
+      continue;
+    }
     if (!isRewindMarker(event)) continue; // compaction / system maintenance / another plugin
     // Drop the whole span the rewind replaced, including the log-only tail that
     // sits between the last shadowed node and the marker itself.
@@ -103,7 +115,7 @@ export function visibleEvents(events) {
       spans.push({ start, end: seq });
     }
   }
-  if (spans.length === 0) return [...events];
+  if (spans.length === 0 && prunedToolResults.size === 0) return [...events];
   spans.sort((left, right) => left.start - right.start);
   const merged = [];
   for (const span of spans) {
@@ -115,6 +127,7 @@ export function visibleEvents(events) {
   return events.filter((event) => {
     const seq = event?.seq;
     if (!Number.isSafeInteger(seq)) return true;
+    if (prunedToolResults.has(seq)) return false;
     while (cursor > 0 && seq < merged[cursor - 1].end) cursor--;
     while (cursor < merged.length && seq >= merged[cursor].end) cursor++;
     return cursor === merged.length || seq < merged[cursor].start;

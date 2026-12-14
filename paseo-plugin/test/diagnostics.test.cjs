@@ -137,7 +137,7 @@ function makeSandbox(t, opts = {}) {
   return { root, dshHome, profileDir, sharedBridgeDir, localBridgeDir, credPath };
 }
 
-function makeFakePackageDsh(root, version = "0.2.2-rc.5") {
+function makeFakePackageDsh(root, version = "0.3.0-rc.2") {
   const pkgDir = path.join(root, "fake-dsh-pkg");
   const binDir = path.join(root, "bin");
   fs.mkdirSync(path.join(pkgDir, "lib"), { recursive: true });
@@ -176,7 +176,7 @@ function makeHealthyRunner(counters = { exec: 0, dump: 0, paseo: 0 }) {
   return {
     exec(cmd, args) {
       counters.exec += 1;
-      if (args.includes("--version") && String(cmd).includes("dsh")) return "0.2.2-rc.5";
+      if (args.includes("--version") && String(cmd).includes("dsh")) return "0.3.0-rc.2";
       if (args.includes("--version")) {
         counters.paseo += 1;
         return "0.21.2";
@@ -229,7 +229,7 @@ test("shared RPC contracts expose exact method names and registerDiagnosticsRpc 
   assert.equal(diagnosticsRunDoctorRpc.name, "dsh.diagnostics.run-doctor");
 
   const box = makeSandbox(t);
-  const dshPkg = makeFakePackageDsh(box.root, "0.2.2-rc.5");
+  const dshPkg = makeFakePackageDsh(box.root, "0.3.0-rc.2");
   const counters = { exec: 0, dump: 0, paseo: 0 };
   const service = new DiagnosticsService({
     dshHome: box.dshHome,
@@ -260,7 +260,7 @@ test("shared RPC contracts expose exact method names and registerDiagnosticsRpc 
   const parsedOverview = diagnosticsOverviewSchema.parse(overview);
   assert.equal(parsedOverview.hasIssues, false);
   assert.equal(parsedOverview.profile.name, PROFILE);
-  assert.equal(parsedOverview.dsh.version, "0.2.2-rc.5");
+  assert.equal(parsedOverview.dsh.version, "0.3.0-rc.2");
   assert.equal(parsedOverview.credentials.status, "ready");
 
   const doctor = await handlers.get("dsh.diagnostics.run-doctor").fn({}, { paseo: {} });
@@ -694,7 +694,7 @@ test("fast overview avoids slow subprocesses, caches wrapper version, and full d
   // Part A: Official @deepseek-ai/dsh package layout -> 0 subprocesses even on first overview!
   {
     const box = makeSandbox(t);
-    const dshPkg = makeFakePackageDsh(box.root, "0.2.2-rc.5");
+    const dshPkg = makeFakePackageDsh(box.root, "0.3.0-rc.2");
     const counters = { exec: 0, dump: 0, paseo: 0 };
     const service = new DiagnosticsService({
       dshHome: box.dshHome,
@@ -706,7 +706,7 @@ test("fast overview avoids slow subprocesses, caches wrapper version, and full d
     });
 
     const first = diagnosticsOverviewSchema.parse(await service.overview());
-    assert.equal(first.dsh.version, "0.2.2-rc.5");
+    assert.equal(first.dsh.version, "0.3.0-rc.2");
     assert.equal(first.dsh.versionOk, true);
     assert.equal(first.dsh.cached, false);
     assert.equal(counters.exec, 0, "package.json fast path must spawn zero subprocesses");
@@ -714,7 +714,7 @@ test("fast overview avoids slow subprocesses, caches wrapper version, and full d
     assert.equal(counters.paseo, 0, "overview must never run paseo CLI");
 
     const second = diagnosticsOverviewSchema.parse(await service.overview());
-    assert.equal(second.dsh.version, "0.2.2-rc.5");
+    assert.equal(second.dsh.version, "0.3.0-rc.2");
     assert.equal(second.dsh.cached, true);
     assert.equal(counters.exec, 0);
 
@@ -730,7 +730,7 @@ test("fast overview avoids slow subprocesses, caches wrapper version, and full d
   // Part B: Plain wrapper binary (no package.json) -> probes --version once and caches
   {
     const box = makeSandbox(t);
-    const wrapper = makeFakeWrapperDsh(box.root, 'if [ "$1" = "--version" ]; then echo "0.2.2-wrapper"; exit 0; fi');
+    const wrapper = makeFakeWrapperDsh(box.root, 'if [ "$1" = "--version" ]; then echo "0.3.0-wrapper"; exit 0; fi');
     let versionProbes = 0;
     const service = new DiagnosticsService({
       dshHome: box.dshHome,
@@ -742,7 +742,7 @@ test("fast overview avoids slow subprocesses, caches wrapper version, and full d
         exec(cmd, args) {
           if (args.includes("--version")) {
             versionProbes += 1;
-            return "0.2.2-wrapper";
+            return "0.3.0-wrapper";
           }
           return undefined;
         },
@@ -753,12 +753,12 @@ test("fast overview avoids slow subprocesses, caches wrapper version, and full d
     });
 
     const o1 = diagnosticsOverviewSchema.parse(await service.overview());
-    assert.equal(o1.dsh.version, "0.2.2-wrapper");
+    assert.equal(o1.dsh.version, "0.3.0-wrapper");
     assert.equal(o1.dsh.cached, false);
     assert.equal(versionProbes, 1);
 
     const o2 = diagnosticsOverviewSchema.parse(await service.overview());
-    assert.equal(o2.dsh.version, "0.2.2-wrapper");
+    assert.equal(o2.dsh.version, "0.3.0-wrapper");
     assert.equal(o2.dsh.cached, true);
     assert.equal(versionProbes, 1, "second overview must hit in-memory version cache");
 
@@ -773,7 +773,7 @@ test("fast overview avoids slow subprocesses, caches wrapper version, and full d
 
 test("DSH wrapper failure, empty output, malformed output and skipped probes stay distinguishable", async (t) => {
   const box = makeSandbox(t);
-  const wrapper = makeFakeWrapperDsh(box.root, 'case "$MODE" in fail) exit 1;; empty) exit 0;; bad) echo INVALID_MARKER;; *) echo 0.2.2;; esac');
+  const wrapper = makeFakeWrapperDsh(box.root, 'case "$MODE" in fail) exit 1;; empty) exit 0;; bad) echo INVALID_MARKER;; *) echo 0.3.0;; esac');
   const env = { PATH: wrapper.binDir, MODE: "ok" };
   const options = { dshHome: box.dshHome, profile: PROFILE, binary: wrapper.bin, env };
   const service = new DiagnosticsService(options);
@@ -837,7 +837,7 @@ test("a cleared in-flight probe cannot restore stale health after a failed refre
   await startedProbe;
   service.clearVersionCache();
   assert.equal((await service.overview({ refreshVersion: true })).hasIssues, true);
-  finishFirst("0.2.2");
+  finishFirst("0.3.0");
   await pending;
   assert.equal((await service.overview()).hasIssues, true);
   service.dispose();
@@ -861,7 +861,7 @@ test("runDoctor enforces single-flight mutex for concurrent callers", async (t) 
     checkBundledPaseo: false,
     runner: {
       async exec(cmd, args) {
-        if (args.includes("--version") && String(cmd).includes("dsh")) return "0.2.2-rc.5";
+        if (args.includes("--version") && String(cmd).includes("dsh")) return "0.3.0-rc.2";
         if (args.includes("--version")) return "0.21.2";
         if (args[0] === "plugin" && args[1] === "ls") return "dsh-paseo  0.2.16  running\n";
         return undefined;
@@ -927,7 +927,7 @@ test("runDoctor times out cleanly on hung runner and releases mutex for recovery
     doctorTimeoutMs: 120,
     runner: {
       async exec(cmd, args) {
-        if (args.includes("--version") && String(cmd).includes("dsh")) return "0.2.2-rc.5";
+        if (args.includes("--version") && String(cmd).includes("dsh")) return "0.3.0-rc.2";
         if (args.includes("--version")) return "0.21.2";
         if (args[0] === "plugin" && args[1] === "ls") return "dsh-paseo  0.2.16  running\n";
         return undefined;
@@ -976,7 +976,7 @@ test("runDoctor kills a real hanging --dump-config subprocess within timeout", a
     hangingDsh,
     [
       `#!${process.execPath}`,
-      'if (process.argv.includes("--version")) { console.log("0.2.2-rc.5"); process.exit(0); }',
+      'if (process.argv.includes("--version")) { console.log("0.3.0-rc.2"); process.exit(0); }',
       'if (process.argv.includes("--dump-config")) { setTimeout(() => process.exit(0), 30000); return; }',
       "process.exit(1);",
       "",
@@ -1034,6 +1034,7 @@ test("runDoctorChecks is pure/injectable and runDoctor CLI preserves exact outpu
     binary: dshPkg.link,
     env: { PATH: dshPkg.binDir },
     checkBundledPaseo: false,
+    nodeVersion: "24.22.3",
     runner: makeHealthyRunner(),
   });
   assert.equal(okReport.summary.fail, 0);
@@ -1048,6 +1049,7 @@ test("runDoctorChecks is pure/injectable and runDoctor CLI preserves exact outpu
     binary: dshPkg.link,
     env: { PATH: dshPkg.binDir },
     checkBundledPaseo: false,
+    nodeVersion: "24.22.3",
     runner: makeHealthyRunner(),
   });
   assert.equal(okCli.exitCode, 0);
@@ -1148,7 +1150,7 @@ test("bundled DiagnosticsService runs from isolated /tmp with zero lib/doctor.mj
   assert.equal(fs.existsSync(path.join(bundleDir, "lib", "doctor.mjs")), false);
 
   const box = makeSandbox(t);
-  const dshPkg = makeFakePackageDsh(box.root, "0.2.2-rc.5");
+  const dshPkg = makeFakePackageDsh(box.root, "0.3.0-rc.2");
   // Mirror a real @deepseek-ai/dsh install carrying its own yaml parser.
   fs.mkdirSync(path.join(dshPkg.pkgDir, "node_modules"), { recursive: true });
   fs.symlinkSync(
@@ -1192,7 +1194,7 @@ test("bundled DiagnosticsService runs from isolated /tmp with zero lib/doctor.mj
       "  assert.equal(overview.hasIssues, false);",
       '  assert.equal(overview.route.status, "configured");',
       '  assert.equal(overview.credentials.status, "ready");',
-      '  assert.equal(overview.dsh.version, "0.2.2-rc.5");',
+      '  assert.equal(overview.dsh.version, "0.3.0-rc.2");',
       "  const report = doctorReportSchema.parse(await service.runDoctor());",
       "  assert.equal(report.ok, true);",
       "  assert.equal(report.summary.fail, 0);",
@@ -1291,7 +1293,7 @@ test("eval-wrapped Paseo bundle shape (import.meta.url === undefined, no __dirna
   );
 
   const box = makeSandbox(t);
-  const dshPkg = makeFakePackageDsh(box.root, "0.2.2-rc.5");
+  const dshPkg = makeFakePackageDsh(box.root, "0.3.0-rc.2");
   fs.mkdirSync(path.join(dshPkg.pkgDir, "node_modules"), { recursive: true });
   fs.symlinkSync(
     path.join(pluginRoot, "node_modules", "yaml"),
@@ -1337,7 +1339,7 @@ test("URL host redaction matches the shared doctor implementation", async () => 
 
 test("options.doctorModule and options.doctorModulePath overrides remain supported", async (t) => {
   const box = makeSandbox(t);
-  const dshPkg = makeFakePackageDsh(box.root, "0.2.2-rc.5");
+  const dshPkg = makeFakePackageDsh(box.root, "0.3.0-rc.2");
 
   // 1. In-memory options.doctorModule override
   let inspectCalls = 0;
@@ -1403,4 +1405,278 @@ test("options.doctorModule and options.doctorModulePath overrides remain support
     assert.equal(report.checks[0].id, "doctor-loader");
     invalid.dispose();
   }
+});
+
+test("DSH 0.3.x is an accepted line, warns on Node < 24.22.3, and recognizes standalone pi-ai provider entries", async (t) => {
+  const box = makeSandbox(t, {
+    patch: [
+      "- insert:",
+      "  - id: pi-ai-custom",
+      '    name: "@deepseek-ai/dsh-llm-pi-ai/provider"',
+      "    config:",
+      "      provider: standalone-gw",
+      '      baseURL: "https://gw.example.invalid/v1"',
+      "      apiKeyEnv: ACME_TEST_KEY",
+      "      models:",
+      "        - id: test-model",
+      "- id: agent-default-model",
+      "  config:",
+      "    provider: standalone-gw",
+      "    model: test-model",
+      "",
+    ].join("\n"),
+  });
+  const dshPkg = makeFakePackageDsh(box.root, "0.3.0-rc.2");
+  const doctor = await loadDoctor();
+
+  const oldNodeReport = doctor.runDoctorChecks({
+    dshHome: box.dshHome,
+    profile: PROFILE,
+    binary: dshPkg.link,
+    env: { PATH: dshPkg.binDir, DSH_HOME: box.dshHome },
+    checkBundledPaseo: false,
+    nodeVersion: "24.22.2",
+    runner: {
+      exec(cmd, args) {
+        if (args.includes("--version") && String(cmd).includes("dsh")) return "0.3.0-rc.2";
+        if (args.includes("--version") && String(cmd).includes("paseo")) return "0.21.3";
+        if (args[0] === "plugin" && args[1] === "ls") return "dsh-paseo  0.2.16  running\n";
+        return undefined;
+      },
+      dumpProfile() {
+        return { status: 0, stderr: "", error: undefined, timedOut: false };
+      },
+    },
+  });
+  const dshCheck = oldNodeReport.checks.find((c) => c.id === "dsh-cli");
+  const nodeCheck = oldNodeReport.checks.find((c) => c.id === "node-runtime");
+  const routeCheck = oldNodeReport.checks.find((c) => c.id === "model-route");
+  assert.equal(dshCheck?.level, "ok");
+  assert.equal(nodeCheck?.level, "warn");
+  assert.match(nodeCheck?.detail ?? "", /24\.22\.3/);
+  assert.equal(routeCheck?.level, "ok");
+
+  const newNodeReport = doctor.runDoctorChecks({
+    dshHome: box.dshHome,
+    profile: PROFILE,
+    binary: dshPkg.link,
+    env: { PATH: dshPkg.binDir, DSH_HOME: box.dshHome },
+    checkBundledPaseo: false,
+    nodeVersion: "24.22.3",
+    runner: {
+      exec(cmd, args) {
+        if (args.includes("--version") && String(cmd).includes("dsh")) return "0.3.0-rc.2";
+        if (args.includes("--version") && String(cmd).includes("paseo")) return "0.21.3";
+        if (args[0] === "plugin" && args[1] === "ls") return "dsh-paseo  0.2.16  running\n";
+        return undefined;
+      },
+      dumpProfile() {
+        return { status: 0, stderr: "", error: undefined, timedOut: false };
+      },
+    },
+  });
+  assert.equal(newNodeReport.checks.find((c) => c.id === "node-runtime"), undefined);
+  assert.equal(newNodeReport.summary.fail, 0);
+
+  // Older 0.2.x and pre-rc.2 0.3.0 releases are rejected outright because the bridge tracks 0.3.0-rc.2+.
+  for (const rejected of ["0.2.2-rc.5", "0.3.0-rc.1", "0.3.0-alpha.4"]) {
+    const oldDshReport = doctor.runDoctorChecks({
+      dshHome: box.dshHome,
+      profile: PROFILE,
+      binary: dshPkg.link,
+      env: { PATH: dshPkg.binDir, DSH_HOME: box.dshHome },
+      checkBundledPaseo: false,
+      nodeVersion: "24.22.3",
+      runner: {
+        exec(cmd, args) {
+          if (args.includes("--version") && String(cmd).includes("dsh")) return rejected;
+          if (args.includes("--version") && String(cmd).includes("paseo")) return "0.21.3";
+          if (args[0] === "plugin" && args[1] === "ls") return "dsh-paseo  0.2.16  running\n";
+          return undefined;
+        },
+        dumpProfile() {
+          return { status: 0, stderr: "", error: undefined, timedOut: false };
+        },
+      },
+    });
+    assert.equal(oldDshReport.checks.find((c) => c.id === "dsh-cli")?.level, "fail", `expected ${rejected} to fail`);
+  }
+
+  // Sensitive token-like apiKeyEnv on deepseek-official is rejected and never echoed.
+  const secretOfficialBox = makeSandbox(t, {
+    patch: [
+      "- id: llm-deepseek",
+      "  config:",
+      "    apiKeyEnv: ghp_INVALID_MARKER",
+      "- id: agent-default-model",
+      "  config:",
+      "    provider: deepseek-official",
+      "    model: deepseek-flash",
+      "",
+    ].join("\n"),
+  });
+  const secretOfficialFiles = doctor.inspectInstallFiles({
+    dshHome: secretOfficialBox.dshHome,
+    profile: PROFILE,
+    binary: dshPkg.link,
+    env: { PATH: dshPkg.binDir, DSH_HOME: secretOfficialBox.dshHome },
+  });
+  assert.equal(secretOfficialFiles.patch.status, "invalid-patch");
+  assert.equal(JSON.stringify(secretOfficialFiles).includes("ghp_INVALID_MARKER"), false);
+
+  // Explicit models list must contain the configured default model.
+  const badModelBox = makeSandbox(t, {
+    patch: [
+      "- insert:",
+      "  - id: pi-ai-custom",
+      '    name: "@deepseek-ai/dsh-llm-pi-ai/provider"',
+      "    config:",
+      "      provider: standalone-gw",
+      '      baseURL: "https://gw.example.invalid/v1"',
+      "      apiKeyEnv: ACME_TEST_KEY",
+      "      models:",
+      "        - id: only-model",
+      "- id: agent-default-model",
+      "  config:",
+      "    provider: standalone-gw",
+      "    model: missing-model",
+      "",
+    ].join("\n"),
+  });
+  const badModelFiles = doctor.inspectInstallFiles({
+    dshHome: badModelBox.dshHome,
+    profile: PROFILE,
+    binary: dshPkg.link,
+    env: { PATH: dshPkg.binDir, DSH_HOME: badModelBox.dshHome },
+  });
+  assert.equal(badModelFiles.patch.status, "unknown-model");
+
+  // Overlay disabling a standalone pi-ai provider entry must be respected.
+  const disabledOverlayBox = makeSandbox(t, {
+    patch: [
+      "- id: pi-ai-custom",
+      '  name: "@deepseek-ai/dsh-llm-pi-ai/provider"',
+      "  config:",
+      "    provider: standalone-gw",
+      '    baseURL: "https://gw.example.invalid/v1"',
+      "    apiKeyEnv: ACME_TEST_KEY",
+      "- id: pi-ai-custom",
+      "  disabled: true",
+      "- id: agent-default-model",
+      "  config:",
+      "    provider: standalone-gw",
+      "    model: test-model",
+      "",
+    ].join("\n"),
+  });
+  const disabledFiles = doctor.inspectInstallFiles({
+    dshHome: disabledOverlayBox.dshHome,
+    profile: PROFILE,
+    binary: dshPkg.link,
+    env: { PATH: dshPkg.binDir, DSH_HOME: disabledOverlayBox.dshHome },
+  });
+  assert.equal(disabledFiles.patch.status, "unknown-provider");
+
+  // Built-in deepseek-official requires dsh-base (or explicit row) and checks DEEPSEEK_API_KEY.
+  const noBaseBox = makeSandbox(t, {
+    manifest: { name: `dsh-profile-${PROFILE}`, private: true, dsh: { profile: { bundles: ["dsh-paseo-bridge"] } } },
+    patch: ["- id: agent-default-model", "  config:", "    provider: deepseek-official", "    model: deepseek-flash", ""].join("\n"),
+  });
+  const noBaseFiles = doctor.inspectInstallFiles({
+    dshHome: noBaseBox.dshHome,
+    profile: PROFILE,
+    binary: dshPkg.link,
+    env: { PATH: dshPkg.binDir, DSH_HOME: noBaseBox.dshHome },
+  });
+  assert.equal(noBaseFiles.patch.status, "unknown-provider");
+
+  const officialBox = makeSandbox(t, {
+    patch: ["- id: agent-default-model", "  config:", "    provider: deepseek-official", "    model: deepseek-flash", ""].join("\n"),
+    credentials: ["version: 1", "refs:", "  DEEPSEEK_API_KEY: test-secret-002", ""].join("\n"),
+  });
+  const officialReport = doctor.runDoctorChecks({
+    dshHome: officialBox.dshHome,
+    profile: PROFILE,
+    binary: dshPkg.link,
+    env: { PATH: dshPkg.binDir, DSH_HOME: officialBox.dshHome },
+    checkBundledPaseo: false,
+    nodeVersion: "24.22.3",
+    runner: {
+      exec(cmd, args) {
+        if (args.includes("--version") && String(cmd).includes("dsh")) return "0.3.0-rc.2";
+        if (args.includes("--version") && String(cmd).includes("paseo")) return "0.21.3";
+        if (args[0] === "plugin" && args[1] === "ls") return "dsh-paseo  0.2.16  running\n";
+        return undefined;
+      },
+      dumpProfile() {
+        return { status: 0, stderr: "", error: undefined, timedOut: false };
+      },
+    },
+  });
+  assert.equal(officialReport.summary.fail, 0);
+  assert.equal(officialReport.checks.find((c) => c.id === "credential-ref-DEEPSEEK_API_KEY")?.level, "ok");
+
+  // deepseek-account without .credentials.yaml must not fail on missing file,
+  // and warns when no deepseek-account-platform/default grant is present.
+  const accountNoCredBox = makeSandbox(t, {
+    patch: ["- id: agent-default-model", "  config:", "    provider: deepseek-account", "    model: deepseek-flash", ""].join("\n"),
+    credentials: null,
+  });
+  const accountNoCredReport = doctor.runDoctorChecks({
+    dshHome: accountNoCredBox.dshHome,
+    profile: PROFILE,
+    binary: dshPkg.link,
+    env: { PATH: dshPkg.binDir, DSH_HOME: accountNoCredBox.dshHome },
+    checkBundledPaseo: false,
+    nodeVersion: "24.22.3",
+    runner: {
+      exec(cmd, args) {
+        if (args.includes("--version") && String(cmd).includes("dsh")) return "0.3.0-rc.2";
+        if (args.includes("--version") && String(cmd).includes("paseo")) return "0.21.3";
+        if (args[0] === "plugin" && args[1] === "ls") return "dsh-paseo  0.2.16  running\n";
+        return undefined;
+      },
+      dumpProfile() {
+        return { status: 0, stderr: "", error: undefined, timedOut: false };
+      },
+    },
+  });
+  assert.equal(accountNoCredReport.summary.fail, 0);
+  assert.equal(accountNoCredReport.checks.find((c) => c.id === "credentials-refs")?.level, "warn");
+
+  // deepseek-account with a valid grant passes cleanly.
+  const accountBox = makeSandbox(t, {
+    patch: ["- id: agent-default-model", "  config:", "    provider: deepseek-account", "    model: deepseek-flash", ""].join("\n"),
+    credentials: [
+      "version: 1",
+      "refs: {}",
+      "records:",
+      "  deepseek-account-platform/default:",
+      "    kind: grant",
+      "    payload:",
+      "      token: real-account-token-001",
+      "",
+    ].join("\n"),
+  });
+  const accountReport = doctor.runDoctorChecks({
+    dshHome: accountBox.dshHome,
+    profile: PROFILE,
+    binary: dshPkg.link,
+    env: { PATH: dshPkg.binDir, DSH_HOME: accountBox.dshHome },
+    checkBundledPaseo: false,
+    nodeVersion: "24.22.3",
+    runner: {
+      exec(cmd, args) {
+        if (args.includes("--version") && String(cmd).includes("dsh")) return "0.3.0-rc.2";
+        if (args.includes("--version") && String(cmd).includes("paseo")) return "0.21.3";
+        if (args[0] === "plugin" && args[1] === "ls") return "dsh-paseo  0.2.16  running\n";
+        return undefined;
+      },
+      dumpProfile() {
+        return { status: 0, stderr: "", error: undefined, timedOut: false };
+      },
+    },
+  });
+  assert.equal(accountReport.summary.fail, 0);
+  assert.equal(accountReport.checks.find((c) => c.id === "credentials-refs")?.level, "ok");
 });

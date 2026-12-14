@@ -707,7 +707,32 @@ function replayRowSource(source: Record<string, unknown>): "user" | "paseo" | un
   // as the human's own, the same rule {@link isUserSource} keeps for live rows.
   if (kind === undefined) return "user";
   if (kind === "user" || kind === "paseo") return kind;
+  // `session_send_message` delivers cross-session messages as
+  // `source: { kind: "agent-message", form: "relay" }`; replay them as host
+  // envelopes (no user revert token) so non-subagent sessions do not lose them.
+  if (kind === "agent-message" && source.form === "relay") return "paseo";
   return undefined;
+}
+
+/** Extract the executed model id from an `assistant/message` event payload. */
+function assistantMessageModel(data: Record<string, unknown>): string | null {
+  const message = isRecord(data.message) ? data.message : undefined;
+  const source = isRecord(message?.source) ? message.source : undefined;
+  if (typeof source?.model === "string" && source.model.trim().length > 0) {
+    return source.model.trim();
+  }
+  if (typeof data.model === "string" && data.model.trim().length > 0) {
+    return data.model.trim();
+  }
+  return null;
+}
+
+/** Read first-token timestamp from either bridge-preserved scalar or compact stream. */
+function firstTokenTimestampOf(data: Record<string, unknown>): number | undefined {
+  if (typeof data.firstTokenTime === "number" && Number.isFinite(data.firstTokenTime)) {
+    return data.firstTokenTime;
+  }
+  return assistantStreamFirstTokenTime(data.stream);
 }
 
 /** Resolve Paseo's catalog id (`provider/model`) back into a DSH route. */
@@ -1907,12 +1932,11 @@ export class DshSession {
     }> = [];
     for (const row of listing.subagents) {
       if (row.archived === true) continue;
-      if (row.parentSessionId !== this.#dshSessionId) continue;
       if (row.mode !== "continuable") continue;
       const running = this.#children.get(row.sessionId)?.running;
       members.push({
         id: row.sessionId,
-        name: row.name ?? row.sessionId,
+        name: row.path ?? row.name ?? row.sessionId,
         role: "teammate",
         ...(row.label === undefined ? {} : { description: row.label }),
         ...(running === undefined ? {} : { running }),
@@ -2123,17 +2147,20 @@ export class DshSession {
       if (timestamp !== undefined) lastTimestamp = timestamp;
       const eventTime = typeof event.time === "number" && Number.isFinite(event.time) ? event.time : null;
       // Seed the session totals so a resumed agent keeps its 轮/步/token line.
+      if (event.type === "assistant/attempt") {
+        this.#accumulateUsageOnly(data);
+        continue;
+      }
       if (event.type === "assistant/message") {
         this.#accumulateTotals(data);
         if (replayTurnOpen) {
           const tokens = measuredTokensFromUsage(isRecord(data.usage) ? data.usage : undefined);
-          const firstTokenAt = assistantStreamFirstTokenTime(data.stream);
+          const firstTokenAt = firstTokenTimestampOf(data);
           const decodeMs =
             firstTokenAt !== undefined && eventTime !== null && eventTime >= firstTokenAt
               ? eventTime - firstTokenAt
               : null;
-          const stepModel =
-            typeof data.model === "string" && data.model.trim().length > 0 ? data.model.trim() : null;
+          const stepModel = assistantMessageModel(data);
           replayMeter.recordStep({
             model: stepModel,
             tokens,
@@ -3183,7 +3210,17 @@ export class DshSession {
       // as well would put two notices on the timeline for one refusal.
       try {
         const applied = await process.setConfig(this.#dshSessionId, { preset: requestedPreset });
-        this.#preset = applied.preset ?? requestedPreset;
+        const nextPreset = applied.preset ?? requestedPreset;
+        const presetChanged = nextPreset !== this.#preset;
+        this.#preset = nextPreset;
+        if (presetChanged && this.#rootReady) {
+          // Different presets expose different slash commands and skills
+          // (e.g. Web `standard` vs `chat`): refresh the composer menu and
+          // dispatch table after the switch.
+          void this.loadCommands().catch((err) => {
+            this.#options.log(`refreshing slash commands after preset change failed: ${messageOf(err)}`);
+          });
+        }
       } catch (error) {
         const message = messageOf(error);
         this.#options.log(`preset change rejected: ${message}`);
@@ -4044,14 +4081,20 @@ export class DshSession {
       const reason = isRecord(data.reason) ? data.reason : undefined;
       const failure = isRecord(reason?.error) ? reason.error : undefined;
       const failureMessage = failure === undefined ? undefined : failure["message"];
+      const failureCode = typeof failure?.["code"] === "string" && failure["code"] !== ""
+        ? failure["code"]
+        : undefined;
+      const rawError =
+        typeof failureMessage === "string" && failureMessage !== ""
+          ? failureMessage
+          : `the turn ended with ${String(kind)}`;
       this.#turnEndState =
         state === "failed"
           ? {
               state,
-              error:
-                typeof failureMessage === "string" && failureMessage !== ""
-                  ? failureMessage
-                  : `the turn ended with ${String(kind)}`,
+              error: failureCode !== undefined && !rawError.includes(failureCode)
+                ? `[${failureCode}] ${rawError}`
+                : rawError,
             }
           : { state };
     }
@@ -4071,6 +4114,10 @@ export class DshSession {
     // without this the composer's usage readout never had anything to show.
     // `#emitUsage` merges it with the known context occupancy because Paseo
     // replaces its whole usage record per event.
+    if (event.type === "assistant/attempt") {
+      const data = isRecord(event.data) ? event.data : {};
+      this.#accumulateUsageOnly(data);
+    }
     if (event.type === "assistant/message") {
       const data = isRecord(event.data) ? event.data : {};
       if (isRecord(data.usage)) this.#emitUsage(providerUsage(data.usage));
@@ -4122,11 +4169,25 @@ export class DshSession {
       }
     }
     if (event.type === "user/message") {
-      const settled = this.#timeline.observeSubagentUserMessage(isRecord(event.data) ? event.data : {});
+      const msgData = isRecord(event.data) ? event.data : {};
+      const settled = this.#timeline.observeSubagentUserMessage(msgData);
       if (settled !== undefined) {
         this.#publishSubagentCard(settled.callId, settled.metadata);
         if (settled.item !== undefined) {
           this.#emitSameTurnSubagentUpdate(settled.callId, settled.item);
+        }
+      } else {
+        const source = isRecord(msgData.source) ? msgData.source : undefined;
+        if (source?.kind === "agent-message" && source.form === "relay") {
+          const relayText = messageRowText(msgData.content);
+          if (relayText !== "") {
+            const seq = typeof event.seq === "number" ? event.seq : this.#replaySeq++;
+            this.#emitItem({
+              type: "user_message",
+              id: `user:relay:${seq}`,
+              text: relayText,
+            });
+          }
         }
       }
     }
@@ -4242,6 +4303,16 @@ export class DshSession {
     this.#emitStatsRow();
   }
 
+  /** Fold usage from a failed/retried `assistant/attempt` without bumping step counts. */
+  #accumulateUsageOnly(data: Record<string, unknown>): void {
+    const usage = isRecord(data.usage) ? data.usage : undefined;
+    if (usage === undefined) return;
+    if (typeof usage.inputTokens === "number") this.#totals.input += usage.inputTokens;
+    if (typeof usage.cacheReadTokens === "number") this.#totals.cache += usage.cacheReadTokens;
+    if (typeof usage.cacheWriteTokens === "number") this.#totals.cacheWrite += usage.cacheWriteTokens;
+    if (typeof usage.outputTokens === "number") this.#totals.output += usage.outputTokens;
+  }
+
   /** Fold one assistant message's turn, step and usage into the session totals. */
   #accumulateTotals(data: Record<string, unknown>): void {
     const turn = typeof data.turn === "number" ? data.turn : undefined;
@@ -4266,7 +4337,7 @@ export class DshSession {
   ): void {
     const usage = isRecord(data.usage) ? data.usage : undefined;
     const tokens = measuredTokensFromUsage(usage);
-    const firstTokenAt = assistantStreamFirstTokenTime(data.stream) ?? liveStreamStats?.firstTokenAt;
+    const firstTokenAt = firstTokenTimestampOf(data) ?? liveStreamStats?.firstTokenAt;
     const ttftMs =
       liveStreamStats !== undefined && firstTokenAt !== undefined
         ? Math.max(0, firstTokenAt - liveStreamStats.startedAt)
@@ -4279,8 +4350,7 @@ export class DshSession {
       liveStreamStats !== undefined && completedAt !== undefined && completedAt >= liveStreamStats.startedAt
         ? completedAt - liveStreamStats.startedAt
         : null;
-    const stepModel =
-      typeof data.model === "string" && data.model.trim().length > 0 ? data.model.trim() : this.#route.model;
+    const stepModel = assistantMessageModel(data) ?? this.#route.model;
     this.#turnMeter.recordStep({
       model: stepModel,
       tokens,
@@ -4676,18 +4746,36 @@ export class DshSession {
       kind: "question",
       title: request.questions.length === 1 ? (headers[0] as string) : UI.questionsTitle,
       input: {
-        questions: request.questions.map((question, index) => ({
-          question: question.question,
-          header: headers[index] as string,
-          options: (question.options ?? []).map((option) => ({
-            label: option.label,
-            ...(typeof option.description === "string" && option.description.length > 0
-              ? { description: option.description }
-              : {}),
-          })),
-          ...(question.multiSelect === true ? { multiSelect: true } : {}),
-          allowOther: true,
-        })),
+        questions: request.questions.map((question, index) => {
+          const isApproval = question.intent?.kind === "approval";
+          const detailParts: string[] = [];
+          if (typeof question.intent?.subject === "string" && question.intent.subject.trim() !== "") {
+            detailParts.push(question.intent.subject.trim());
+          }
+          const rawDetail =
+            typeof question.detail === "string" && question.detail.trim() !== ""
+              ? question.detail.trim()
+              : typeof question.intent?.detail === "string" && question.intent.detail.trim() !== ""
+                ? question.intent.detail.trim()
+                : "";
+          if (rawDetail !== "") detailParts.push(rawDetail);
+          const promptText =
+            isApproval && detailParts.length > 0
+              ? `${question.question}\n\n${detailParts.join("\n")}`
+              : question.question;
+          return {
+            question: promptText,
+            header: headers[index] as string,
+            options: (question.options ?? []).map((option) => ({
+              label: option.label,
+              ...(typeof option.description === "string" && option.description.length > 0
+                ? { description: option.description }
+                : {}),
+            })),
+            ...(question.multiSelect === true ? { multiSelect: true } : {}),
+            allowOther: !isApproval,
+          };
+        }),
       } as unknown as Readonly<Record<string, JsonValue>>,
     };
 

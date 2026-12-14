@@ -139,10 +139,11 @@ function parseArguments(raw: unknown): Record<string, unknown> {
 
 function textOf(content: unknown): string {
   if (!Array.isArray(content)) return "";
-  return content
+  const hasImage = content.some((block) => isRecord(block) && block.type === "image");
+  const texts = content
     .filter((block): block is Record<string, unknown> => isRecord(block) && block.type === "text")
-    .map((block) => (typeof block.text === "string" ? block.text : ""))
-    .join("");
+    .map((block) => (typeof block.text === "string" ? block.text : ""));
+  return hasImage ? texts.filter((part) => part !== "").join("\n") : texts.join("");
 }
 
 /*
@@ -579,8 +580,15 @@ function withPresentationMeta(
       break;
     }
     case "unknown": {
-      // `read_image` is the only DSH tool that lands here carrying a meta: {path}.
+      // `read_image` carries {path}; `apply_patch` (DSH 0.3.0+) carries
+      // {diffs:[{path, oldText, newText}], stopped:boolean}.
       if (name === "read_image" && typeof meta.path !== "string") unmatched("path");
+      if (
+        name === "apply_patch" &&
+        (metaDiffs(meta) === undefined || (meta.stopped !== undefined && typeof meta.stopped !== "boolean"))
+      ) {
+        unmatched("diffs[]/stopped");
+      }
       break;
     }
     default:
@@ -2236,9 +2244,14 @@ export class TimelineBuilder {
     if (sourceCommandId !== undefined && (phase !== "end" || this.#commands.has(sourceCommandId))) {
       this.#compactionCommands.add(sourceCommandId);
     }
+    const rememberedTrigger = this.#loadingCompactions.get(compactionId);
     // `turn === null` is DSH's structural marker for a manual transaction; a
-    // missing `turn` is a malformed event, not a manual one.
-    const trigger = sourceCommandId !== undefined || data.turn === null ? "manual" : "auto";
+    // missing `turn` inherits the trigger recorded on `compaction/start` so
+    // manual compactions whose `summary`/`end` omit `turn` stay manual.
+    const trigger =
+      sourceCommandId !== undefined || data.turn === null
+        ? "manual"
+        : (rememberedTrigger ?? "auto");
 
     if (phase === "start") {
       this.#loadingCompactions.set(compactionId, trigger);
@@ -2255,7 +2268,19 @@ export class TimelineBuilder {
     // same items again.
     if (this.#summarizedCompactions.delete(compactionId)) return [];
     this.#loadingCompactions.delete(compactionId);
-    return this.#put(this.#compactionItem(compactionId, "completed", trigger));
+    const items = this.#put(this.#compactionItem(compactionId, "completed", trigger));
+    // Auto-compaction failures can allow the turn to continue and succeed; surface
+    // a visible error row when no owning command carries the failure.
+    if (error !== undefined && sourceCommandId === undefined) {
+      items.push(
+        ...this.#put({
+          type: "error",
+          id: `compaction-error:${compactionId}`,
+          message: `Compaction failed: ${error}`,
+        }),
+      );
+    }
+    return items;
   }
 
   /** One compaction marker payload; `id` is shared by the two states on purpose. */

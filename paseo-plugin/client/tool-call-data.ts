@@ -15,6 +15,7 @@
  * @module dsh-paseo/client/tool-call-data
  */
 import type { AgentMessage } from "./agent-message";
+import { z } from "zod";
 import { agentMessageLabel, currentLocale, localeText, teamToolErrorDisplay, type ToolCardsText } from "./locale";
 import {
   extractGenericMcpToolFromRow,
@@ -414,6 +415,7 @@ export type SubagentListChipsData = {
   counts: SubagentListCountsData;
   leadOnly: boolean;
   leadStatus?: string;
+  capacity?: { running: number; limit: number };
 };
 
 /** Structured inline status-chip summary for `archive_subagents`. */
@@ -918,6 +920,10 @@ function parseDiffBlock(
 ): DiffBlockData | null {
   const meta = metaOf(metadata);
   if (meta === undefined) return null;
+  // A stopped `apply_patch` carries failed/unknown/skipped diagnostics only in
+  // `detail.output` (`DiffBlockView` suppresses `body`), so fall back to the
+  // full output text instead of hiding the partial failure behind prior diffs.
+  if (type === "unknown" && meta.stopped === true) return null;
   const diffs = parseDiffs(meta.diffs);
   if (diffs === null) return null;
   if (type === "write" && diffs.length === 0) {
@@ -926,6 +932,7 @@ function parseDiffBlock(
     diffs.push({ path: str(detail, "filePath"), oldText: "", newText: content });
   }
   if (diffs.length === 0) return null;
+  const isApplyPatch = type === "unknown" && typeof detail.input === "object" && detail.input !== null && "input" in detail.input;
   const distinctPaths = new Set(diffs.map((diff) => diff.path)).size;
   const rows: DiffRow[] = [];
   const lines: string[] = [];
@@ -943,7 +950,9 @@ function parseDiffBlock(
     }
     lines.push(`--- ${diff.path}`, `+++ ${diff.path}`);
     for (const hunk of diffHunks(diffOps(diff.oldText, diff.newText))) {
-      const header = hunkHeader(hunk);
+      // `apply_patch` diffs are bounded old/new fragments without file-start
+      // line numbers; avoid misleading `@@ -1,N +1,M @@` absolute headers.
+      const header = isApplyPatch ? "@@ ... @@" : hunkHeader(hunk);
       rows.push({ kind: "hunk", text: header });
       lines.push(header);
       for (const op of hunk.ops) {
@@ -953,6 +962,25 @@ function parseDiffBlock(
       }
     }
   });
+  // DSH skips diffs for newly added files (`before: null`) and some move/delete
+  // targets. Surface any patched files absent from `meta.diffs` alongside the
+  // tool's output receipt so multi-file `apply_patch` never hides added/moved files.
+  if (isApplyPatch) {
+    const diffPathSet = new Set(diffs.map((diff) => diff.path));
+    const missingPaths = applyPatchFiles(detail.input).filter((p) => !diffPathSet.has(p));
+    if (missingPaths.length > 0) {
+      if (distinctPaths === 1 && rows.length > 0 && rows[0].kind !== "path") {
+        rows.unshift({ kind: "path", text: diffs[0].path });
+      }
+      for (const missingPath of missingPaths) {
+        rows.push({ kind: "path", text: missingPath });
+      }
+      const outputReceipt = str(detail, "output").trim();
+      if (outputReceipt !== "") {
+        lines.push("", outputReceipt);
+      }
+    }
+  }
   if (rows.length === 0) return null;
   const operation = meta.operation === "create" || meta.operation === "update" ? meta.operation : "";
   return {
@@ -961,6 +989,64 @@ function parseDiffBlock(
     operation,
     path: diffs[0].path,
   };
+}
+
+/** Extract file paths from a Codex-style `apply_patch` input for row summaries. */
+function applyPatchFiles(input: unknown): string[] {
+  if (!isRecord(input) || typeof input.input !== "string") return [];
+  const trimmed = input.input.trim();
+  if (trimmed === "") return [];
+  let lines = trimmed.split(/\r?\n/u);
+  if (
+    lines.length >= 4 &&
+    (lines[0] === "<<EOF" || lines[0] === "<<'EOF'" || lines[0] === '<<"EOF"') &&
+    lines[lines.length - 1].endsWith("EOF")
+  ) {
+    lines = lines.slice(1, -1);
+  }
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string): void => {
+    const value = raw.trim();
+    if (value === "" || seen.has(value)) return;
+    seen.add(value);
+    paths.push(value);
+  };
+  let currentKind: "add" | "update" | "delete" | undefined;
+  let expectingMove = false;
+  for (const rawLine of lines) {
+    const line = currentKind === "update" ? rawLine.trimEnd() : rawLine.trim();
+    if (line === "*** End Patch") break;
+    if (line.startsWith("*** Add File: ")) {
+      currentKind = "add";
+      expectingMove = false;
+      add(line.slice(14));
+    } else if (line.startsWith("*** Update File: ")) {
+      currentKind = "update";
+      expectingMove = true;
+      add(line.slice(17));
+    } else if (line.startsWith("*** Delete File: ")) {
+      currentKind = "delete";
+      expectingMove = false;
+      add(line.slice(17));
+    } else if (currentKind === "update" && expectingMove && line.startsWith("*** Move to: ")) {
+      expectingMove = false;
+      add(line.slice(13));
+    } else if (
+      currentKind === "update" &&
+      (line === "@@" || line.startsWith("@@ ") || rawLine.startsWith(" ") || rawLine.startsWith("+") || rawLine.startsWith("-"))
+    ) {
+      expectingMove = false;
+    }
+  }
+  return paths;
+}
+
+/** Compact one-line summary for an `apply_patch` call (`file.ts` or `file.ts (+2)`). */
+function applyPatchSummary(input: unknown, fallbackPath = ""): string {
+  const files = applyPatchFiles(input);
+  if (files.length === 0) return fallbackPath;
+  return files.length === 1 ? files[0] : `${files[0]} (+${String(files.length - 1)})`;
 }
 
 /** The block a detail type dispatches to, mirroring DSH's own order. */
@@ -982,7 +1068,8 @@ function blockKind(type: string, toolName: string): ToolBlockKind {
       // results); DSH draws it with the same component as `web_fetch`.
       return toolName === "web_search" ? "web" : "search";
     default:
-      return "generic";
+      // DSH 0.3.0 `apply_patch` arrives as `unknown` with structured `meta.diffs`.
+      return toolName === "apply_patch" ? "diff" : "generic";
   }
 }
 
@@ -1062,9 +1149,24 @@ const TOOL_NAME_ICONS: Record<string, string> = {
   cordis_undefine: "Plug",
   cordis_package_inspect: "Plug",
   cordis_runtime_inspect: "Plug",
+  cordis_inspect: "Plug",
   cordis_inspect_list: "Plug",
   cordis_inspect_query: "Plug",
   cordis_inspect_self: "Plug",
+  // DSH 0.3.0 tools: multi-file patch, renamed document tools, worktree switch,
+  // cross-session messaging, and computer-use code execution.
+  apply_patch: "Pencil",
+  str_replace_editor: "Pencil",
+  document_render: "FileText",
+  document_convert: "FileOutput",
+  document_recalculate: "FileCheck",
+  enter_worktree: "GitFork",
+  exit_worktree: "GitFork",
+  session_send_message: "Send",
+  cua_run_code: "Code",
+  change_host: "Server",
+  list_host: "Server",
+  load_workspace_dependencies: "FolderTree",
   // The one cordis tool DSH does *not* draw with the plugin glyph: its keyed
   // row (`dsh-client-ui-cordis`, `CordisDefineRow`) uses
   // `IconCodeOutlineRegular` — the same glyph as the `code` variant — because
@@ -1292,6 +1394,15 @@ export function toolLabel(name: string, detail?: ToolDetail, mcp?: McpIdentity):
   }
   const resolved = localeText().toolLabels[name] ?? paseoMcpLabel(name) ?? agyFastToolLabel(name);
   if (resolved !== undefined) return resolved;
+  // Execution-host prefix mode (`<host>_<baseTool>`, e.g. `dev_apply_patch`):
+  // recognize known base tool suffixes and keep the host prefix visible.
+  const sepIdx = name.indexOf("_");
+  if (sepIdx > 0 && sepIdx < name.length - 1) {
+    const hostPrefix = name.slice(0, sepIdx);
+    const baseName = name.slice(sepIdx + 1);
+    const baseLabel = localeText().toolLabels[baseName];
+    if (baseLabel !== undefined) return `${hostPrefix}: ${baseLabel}`;
+  }
   if (mcp !== undefined && mcp.tool.trim().toLowerCase() !== "speak") {
     return `${mcp.server}.${mcp.tool}`;
   }
@@ -1379,10 +1490,16 @@ export function toolIcon(name: string, detail: ToolDetail | undefined, mcp?: Mcp
   const agyFastBare = agyFastBareName(
     agyMcp !== undefined ? agyMcp.tool : mcp !== undefined ? mcp.tool : normalized,
   );
+  const sepIdx = normalized.indexOf("_");
+  const prefixedBaseIcon =
+    sepIdx > 0 && sepIdx < normalized.length - 1
+      ? TOOL_NAME_ICONS[normalized.slice(sepIdx + 1)]
+      : undefined;
   const named = (gateway === undefined ? undefined : paseoMcpIcon(gateway))
     ?? (mcp !== undefined && isPaseoServerName(mcp.server) ? paseoMcpIcon(`mcp__paseo__${mcp.tool}`) : undefined)
     ?? (agyFastBare === undefined ? undefined : TOOL_NAME_ICONS[agyFastBare])
     ?? TOOL_NAME_ICONS[normalized]
+    ?? prefixedBaseIcon
     ?? paseoMcpIcon(name);
   // A `plain_text` row that names no protocol icon key is the second gap the name
   // map fills: the two goal timeline rows (`server/activity-timeline.ts`) are
@@ -1980,8 +2097,31 @@ function waitAgentCard(input: unknown, output: unknown, failed: boolean): ToolMa
  */
 function listAgentsCard(output: unknown, failed: boolean): ToolMapping | null {
   if (failed) return null;
-  const value = structuredResult(output);
-  if (!Array.isArray(value)) return null;
+  const rawValue = structuredResult(output);
+  let value: unknown[] | undefined;
+  let capacityReceipt = "";
+  if (Array.isArray(rawValue)) {
+    value = rawValue;
+  } else if (isRecord(rawValue) && Array.isArray(rawValue.agents)) {
+    value = rawValue.agents;
+    const hasRunning = rawValue.running !== undefined;
+    const hasLimit = rawValue.limit !== undefined;
+    if (hasRunning !== hasLimit) return null;
+    if (hasRunning && hasLimit) {
+      if (
+        typeof rawValue.running !== "number" ||
+        !Number.isSafeInteger(rawValue.running) ||
+        rawValue.running < 0 ||
+        typeof rawValue.limit !== "number" ||
+        !Number.isSafeInteger(rawValue.limit) ||
+        rawValue.limit < 0
+      ) {
+        return null;
+      }
+      capacityReceipt = `${String(rawValue.running)}/${String(rawValue.limit)}`;
+    }
+  }
+  if (value === undefined) return null;
   const cards = localeText().toolCards;
   const members: Record<string, unknown>[] = [];
   for (const item of value) {
@@ -1998,7 +2138,7 @@ function listAgentsCard(output: unknown, failed: boolean): ToolMapping | null {
   const treeShaped = members.every((item) => item.target === undefined && item.role === undefined
     && typeof item.name === "string" && item.name !== "" && typeof item.status === "string");
   if (!rosterShaped && !treeShaped) return null;
-  if (members.length === 0) return { summary: cards.noMembers, args: [], result: [], receipt: "" };
+  if (members.length === 0) return { summary: cards.noMembers, args: [], result: [], receipt: capacityReceipt };
   const lines = members.map((member) => {
     const parts = treeShaped
       ? [String(member.name), String(member.status)]
@@ -2024,7 +2164,7 @@ function listAgentsCard(output: unknown, failed: boolean): ToolMapping | null {
     summary: teammates === 0 ? cards.leadOnly : localeText().team.memberCount(teammates),
     args: [],
     result: [proseEntry("", lines.join("\n"))],
-    receipt: "",
+    receipt: capacityReceipt,
   };
 }
 
@@ -3861,17 +4001,29 @@ const TEAM_TOOLS: ReadonlySet<string> = new Set([...TEAM_TASK_TOOLS, "spawn_team
  * ownerName)` + `owner: ownerName ?? ownerId`), so both keys are accepted and
  * `owner` is mapped onto the field the shared card reads.
  */
-const teamToolTaskSchema = teamTaskSchema.extend({ owner: teamTaskSchema.shape.ownerName }).strict();
+const teamToolTaskSchema = teamTaskSchema
+  .extend({
+    status: z.enum(["pending", "in_progress", "completed", "deleted"]),
+    owner: teamTaskSchema.shape.ownerName,
+  })
+  .strict();
 
 function teamCard(view: unknown): TeamTaskCard | null {
   const parsed = teamToolTaskSchema.safeParse(view);
   if (!parsed.success) return null;
-  const { owner, ...rest } = parsed.data;
-  const task = taskOwnerName(rest, owner);
+  const { owner, status, ...rest } = parsed.data;
+  const normalizedStatus = status === "deleted" ? "completed" : status;
+  const task = taskOwnerName({ ...rest, status: normalizedStatus }, owner);
   const text = localeText().team;
   // The card's own revision field is in the list too: it is what the model's
   // next compare-and-set will name.
-  return { id: task.id, subject: task.subject, mark: teamTaskMark(task), fields: teamTaskFields(task, text), description: task.description };
+  return {
+    id: task.id,
+    subject: task.subject,
+    mark: status === "deleted" ? "done" : teamTaskMark(task),
+    fields: teamTaskFields(task, text),
+    description: task.description,
+  };
 }
 
 /**
@@ -3904,6 +4056,7 @@ export function parseTeamResult(name: string, input: unknown, output: string): T
         filters.push(`${text.fields.status}=${word}`);
       }
       if (typeof input.owner === "string") filters.push(`${text.fields.owner}=${input.owner === "unowned" ? text.card.unownedFilter : input.owner}`);
+      else if (input.unowned === true) filters.push(`${text.fields.owner}=${text.card.unownedFilter}`);
       if (typeof input.ready === "boolean") filters.push(input.ready ? text.card.readyFilter : text.card.notReadyFilter);
     }
     const caption = [text.card.count(cards.length), filters.length === 0 ? "" : `${text.card.filter} ${filters.join("，")}`]
@@ -4206,8 +4359,13 @@ export function toolCallData(
   // goes with it. Only the `unknown` rows the goal/team cards did not claim: a
   // more specific card is the right rendering, and drawing both would print the
   // same result twice.
+  const stoppedPatch = type === "unknown" && agentMessage === undefined && item.name === "apply_patch" && meta?.stopped === true;
   const generic =
-    type === "unknown" && agentMessage === undefined && goal === null && team === null
+    type === "unknown" &&
+    agentMessage === undefined &&
+    goal === null &&
+    team === null &&
+    !(item.name === "apply_patch" && (diffBlock !== null || stoppedPatch))
       ? buildFields(
           detail.input,
           detail.output,
@@ -4224,6 +4382,12 @@ export function toolCallData(
     // its rendering, and the copy control still carries the whole JSON.
     primary = generic.summary;
     if (generic.fields.result.length > 0) body = "";
+  }
+  if (type === "unknown" && agentMessage === undefined && item.name === "apply_patch") {
+    const patchSummary = applyPatchSummary(detail.input, diffBlock?.path ?? "");
+    const stoppedTag = stoppedPatch ? (currentLocale() === "zh-CN" ? "已中止" : "stopped") : "";
+    if (patchSummary !== "") primary = stoppedTag === "" ? patchSummary : `${patchSummary} · ${stoppedTag}`;
+    else if (stoppedTag !== "") primary = stoppedTag;
   }
   // L2: a tool-specific card replaces parts of the generic one. It only ever
   // claims the shapes the survey measured; a null keeps L1 exactly as it was,
@@ -4316,6 +4480,9 @@ export function toolCallData(
               ...(parsedChips.list.leadStatus === undefined
                 ? {}
                 : { leadStatus: parsedChips.list.leadStatus }),
+              ...(parsedChips.list.capacity === undefined
+                ? {}
+                : { capacity: { ...parsedChips.list.capacity } }),
             },
           }
         : {
@@ -4368,11 +4535,13 @@ export function toolCallData(
     label,
     icon,
     paseoMark,
-    status: (["running", "completed", "failed", "canceled"] as const).includes(
-      item.status as ToolCallData["status"],
-    )
-      ? (item.status as ToolCallData["status"])
-      : "completed",
+    status: stoppedPatch && !failed
+      ? "canceled"
+      : (["running", "completed", "failed", "canceled"] as const).includes(
+          item.status as ToolCallData["status"],
+        )
+        ? (item.status as ToolCallData["status"])
+        : "completed",
     summary,
     // A block-specific lead (the command of a shell row) always wins: a
     // description must not push the block back to the compact one-line form.

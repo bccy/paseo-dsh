@@ -40,17 +40,19 @@
  * **动了 `file-snapshots.js` 的 `capture` 读/序号绑定、`skip` 载入、`planRestore`
  * 的 `unrecoverable`、`restore` 的目录身份复核，或 `server.js` 的撤回回执字段必跑。**
  */
-import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs';
 import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   FileSnapshots,
   isTrackedTool,
   mutationPathOf,
+  mutationPathsOf,
+  parseApplyPatchPaths,
   resolveMutationPath,
 } from '../dsh-bridge/lib/file-snapshots.js';
 
@@ -108,6 +110,83 @@ console.log('tracked tools and path extraction');
       mutationPathOf({ name: 'str_replace_editor', arguments: { command: 'str_replace' } }) === undefined,
     'unknown command and missing path both yield no mutation',
   );
+
+  // DSH 0.3.0+ enables `apply_patch` by default alongside `edit`.
+  check('apply_patch is tracked', isTrackedTool({ name: 'apply_patch' }) === true);
+  const multiPatch = [
+    '<<\'EOF\'',
+    '*** Begin Patch',
+    '*** Add File: added.txt',
+    '+hello',
+    '+*** Update File: fake-inside-add.txt',
+    '*** Update File: src/old.ts',
+    '*** Move to: src/new.ts',
+    '@@',
+    '-a',
+    '+b',
+    '*** Delete File: gone.txt',
+    '*** Update File: added.txt',
+    '@@',
+    '-hello',
+    '+world',
+    '*** End Patch',
+    'EOF',
+  ].join('\n');
+  const extracted = mutationPathsOf({ name: 'apply_patch', arguments: { input: multiPatch } });
+  check(
+    'apply_patch extracts add, update, move destination, and delete paths in first-seen order without duplicates or body lines',
+    JSON.stringify(extracted) === JSON.stringify(['added.txt', 'src/old.ts', 'src/new.ts', 'gone.txt']),
+    JSON.stringify(extracted),
+  );
+  check(
+    'apply_patch ignores malformed patches without Begin/End envelope',
+    parseApplyPatchPaths('*** Update File: rogue.txt\n@@\n-a\n+b').length === 0,
+  );
+  check(
+    'apply_patch rejects valid headers with malformed hunk before reading disk (F05)',
+    parseApplyPatchPaths('*** Begin Patch\n*** Update File: rogue.txt\nNOT_A_VALID_HUNK_LINE\n*** End Patch').length === 0,
+  );
+  check(
+    'apply_patch matches DSH Unicode White_Space (U+0085 trimmed, U+FEFF preserved) (F25)',
+    JSON.stringify(parseApplyPatchPaths('\u0085*** Begin Patch\n*** Add File: a.txt\u0085\n+x\n*** End Patch\u0085')) === JSON.stringify(['a.txt'])
+      && parseApplyPatchPaths('\uFEFF*** Begin Patch\n*** Add File: b.txt\n+x\n*** End Patch').length === 0,
+  );
+  check(
+    'resolveMutationPath expands ~ to homedir (F02/DS-05)',
+    resolveMutationPath(root, '~/demo.txt').startsWith(homedir()) && resolveMutationPath(root, '~/demo.txt').endsWith('demo.txt'),
+    resolveMutationPath(root, '~/demo.txt'),
+  );
+  {
+    const symBase = join(root, 'sym-resolve-test');
+    const realSub = join(symBase, 'sub', 'dir');
+    await mkdir(realSub, { recursive: true });
+    await symlink(realSub, join(symBase, 'link'));
+    const viaLink = resolveMutationPath(symBase, 'link/../target.txt');
+    check(
+      'resolveMutationPath resolves symlink/../name via real parent instead of lexical collapse (F02)',
+      viaLink === join(await realpath(join(symBase, 'sub')), 'target.txt'),
+      viaLink,
+    );
+  }
+  {
+    const remoteMgr = new FileSnapshots({ rootDir: join(root, 'remote-host-snap'), warn: () => {} });
+    const localTouch = join(root, 'local-same-name.txt');
+    const rcap = await remoteMgr.capture({
+      sessionId: 'remote-sess',
+      anchorSeq: 3,
+      callId: 'remote-1',
+      path: 'local-same-name.txt',
+      remoteHost: 'devbox',
+    });
+    await remoteMgr.commit({ sessionId: 'remote-sess', callId: 'remote-1' }, { isError: false });
+    await writeFile(localTouch, 'LOCAL_SAFE', 'utf8');
+    const plan = await remoteMgr.planRestore('remote-sess', 3);
+    check(
+      'remote execution host writes record unrecoverable skip and never schedule local file deletes (F03)',
+      rcap.ok === true && plan.actions.length === 0 && plan.unrecoverable.some((u) => u.path.includes('[devbox]')),
+      JSON.stringify({ rcap, plan }),
+    );
+  }
 }
 
 console.log('before-content is captured only on success');

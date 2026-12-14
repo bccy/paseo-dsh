@@ -629,6 +629,7 @@ const EFFORT_COPY: Record<Locale, Readonly<Record<string, string>>> = {
     low: "低",
     medium: "中",
     high: "高",
+    xhigh: "超高",
     max: "最高",
   },
 };

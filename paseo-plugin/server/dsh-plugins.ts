@@ -498,7 +498,12 @@ const NODE_PLATFORMS = new Set([
   "openbsd",
   "sunos",
   "win32",
+  "wsl",
 ]);
+
+function isWslRuntime(): boolean {
+  return process.platform === "linux" && (Boolean(process.env.WSL_DISTRO_NAME) || Boolean(process.env.WSL_INTEROP));
+}
 
 /** Whether this host may load the bundle's optional `dsh.bundle.platforms` list. */
 function bundlePlatformSupport(
@@ -514,10 +519,24 @@ function bundlePlatformSupport(
   ) {
     return { supported: false, reason: "" };
   }
-  if (!platforms.includes(process.platform)) {
+  const matches = platforms.includes(process.platform) || (isWslRuntime() && platforms.includes("wsl"));
+  if (!matches) {
     return { supported: false, reason: platforms.join(", ") };
   }
   return { supported: true };
+}
+
+/** Verify a bundle's `engines.dsh` does not explicitly exclude the 0.3.x line. */
+function bundleDshCompatibility(pkg: Record<string, unknown>): { compatible: true } | { compatible: false; reason: string } {
+  const engines = isRecord(pkg.engines) ? pkg.engines : undefined;
+  const spec = typeof engines?.dsh === "string" ? engines.dsh.trim() : "";
+  if (spec === "") return { compatible: true };
+  // Reject explicit 0.2.x-only ranges (e.g. `^0.2.1`, `0.2.x`, `>=0.2.0 <0.3.0`)
+  // that DSH 0.3.x skips at boot as incompatible bundles.
+  if (/(?:^|\s)\^0\.2\./.test(spec) || /(?:^|\s)~0\.2\./.test(spec) || /<\s*0\.3(?:\.0)?\b/.test(spec)) {
+    return { compatible: false, reason: `engines.dsh "${spec}" does not include DSH 0.3.x` };
+  }
+  return { compatible: true };
 }
 
 /** Best-effort row ids from a bundle's patch file; a parse failure yields []. */
@@ -797,7 +816,22 @@ function isNewer(candidate: string, current: string): boolean {
   if (next.prerelease === previous.prerelease) return false;
   if (next.prerelease === undefined) return true;
   if (previous.prerelease === undefined) return false;
-  return next.prerelease > previous.prerelease;
+  const left = next.prerelease.split(".");
+  const right = previous.prerelease.split(".");
+  const len = Math.max(left.length, right.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= left.length) return false;
+    if (i >= right.length) return true;
+    const l = left[i];
+    const r = right[i];
+    if (l === r) continue;
+    const lNum = /^\d+$/.test(l);
+    const rNum = /^\d+$/.test(r);
+    if (lNum && rNum) return Number(l) > Number(r);
+    if (lNum !== rNum) return !lNum;
+    return l > r;
+  }
+  return false;
 }
 
 function parseJsonLoose(text: string): unknown {
@@ -1169,16 +1203,20 @@ export class DshPlugins {
         }
         const platform = bundlePlatformSupport(resolved.manifest);
         if (!platform.supported) throw new ManagerError("invalid-platform", platform.reason);
-        if (current.includes(bundleName)) {
+        const compat = bundleDshCompatibility(resolved.manifest);
+        if (!compat.compatible) throw new ManagerError("not-a-bundle", compat.reason);
+        const deduped = current.filter((item, idx) => current.indexOf(item) === idx);
+        if (deduped.includes(bundleName)) {
           return { ok: true, changed: false, enabled: true };
         }
-        current.push(bundleName);
+        deduped.push(bundleName);
+        current.splice(0, current.length, ...deduped);
       } else {
         if (!current.includes(bundleName)) {
           return { ok: true, changed: false, enabled: false };
         }
-        const index = current.indexOf(bundleName);
-        current.splice(index, 1);
+        const remaining = current.filter((item) => item !== bundleName);
+        current.splice(0, current.length, ...remaining);
       }
 
       const dsh = isRecord(manifest.dsh) ? manifest.dsh : {};
@@ -1493,6 +1531,10 @@ export class DshPlugins {
     const installed = this.resolveBundlePackage(name);
     if (installed === undefined || !hasBundleManifest(installed.manifest)) {
       throw new ManagerError("not-a-bundle", name);
+    }
+    const installedVersion = typeof installed.manifest.version === "string" ? installed.manifest.version.trim() : "";
+    if (installedVersion !== "" && !isNewer(version, installedVersion)) {
+      throw new ManagerError("invalid-version", `${version} is not newer than installed ${installedVersion}`);
     }
     const result = await this.#runPlugin(
       ["add", "--save-exact", `${name}@${version}`],

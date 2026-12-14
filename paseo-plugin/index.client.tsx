@@ -594,6 +594,12 @@ function buildContributions(client: PluginClientContext): () => void {
               }),
               leadOnly: z.boolean(),
               leadStatus: z.string().optional(),
+              capacity: z
+                .object({
+                  running: z.number(),
+                  limit: z.number(),
+                })
+                .optional(),
             }),
           }),
           z.object({

@@ -255,6 +255,11 @@ try {
     tools.has('archive_subagents'),
     [...tools.keys()].join(', '),
   );
+  check(
+    'all 4 bridge-registered tools declare host: independent for DSH 0.3.x exec-host compatibility',
+    ['mcp_list_tools', 'mcp_tool_schema', 'mcp_call_tool', 'archive_subagents'].every((name) => tools.get(name)?.host === 'independent'),
+    JSON.stringify(['mcp_list_tools', 'mcp_tool_schema', 'mcp_call_tool', 'archive_subagents'].map((n) => [n, tools.get(n)?.host])),
+  );
 
   // ── the guard outcomes ─────────────────────────────────────────────────────
 

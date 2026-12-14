@@ -1104,9 +1104,13 @@ console.log("\ncompaction: loading, then exactly one completed (the host merges 
     { warn: (line) => warnings.push(line) },
   ).items;
   check(
-    "a failed compaction still closes the marker (loading + completed)",
-    failed.length === 2 && failed[1]?.status === "completed",
-    JSON.stringify(failed.map((item) => item.status)),
+    "a failed compaction still closes the marker (loading + completed) and emits a visible error item",
+    failed.length === 3 &&
+      failed[0]?.status === "loading" &&
+      failed[1]?.status === "completed" &&
+      failed[2]?.type === "error" &&
+      String(failed[2]?.message ?? "").includes("summary is not smaller"),
+    JSON.stringify(failed.map((item) => ({ type: item.type, status: item.status, message: item.message }))),
   );
   check(
     "and the failure is reported, not swallowed",

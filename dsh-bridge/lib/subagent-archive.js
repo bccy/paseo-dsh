@@ -45,6 +45,7 @@ function formatIds(ids) {
 export function registerSubagentArchiveTool(ctx) {
   ctx.tools.register(defineTool({
     name: 'archive_subagents',
+    host: 'independent',
     description: 'Archive finished native subagent child sessions in DSH\'s own registry, so Paseo stops '
       + 'replaying them after a restart. Paseo\'s own archive button cannot do this: a subsession has no '
       + 'provider archive route, so its click is only a local mark. scope="session" walks the children of '
@@ -115,6 +116,7 @@ export function registerSubagentArchiveTool(ctx) {
       }],
     },
     async execute(args, exec) {
+      exec?.signal?.throwIfAborted?.();
       const scope = args.scope === 'all' ? 'all' : 'session';
       const dryRun = args.dryRun !== false;
       const registry = ctx.get('workspaceRegistry');
@@ -126,8 +128,10 @@ export function registerSubagentArchiveTool(ctx) {
       const parents = new Map();
       if (scope === 'all') {
         const headers = await registry.listStoredHeaders();
+        exec?.signal?.throwIfAborted?.();
         for (const header of headers) {
           if (header.origin !== 'subagent' || header.parentSession === undefined) continue;
+          if (header.mode === 'external') continue;
           parents.set(String(header.id), String(header.parentSession));
         }
       } else {
@@ -136,14 +140,18 @@ export function registerSubagentArchiveTool(ctx) {
           throw new Error('archive_subagents: this DSH runtime composes no subagent service');
         }
         const sessionId = String(exec.agent.session.header.id);
-        const listing = await subagents.listDescendants(sessionId);
+        const listing = await subagents.listDescendants(sessionId, exec?.signal ? { signal: exec.signal } : undefined);
+        exec?.signal?.throwIfAborted?.();
         for (const row of listing) {
           const id = String(row.id);
           if (row.kind === 'diagnostic') {
             failures.set(id, row.reason === 'unsupported'
               ? 'unsupported subagent mode'
               : `${row.reason} catalog, branch not traversed`);
-          } else if (row.kind !== 'child') {
+          } else if (row.kind === 'child') {
+            // External subagents have no local persisted Session to archive.
+            if (row.mode === 'external') continue;
+          } else {
             throw new Error(`archive_subagents: unknown catalog row ${row.kind}`);
           }
           parents.set(id, String(row.parentId ?? sessionId));
@@ -160,20 +168,24 @@ export function registerSubagentArchiveTool(ctx) {
       const busy = new Set();
       const archived = new Set();
       for (const id of ready) {
+        exec?.signal?.throwIfAborted?.();
         if (!failures.has(id) && !archivedIds.has(id) && !busy.has(id)) {
           try {
             if (agents?.get?.(id)?.status === 'running') {
               busy.add(id);
             } else if (dryRun) {
               const activity = await ctx.waterfall('workspace/session-activity', { sessionId: id }, () => Promise.resolve([]));
+              exec?.signal?.throwIfAborted?.();
               if (!Array.isArray(activity)) throw new Error('workspace/session-activity did not return a list');
               if (activity.length > 0) busy.add(id);
               else archived.add(id);
             } else {
+              exec?.signal?.throwIfAborted?.();
               await registry.archiveSession(id);
               archived.add(id);
             }
           } catch (error) {
+            if (exec?.signal?.aborted) throw error;
             if (error?.name === 'WorkspaceActiveSessionError') busy.add(id);
             else failures.set(id, error instanceof Error ? error.message : String(error));
           }

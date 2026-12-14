@@ -276,10 +276,38 @@ function pathSegment(value, fallback) {
  * @param options.signal - The calling turn's cancellation signal; checked before
  *   each image write so a cancelled call never leaves new files behind.
  */
+/** Strict canonical base64 decode for MCP image blocks before touching disk. */
+function decodeStrictBase64Image(server, tool, index, block) {
+  const where = `mcp: ${server}/${tool}`;
+  const mimeType = typeof block.mimeType === 'string' ? block.mimeType.trim() : '';
+  if (!mimeType.startsWith('image/') || mimeType.length <= 'image/'.length || /\s/u.test(mimeType)) {
+    throw new Error(`${where} returned an invalid image block at content[${index}]: unsupported mimeType ${JSON.stringify(block.mimeType ?? '')}`);
+  }
+  const clean = block.data.replace(/[\r\n\t ]+/gu, '');
+  if (clean.length === 0 || clean.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(clean)) {
+    throw new Error(`${where} returned an invalid image block at content[${index}]: malformed base64 data`);
+  }
+  const bytes = Buffer.from(clean, 'base64');
+  if (bytes.length === 0 || bytes.toString('base64') !== clean) {
+    throw new Error(`${where} returned an invalid image block at content[${index}]: non-canonical base64 data`);
+  }
+  return { mimeType, bytes };
+}
+
 function projectContent(server, tool, content, { textOnly = false, signal } = {}) {
   const texts = [];
   const images = [];
-  for (const block of Array.isArray(content) ? content : []) {
+  const items = Array.isArray(content) ? content : [];
+  const decodedImages = [];
+  if (!textOnly) {
+    for (const [index, block] of items.entries()) {
+      if (block !== null && typeof block === 'object' && block.type === 'image' && typeof block.data === 'string') {
+        decodedImages.push({ index, ...decodeStrictBase64Image(server, tool, index, block) });
+      }
+    }
+  }
+  let decodedCursor = 0;
+  for (const block of items) {
     if (block === null || typeof block !== 'object') continue;
     if (block.type === 'text' && typeof block.text === 'string') {
       texts.push(block.text);
@@ -295,12 +323,12 @@ function projectContent(server, tool, content, { textOnly = false, signal } = {}
       // owning the result: check immediately before every write, not once at the
       // top, so a cancellation during a multi-image result stops the rest too.
       if (signal?.aborted) throw new Error(`mcp: ${server}/${tool} canceled before the result could be written`);
-      const mimeType = typeof block.mimeType === 'string' ? block.mimeType : 'image/png';
+      const { mimeType, bytes } = decodedImages[decodedCursor++];
       const extension = IMAGE_EXTENSIONS[mimeType] ?? 'bin';
       imageSequence += 1;
       const name = `${pathSegment(server, 'server')}-${pathSegment(tool, 'tool')}-${process.pid}-${imageSequence}.${extension}`;
       const path = join(imageDirectory(), name);
-      writeFileSync(path, Buffer.from(block.data, 'base64'));
+      writeFileSync(path, bytes);
       images.push({ path, mimeType });
       continue;
     }
@@ -493,6 +521,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'mcp_list_tools',
+    host: 'independent',
     description: 'List the tools a connected MCP server exposes (Paseo agent/browser control lives here). '
       + 'Call this before mcp_tool_schema/mcp_call_tool. Pass "query" to filter by substring; omit "server" to search across all configured servers.',
     parameters: {
@@ -612,6 +641,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'mcp_tool_schema',
+    host: 'independent',
     description: 'Show one MCP tool\'s description and input schema. Call before mcp_call_tool to learn its arguments.',
     parameters: {
       tool: { type: 'string', required: true, description: 'Tool name as returned by mcp_list_tools.' },
@@ -655,6 +685,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: 'mcp_call_tool',
+    host: 'independent',
     description: 'Call one MCP tool with JSON arguments (learn them from mcp_tool_schema). '
       + 'Images are written to files and returned by path; open them with read_image.',
     parameters: {
