@@ -428,3 +428,79 @@ for (const changed of [false, true]) {
     assert.deepEqual(sent, changed ? [] : [["second", "Continue."]]);
   });
 }
+
+test("redirectForOpen retries when newly created agent has not registered yet and commits once available", async (context) => {
+  const { agent, handle, redirect, tick, writes, notes } = fixture(context);
+  const originalRefresh = handle.refresh;
+  let calls = 0;
+  handle.refresh = async () => {
+    calls += 1;
+    if (calls <= 2) return null;
+    return originalRefresh();
+  };
+  assert.equal(await redirect("second"), "second");
+  await tick(1500);
+  assert.equal(calls, 1);
+  assert.deepEqual(writes, []);
+  await tick(1500);
+  assert.equal(calls, 2);
+  assert.deepEqual(writes, []);
+  await tick(2000);
+  assert.equal(calls, 3);
+  assert.deepEqual(writes, [{ [ACCOUNT_METADATA_KEY]: "second" }]);
+  assert.equal(agent.metadata[ACCOUNT_METADATA_KEY], "second");
+  assert.deepEqual(notes.map(({ to }) => to), ["second"]);
+});
+
+test("redirectForOpen waiting for registration flushes immediately on agent.turn.before and honors cancelAgent", async (context) => {
+  const { agent, controller, handle, redirect, run, tick, writes, notes } = fixture(context);
+  const originalRefresh = handle.refresh;
+  let registered = false;
+  handle.refresh = async () => (registered ? originalRefresh() : null);
+  assert.equal(await redirect("second"), "second");
+  await tick(1500);
+  assert.deepEqual(writes, []);
+  registered = true;
+  await run("agent.turn.before", "turn-1");
+  await settle();
+  assert.deepEqual(writes, [{ [ACCOUNT_METADATA_KEY]: "second" }]);
+  assert.deepEqual(notes.map(({ to }) => to), ["second"]);
+
+  // Verify cancelAgent clears an in-progress retry wait without writing.
+  agent.metadata[ACCOUNT_METADATA_KEY] = "first";
+  writes.length = 0;
+  notes.length = 0;
+  registered = false;
+  assert.equal(await redirect("third"), "third");
+  await tick(1500);
+  registered = true;
+  controller.cancelAgent(agent.id);
+  await tick(10_000);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(notes, []);
+});
+
+test("redirectForOpen accepts thinking-suffix model normalization but rejects real model changes", async (context) => {
+  const { agent, controller, paseo, tick, writes, notes } = fixture(context);
+  agent.model = "gemini-4-neon";
+  assert.equal(
+    await controller.redirectForOpen(paseo, agent.id, "first", "low-quota", true, "gemini-4-neon-high", "second"),
+    "second",
+  );
+  await tick(1500);
+  assert.deepEqual(writes, [{ [ACCOUNT_METADATA_KEY]: "second" }]);
+  assert.deepEqual(notes.map(({ to }) => to), ["second"]);
+
+  // Real model change (different family) must still abort the delayed metadata write.
+  agent.metadata[ACCOUNT_METADATA_KEY] = "first";
+  agent.model = "claude-sonnet-4-6";
+  writes.length = 0;
+  notes.length = 0;
+  assert.equal(
+    await controller.redirectForOpen(paseo, agent.id, "first", "low-quota", true, "gemini-4-neon-high", "third"),
+    "third",
+  );
+  await tick(1500);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(notes, []);
+});

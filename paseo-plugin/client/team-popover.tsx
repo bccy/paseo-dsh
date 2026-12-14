@@ -29,7 +29,7 @@
  *
  * @module dsh-paseo/client/team-popover
  */
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Platform, Pressable, Text, View, type PressableStateCallbackType } from "react-native";
 import type { TeamMember, TeamTask, TeamView } from "../shared/team";
@@ -502,7 +502,7 @@ function TaskDetail({
   const hasExtraMeta = task.blockedBy.length > 0 || task.writeScopes.length > 0;
 
   return (
-    <View style={{ ...popoverRootBox(), paddingBottom: 12 }}>
+    <View style={{ ...popoverRootBox(), flex: 1, minHeight: 0, paddingBottom: 0 }}>
       <View
         style={{
           flexDirection: "row",
@@ -560,7 +560,13 @@ function TaskDetail({
         </Text>
       </View>
 
-      <View style={{ paddingHorizontal: 12, paddingTop: 6, gap: 8 }}>
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={{ paddingBottom: 12 }}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={{ paddingHorizontal: 12, paddingTop: 6, gap: 8 }}>
         <View style={{ flexDirection: "row", gap: 8, alignItems: "flex-start" }}>
           <TaskMarkIcon mark={mark} theme={theme} lineHeight={POPOVER_DETAIL_TITLE_LINE} />
           <Text
@@ -658,6 +664,7 @@ function TaskDetail({
           </View>
         </>
       ) : null}
+      </ScrollView>
     </View>
   );
 }
@@ -683,7 +690,7 @@ export function TeamPanel({ team, text, theme, compact, initialTaskId, initialDo
   const [doneOpen, setDoneOpen] = useState(initialDoneOpen);
   const open = taskId === undefined ? undefined : team.tasks.find((task) => task.id === taskId);
   if (open !== undefined) {
-    return <TaskDetail task={open} members={team.members} theme={theme} text={text} compact={compact} onBack={() => setTaskId(undefined)} />;
+    return <TaskDetail key={open.id} task={open} members={team.members} theme={theme} text={text} compact={compact} onBack={() => setTaskId(undefined)} />;
   }
   // Owners the server saw stop on an in-progress task (DSH does not release a
   // task when its owner exits, so these stay 进行中 — the header says so).
@@ -697,37 +704,39 @@ export function TeamPanel({ team, text, theme, compact, initialTaskId, initialDo
     <TaskRow key={task.id} task={task} members={team.members} theme={theme} text={text} compact={compact} onOpen={() => setTaskId(task.id)} />
   );
   return (
-    <View style={{ ...popoverRootBox(), paddingBottom: 6 }}>
+    <View style={{ ...popoverRootBox(), flex: 1, minHeight: 0, paddingBottom: 6 }}>
       {team.failure === undefined ? null : <FailureRow theme={theme} text={text} failure={team.failure} />}
       <TeamHeadline team={team} theme={theme} text={text} />
       <PopoverHairline theme={theme} marginVertical={2} />
-      {team.tasks.length === 0 ? (
-        <NoteLine theme={theme} compact={compact}>
-          {text.noTasks}
-        </NoteLine>
-      ) : (
-        groups.map((group, index) =>
-          group.mark === "done" ? (
-            <View key={group.mark}>
-              {hasActiveGroups ? <PopoverHairline theme={theme} marginVertical={4} /> : null}
-              <DoneHeader theme={theme} text={text} count={group.tasks.length} open={doneOpen} compact={compact} onToggle={() => setDoneOpen(!doneOpen)} />
-              {doneOpen ? group.tasks.map(row) : null}
-            </View>
-          ) : (
-            <View key={group.mark}>
-              <PopoverSectionHeader
-                theme={theme}
-                label={text.marks[group.mark]}
-                count={group.tasks.length}
-                note={group.mark === "doing" && stopped > 0 ? text.stoppedOwners(stopped) : undefined}
-                noteTone={group.mark === "doing" && stopped > 0 ? "warning" : "muted"}
-                paddingTop={index === 0 ? 6 : 10}
-              />
-              {group.tasks.map(row)}
-            </View>
-          ),
-        )
-      )}
+      <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+        {team.tasks.length === 0 ? (
+          <NoteLine theme={theme} compact={compact}>
+            {text.noTasks}
+          </NoteLine>
+        ) : (
+          groups.map((group, index) =>
+            group.mark === "done" ? (
+              <View key={group.mark}>
+                {hasActiveGroups ? <PopoverHairline theme={theme} marginVertical={4} /> : null}
+                <DoneHeader theme={theme} text={text} count={group.tasks.length} open={doneOpen} compact={compact} onToggle={() => setDoneOpen(!doneOpen)} />
+                {doneOpen ? group.tasks.map(row) : null}
+              </View>
+            ) : (
+              <View key={group.mark}>
+                <PopoverSectionHeader
+                  theme={theme}
+                  label={text.marks[group.mark]}
+                  count={group.tasks.length}
+                  note={group.mark === "doing" && stopped > 0 ? text.stoppedOwners(stopped) : undefined}
+                  noteTone={group.mark === "doing" && stopped > 0 ? "warning" : "muted"}
+                  paddingTop={index === 0 ? 6 : 10}
+                />
+                {group.tasks.map(row)}
+              </View>
+            ),
+          )
+        )}
+      </ScrollView>
     </View>
   );
 }

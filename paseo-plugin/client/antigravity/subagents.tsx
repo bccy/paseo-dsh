@@ -866,7 +866,7 @@ export function createSubagentViews(
       const doneCount = active.filter((subagent) => subagent.state === "done").length;
       const headlineTitle = query.data?.swarmTitle?.trim() || t("subagents.title");
       const expanded = settledOpen ?? live.length === 0;
-      const root = { ...popoverRootBox(), paddingBottom: 6 };
+      const root = { ...popoverRootBox(), flex: 1, minHeight: 0, paddingBottom: 6 };
 
       const handleOpenInTab = (subagentId?: string) => {
         close();
@@ -888,6 +888,7 @@ export function createSubagentViews(
         const selectedArchived = isSubagentArchived(selected, archived);
         return (
           <PopoverSubagentDetail
+            key={selected.id}
             theme={theme}
             compact={compact}
             agentId={agentId}
@@ -1013,71 +1014,73 @@ export function createSubagentViews(
 
           <PopoverHairline theme={theme} marginVertical={2} />
 
-          {query.isLoading && !query.data ? (
-            <View style={rowBox({ compact })}>
-              <Text style={{ fontSize: FACTS_FONT_SIZE, color: theme.colors.foregroundMuted }}>
-                {t("loading")}
-              </Text>
-            </View>
-          ) : query.error && !query.data ? (
-            <View style={[rowBox({ compact }), { justifyContent: "space-between", gap: 8 }]}>
-              <Text selectable style={{ fontSize: FACTS_FONT_SIZE, color: theme.colors.statusDanger, flex: 1 }}>
-                {errorMessage(query.error)}
-              </Text>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("retry")}
-                onPress={() => void query.refetch()}
-                style={{ paddingHorizontal: 6, paddingVertical: 2 }}
-              >
-                <Text style={{ fontSize: FACTS_FONT_SIZE, fontWeight: "500", color: theme.colors.accent }}>
-                  {t("retry")}
+          <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+            {query.isLoading && !query.data ? (
+              <View style={rowBox({ compact })}>
+                <Text style={{ fontSize: FACTS_FONT_SIZE, color: theme.colors.foregroundMuted }}>
+                  {t("loading")}
                 </Text>
-              </Pressable>
-            </View>
-          ) : subagents.length === 0 ? (
-            <View style={rowBox({ compact })}>
-              <Text style={{ fontSize: FACTS_FONT_SIZE, color: theme.colors.foregroundMuted }}>
-                {t("subagents.empty")}
-              </Text>
-            </View>
-          ) : active.length === 0 ? (
-            <View style={rowBox({ compact })}>
-              <Text style={{ fontSize: FACTS_FONT_SIZE, color: theme.colors.foregroundMuted }}>
-                {t("subagents.allArchived")}
-              </Text>
-            </View>
-          ) : (
-            <>
-              {live.length > 0 ? (
-                <View>
-                  <PopoverSectionHeader
-                    theme={theme}
-                    label={t("subagents.runningSection")}
-                    count={live.length}
-                    paddingTop={6}
-                  />
-                  {live.map(renderRow)}
-                </View>
-              ) : null}
+              </View>
+            ) : query.error && !query.data ? (
+              <View style={[rowBox({ compact }), { justifyContent: "space-between", gap: 8 }]}>
+                <Text selectable style={{ fontSize: FACTS_FONT_SIZE, color: theme.colors.statusDanger, flex: 1 }}>
+                  {errorMessage(query.error)}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("retry")}
+                  onPress={() => void query.refetch()}
+                  style={{ paddingHorizontal: 6, paddingVertical: 2 }}
+                >
+                  <Text style={{ fontSize: FACTS_FONT_SIZE, fontWeight: "500", color: theme.colors.accent }}>
+                    {t("retry")}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : subagents.length === 0 ? (
+              <View style={rowBox({ compact })}>
+                <Text style={{ fontSize: FACTS_FONT_SIZE, color: theme.colors.foregroundMuted }}>
+                  {t("subagents.empty")}
+                </Text>
+              </View>
+            ) : active.length === 0 ? (
+              <View style={rowBox({ compact })}>
+                <Text style={{ fontSize: FACTS_FONT_SIZE, color: theme.colors.foregroundMuted }}>
+                  {t("subagents.allArchived")}
+                </Text>
+              </View>
+            ) : (
+              <>
+                {live.length > 0 ? (
+                  <View>
+                    <PopoverSectionHeader
+                      theme={theme}
+                      label={t("subagents.runningSection")}
+                      count={live.length}
+                      paddingTop={6}
+                    />
+                    {live.map(renderRow)}
+                  </View>
+                ) : null}
 
-              {live.length > 0 && settled.length > 0 ? <PopoverHairline theme={theme} marginVertical={4} /> : null}
+                {live.length > 0 && settled.length > 0 ? <PopoverHairline theme={theme} marginVertical={4} /> : null}
 
-              {settled.length > 0 ? (
-                <View>
-                  <SettledSectionHeader
-                    theme={theme}
-                    label={t("subagents.settledSection")}
-                    count={settled.length}
-                    expanded={expanded}
-                    compact={compact}
-                    onToggle={() => setSettledOpen(!expanded)}
-                  />
-                  {expanded ? settled.map(renderRow) : null}
-                </View>
-              ) : null}
-            </>
-          )}
+                {settled.length > 0 ? (
+                  <View>
+                    <SettledSectionHeader
+                      theme={theme}
+                      label={t("subagents.settledSection")}
+                      count={settled.length}
+                      expanded={expanded}
+                      compact={compact}
+                      onToggle={() => setSettledOpen(!expanded)}
+                    />
+                    {expanded ? settled.map(renderRow) : null}
+                  </View>
+                ) : null}
+              </>
+            )}
+          </ScrollView>
 
           <PopoverHairline theme={theme} marginVertical={4} />
 
@@ -2602,7 +2605,7 @@ function PopoverSubagentDetail({
     );
 
   return (
-    <View style={{ ...popoverRootBox(), paddingBottom: 12 }}>
+    <View style={{ ...popoverRootBox(), flex: 1, minHeight: 0, paddingBottom: 0 }}>
       <View
         style={{
           flexDirection: "row",
@@ -2718,7 +2721,13 @@ function PopoverSubagentDetail({
         </View>
       </View>
 
-      <View style={{ paddingHorizontal: 12, paddingTop: 6, gap: 8 }}>
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={{ paddingBottom: 12 }}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={{ paddingHorizontal: 12, paddingTop: 6, gap: 8 }}>
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
           <Text
             selectable
@@ -2920,6 +2929,7 @@ function PopoverSubagentDetail({
           </View>
         </>
       ) : null}
+      </ScrollView>
     </View>
   );
 }

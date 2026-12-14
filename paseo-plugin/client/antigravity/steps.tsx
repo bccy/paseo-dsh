@@ -2,7 +2,7 @@ import type {
   PluginButtonContentProps,
   PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState, type ComponentType } from "react";
 import { Pressable, Text, View, type PressableStateCallbackType } from "react-native";
 import type { StepEntry, StepsCard } from "../../shared/antigravity/contracts";
@@ -306,7 +306,7 @@ export function createStepsViews(store: StepsStore) {
 
       const { colors } = theme;
       const compact = layout.compact;
-      const root = { ...popoverRootBox(), paddingBottom: 8 };
+      const root = { ...popoverRootBox(), flex: 1, minHeight: 0, paddingBottom: 8 };
       const steps = snapshot?.steps ?? [];
 
       if (steps.length === 0) {
@@ -427,7 +427,12 @@ export function createStepsViews(store: StepsStore) {
 
           <PopoverHairline theme={theme} marginVertical={2} />
 
-          <View style={{ paddingVertical: 4 }}>
+          <ScrollView
+            style={{ flex: 1 }}
+            contentContainerStyle={{ paddingVertical: 4 }}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
             {focused.earlier > 0 ? (
               <Pressable
                 accessibilityRole="button"
@@ -469,7 +474,7 @@ export function createStepsViews(store: StepsStore) {
                 </Text>
               </Pressable>
             ) : null}
-          </View>
+          </ScrollView>
 
           {summary.allDone || hasOverflow ? (
             <>

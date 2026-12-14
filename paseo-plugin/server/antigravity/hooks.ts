@@ -850,8 +850,12 @@ async function resolveInitialAccount(
   // A per-workspace default outranks the global default for both create and mid-chat provider switches.
   const effectiveDefault = workspaceDefault ?? state.defaultAccountId;
   if (explicit === AUTO_ACCOUNT_ID || effectiveDefault === AUTO_ACCOUNT_ID) {
-    const picked = fallback?.pickBest ? await fallback.pickBest(model) : state.resolvedDefaultAccountId;
+    let picked = fallback?.pickBest ? await fallback.pickBest(model) : state.resolvedDefaultAccountId;
     if (creating && !picked) throw new Error(NO_HEALTHY_ACCOUNT);
+    if (picked && model && service.fallbackSettings().enabled && fallback?.lowQuotaTarget) {
+      const preemptive = await fallback.lowQuotaTarget(picked, model);
+      if (preemptive) picked = preemptive;
+    }
     return { accountId: picked ?? state.resolvedDefaultAccountId ?? SYSTEM_ACCOUNT_ID, autoCreated: true };
   }
   let chosen: string = effectiveDefault;
@@ -1028,8 +1032,12 @@ export function registerHooks(
             .catch(() => undefined);
         }
         if (needsAuto) {
-          const picked = await fallback?.pickBest?.(model);
+          let picked = await fallback?.pickBest?.(model);
           if (!picked && creating) throw new Error(NO_HEALTHY_ACCOUNT);
+          if (picked && model && service.fallbackSettings().enabled && fallback?.lowQuotaTarget) {
+            const preemptive = await fallback.lowQuotaTarget(picked, model);
+            if (preemptive) picked = preemptive;
+          }
           accountId = picked ?? SYSTEM_ACCOUNT_ID;
           void paseo.agents
             .ref(request.agentId)

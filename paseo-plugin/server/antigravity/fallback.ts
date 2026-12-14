@@ -45,6 +45,29 @@ async function awaitWithin<T>(promise: Promise<T>, ms: number): Promise<T | unde
 /** The prompt that resumes an agent after a retry or an account switch; the conversation carries the task. */
 const RESUME_PROMPT = "Continue.";
 
+const MODEL_EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/i;
+
+/**
+ * Retry delays (ms) for `redirectForOpen` metadata commits when a newly created agent has not yet
+ * finished ACP initialization and registered with the daemon at the first 1.5s check.
+ */
+const REDIRECT_RETRY_DELAYS_MS = [1500, 1500, 2000, 2000, 3000, 4000, 5000, 8000, 10_000, 15_000] as const;
+
+/**
+ * Matches two Antigravity model ids for redirect verification, treating a CLI-supplied effort-suffixed
+ * id (e.g. `gemini-4-neon-high`) as the same model after Paseo splits it into base `runtimeInfo.model`
+ * (`gemini-4-neon`) + `thinkingOptionId`.
+ */
+function sameRedirectModel(expected: string, actual: string | null): boolean {
+  if (actual === expected) return true;
+  if (!actual) return false;
+  const strip = (id: string) =>
+    id.trim().toLowerCase().replace(/^antigravity\//, "").replace(MODEL_EFFORT_SUFFIX, "");
+  const baseExpected = strip(expected);
+  const baseActual = strip(actual);
+  return baseExpected.length > 0 && baseExpected === baseActual;
+}
+
 const CAPACITY = /\bno capacity\b|\bcapacity\b|overloaded|model.?overloaded|resource.?temporarily.?unavailable|service.?unavailable/i;
 const QUOTA = /resource.?exhausted|\b429\b|quota|usage limit|rate.?limit|limit (reached|exceeded)|too many requests/i;
 const AUTH = /unauthenticat|unauthori[sz]ed|\b401\b|authentication (?:required|failed)|invalid.?grant|not signed in|please sign in|sign.?in required|login required|token.*(?:expired|revoked|invalid)/i;
@@ -382,7 +405,10 @@ export class FallbackController {
   /** Serialized background failure-processing queues per agent so turn.after returns immediately. */
   private readonly backgroundWork = new Map<string, Promise<void>>();
   /** Deferred timeline records for opens redirected by the preemptive low-quota switch. */
-  private readonly redirects = new Map<string, { timer?: NodeJS.Timeout }>();
+  private readonly redirects = new Map<
+    string,
+    { timer?: NodeJS.Timeout; waitingForAgent?: boolean; triggerNow?: () => void }
+  >();
   private sequence = 0;
   private fallbackEpoch = 0;
   private disposed = false;
@@ -738,6 +764,7 @@ export class FallbackController {
         options?.onContext?.(ctx);
         if (!isAntigravityProvider(agent.provider)) return this.forgetAgent(agent.id);
         this.invalidatePreemptive(agent.id);
+        this.redirects.get(agent.id)?.triggerNow?.();
         this.activeTurns.add(agent.id);
         if (turnId) this.latestTurn.set(agent.id, turnId);
         else this.latestTurn.delete(agent.id);
@@ -2171,35 +2198,95 @@ export class FallbackController {
     const pick = () => this.pickNext(accountId, new Set([accountId]), model);
     if (!record) return explicitTarget ?? pick();
     this.cancelRedirect(agentId);
-    const redirect: { timer?: NodeJS.Timeout } = {};
+    const redirect: { timer?: NodeJS.Timeout; waitingForAgent?: boolean; triggerNow?: () => void } = {};
     this.redirects.set(agentId, redirect);
     const obsolete = () => this.redirects.get(agentId) !== redirect || this.disposed ||
       !this.service.fallbackSettings().enabled || this.shouldYieldToPendingSwitch(agentId);
     const finish = () => {
-      if (this.redirects.get(agentId) === redirect) this.redirects.delete(agentId);
+      if (this.redirects.get(agentId) === redirect) {
+        clearTimeout(redirect.timer);
+        redirect.timer = undefined;
+        redirect.triggerNow = undefined;
+        this.redirects.delete(agentId);
+      }
     };
     try {
       const next = explicitTarget ?? (await pick());
       if (!next || obsolete()) return next;
-      // The open waits for this hook; touching the agent before it returns could deadlock.
-      redirect.timer = setTimeout(() => {
+      let attemptIndex = 0;
+      let inFlight = false;
+      let flushPending = false;
+      const runAttempt = () => {
+        redirect.timer = undefined;
+        if (obsolete()) {
+          finish();
+          return;
+        }
+        inFlight = true;
         void this.pending.withAgentLock(agentId, async () => {
-          if (obsolete()) return false;
+          if (obsolete()) return "abort" as const;
           const handle = paseo.agents.ref(agentId);
           const snapshot = await handle.refresh().catch(() => null);
           const agent = snapshot?.agent;
-          if (obsolete() || !agent || agent.archivedAt ||
-              (agent.provider !== undefined && !isAntigravityProvider(agent.provider)) ||
-              (model != null && agent.model !== undefined && agent.model !== model) ||
-              pendingSwitchFromMetadata(agent.metadata) || accountIdFromMetadata(agent.metadata) !== accountId) {
-            return false;
+          if (obsolete()) return "abort" as const;
+          if (!agent) return "retry" as const;
+          if (
+            agent.archivedAt ||
+            (agent.provider !== undefined && !isAntigravityProvider(agent.provider)) ||
+            (model != null && agent.model !== undefined && !sameRedirectModel(model, agent.model)) ||
+            pendingSwitchFromMetadata(agent.metadata) ||
+            accountIdFromMetadata(agent.metadata) !== accountId
+          ) {
+            return "abort" as const;
           }
           await handle.setMetadata({ [ACCOUNT_METADATA_KEY]: next });
-          return true;
-        }).then(async (written) => {
-          if (written && !obsolete()) await this.noteOpen(paseo, agentId, accountId, next, reason);
-        }).catch((error: unknown) => console.error("dsh-paseo/antigravity: redirect record failed", error)).finally(finish);
-      }, 1500);
+          return "written" as const;
+        }).then(async (outcome) => {
+          inFlight = false;
+          if (outcome === "retry") {
+            if (obsolete()) {
+              finish();
+              return;
+            }
+            attemptIndex += 1;
+            if (attemptIndex < REDIRECT_RETRY_DELAYS_MS.length) {
+              redirect.waitingForAgent = true;
+              const immediate = flushPending;
+              flushPending = false;
+              schedule(immediate ? 0 : REDIRECT_RETRY_DELAYS_MS[attemptIndex]!);
+              return;
+            }
+            finish();
+            return;
+          }
+          if (outcome === "written" && !obsolete()) {
+            await this.noteOpen(paseo, agentId, accountId, next, reason);
+          }
+          finish();
+        }).catch((error: unknown) => {
+          inFlight = false;
+          console.error("dsh-paseo/antigravity: redirect record failed", error);
+          finish();
+        });
+      };
+      const schedule = (delayMs: number) => {
+        clearTimeout(redirect.timer);
+        redirect.timer = setTimeout(runAttempt, delayMs);
+      };
+      redirect.triggerNow = () => {
+        if (!redirect.waitingForAgent || obsolete()) return;
+        if (inFlight) {
+          flushPending = true;
+          return;
+        }
+        clearTimeout(redirect.timer);
+        redirect.timer = undefined;
+        runAttempt();
+      };
+      // The open waits for this hook; touching the agent before it returns could deadlock.
+      // Newly created agents can take several seconds to finish ACP init before registering,
+      // so a missing snapshot retries with backoff (and flushes immediately once a turn starts).
+      schedule(REDIRECT_RETRY_DELAYS_MS[0]);
       return next;
     } finally {
       if (!redirect.timer) finish();

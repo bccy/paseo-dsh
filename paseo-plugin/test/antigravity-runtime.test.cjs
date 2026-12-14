@@ -1099,3 +1099,36 @@ test("AGRT-07 in-place edits and transient invalid JSON refresh without director
   report("recovered report");
   assert.equal((await detail()).report, "recovered report");
 });
+
+test("auto initial routing applies preemptive lowQuotaTarget on create and open", async (context) => {
+  const { agent, run, service, fallback, writes } = runtime(context);
+  service.state = async () => ({ defaultAccountId: AUTO_ACCOUNT_ID, resolvedDefaultAccountId: "first" });
+  fallback.pickBest = async () => "first";
+  fallback.lowQuotaTarget = async (id, model) => (id === "first" && model ? "second" : null);
+
+  const created = await run("agent.create.before", {
+    request: { config: { provider: "antigravity", model: "gemini-4-neon-high" }, metadata: {} },
+  });
+  assert.equal(created.metadata[ACCOUNT_METADATA_KEY], "second");
+
+  // Also covers legacy/explicit AUTO_ACCOUNT_ID landing directly in agent.open.before (`needsAuto`).
+  const opened = await run("agent.open.before", {
+    request: {
+      agentId: agent.id,
+      provider: "antigravity",
+      purpose: "interactive",
+      reason: "create",
+      metadata: { [ACCOUNT_METADATA_KEY]: AUTO_ACCOUNT_ID },
+      env: {},
+    },
+  });
+  assert.match(opened.env.ANTIGRAVITY_HOME, /second/);
+  assert.equal(writes.some((patch) => patch[RUNTIME_ACCOUNT_METADATA_KEY]?.accountId === "second"), true);
+
+  // When fallback is disabled, auto routing keeps pickBest without preemptive redirection.
+  service.fallbackSettings = () => ({ enabled: false, retries: 0, strategy: "reset", preemptiveThreshold: 0.05 });
+  const createdNoFallback = await run("agent.create.before", {
+    request: { config: { provider: "antigravity", model: "gemini-4-neon-high" }, metadata: {} },
+  });
+  assert.equal(createdNoFallback.metadata[ACCOUNT_METADATA_KEY], "first");
+});

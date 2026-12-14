@@ -83,6 +83,7 @@ const stubSource = [
   '  }',
   '  return createElement("span", { "data-icon": "missing", style: { display: "inline-flex", width: size, height: size } });',
   '}',
+  'export { ScrollView } from "react-native";',
   '',
 ].join("\n");
 fs.writeFileSync(stub, stubSource);
