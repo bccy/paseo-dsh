@@ -7,7 +7,9 @@ const TYPE_PREFIX_LIMIT = 128;
 const MAX_BOOKKEEPING_LINES = 64;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SYSTEM_HEADER_RE =
-  /^\s*(?:The following is a <SYSTEM_MESSAGE> not actually sent by the user\. It is provided by the system as important information to pay attention to\.\s*)?(?:<SYSTEM_MESSAGE>\s*)?\[Message\]\s+([^\r\n]*)/;
+  /^\s*(?:The following is a <SYSTEM_MESSAGE>[^\r\n]*\s*)?(?:<SYSTEM_MESSAGE>\s*)?\[Message\]\s+([^\r\n]*)/;
+const HOOK_SYSTEM_MESSAGE_RE =
+  /^\s*(?:The following is a <SYSTEM_MESSAGE>[^\r\n]*\s*)?(?:<SYSTEM_MESSAGE>\s*)?The following system message was injected by a [^\r\n]+? hook:/i;
 const SENDER_RE = /(?:^|\s)sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=\s|$)/i;
 const SYSTEM_SENDER_RE = /(?:^|\s)sender=system(?=\s|$)/i;
 const SWARM_MESSAGE_RE = /\[swarm\]|<swarm_worker>/i;
@@ -46,6 +48,15 @@ export function isSwarmSystemMessage(type: string | null, contentPrefix: string 
   if (!headerLine) return false;
   const meta = headerLine.split(/(?:^|\s)content=/, 1)[0] ?? "";
   return SYSTEM_SENDER_RE.test(meta) && SWARM_MESSAGE_RE.test(contentPrefix);
+}
+
+/**
+ * True when a SYSTEM_MESSAGE was injected by an Antigravity lifecycle hook (e.g. SessionStart or
+ * PreInvocation) rather than carrying a parent delegation, swarm notice, or user message.
+ */
+export function isHookSystemMessage(type: string | null, contentPrefix: string | null): boolean {
+  if (type !== "SYSTEM_MESSAGE" || !contentPrefix) return false;
+  return HOOK_SYSTEM_MESSAGE_RE.test(contentPrefix);
 }
 
 interface LineParser {
@@ -337,6 +348,9 @@ export async function readTranscriptHeadFromHandle(fh: fs.FileHandle): Promise<T
         : { complete: true, type: "USER_INPUT", sender: null, isSubagent: false, isSwarmWorker: false };
     }
     if (type === "SYSTEM_MESSAGE") {
+      if (isHookSystemMessage(type, parser.content)) {
+        return null;
+      }
       const sender = extractDelegationSender(type, parser.content);
       if (sender !== null) {
         return { complete: true, type: "SYSTEM_MESSAGE", sender, isSubagent: true, isSwarmWorker: sawSwarmSystem };

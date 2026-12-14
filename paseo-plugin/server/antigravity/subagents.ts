@@ -26,7 +26,7 @@ import {
 } from "./artifacts";
 import type { ContextReader } from "./context";
 import { REAL_CLI_DIR } from "./paths";
-import { extractDelegationSender, isSwarmSystemMessage } from "./transcriptHead";
+import { extractDelegationSender, isHookSystemMessage, isSwarmSystemMessage } from "./transcriptHead";
 import type { PaseoApi } from "./types";
 
 /**
@@ -295,11 +295,18 @@ function clip(text: string | null | undefined, max: number): string | null {
   return trimmed.length > max ? `${trimmed.slice(0, max)}…` : trimmed;
 }
 
+/** True when a transcript row is an Antigravity hook injection rather than a real task or message. */
+function isHookRow(row: Row): boolean {
+  return isHookSystemMessage(row.type ?? null, row.content ?? null);
+}
+
 /** The text of a message, without agy's `<SYSTEM_MESSAGE>` or `<USER_REQUEST>` wrapper. */
 function messageBody(content: string): string {
   if (content.includes("<SYSTEM_MESSAGE>")) {
     const inner = /content=([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/.exec(content)?.[1];
     if (inner !== undefined) return inner.trim();
+    const unwrapped = /<SYSTEM_MESSAGE>([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/.exec(content)?.[1];
+    if (unwrapped !== undefined) return unwrapped.trim();
   }
   const request = /<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|$)/.exec(content)?.[1];
   return (request ?? content).trim();
@@ -309,12 +316,12 @@ function messageBody(content: string): string {
  * Whether any of a conversation's initial system messages came from `parentId`.
  * Only trusts the `[Message]` header attributes on `SYSTEM_MESSAGE` rows (via
  * `extractDelegationSender`) so a normal `USER_INPUT` mentioning `sender=<uuid>`
- * can never spoof child ownership. Skips leading `sender=system` `[swarm]`
- * notifications before the step-1 `sender=<parentId>` brief.
+ * can never spoof child ownership. Skips leading hook injections and `sender=system`
+ * `[swarm]` notifications before the step-1 `sender=<parentId>` brief.
  */
 function sentBy(rows: readonly Row[], parentId: string): boolean | null {
   const initial = rows
-    .filter((row) => row.type === "SYSTEM_MESSAGE" || row.type === "USER_INPUT")
+    .filter((row) => (row.type === "SYSTEM_MESSAGE" || row.type === "USER_INPUT") && !isHookRow(row))
     .slice(0, 5);
   if (initial.length === 0) return null;
   const expected = parentId.toLowerCase();
@@ -1108,7 +1115,7 @@ export class SubagentReader {
       output += row.output_tokens ?? 0;
       cached += row.cache_read_tokens ?? 0;
       if (row.model) model = row.model;
-      if (row.type === "SYSTEM_MESSAGE" || row.type === "USER_INPUT") {
+      if ((row.type === "SYSTEM_MESSAGE" || row.type === "USER_INPUT") && !isHookRow(row)) {
         const at = parseTime(row.created_at);
         if (Number.isFinite(at)) lastInputTime = at;
       }
@@ -1194,15 +1201,19 @@ export class SubagentReader {
     let taskText: string;
     if (child.origin === "swarm") {
       const initialBodies = rows
-        .filter((row) => row.type === "SYSTEM_MESSAGE" || row.type === "USER_INPUT")
+        .filter((row) => (row.type === "SYSTEM_MESSAGE" || row.type === "USER_INPUT") && !isHookRow(row))
         .slice(0, 5)
         .map((row) => messageBody(row.content ?? ""))
         .filter(Boolean);
       const substantiveInitial = initialBodies.find((body) => !SWARM_NUDGE_BODY.test(body)) ?? initialBodies[0] ?? "";
       taskText = boardBrief || child.task || substantiveInitial;
     } else {
-      // The child's own first message holds the whole task; the parent's call may be cut short.
-      taskText = messageBody(rows.find((row) => row.type === "SYSTEM_MESSAGE")?.content ?? "") || child.task;
+      // The child's own first delegation message holds the whole task; skip leading hook injections.
+      const nonHookSystem = rows.filter((row) => row.type === "SYSTEM_MESSAGE" && !isHookRow(row));
+      const delegationRow =
+        nonHookSystem.find((row) => extractDelegationSender(row.type ?? null, row.content ?? null) !== null) ??
+        nonHookSystem[0];
+      taskText = messageBody(delegationRow?.content ?? "") || child.task;
     }
 
     const displayName =
@@ -1421,6 +1432,7 @@ export class SubagentReader {
     let postMessageReport: string | null = null;
     for (const row of rows) {
       if (row.type === "SYSTEM_MESSAGE" || row.type === "USER_INPUT") {
+        if (isHookRow(row)) continue;
         entries.push({
           index: row.step_index,
           kind: entries.length === 0 ? "task" : "message",

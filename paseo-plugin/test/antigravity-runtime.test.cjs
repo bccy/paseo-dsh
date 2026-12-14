@@ -9,6 +9,7 @@ const { createStepsStore } = require("../client/antigravity/stepsModel.ts");
 const { ContextReader } = require("../server/antigravity/context.ts");
 const { FallbackController } = require("../server/antigravity/fallback.ts");
 const { SubagentReader } = require("../server/antigravity/subagents.ts");
+const { isHookSystemMessage, readTranscriptHead } = require("../server/antigravity/transcriptHead.ts");
 const {
   PendingSwitches, cancelPendingSwitch, countActiveAgentsOnAccount, migrateAccountAgents, previewAccountRemoval,
   registerHooks, switchAgentAccount,
@@ -1131,4 +1132,100 @@ test("auto initial routing applies preemptive lowQuotaTarget on create and open"
     request: { config: { provider: "antigravity", model: "gemini-4-neon-high" }, metadata: {} },
   });
   assert.equal(createdNoFallback.metadata[ACCOUNT_METADATA_KEY], "first");
+});
+
+test("readTranscriptHead skips leading hook-injected SYSTEM_MESSAGE rows before delegation or USER_INPUT", async (context) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-hook-head-"));
+  context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const parentId = randomUUID();
+  const sessionHook =
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart hook:\n[agy-fast startup snapshot]\n</SYSTEM_MESSAGE>";
+  const preHook =
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n<openviking-context/>\n</SYSTEM_MESSAGE>";
+  assert.equal(isHookSystemMessage("SYSTEM_MESSAGE", sessionHook), true);
+  assert.equal(isHookSystemMessage("SYSTEM_MESSAGE", preHook), true);
+  assert.equal(
+    isHookSystemMessage("SYSTEM_MESSAGE", `<SYSTEM_MESSAGE>[Message] sender=${parentId} content=真实任务</SYSTEM_MESSAGE>`),
+    false,
+  );
+
+  const subPath = path.join(dir, "sub.jsonl");
+  fs.writeFileSync(
+    subPath,
+    [
+      JSON.stringify({ step_index: 0, type: "SYSTEM_MESSAGE", content: sessionHook }),
+      JSON.stringify({ step_index: 1, type: "SYSTEM_MESSAGE", content: preHook }),
+      JSON.stringify({
+        step_index: 2,
+        type: "SYSTEM_MESSAGE",
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-14T09:09:29Z sender=${parentId} content=你是独立只读代码审查专家\n</SYSTEM_MESSAGE>`,
+      }),
+    ].join("\n") + "\n",
+  );
+  const subHead = await readTranscriptHead(subPath);
+  assert.deepEqual(subHead, {
+    complete: true,
+    type: "SYSTEM_MESSAGE",
+    sender: parentId.toLowerCase(),
+    isSubagent: true,
+    isSwarmWorker: false,
+  });
+
+  const userPath = path.join(dir, "user.jsonl");
+  fs.writeFileSync(
+    userPath,
+    [
+      JSON.stringify({ step_index: 0, type: "SYSTEM_MESSAGE", content: sessionHook }),
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "<USER_REQUEST>\n检查一下\n</USER_REQUEST>" }),
+    ].join("\n") + "\n",
+  );
+  const userHead = await readTranscriptHead(userPath);
+  assert.equal(userHead.complete, true);
+  assert.equal(userHead.type, "USER_INPUT");
+  assert.equal(userHead.isSubagent, false);
+});
+
+test("SubagentReader skips hook-injected SYSTEM_MESSAGE rows when extracting task and detail entries", async (context) => {
+  const { agent, paseo, root, child, reader, detail } = await family(context);
+  const childLogs = path.join(reader.cliDir, "brain", child, ".system_generated", "logs");
+  fs.mkdirSync(childLogs, { recursive: true });
+  const hook0 =
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart hook:\n[agy-fast startup snapshot] Workspace: /repo\n</SYSTEM_MESSAGE>";
+  const hook1 =
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n<openviking-context>memory</openviking-context>\n</SYSTEM_MESSAGE>";
+  fs.writeFileSync(
+    path.join(childLogs, "transcript.jsonl"),
+    [
+      JSON.stringify({ step_index: 0, type: "SYSTEM_MESSAGE", content: hook0, created_at: "2026-12-14T09:09:28Z" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "SYSTEM_MESSAGE",
+        content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-14T09:09:29Z sender=${root} content=你是 ZXNAS L3 独立只读代码审查专家\n</SYSTEM_MESSAGE>`,
+        created_at: "2026-12-14T09:09:29Z",
+      }),
+      JSON.stringify({ step_index: 2, type: "SYSTEM_MESSAGE", content: hook1, created_at: "2026-12-14T09:09:30Z" }),
+      JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "审查完成", created_at: "2026-12-14T09:10:00Z" }),
+      JSON.stringify({
+        step_index: 4,
+        type: "SYSTEM_MESSAGE",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-14T09:16:39Z sender=${root} content=请做二轮复核\n</SYSTEM_MESSAGE>`,
+        created_at: "2026-12-14T09:16:39Z",
+      }),
+    ].join("\n") + "\n",
+  );
+
+  reader.forget(agent.id);
+  const listed = await reader.list(paseo, agent.id);
+  assert.equal(listed.subagents.length, 1);
+  assert.equal(listed.subagents[0].task, "你是 ZXNAS L3 独立只读代码审查专家");
+
+  const full = await detail();
+  const taskEntry = full.entries.find((entry) => entry.kind === "task");
+  assert.equal(taskEntry?.text, "你是 ZXNAS L3 独立只读代码审查专家");
+  assert.equal(
+    full.entries.some((entry) => (entry.text ?? "").includes("SessionStart hook") || (entry.text ?? "").includes("PreInvocation hook")),
+    false,
+  );
+  const followup = full.entries.find((entry) => entry.kind === "message");
+  assert.equal(followup?.text, "请做二轮复核");
 });
