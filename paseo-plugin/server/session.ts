@@ -336,6 +336,11 @@ function menuTranslationsFor(home: string): MenuTranslations {
  */
 const PRESET_UNAVAILABLE_MARK = LOCALE === "zh-CN" ? "（不可用）" : " (unavailable)";
 
+/** Whether DSH refused a preset change because the session already started and locked its preset. */
+function isPresetLockedMessage(message: string): boolean {
+  return /agent-preset\/locked/i.test(message) || /already started/i.test(message);
+}
+
 /**
  * Modes Paseo offers in the composer. `plan` drives DSH's plan-mode service.
  *
@@ -2766,6 +2771,16 @@ export class DshSession {
     });
   }
 
+  #presetDisplayName(id: string): string {
+    const matched = this.#presetOptions.find((option) => option.value === id)?.label;
+    if (matched !== undefined) {
+      return matched.endsWith(PRESET_UNAVAILABLE_MARK)
+        ? matched.slice(0, -PRESET_UNAVAILABLE_MARK.length)
+        : matched;
+    }
+    return presetLabel(id);
+  }
+
   /**
    * Surface a refused preset switch on the timeline.
    *
@@ -2777,17 +2792,36 @@ export class DshSession {
    * without this notice the snap-back is the user's only feedback and the picker
    * looks broken rather than refused.
    *
-   * Severity is `error`: the user asked for a change and did not get it, which
-   * is stronger than the `warning` used for the open-time "preset not applied"
-   * report (there the session still opens, and the preset was a saved default
-   * rather than a live pick).
+   * Locking after the first turn is normal DSH 0.3.0 behaviour rather than a
+   * runtime fault, so that case is surfaced as a gentle `info` reminder telling
+   * the user to pick the preset in a new session before the first message (and
+   * clarifying that model / thinking / plan / permission still switch live).
+   * Genuine failures (e.g. a `broken` or missing preset) remain loud `error`
+   * notices.
    *
    * @param requested - the preset id the user picked.
    * @param current - the preset the session still runs, or `null` when the
    *   profile exposes no readable preset catalog.
-   * @param reason - the runtime's message, shown verbatim.
+   * @param reason - the runtime's message, shown verbatim on genuine errors.
    */
   #noticePresetChangeRejected(requested: string, current: string | null, reason: string): void {
+    if (isPresetLockedMessage(reason)) {
+      const requestedLabel = this.#presetDisplayName(requested);
+      const currentLabel = current === null ? null : this.#presetDisplayName(current);
+      this.#options.emit({
+        type: "session.notice",
+        sessionId: this.id,
+        notice: {
+          id: `preset-${String(Date.now())}`,
+          severity: "info",
+          title: "当前会话预设已锁定",
+          description: currentLabel === null
+            ? `会话开始后预设不可更改，本会话继续按当前预设运行。如需使用「${requestedLabel}」，请新建会话并在发送首条消息前选择（模型、思考档位、计划模式与权限仍可随时切换）。`
+            : `会话开始后预设不可更改，本会话仍使用「${currentLabel}」。如需使用「${requestedLabel}」，请新建会话并在发送首条消息前选择（模型、思考档位、计划模式与权限仍可随时切换）。`,
+        },
+      });
+      return;
+    }
     this.#options.emit({
       type: "session.notice",
       sessionId: this.id,

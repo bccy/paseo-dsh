@@ -563,3 +563,42 @@ for (const scenario of ["success", "reject", "unavailable", "live", "timeout"]) 
     assert.equal(reads, before + 1);
   });
 }
+
+test("locked preset switch shows a gentle info reminder while genuine preset failures stay errors", async context => {
+  let failureMessage = "This session has already started";
+  const { session, events } = await fixture(context, {
+    async presets() {
+      return {
+        available: true,
+        current: "standard",
+        default: "standard",
+        presets: [
+          { id: "standard", name: "standard" },
+          { id: "chat", name: "chat" },
+          { id: "broken-one", name: "broken-one", broken: "invalid config" },
+        ],
+      };
+    },
+    async setConfig() {
+      throw new Error(failureMessage);
+    },
+  });
+  await session.loadPresets();
+  session.markRootReady();
+
+  await session.configure({ providerOptions: { preset: "chat" } });
+  const lockedNotice = events.filter(event => event.type === "session.notice").at(-1);
+  assert.equal(lockedNotice?.notice.severity, "info");
+  assert.equal(lockedNotice?.notice.title, "当前会话预设已锁定");
+  assert.match(lockedNotice?.notice.description ?? "", /新建会话并在发送首条消息前选择/);
+  assert.match(lockedNotice?.notice.description ?? "", /chat/);
+  assert.equal(session.configState().providerOptions?.preset, "standard");
+
+  failureMessage = 'agent preset "broken-one" cannot be used: invalid config';
+  await session.configure({ providerOptions: { preset: "broken-one" } });
+  const errorNotice = events.filter(event => event.type === "session.notice").at(-1);
+  assert.equal(errorNotice?.notice.severity, "error");
+  assert.equal(errorNotice?.notice.title, "切换预设失败");
+  assert.match(errorNotice?.notice.description ?? "", /invalid config/);
+  assert.equal(session.configState().providerOptions?.preset, "standard");
+});
