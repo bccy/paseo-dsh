@@ -67,8 +67,8 @@ test("failed ps inspection keeps a live child or owner unverified, then permits 
 test("shared records preserve distinct Unicode, truncated and sanitized profile names", (t) => {
   const { record } = fixture(t);
   const prefix = "a".repeat(64);
-  for (const invalid of ["../escape", ".", "..", "", "node_modules"]) {
-    assert.throws(() => sharedDshRecordPath(record.home, invalid), /invalid profile/);
+  for (const invalid of ["../escape", ".", "..", "", "node_modules", "desktop", "Desktop"]) {
+    assert.throws(() => sharedDshRecordPath(record.home, invalid), /invalid or reserved profile name/);
   }
   const names = ["记忆", "模型", "__", "a b", "a_b", `${prefix}a`, `${prefix}b`, ".hidden", "default"];
   const files = names.map((profile) => sharedDshRecordPath(record.home, profile));

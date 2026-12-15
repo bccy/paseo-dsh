@@ -130,11 +130,11 @@ test("PPC-04 POSIX lookup prioritizes explicit, PATH, then executable user insta
 test("PPC-06 invalid profile names fail before bootstrap or process writes", async context => {
   const root = isolate(context);
   const spawn = context.mock.method(childProcess, "spawn", () => assert.fail("invalid profile reached spawn"));
-  for (const name of ["", ".", "..", "../escaped", "nested/name", "nested\\name", "node_modules"]) {
+  for (const name of ["", ".", "..", "../escaped", "nested/name", "nested\\name", "node_modules", "desktop", "Desktop"]) {
     process.env.DSH_PASEO_PROFILE = name;
-    assert.throws(ensurePaseoProfile, /invalid profile name/);
-    assert.throws(() => profileDir(name), /invalid profile name/);
-    await assert.rejects(createProcess().start(), /invalid profile name/);
+    assert.throws(ensurePaseoProfile, /invalid or reserved profile name/);
+    assert.throws(() => profileDir(name), /invalid or reserved profile name/);
+    await assert.rejects(createProcess().start(), /invalid or reserved profile name/);
     assert.equal(existsSync(join(root, "home")), false);
   }
   assert.equal(spawn.mock.callCount(), 0);
