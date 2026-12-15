@@ -9577,3 +9577,144 @@ setTimeout(() => {}, 30_000);
     }
   },
 );
+
+test("FallbackController.pickBest uses cached healthy account without blocking on slow probes or stale model catalog (SWR)", async () => {
+  const { FallbackController } = require("../server/antigravity/fallback.ts");
+  const { PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const futureReset = new Date(Date.now() + 3600_000).toISOString();
+  const pastReset = new Date(Date.now() - 60_000).toISOString();
+  const makeGroups = (fraction, resetTime) => [
+    {
+      name: "Gemini Models",
+      buckets: [{ id: "g-5h", name: "5h", window: "5h", remainingFraction: fraction, resetTime, disabled: false }],
+    },
+  ];
+  const accounts = [
+    { id: "acc-expired", label: "ExpiredReset", kind: "profile", usable: true, fallbackEnabled: true, status: "signed-in", quota: makeGroups(0.5, pastReset), cooldowns: [] },
+    { id: "acc-healthy", label: "Healthy", kind: "profile", usable: true, fallbackEnabled: true, status: "signed-in", quota: makeGroups(0.8, futureReset), cooldowns: [] },
+    { id: "acc-unknown", label: "Unknown", kind: "profile", usable: true, fallbackEnabled: true, status: "unknown", quota: null, cooldowns: [] },
+  ];
+  const refreshed = [];
+  const catalogRefreshed = [];
+  const fakeService = {
+    setCooldownProvider: () => {},
+    onStatusChange: () => () => {},
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "reset", preemptiveThreshold: 0 }),
+    fallbackAccounts: () => accounts,
+    state: async () => ({ accounts }),
+    knownQuota: (id) => accounts.find((a) => a.id === id)?.quota ?? null,
+    statusOf: (id) => ({ status: accounts.find((a) => a.id === id)?.status ?? "unknown", quota: accounts.find((a) => a.id === id)?.quota ?? null }),
+    quotaFor: async () => ({ status: "unknown" }),
+    hasSignInFile: async () => true,
+    refreshOne: async (id) => {
+      refreshed.push(id);
+      await new Promise((r) => setTimeout(r, 500));
+    },
+    labelOf: (id) => id,
+    usable: () => true,
+  };
+  const fakeModels = {
+    supportsModel: () => true,
+    isCatalogFresh: () => false,
+    ensureModelSupport: async (id) => {
+      catalogRefreshed.push(id);
+      await new Promise((r) => setTimeout(r, 500));
+      return true;
+    },
+  };
+  const controller = new FallbackController(fakeService, new PendingSwitches(), fakeModels);
+  try {
+    const t0 = Date.now();
+    const picked = await controller.pickBest("gemini-4-neon-high", "reset");
+    const elapsed = Date.now() - t0;
+    assert.ok(picked === "acc-expired" || picked === "acc-healthy", `expected cached signed-in account, got ${picked}`);
+    assert.ok(elapsed < 250, `expected SWR non-blocking pickBest < 250ms, got ${elapsed}ms`);
+    assert.ok(refreshed.includes("acc-expired") && refreshed.includes("acc-unknown"), `expected async refreshOne for stale/unknown accounts, got ${JSON.stringify(refreshed)}`);
+    assert.ok(catalogRefreshed.includes(picked), `expected async ensureModelSupport for picked account ${picked}`);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("FallbackController.pickBest keeps rejecting known-unsupported model on stale catalog and falls back to sync probe on cold start", async () => {
+  const { FallbackController } = require("../server/antigravity/fallback.ts");
+  const { PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const futureReset = new Date(Date.now() + 3600_000).toISOString();
+  const makeGroups = (fraction) => [
+    {
+      name: "Claude Models",
+      buckets: [{ id: "c-5h", name: "5h", window: "5h", remainingFraction: fraction, resetTime: futureReset, disabled: false }],
+    },
+  ];
+  const accounts = [
+    { id: "acc-starter", label: "Starter", kind: "profile", usable: true, fallbackEnabled: true, status: "signed-in", quota: makeGroups(0.9), cooldowns: [] },
+    { id: "acc-pro", label: "Pro", kind: "profile", usable: true, fallbackEnabled: true, status: "signed-in", quota: makeGroups(0.6), cooldowns: [] },
+  ];
+  const catalogRefreshed = [];
+  const fakeService = {
+    setCooldownProvider: () => {},
+    onStatusChange: () => () => {},
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "quota", preemptiveThreshold: 0 }),
+    fallbackAccounts: () => accounts,
+    state: async () => ({ accounts }),
+    knownQuota: (id) => accounts.find((a) => a.id === id)?.quota ?? null,
+    statusOf: (id) => ({ status: accounts.find((a) => a.id === id)?.status ?? "unknown", quota: accounts.find((a) => a.id === id)?.quota ?? null }),
+    quotaFor: async () => ({ status: "unknown" }),
+    hasSignInFile: async () => true,
+    refreshOne: async () => {},
+    labelOf: (id) => id,
+    usable: () => true,
+  };
+  const fakeModels = {
+    supportsModel: (id) => (id === "acc-starter" ? false : true),
+    isCatalogFresh: () => false,
+    ensureModelSupport: async (id) => {
+      catalogRefreshed.push(id);
+      return id !== "acc-starter";
+    },
+  };
+  const controller = new FallbackController(fakeService, new PendingSwitches(), fakeModels);
+  try {
+    const picked = await controller.pickBest("claude-opus-5-5", "quota");
+    assert.equal(picked, "acc-pro");
+    assert.ok(catalogRefreshed.includes("acc-pro"));
+  } finally {
+    controller.dispose();
+  }
+
+  // Cold start: all accounts unknown -> must synchronously probe to discover signed-in account.
+  const coldAccounts = [
+    { id: "acc-cold", label: "Cold", kind: "profile", usable: true, fallbackEnabled: true, status: "unknown", quota: null, cooldowns: [] },
+  ];
+  let coldProbed = false;
+  const coldService = {
+    setCooldownProvider: () => {},
+    onStatusChange: () => () => {},
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "reset", preemptiveThreshold: 0 }),
+    fallbackAccounts: () => coldAccounts,
+    state: async () => ({ accounts: coldAccounts }),
+    knownQuota: (id) => coldAccounts.find((a) => a.id === id)?.quota ?? null,
+    statusOf: (id) => ({ status: coldAccounts.find((a) => a.id === id)?.status ?? "unknown", quota: coldAccounts.find((a) => a.id === id)?.quota ?? null }),
+    quotaFor: async () => ({ status: "unknown" }),
+    hasSignInFile: async () => true,
+    refreshOne: async (id) => {
+      await new Promise((r) => setTimeout(r, 40));
+      coldProbed = true;
+      const entry = coldAccounts.find((a) => a.id === id);
+      if (entry) {
+        entry.status = "signed-in";
+        entry.quota = makeGroups(0.95);
+      }
+    },
+    labelOf: (id) => id,
+    usable: () => true,
+  };
+  const coldController = new FallbackController(coldService, new PendingSwitches());
+  try {
+    const picked = await coldController.pickBest("claude-opus-5-5", "reset");
+    assert.equal(coldProbed, true, "cold start must still synchronously probe unknown accounts");
+    assert.equal(picked, "acc-cold");
+  } finally {
+    coldController.dispose();
+  }
+});

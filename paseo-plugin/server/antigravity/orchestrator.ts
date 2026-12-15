@@ -29,7 +29,7 @@ export const EXECUTOR_FAMILIES = ["gemini-4-hydrogen", "gemini-4-neon", "claude-
 const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/;
 const MODEL_EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/;
 const LABEL_EFFORT = /^(.*?)\s*\(([^()]+)\)\s*$/;
-const CATALOG_TTL_MS = 10 * 60_000;
+const CATALOG_TTL_MS = 60 * 60_000;
 const CATALOG_CONCURRENCY = 3;
 
 async function runPool<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {

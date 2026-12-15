@@ -1208,7 +1208,7 @@ export class FallbackController {
       if (!settings.enabled || settings.preemptiveThreshold <= 0 || score < 0 || score > settings.preemptiveThreshold) return null;
       const orderBefore = order();
       const next = await this.pickHealthyNext(accountId, new Set([accountId, ...excluded]), model, settings.strategy, {
-        minScore: score + 0.05, requireKnownQuota: true, budgetMs: deadline - Date.now(),
+        minScore: score + 0.05, requireKnownQuota: true, budgetMs: deadline - Date.now(), allowStaleCatalog: true,
       });
       const latest = this.service.fallbackSettings();
       if (latest.strategy !== settings.strategy || order() !== orderBefore) continue;
@@ -1650,6 +1650,14 @@ export class FallbackController {
       preferSignedIn?: boolean;
       /** Synchronous callers (local hooks inline path) must not launch CLI probes. */
       skipProbe?: boolean;
+      /**
+       * Stale-while-revalidate for interactive session creation: if at least one cached healthy
+       * candidate is already available, pick immediately and refresh stale/unknown accounts in the
+       * background instead of blocking on CLI probes. Falls back to bounded sync probing on cold start.
+       */
+      preferCached?: boolean;
+      /** Do not block selection on `agy models`; use cached support (optimistic on cold miss) and refresh async. */
+      allowStaleCatalog?: boolean;
     },
     initialRevision?: number,
   ): Promise<{ id: string | null; timedOut: boolean; decision: RoutingDecision }> {
@@ -1854,6 +1862,16 @@ export class FallbackController {
         if (!known) reasons.set(id, "unsupported-model");
         return known;
       }
+      if (options?.allowStaleCatalog) {
+        if (this.models.ensureModelSupport) {
+          void Promise.resolve(this.models.ensureModelSupport(id, model)).catch(() => null);
+        }
+        if (known === false) {
+          reasons.set(id, "unsupported-model");
+          return false;
+        }
+        return true;
+      }
       const remaining = deadline - Date.now();
       if (!this.models.ensureModelSupport || remaining <= 0) {
         return known !== false;
@@ -1916,8 +1934,26 @@ export class FallbackController {
               Boolean(this.service.lastProbeTimedOut?.(account.id)) ||
               hasExpiredReset(this.service.knownQuota(account.id)),
           );
+    const hasCachedHealthyCandidate =
+      options?.preferCached === true &&
+      eligibleBeforeProbe.some((account) => {
+        if (options?.preferSignedIn ? account.status !== "signed-in" : account.status === "unknown") return false;
+        if (this.service.lastProbeTimedOut?.(account.id)) return false;
+        const known = this.service.knownQuota(account.id);
+        const gate = this.gatingProblem(account.id, hasModel ? known : null, spec);
+        if (gate) return false;
+        if (hasModel && this.models?.supportsModel(account.id, model) === false) return false;
+        const score = this.scoreForSpec(account.id, known, spec);
+        if (requireKnownQuota && score < 0) return false;
+        if (minScore !== undefined && (score < 0 || score <= minScore)) return false;
+        return true;
+      });
     const timedOutProbes = new Set<string>();
-    if (toProbe.length > 0) {
+    if (toProbe.length > 0 && hasCachedHealthyCandidate) {
+      for (const account of toProbe) {
+        void Promise.resolve(this.service.refreshOne(account.id, { skipPlan: true, timeoutMs: 4500 })).catch(() => undefined);
+      }
+    } else if (toProbe.length > 0) {
       let cursor = 0;
       const worker = async () => {
         while (cursor < toProbe.length) {
@@ -1981,7 +2017,12 @@ export class FallbackController {
   async pickBest(
     model?: string | null,
     strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
-    options?: { budgetMs?: number; tried?: ReadonlySet<string> },
+    options?: {
+      budgetMs?: number;
+      tried?: ReadonlySet<string>;
+      preferCached?: boolean;
+      allowStaleCatalog?: boolean;
+    },
   ): Promise<string | null> {
     const budget = options?.budgetMs ?? 8000;
     const deadline = Date.now() + budget;
@@ -1993,7 +2034,12 @@ export class FallbackController {
       options?.tried ?? new Set(),
       model,
       strategy,
-      { budgetMs: Math.max(0, deadline - Date.now()), preferSignedIn: true },
+      {
+        budgetMs: Math.max(0, deadline - Date.now()),
+        preferSignedIn: true,
+        preferCached: options?.preferCached ?? true,
+        allowStaleCatalog: options?.allowStaleCatalog ?? true,
+      },
       state?.revision ?? this.currentRevisionValue(),
     );
     return picked.id;
@@ -2008,7 +2054,7 @@ export class FallbackController {
     tried: ReadonlySet<string>,
     model?: string | null,
     strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
-    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean },
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean; allowStaleCatalog?: boolean },
   ): Promise<string | null> {
     const detailed = await this.pickNextDetailed(current, tried, model, strategy, options);
     return detailed.id;
@@ -2019,7 +2065,7 @@ export class FallbackController {
     tried: ReadonlySet<string>,
     model?: string | null,
     strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
-    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean },
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean; allowStaleCatalog?: boolean },
   ): Promise<{ id: string | null; timedOut: boolean; decision?: RoutingDecision }> {
     const budget = options?.budgetMs ?? 8000;
     const deadline = Date.now() + budget;
@@ -2137,7 +2183,7 @@ export class FallbackController {
     tried: ReadonlySet<string>,
     model?: string | null,
     strategy?: FallbackStrategy,
-    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean },
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean; allowStaleCatalog?: boolean },
   ) {
     const res = await this.pickHealthyNextDetailed(current, tried, model, strategy, options);
     return res.id;
@@ -2148,7 +2194,7 @@ export class FallbackController {
     tried: ReadonlySet<string>,
     model?: string | null,
     strategy?: FallbackStrategy,
-    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean },
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; skipProbe?: boolean; allowStaleCatalog?: boolean },
   ) {
     return this.pickHealthyDetailed(model, tried, options?.budgetMs ?? 8000, (rejected, budgetMs) =>
       this.pickNextDetailed(current, rejected, model, strategy, { ...options, budgetMs }),
