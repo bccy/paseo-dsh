@@ -23,6 +23,8 @@
  * @module dsh-paseo/shared/subagent-card
  */
 
+import { extractAssistantUsageRecord, validUsageOutputTokens } from "./token-usage";
+
 /** Namespaced `item.metadata` key carrying structured subagent facts. */
 export const DSH_SUBAGENT_METADATA_KEY = "dshSubagent" as const;
 
@@ -479,11 +481,9 @@ export function extractSubagentTelemetryFromEvents(
       const stepKey =
         turn !== undefined && step !== undefined ? `${turn}:${step}` : `anon:${++anonStep}`;
       seenSteps.add(stepKey);
-      if (isRecord(data.usage)) {
-        const out = nonNegativeFiniteNumber(data.usage.outputTokens);
-        if (out !== undefined) {
-          stepOutputTokens.set(stepKey, out);
-        }
+      const out = validUsageOutputTokens(extractAssistantUsageRecord("assistant/message", data));
+      if (out !== undefined) {
+        stepOutputTokens.set(stepKey, out);
       }
       const message = isRecord(data.message) ? data.message : undefined;
       if (message !== undefined) {

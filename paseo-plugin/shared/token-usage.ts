@@ -1,0 +1,189 @@
+/**
+ * Shared token usage extraction, safe-integer validation, and per-step fold
+ * matching DSH `dsh-token-meter` (`tokenUsageProjectionDefinition`).
+ *
+ * Zero Node-only or third-party imports so both `shared/` and `server/` can reuse it.
+ *
+ * @module dsh-paseo/shared/token-usage
+ */
+
+export interface TokenUsageBuckets {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+interface UsageStepKey {
+  turn: number;
+  step: number;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** True when `value` is a safe non-negative integer (matching DSH token counts). */
+export function isSafeNonNegInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isOptionalSafeCount(value: unknown): boolean {
+  return value === undefined || isSafeNonNegInt(value);
+}
+
+function bucketsEqual(left: TokenUsageBuckets, right: TokenUsageBuckets): boolean {
+  return (
+    left.input === right.input &&
+    left.output === right.output &&
+    left.cacheRead === right.cacheRead &&
+    left.cacheWrite === right.cacheWrite
+  );
+}
+
+function streamLastUsage(stream: unknown): Record<string, unknown> | undefined {
+  if (!Array.isArray(stream)) return undefined;
+  for (let index = stream.length - 1; index >= 0; index -= 1) {
+    const record = stream[index];
+    if (!isRecord(record) || record.type !== "chunk") continue;
+    const chunk = record.chunk;
+    if (!isRecord(chunk) || chunk.type !== "usage") continue;
+    return isRecord(chunk.usage) ? chunk.usage : undefined;
+  }
+  return undefined;
+}
+
+/** Total billed tokens across all four buckets. */
+export function totalUsageTokens(buckets: TokenUsageBuckets): number {
+  return buckets.input + buckets.output + buckets.cacheRead + buckets.cacheWrite;
+}
+
+/** Extract `(turn, step)` when both are safe non-negative integers. */
+export function usageStepKeyOf(data: Record<string, unknown>): UsageStepKey | null {
+  return isSafeNonNegInt(data.turn) && isSafeNonNegInt(data.step)
+    ? { turn: data.turn, step: data.step }
+    : null;
+}
+
+/**
+ * Extract the raw usage object: `assistant/message` prefers `data.usage` over
+ * `data.stream`; `assistant/attempt` prefers `data.stream` over `data.usage`.
+ */
+export function extractAssistantUsageRecord(
+  eventType: "assistant/message" | "assistant/attempt",
+  data: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const topUsage = isRecord(data.usage) ? data.usage : undefined;
+  return eventType === "assistant/message"
+    ? (topUsage ?? streamLastUsage(data.stream))
+    : (streamLastUsage(data.stream) ?? topUsage);
+}
+
+/**
+ * Validate a raw usage record without allocating. Requires at least one present
+ * bucket (legacy partial-field compatibility) and rejects any malformed present
+ * bucket (negative, fractional, non-safe integer, or non-number).
+ */
+export function isValidUsageRecord(
+  usage: Record<string, unknown> | undefined,
+): usage is Record<string, unknown> {
+  if (!usage) return false;
+  const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = usage;
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    cacheReadTokens === undefined &&
+    cacheWriteTokens === undefined
+  ) {
+    return false;
+  }
+  return (
+    isOptionalSafeCount(inputTokens) &&
+    isOptionalSafeCount(outputTokens) &&
+    isOptionalSafeCount(cacheReadTokens) &&
+    isOptionalSafeCount(cacheWriteTokens)
+  );
+}
+
+/** Return validated `outputTokens`, or `undefined` when invalid or omitted. */
+export function validUsageOutputTokens(usage: Record<string, unknown> | undefined): number | undefined {
+  if (!isValidUsageRecord(usage)) return undefined;
+  return typeof usage.outputTokens === "number" ? usage.outputTokens : undefined;
+}
+
+/** Parse DSH's four token buckets from a validated raw usage record. */
+export function usageBucketsFromRecord(usage: Record<string, unknown> | undefined): TokenUsageBuckets | null {
+  if (!isValidUsageRecord(usage)) return null;
+  return {
+    input: (usage.inputTokens as number | undefined) ?? 0,
+    output: (usage.outputTokens as number | undefined) ?? 0,
+    cacheRead: (usage.cacheReadTokens as number | undefined) ?? 0,
+    cacheWrite: (usage.cacheWriteTokens as number | undefined) ?? 0,
+  };
+}
+
+function addReplacing(
+  totals: TokenUsageBuckets,
+  previous: TokenUsageBuckets | undefined,
+  next: TokenUsageBuckets,
+): TokenUsageBuckets {
+  return {
+    input: totals.input - (previous?.input ?? 0) + next.input,
+    output: totals.output - (previous?.output ?? 0) + next.output,
+    cacheRead: totals.cacheRead - (previous?.cacheRead ?? 0) + next.cacheRead,
+    cacheWrite: totals.cacheWrite - (previous?.cacheWrite ?? 0) + next.cacheWrite,
+  };
+}
+
+/** Stateful fold mirroring DSH `tokenUsageProjectionDefinition`. */
+export class TokenUsageFold {
+  #totals: TokenUsageBuckets = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  #last: { turn: number; step: number; buckets: TokenUsageBuckets } | null = null;
+
+  get totals(): Readonly<TokenUsageBuckets> {
+    return this.#totals;
+  }
+
+  reset(): void {
+    this.#totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    this.#last = null;
+  }
+
+  /** Close the active `(turn, step)` replacement slot when `llm/retry-started` matches it. */
+  onRetryStarted(data: Record<string, unknown>): boolean {
+    const key = usageStepKeyOf(data);
+    if (key === null || this.#last === null) return false;
+    if (this.#last.turn === key.turn && this.#last.step === key.step) {
+      this.#last = null;
+      return true;
+    }
+    return false;
+  }
+
+  /** Fold validated buckets; legacy unkeyed rows (`key === null`) append without clearing `#last`. */
+  applyBuckets(
+    key: UsageStepKey | null,
+    buckets: TokenUsageBuckets | null,
+  ): { mode: "none" | "append" | "replace"; changed: boolean } {
+    if (buckets === null) {
+      return { mode: "none", changed: false };
+    }
+    if (key === null) {
+      this.#totals = addReplacing(this.#totals, undefined, buckets);
+      return { mode: "append", changed: totalUsageTokens(buckets) > 0 };
+    }
+    const previous =
+      this.#last !== null && this.#last.turn === key.turn && this.#last.step === key.step
+        ? this.#last.buckets
+        : undefined;
+    if (previous !== undefined && bucketsEqual(previous, buckets)) {
+      return { mode: "replace", changed: false };
+    }
+    this.#totals = addReplacing(this.#totals, previous, buckets);
+    this.#last = { turn: key.turn, step: key.step, buckets };
+    return {
+      mode: previous !== undefined ? "replace" : "append",
+      changed: previous !== undefined ? true : totalUsageTokens(buckets) > 0,
+    };
+  }
+}

@@ -7,21 +7,21 @@
  *
  * **What the team is.** DSH keeps a durable `agentTeam` session projection on
  * the Lead's session: whether the team is selected plus a shared task board.
- * Two generations of the wire view exist and **both must parse** (npm `latest`
- * is still the older one; `MINIMUM_DSH` is `0.2.1`):
+ * Two generations of the wire view exist and **both parse** (the older shape
+ * stays supported for legacy/historical compatibility alongside the current
+ * `dsh-agent-team` contract; see `doctor-core.mjs` for `MINIMUM_DSH`):
  *
- * - `dsh-experimental-agent-team` (DSH ≤ 0.2.1): `TeamProjection` is
+ * - `dsh-experimental-agent-team` (legacy): `TeamProjection` is
  *   `{members, tasks, failure?}` — a roster (Lead plus teammates) and the board.
  *   The wire type lives in that package's `lib/types/types.d.ts`.
- * - `dsh-agent-team` (DSH 0.2.2-rc.2+): `{enabled, tasks, failure?}`. The
- *   roster is gone; the package's own projection comment says "Current
- *   subagents are supplied separately by the existing `subagentCatalog`
- *   projection" (`lib/types/projection.d.ts`, `teamProjectionDefinition`). The
- *   roster therefore comes from the Lead's `subagentCatalog` rows, which the
- *   plugin's server half reads through the bridge's `paseo/subagents` and
- *   narrows to continuable direct children — the model's own member rule
- *   (`dsh-tool-subagent-control/src/list-agents.ts`: only `mode !==
- *   'continuable'` rows are omitted from the messageable tree).
+ * - `dsh-agent-team` (current): `{enabled, tasks, failure?}`. The roster is
+ *   gone; the package's own projection comment says "Current subagents are
+ *   supplied separately by the existing `subagentCatalog` projection"
+ *   (`lib/types/projection.d.ts`, `teamProjectionDefinition`). The plugin's
+ *   server half derives `members` from `paseo/subagents` by keeping all
+ *   non-archived `continuable` descendants under the Lead (matching
+ *   `TeamTaskBoard.resolveAssignee` over `listDescendants`) and naming each
+ *   member by `path ?? name ?? sessionId`.
  *
  * {@link teamProjectionSchema} is that union, kept strict on each arm so a
  * hybrid or third shape is a loud `rpc_failed` rather than an accepted object

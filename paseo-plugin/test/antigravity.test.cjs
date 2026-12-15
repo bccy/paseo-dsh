@@ -8238,6 +8238,508 @@ test("[v0.4.2] stats: beforeRead syncs identity before reads, runs once per read
   }
 });
 
+test("stats: error-only conversations stay excluded from billing totals while telemetrySnapshot exposes them with shared cache", async (t) => {
+  const { DatabaseSync } = require("node:sqlite");
+  const { UsageStatsReader } = require("../server/antigravity/stats.ts");
+  const root = makeTempDir(t, "paseo-ag-stats-error-only-");
+  const cliDir = path.join(root, "cli");
+  const convOk = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+  const convFail = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+  const now = 1_760_000_000_000;
+
+  v042WriteStatsDb(cliDir, convOk, [
+    { at: now - 30_000, input: 1000, output: 200, modelId: "fixture-model", modelLabel: "Fixture Model" },
+  ]);
+
+  // Write an error-only DB with missing usage field (only request.model/label + root.errorText).
+  const convDir = path.join(cliDir, "conversations");
+  fs.mkdirSync(convDir, { recursive: true });
+  const failDb = new DatabaseSync(path.join(convDir, `${convFail}.db`));
+  try {
+    failDb.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);");
+    failDb.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);");
+    const req = Buffer.concat([v042PbField(19, "fixture-model"), v042PbField(21, "Fixture Model")]);
+    const row = Buffer.concat([v042PbField(1, req), v042PbField(5, "upstream error")]);
+    failDb.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(0, row);
+  } finally {
+    failDb.close();
+  }
+
+  const reader = new UsageStatsReader({
+    cliDir,
+    attributionPath: path.join(root, "attr.json"),
+    now: () => now,
+  });
+  try {
+    const records = await reader.allRecords();
+    assert.equal(records.length, 1);
+    assert.equal(records[0].conversationId, convOk);
+
+    const summary = await reader.querySummary({ range: "24h" });
+    assert.equal(summary.totals.requests, 1);
+
+    const failCost = await reader.conversationCost(convFail, () => ({ cost: 1, priced: true }));
+    assert.deepEqual(failCost, { cost: null, pricedRequests: 0, unpricedRequests: 0 });
+
+    const prepare = t.mock.method(DatabaseSync.prototype, "prepare");
+    const snap = await reader.telemetrySnapshot();
+    const failEntry = snap.conversations.find((c) => c.conversationId === convFail);
+    assert.ok(failEntry, "telemetrySnapshot must include error-only conversations");
+    assert.equal(failEntry.snapshot.generations.length, 1);
+    assert.equal(failEntry.snapshot.generations[0].error, true);
+    assert.equal(failEntry.snapshot.generations[0].hasUsage, false);
+    assert.equal(failEntry.snapshot.generations[0].hasFirstToken, false);
+    assert.equal(
+      prepare.mock.calls.filter(({ arguments: [sql] }) => /\bFROM\s+(gen_metadata|steps)\b/i.test(sql)).length,
+      0,
+      "telemetrySnapshot must reuse the already-scanned snapshot without extra SQLite reads",
+    );
+  } finally {
+    reader.dispose();
+  }
+});
+
+test("stats: zero-usage failure across a pricing boundary between two successes must not shift a subsequent untimed call's billing date or price", async (t) => {
+  const { DatabaseSync } = require("node:sqlite");
+  const { ConversationDbCache } = require("../server/antigravity/conversationDb.ts");
+  const { UsageStatsReader } = require("../server/antigravity/stats.ts");
+  const { TelemetryReader } = require("../server/antigravity/telemetry.ts");
+  const root = makeTempDir(t, "paseo-ag-stats-fallback-");
+  const convId = "cccccccc-cccc-4ccc-8ccc-ccccccccccc3";
+  // Pick a midnight boundary so crossing it changes both the local calendar day and the tier price.
+  const boundary = new Date(2026, 4, 10, 0, 0, 0, 0).getTime();
+  const beforeBoundary = boundary - 1000;
+  const afterBoundary = boundary + 1000;
+  const now = boundary + v042Hour;
+
+  const pricer = (_modelId, input, _cached, _output, at) => ({
+    cost: (input / 1_000_000) * (at < boundary ? 10 : 50),
+    priced: true,
+  });
+
+  function writeFixture(cliDir, includeMiddleFailure, includeCheckpoint = false) {
+    const convDir = path.join(cliDir, "conversations");
+    fs.mkdirSync(convDir, { recursive: true });
+    const db = new DatabaseSync(path.join(convDir, `${convId}.db`));
+    try {
+      db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);");
+      db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB);");
+      const insertGen = db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)");
+      const insertStep = db.prepare("INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)");
+
+      const encodeUsageGen = (respId, input) => {
+        const usage = Buffer.concat([v042PbField(2, input), v042PbField(7, respId)]);
+        const req = Buffer.concat([
+          v042PbField(4, usage),
+          v042PbField(19, "fixture-model"),
+          v042PbField(21, "Fixture Model"),
+        ]);
+        return v042PbField(1, req);
+      };
+      const encodeZeroUsageError = (respId) => {
+        const usage = v042PbField(7, respId);
+        const req = Buffer.concat([
+          v042PbField(4, usage),
+          v042PbField(19, "fixture-model"),
+          v042PbField(21, "Fixture Model"),
+        ]);
+        return Buffer.concat([v042PbField(1, req), v042PbField(5, "rate limit")]);
+      };
+
+      let idx = 0;
+      // 1) First success before the boundary (has step timestamp).
+      insertGen.run(idx, encodeUsageGen("ok-before", 1_000_000));
+      insertStep.run(idx, 1, 3, statsStep(beforeBoundary, "ok-before"), null);
+      idx += 1;
+
+      // Optional pre-boundary compaction checkpoint to exercise the checkpoint health path too.
+      if (includeCheckpoint) {
+        const ckptMeta = Buffer.concat([
+          v042PbField(1, v042PbField(1, Math.floor((beforeBoundary + 500) / 1000))),
+          v042PbField(9, Buffer.concat([v042PbField(2, 500), v042PbField(3, 25)])),
+        ]);
+        insertStep.run(idx, 23, 5, ckptMeta, null);
+        idx += 1;
+      }
+
+      // 2) Optional zero-usage failure after the boundary (has step timestamp across date & price boundary).
+      if (includeMiddleFailure) {
+        insertGen.run(idx, encodeZeroUsageError("fail-after"));
+        insertStep.run(idx, 1, 3, statsStep(afterBoundary, "fail-after"), null);
+        idx += 1;
+      }
+
+      // 3) Second success with NO matching step timestamp — must inherit first success's `beforeBoundary`.
+      insertGen.run(idx, encodeUsageGen("ok-untimed", 1_000_000));
+    } finally {
+      db.close();
+    }
+  }
+
+  const cliWithout = path.join(root, "without-fail");
+  const cliWith = path.join(root, "with-fail");
+  const cliWithCkpt = path.join(root, "with-fail-ckpt");
+  writeFixture(cliWithout, false, false);
+  writeFixture(cliWith, true, false);
+  writeFixture(cliWithCkpt, true, true);
+
+  const cacheWith = new ConversationDbCache();
+  const cacheWithCkpt = new ConversationDbCache();
+  const baseline = new UsageStatsReader({
+    cliDir: cliWithout,
+    attributionPath: path.join(root, "attr-without.json"),
+    now: () => now,
+  });
+  const withFail = new UsageStatsReader({
+    cliDir: cliWith,
+    attributionPath: path.join(root, "attr-with.json"),
+    now: () => now,
+    dbCache: cacheWith,
+  });
+  const withFailCkpt = new UsageStatsReader({
+    cliDir: cliWithCkpt,
+    attributionPath: path.join(root, "attr-with-ckpt.json"),
+    now: () => now,
+    dbCache: cacheWithCkpt,
+  });
+  const telemetryWith = new TelemetryReader({ cliDir: cliWith, now: () => now, dbCache: cacheWith });
+  const telemetryWithCkpt = new TelemetryReader({ cliDir: cliWithCkpt, now: () => now, dbCache: cacheWithCkpt });
+  try {
+    const baseRecords = await baseline.allRecords();
+    const failRecords = await withFail.allRecords();
+    assert.equal(failRecords.length, 2);
+    assert.deepEqual(
+      failRecords.map((r) => [r.responseId, r.at]),
+      [
+        ["ok-before", beforeBoundary],
+        ["ok-untimed", beforeBoundary],
+      ],
+      "zero-usage failure must not update billing fallback `last` timestamp",
+    );
+    assert.deepEqual(failRecords, baseRecords);
+
+    const baseCost = await baseline.conversationCost(convId, pricer);
+    const failCost = await withFail.conversationCost(convId, pricer);
+    assert.deepEqual(failCost, { cost: 20, pricedRequests: 2, unpricedRequests: 0 });
+    assert.deepEqual(failCost, baseCost);
+
+    const baseSummary = await baseline.querySummary({ range: "7d" }, pricer);
+    const failSummary = await withFail.querySummary({ range: "7d" }, pricer);
+    assert.equal(failSummary.totals.cost, 20);
+    assert.deepEqual(failSummary.totals, baseSummary.totals);
+
+    const baseDaily = await baseline.queryDaily({}, pricer);
+    const failDaily = await withFail.queryDaily({}, pricer);
+    assert.equal(failDaily.days.length, 1, "both successes must stay on the pre-boundary local day");
+    assert.equal(failDaily.days[0].cost, 20);
+    assert.deepEqual(failDaily.days, baseDaily.days);
+
+    // Health `today` window must include only the post-midnight zero-usage failure B (not untimed C),
+    // and both the fast non-checkpoint path and the checkpoint path must agree identically.
+    const todayFast = (await telemetryWith.queryModelHealth(withFail, { range: "today" })).models;
+    const todayCkpt = (await telemetryWithCkpt.queryModelHealth(withFailCkpt, { range: "today" })).models;
+    assert.equal(todayFast.length, 1);
+    assert.equal(todayFast[0].requests, 1);
+    assert.equal(todayFast[0].errors, 1);
+    assert.equal(todayFast[0].input, 0);
+    assert.deepEqual(todayCkpt, todayFast, "today health must match across non-checkpoint and checkpoint paths");
+
+    // Conversation detail must keep A and C at `beforeBoundary` and preserve B's own `afterBoundary`.
+    const detailFast = await telemetryWith.queryConversationDetail(withFail, convId, pricer);
+    assert.deepEqual(
+      detailFast.requests.map((r) => [r.error, r.input, r.timestamp]),
+      [
+        [false, 1_000_000, beforeBoundary],
+        [false, 1_000_000, beforeBoundary],
+        [true, 0, afterBoundary],
+      ],
+    );
+    const detailCkpt = await telemetryWithCkpt.queryConversationDetail(withFailCkpt, convId, pricer);
+    assert.deepEqual(
+      detailCkpt.requests.filter((r) => r.kind === "call").map((r) => [r.error, r.input, r.timestamp]),
+      [
+        [false, 1_000_000, beforeBoundary],
+        [false, 1_000_000, beforeBoundary],
+        [true, 0, afterBoundary],
+      ],
+    );
+  } finally {
+    baseline.dispose();
+    withFail.dispose();
+    withFailCkpt.dispose();
+  }
+});
+
+test("stats: cold read tolerates an isolated corrupt data or step metadata row without promoting partial snapshot as trusted cache", async (t) => {
+  const { DatabaseSync } = require("node:sqlite");
+  const { ConversationDbCache } = require("../server/antigravity/conversationDb.ts");
+  const { UsageStatsReader } = require("../server/antigravity/stats.ts");
+  const root = makeTempDir(t, "paseo-ag-cold-corrupt-");
+  const cliDir = path.join(root, "cli");
+  let clock = new Date(2026, 4, 12, 12, 0, 0, 0).getTime();
+  t.mock.method(Date, "now", () => clock);
+
+  const convBadGen = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
+  const convBadStep = "dddddddd-dddd-4ddd-8ddd-ddddddddddd2";
+  v042WriteStatsDb(cliDir, convBadGen, [
+    { at: clock - 30_000, input: 100, output: 10, modelId: "fixture-model", modelLabel: "Fixture Model" },
+    { at: clock - 20_000, input: 200, output: 20, modelId: "fixture-model", modelLabel: "Fixture Model" },
+  ]);
+  v042WriteStatsDb(cliDir, convBadStep, [
+    { at: clock - 30_000, input: 300, output: 30, modelId: "fixture-model", modelLabel: "Fixture Model" },
+    { at: clock - 20_000, input: 400, output: 40, modelId: "fixture-model", modelLabel: "Fixture Model" },
+  ]);
+
+  const badGenFile = path.join(cliDir, "conversations", `${convBadGen}.db`);
+  const badStepFile = path.join(cliDir, "conversations", `${convBadStep}.db`);
+  // Inject 1 non-BLOB row in gen_metadata and 1 malformed protobuf metadata row in steps before cold read.
+  const db1 = new DatabaseSync(badGenFile);
+  db1.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(2, "not-a-blob");
+  db1.close();
+  const db2 = new DatabaseSync(badStepFile);
+  db2.prepare("INSERT INTO steps (idx, metadata) VALUES (?, ?)").run(2, Buffer.from([0x80]));
+  db2.close();
+
+  const errors = t.mock.method(console, "error", () => {});
+  const prepare = t.mock.method(DatabaseSync.prototype, "prepare");
+  const tableReadCount = () =>
+    prepare.mock.calls.filter(({ arguments: [sql] }) => /\bFROM\s+(gen_metadata|steps)\b/i.test(sql)).length;
+
+  const dbCache = new ConversationDbCache();
+  const reader = new UsageStatsReader({
+    cliDir,
+    attributionPath: path.join(root, "attr.json"),
+    now: () => clock,
+    dbCache,
+  });
+  try {
+    // 1) Cold read preserves valid rows from both DBs and emits one diagnostic per corrupt file.
+    const coldRecords = await reader.allRecords();
+    assert.deepEqual(
+      coldRecords.map((r) => [r.conversationId, r.input]).sort((a, b) => a[1] - b[1]),
+      [
+        [convBadGen, 100],
+        [convBadGen, 200],
+        [convBadStep, 300],
+        [convBadStep, 400],
+      ],
+    );
+    const snap = await reader.telemetrySnapshot();
+    assert.equal(snap.conversations.find((c) => c.conversationId === convBadGen)?.snapshot.partial, true);
+    assert.equal(snap.conversations.find((c) => c.conversationId === convBadStep)?.snapshot.partial, true);
+    assert.equal(errors.mock.calls.length, 2);
+    assert.ok(errors.mock.calls.some((c) => /Invalid generation data/.test(String(c.arguments[1]))));
+    assert.ok(errors.mock.calls.some((c) => /Invalid step metadata at idx 2/.test(String(c.arguments[1]))));
+    const readsAfterCold = tableReadCount();
+
+    // 2) Repeated reads on unchanged signatures reuse degraded cache: 0 extra SQLite reads, 0 duplicate diagnostics.
+    clock += 6_000;
+    assert.equal((await reader.allRecords()).length, 4);
+    await reader.conversationCost(convBadGen);
+    await reader.telemetrySnapshot();
+    assert.equal(tableReadCount(), readsAfterCold, "unchanged corrupt DBs must not be re-decoded repeatedly");
+    assert.equal(errors.mock.calls.length, 2, "unchanged corrupt DBs must be diagnosed only once");
+
+    // 2b) Degraded `partial` entries must NEVER act as rollback fallbacks if the file becomes unreadable.
+    const savedBadGenBytes = fs.readFileSync(badGenFile);
+    fs.writeFileSync(badGenFile, Buffer.from("not-an-sqlite-db-header-and-longer-than-zero"));
+    clock += 6_000;
+    fs.utimesSync(badGenFile, clock / 1000, clock / 1000);
+    assert.deepEqual(
+      (await reader.allRecords()).map((r) => [r.conversationId, r.input]).sort((a, b) => a[1] - b[1]),
+      [
+        [convBadStep, 300],
+        [convBadStep, 400],
+      ],
+      "partial degraded entry must be evicted rather than reused as a rollback fallback",
+    );
+    // Restore convBadGen bytes so step 3 can repair both DBs cleanly.
+    fs.writeFileSync(badGenFile, savedBadGenBytes);
+
+    // 3) Repairing both DBs invalidates degraded cache and promotes them into trusted complete cache.
+    const fix1 = new DatabaseSync(badGenFile);
+    fix1.exec("DELETE FROM gen_metadata WHERE idx = 2;");
+    fix1.close();
+    const fix2 = new DatabaseSync(badStepFile);
+    fix2.exec("DELETE FROM steps WHERE idx = 2;");
+    fix2.close();
+    clock += 6_000;
+    fs.utimesSync(badGenFile, clock / 1000, clock / 1000);
+    fs.utimesSync(badStepFile, clock / 1000, clock / 1000);
+
+    const repairedSnap = await reader.telemetrySnapshot();
+    const trustedStepBeforeCorrupt = repairedSnap.conversations.find((c) => c.conversationId === convBadStep)?.snapshot;
+    assert.ok(trustedStepBeforeCorrupt);
+    const trustedStepSig = trustedStepBeforeCorrupt.signature;
+    assert.equal(repairedSnap.conversations.find((c) => c.conversationId === convBadGen)?.snapshot.partial, undefined);
+    assert.equal(trustedStepBeforeCorrupt.partial, undefined);
+    assert.equal((await reader.allRecords()).length, 4);
+
+    // 4) Once promoted to trusted complete cache, a subsequent corrupt append must roll back to the trusted snapshot,
+    // keep its original `signature` intact, deduplicate repeat polls & console.error on unchanged corrupt signature,
+    // and self-heal once the file/WAL changes cleanly.
+    const errorsBeforeCorruptAppend = errors.mock.calls.length;
+    const corruptAgain = new DatabaseSync(badStepFile);
+    corruptAgain.prepare("INSERT INTO steps (idx, metadata) VALUES (?, ?)").run(2, Buffer.from([0x80]));
+    corruptAgain.close();
+    clock += 6_000;
+    fs.utimesSync(badStepFile, clock / 1000, clock / 1000);
+    const rolledBack = await reader.allRecords();
+    assert.equal(rolledBack.length, 4);
+    const afterCorruptAppendSnap = (await reader.telemetrySnapshot()).conversations.find(
+      (c) => c.conversationId === convBadStep,
+    )?.snapshot;
+    assert.equal(
+      afterCorruptAppendSnap?.partial,
+      undefined,
+      "subsequent corrupt append after a trusted snapshot must preserve the trusted baseline",
+    );
+    assert.equal(
+      afterCorruptAppendSnap?.signature,
+      trustedStepSig,
+      "trusted snapshot must retain its original signature on corrupt append rollback",
+    );
+    assert.equal(errors.mock.calls.length, errorsBeforeCorruptAppend + 1, "corrupt append diagnoses once");
+    const readsAfterCorruptAppend = tableReadCount();
+
+    // Repeat poll with unchanged corrupt signature: 0 new SQLite reads and 0 duplicate console.error.
+    clock += 6_000;
+    assert.equal((await reader.allRecords()).length, 4);
+    await reader.conversationCost(convBadStep);
+    assert.equal(tableReadCount(), readsAfterCorruptAppend, "unchanged corrupt append must not re-read SQLite on every poll");
+    assert.equal(errors.mock.calls.length, errorsBeforeCorruptAppend + 1, "unchanged corrupt append must not spam console.error");
+
+    // Self-heal when the corrupt row is repaired and signature advances (including via WAL).
+    const healWal = new DatabaseSync(badStepFile);
+    try {
+      healWal.exec("PRAGMA journal_mode = WAL;");
+      healWal.prepare("UPDATE steps SET metadata = ? WHERE idx = 2").run(statsStep(clock - 5_000, "resp-2"));
+      healWal
+        .prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)")
+        .run(
+          2,
+          v042PbField(
+            1,
+            Buffer.concat([
+              v042PbField(4, Buffer.concat([v042PbField(2, 500), v042PbField(7, "resp-2")])),
+              v042PbField(19, "fixture-model"),
+              v042PbField(21, "Fixture Model"),
+            ]),
+          ),
+        );
+      clock += 6_000;
+      const healedRecords = await reader.allRecords();
+      assert.equal(
+        healedRecords.filter((r) => r.conversationId === convBadStep).length,
+        3,
+        "WAL repair after a deduplicated corrupt append must re-read and self-heal",
+      );
+      const healedSnap = (await reader.telemetrySnapshot()).conversations.find(
+        (c) => c.conversationId === convBadStep,
+      )?.snapshot;
+      assert.notEqual(healedSnap?.signature, trustedStepSig, "self-healed snapshot advances to the new verified signature");
+      assert.equal(healedSnap?.corruptSignature, undefined);
+      healWal.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } finally {
+      healWal.close();
+    }
+
+    // 5) Replacing a trusted file with a brand-new file (different inode or truncated size) must NEVER reuse the old cache.
+    const decoyPath = path.join(cliDir, "conversations", "decoy-hold-inode.tmp");
+    fs.renameSync(badGenFile, decoyPath); // keep old inode alive so the new file gets a distinct inode
+    fs.writeFileSync(badGenFile, Buffer.from("corrupt-brand-new-replacement-file"));
+    clock += 6_000;
+    fs.utimesSync(badGenFile, clock / 1000, clock / 1000);
+    const afterReplace = await reader.allRecords();
+    assert.equal(
+      afterReplace.some((r) => r.conversationId === convBadGen),
+      false,
+      "a replaced file with a new inode must never fall back to the previous file's trusted cache",
+    );
+    fs.rmSync(decoyPath, { force: true });
+
+    // 6) Single bounded LRU map cap: new ConversationDbCache(1) reading complete A then partial B must evict A.
+    const cap1 = new ConversationDbCache(1);
+    const c1 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1";
+    const c2 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2";
+    v042WriteStatsDb(cliDir, c1, [{ at: clock - 10_000, input: 10, output: 1, modelId: "fixture-model", modelLabel: "Fixture Model" }]);
+    v042WriteStatsDb(cliDir, c2, [{ at: clock - 10_000, input: 20, output: 2, modelId: "fixture-model", modelLabel: "Fixture Model" }]);
+    const c1File = path.join(cliDir, "conversations", `${c1}.db`);
+    const c2File = path.join(cliDir, "conversations", `${c2}.db`);
+    const c2Db = new DatabaseSync(c2File);
+    c2Db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(1, "partial-row");
+    c2Db.close();
+    const snapA = await cap1.read(c1File, c1);
+    assert.ok(snapA && !snapA.partial);
+    const oldSignatureA = snapA.signature;
+    assert.equal(cap1.hasSignature(c1File, oldSignatureA), true);
+    const snapB = await cap1.read(c2File, c2);
+    assert.equal(snapB?.partial, true);
+    assert.equal(cap1.hasSignature(c1File, oldSignatureA), false, "ConversationDbCache(1) must evict complete A when partial B is cached");
+    assert.equal(cap1.entries.size, 1);
+
+    // 7) Truncated root protobuf (`gen_metadata.data = X'80'`) must be treated as corrupt (not confused with a valid zero-usage row):
+    //    - cold read marks `partial: true`, diagnoses once, and keeps sibling valid rows;
+    //    - valid zero-usage non-error rows decode cleanly without setting `partial`;
+    //    - `UPDATE gen_metadata SET data = X'80' WHERE idx = 0` on a trusted snapshot preserves the trusted snapshot instead of wiping it.
+    const cTrunc = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee3";
+    const cZeroClean = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee4";
+    v042WriteStatsDb(cliDir, cTrunc, [
+      { at: clock - 10_000, input: 77, output: 7, modelId: "fixture-model", modelLabel: "Fixture Model" },
+    ]);
+    v042WriteStatsDb(cliDir, cZeroClean, [
+      { at: clock - 10_000, input: 88, output: 8, modelId: "fixture-model", modelLabel: "Fixture Model" },
+    ]);
+    const cTruncFile = path.join(cliDir, "conversations", `${cTrunc}.db`);
+    const cZeroCleanFile = path.join(cliDir, "conversations", `${cZeroClean}.db`);
+    // Append a valid decodable zero-usage placeholder row to both DBs, and X'80' only to cTrunc.
+    const validZeroUsageRow = v042PbField(1, Buffer.concat([v042PbField(19, "fixture-model"), v042PbField(21, "Fixture Model")]));
+    const truncDb = new DatabaseSync(cTruncFile);
+    truncDb.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(1, validZeroUsageRow);
+    truncDb.exec("INSERT INTO gen_metadata (idx, data) VALUES (2, X'80');");
+    truncDb.close();
+    const zeroCleanDb = new DatabaseSync(cZeroCleanFile);
+    zeroCleanDb.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(1, validZeroUsageRow);
+    zeroCleanDb.close();
+
+    const truncDiags = [];
+    const truncCache = new ConversationDbCache({
+      onError: (f, err) => truncDiags.push([path.basename(f), String(err)]),
+    });
+    const coldTrunc = await truncCache.read(cTruncFile, cTrunc);
+    assert.equal(coldTrunc?.partial, true, "cold read with truncated X'80' must set partial=true");
+    assert.equal(coldTrunc?.generations.length, 1, "valid sibling row must be preserved alongside X'80'");
+    assert.equal(truncDiags.length, 1);
+    assert.match(truncDiags[0][1], /Invalid generation data at idx 2/);
+
+    const cleanZeroSnap = await truncCache.read(cZeroCleanFile, cZeroClean);
+    assert.equal(cleanZeroSnap?.partial, undefined, "valid zero-usage non-error row must skip cleanly without partial=true");
+    assert.equal(cleanZeroSnap?.generations.length, 1);
+    assert.equal(truncDiags.length, 1, "clean zero-usage row must not emit a diagnostic");
+
+    // Now corrupt idx=0 in the trusted cZeroClean DB via `UPDATE gen_metadata SET data=X'80' WHERE idx=0`:
+    // must keep the trusted 1-generation snapshot (never replace it with an empty result!).
+    const trustedZeroSig = cleanZeroSnap.signature;
+    const overwriteX80 = new DatabaseSync(cZeroCleanFile);
+    overwriteX80.exec("UPDATE gen_metadata SET data = X'80' WHERE idx = 0;");
+    overwriteX80.close();
+    clock += 6_000;
+    fs.utimesSync(cZeroCleanFile, clock / 1000, clock / 1000);
+
+    const preservedAfterX80 = await truncCache.read(cZeroCleanFile, cZeroClean);
+    assert.equal(preservedAfterX80?.generations.length, 1, "trusted snapshot must NOT be replaced by empty result on X'80'");
+    assert.equal(preservedAfterX80?.generations[0]?.input, 88);
+    assert.equal(preservedAfterX80?.signature, trustedZeroSig);
+    assert.equal(preservedAfterX80?.partial, undefined);
+    assert.equal(truncDiags.length, 2, "X'80' overwrite on trusted snapshot emits exactly one diagnostic");
+    // Repeat read on unchanged X'80' signature must deduplicate.
+    await truncCache.read(cZeroCleanFile, cZeroClean);
+    assert.equal(truncDiags.length, 2);
+  } finally {
+    reader.dispose();
+  }
+});
+
 test("v0.6.2 upstream fixes: gemini-4-neon executor, same-email exclusion, and ACP built-in orchestrator pools", async () => {
   const { EXECUTOR_FAMILIES } = require("../server/antigravity/orchestrator.ts");
   const { FallbackController } = require("../server/antigravity/fallback.ts");

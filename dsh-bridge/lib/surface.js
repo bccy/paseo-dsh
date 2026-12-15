@@ -59,6 +59,33 @@ export function isRewindMarker(event) {
 }
 
 /**
+ * Defer building the `seq -> index` map until a contiguous stretch of 64
+ * single-node lookups. Sparse logs avoid Map allocation and population cost
+ * via a single `indexOf`, while dense tool-result pruning amortizes the map
+ * across subsequent lookups.
+ */
+const SINGLE_REPLACE_INDEX_THRESHOLD = 64;
+
+/**
+ * Build a seq -> index lookup for `nodes` when every node seq is unique.
+ * Returns `undefined` if `nodes` contains duplicate seqs so the caller falls
+ * back to `Array.prototype.indexOf` (first-occurrence semantics).
+ *
+ * @param {readonly number[]} nodes
+ * @returns {Map<number, number> | undefined}
+ */
+function buildNodePositions(nodes) {
+  /** @type {Map<number, number>} */
+  const positions = new Map();
+  for (let i = 0; i < nodes.length; i++) {
+    const key = nodes[i];
+    if (positions.has(key)) return undefined;
+    positions.set(key, i);
+  }
+  return positions;
+}
+
+/**
  * The replayed log: every event except the ranges a rewind withdrew.
  *
  * Walks the log once, maintaining the surface node list so each replacement's
@@ -72,6 +99,10 @@ export function isRewindMarker(event) {
 export function visibleEvents(events) {
   /** @type {number[]} */
   const nodes = [];
+  /** @type {Map<number, number> | undefined} */
+  let positions;
+  let singleLookups = 0;
+  let indexDisabled = false;
   const spans = [];
   /**
    * Model-context pruned copies of oversized `tool/result` events written by
@@ -88,6 +119,14 @@ export function visibleEvents(events) {
     if (!SURFACE_EVENT_TYPES.has(event.type)) continue; // log-only event: never a node
     const op = event.surfaceOp;
     if (op === 'append') {
+      if (positions !== undefined) {
+        if (positions.has(seq)) {
+          positions = undefined;
+          indexDisabled = true;
+        } else {
+          positions.set(seq, nodes.length);
+        }
+      }
       nodes.push(seq);
       continue;
     }
@@ -95,14 +134,42 @@ export function visibleEvents(events) {
     const start = op.startSeq;
     const end = op.endSeq;
     if (typeof start !== 'number' || typeof end !== 'number') continue;
-    const from = nodes.indexOf(start);
-    const to = nodes.indexOf(end);
-    if (from === -1 || to === -1 || to < from) continue; // cannot honour; leave nodes alone
-    if (to === nodes.length - 1) {
-      nodes.length = from + 1;
-      nodes[from] = seq;
+    if (start === end) {
+      if (positions === undefined && !indexDisabled) {
+        singleLookups += 1;
+        if (singleLookups >= SINGLE_REPLACE_INDEX_THRESHOLD) {
+          positions = buildNodePositions(nodes);
+          if (positions === undefined) indexDisabled = true;
+        }
+      }
+      let idx;
+      if (positions !== undefined) {
+        idx = positions.get(start);
+        if (idx === undefined) continue;
+        positions.delete(start);
+        if (positions.has(seq)) {
+          positions = undefined;
+          indexDisabled = true;
+        } else {
+          positions.set(seq, idx);
+        }
+      } else {
+        idx = nodes.indexOf(start);
+        if (idx === -1) continue;
+      }
+      nodes[idx] = seq;
     } else {
-      nodes.splice(from, to - from + 1, seq);
+      const from = nodes.indexOf(start);
+      const to = nodes.indexOf(end);
+      if (from === -1 || to === -1 || to < from) continue; // cannot honour; leave nodes alone
+      positions = undefined;
+      singleLookups = 0;
+      if (to === nodes.length - 1) {
+        nodes.length = from + 1;
+        nodes[from] = seq;
+      } else {
+        nodes.splice(from, to - from + 1, seq);
+      }
     }
     if (event.type === 'tool/result') {
       prunedToolResults.add(seq);

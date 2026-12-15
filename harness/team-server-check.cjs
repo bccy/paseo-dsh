@@ -20,17 +20,19 @@
  *      teammate this process never saw gets **no** `running` key.
  *   5. **DSH's fields arrive untouched**: ownerName, ready, blockedBy,
  *      writeScopes, writeScopeWarnings, failure, a member's error.
- *   6. **The rc.3 generation (`dsh-agent-team`)**: `{enabled, tasks}` parses too; its
- *      roster costs a `paseo/subagents` read (the bridge lists every stored
- *      session header), so the read is **gated on a drawable board** — no read
- *      for `enabled: false` or an empty task list, exactly one for a visible
- *      board, and none when `tasks` is malformed (the union reports the shape);
- *      its roster is the Lead's **continuable direct children** from
- *      `paseo/subagents` (one-shot and grandchild rows excluded, a row without
- *      `name` falling back to its session id, no invented `phase`), `running`
- *      overlays the ones this process hosts, and `enabled: false` is a real
- *      answer (not an error). A failed catalog read is a transient
- *      `rpc_failed`, never an empty roster.
+ *   6. **The newer generation (`dsh-agent-team`, DSH 0.3.0-rc.2+)**:
+ *      `{enabled, tasks}` parses too; its roster costs a `paseo/subagents` read,
+ *      so the read is **gated on a drawable board** — no read for
+ *      `enabled: false` or an empty task list, exactly one for a visible board,
+ *      and none when `tasks` is malformed (the union reports the shape); DSH's
+ *      `TeamTaskBoard.resolveAssignee` uses `listDescendants` to filter
+ *      `kind !== 'diagnostic' && mode === 'continuable'` and names owners by
+ *      `member.path`, while the bridge's `#archivedClassifier` and the plugin
+ *      supplement that with `archived: true` filtering (direct and nested) and
+ *      compatibility fallback `name ?? sessionId` when `path` is absent (no
+ *      invented `phase`), `running` overlays the ones this process hosts, and
+ *      `enabled: false` is a real answer (not an error). A failed catalog read
+ *      is a transient `rpc_failed`, never an empty roster.
  *   7. **A hybrid shape is neither generation**: `{members, enabled, tasks}` is
  *      `rpc_failed`. The two wire shapes are a strict union, not a loosened
  *      object.
@@ -296,10 +298,14 @@ function bridgeUnknownKeyPrefix() {
   check("a teammate this process does not host still carries no running key", liveMembers.elsewhere !== undefined && !("running" in liveMembers.elsewhere), JSON.stringify(liveMembers.elsewhere));
   check("a failed member is not given a running state it cannot have", !("running" in (liveMembers.broken ?? {})), JSON.stringify(liveMembers.broken));
 
-  console.log("\nthe rc.3 generation: enabled plus a subagent-catalog roster");
-  // The rc.3 wire view has no roster (`dsh-agent-team`'s projection defers to
-  // `subagentCatalog`); the plugin derives it from the Lead's continuable direct
-  // children and overlays the running state of the ones it hosts.
+  console.log("\nthe dsh-agent-team generation: enabled plus a subagent-catalog roster");
+  // The newer wire view has no roster (`dsh-agent-team`'s projection defers to
+  // `subagentCatalog`). DSH's `TeamTaskBoard.resolveAssignee` uses
+  // `listDescendants` to filter `kind !== 'diagnostic' && mode === 'continuable'`
+  // and records `member.path` as `ownerName`; the bridge's `#archivedClassifier`
+  // and the plugin supplement that by excluding `archived: true` rows (direct
+  // and nested) and falling back to `name ?? sessionId` when `path` is absent,
+  // then overlaying `running` from sessions hosted in this process.
   const rc3Board = (enabled) => ({
     enabled,
     tasks: board(rootId).tasks,
@@ -307,29 +313,77 @@ function bridgeUnknownKeyPrefix() {
   catalog({
     available: true,
     subagents: [
-      { sessionId: "team-child-R", parentSessionId: rootId, mode: "continuable", label: "Running R", name: "fixer" },
-      { sessionId: "team-child-I", parentSessionId: rootId, mode: "continuable", label: "Idle I", name: "reviewer" },
-      { sessionId: "team-child-X", parentSessionId: rootId, mode: "continuable", label: "Elsewhere X", name: "elsewhere" },
-      { sessionId: "team-child-O", parentSessionId: rootId, mode: "one-shot", label: "One shot" },
-      { sessionId: "team-child-N", parentSessionId: rootId, mode: "continuable", label: "Unnamed" },
-      { sessionId: "team-child-G", parentSessionId: "team-child-R", mode: "continuable", label: "Grand", name: "grand" },
+      { sessionId: "team-child-R", parentSessionId: rootId, mode: "continuable", label: "Running R", name: "fixer", path: "fixer", depth: 1 },
+      { sessionId: "team-child-I", parentSessionId: rootId, mode: "continuable", label: "Idle I", name: "reviewer", path: "reviewer", depth: 1 },
+      // Compatibility fixture: real `listDescendants` populates `path` for named direct children; omitting `path` here exercises the plugin's `name` fallback for older/partial rows.
+      { sessionId: "team-child-X", parentSessionId: rootId, mode: "continuable", label: "Elsewhere X", name: "elsewhere", depth: 1 },
+      { sessionId: "team-child-O", parentSessionId: rootId, mode: "one-shot", label: "One shot", name: "oneshot", path: "oneshot", depth: 1 },
+      { sessionId: "team-child-N", parentSessionId: rootId, mode: "continuable", label: "Unnamed", depth: 1 },
+      { sessionId: "team-child-G", parentSessionId: "team-child-R", mode: "continuable", label: "Grand", name: "grand", path: "fixer/grand", depth: 2 },
+      { sessionId: "team-child-GG", parentSessionId: "team-child-G", mode: "continuable", label: "Great-grand", name: "leaf", path: "fixer/grand/leaf", depth: 3 },
+      { sessionId: "team-child-NG", parentSessionId: "team-child-N", mode: "continuable", label: "Under unnamed", name: "orphan-name", depth: 2 },
+      { sessionId: "team-child-W1", parentSessionId: "team-child-R", mode: "continuable", label: "Fixer worker", name: "worker", path: "fixer/worker", depth: 2 },
+      { sessionId: "team-child-W2", parentSessionId: "team-child-I", mode: "continuable", label: "Reviewer worker", name: "worker", path: "reviewer/worker", depth: 2 },
+      { sessionId: "team-child-GO", parentSessionId: "team-child-R", mode: "one-shot", label: "Nested one shot", name: "nested-oneshot", path: "fixer/nested-oneshot", depth: 2 },
+      { sessionId: "team-child-A", parentSessionId: rootId, mode: "continuable", label: "Archived child", name: "retired", path: "retired", depth: 1, archived: true },
+      { sessionId: "team-child-AG", parentSessionId: "team-child-A", mode: "continuable", label: "Archived grand", name: "retired-sub", path: "retired/retired-sub", depth: 2, archived: true },
+      { sessionId: "team-child-E", parentSessionId: rootId, mode: "external", label: "External child", name: "ext", path: "ext", depth: 1 },
     ],
   });
   script(sequenced(rc3Board(true)));
   const rc3 = await read(agentId);
-  check("the rc.3 shape is available with enabled: true", rc3.available === true && rc3.team?.enabled === true, JSON.stringify(rc3).slice(0, 300));
-  const rc3Members = Object.fromEntries((rc3.team?.members ?? []).map((m) => [m.name, m]));
+  check("the dsh-agent-team shape is available with enabled: true", rc3.available === true && rc3.team?.enabled === true, JSON.stringify(rc3).slice(0, 300));
+  const rc3List = rc3.team?.members ?? [];
+  const rc3Pairs = rc3List.map((m) => `${m.id}:${m.name}`).sort();
+  const expectedPairs = [
+    "team-child-G:fixer/grand",
+    "team-child-GG:fixer/grand/leaf",
+    "team-child-I:reviewer",
+    "team-child-N:team-child-N",
+    "team-child-NG:orphan-name",
+    "team-child-R:fixer",
+    "team-child-W1:fixer/worker",
+    "team-child-W2:reviewer/worker",
+    "team-child-X:elsewhere",
+  ].sort();
   check(
-    "the roster is the Lead's continuable direct children (one-shot and grandchild excluded)",
-    Object.keys(rc3Members).sort().join(",") === ["elsewhere", "fixer", "reviewer", "team-child-N"].sort().join(","),
-    JSON.stringify(Object.keys(rc3Members)),
+    "the roster is all non-archived continuable descendants with exact id:name pairs",
+    rc3List.length === expectedPairs.length && rc3Pairs.join(",") === expectedPairs.join(","),
+    JSON.stringify(rc3Pairs),
   );
-  check("a catalog row without a name falls back to its session id", rc3Members["team-child-N"]?.role === "teammate", JSON.stringify(rc3Members["team-child-N"]));
+  const rc3ById = Object.fromEntries(rc3List.map((m) => [m.id, m]));
+  const rc3Members = Object.fromEntries(rc3List.map((m) => [m.name, m]));
+  check(
+    "multi-level descendants keep their slash-separated path and label",
+    rc3ById["team-child-G"]?.name === "fixer/grand"
+      && rc3ById["team-child-G"]?.description === "Grand"
+      && rc3ById["team-child-GG"]?.name === "fixer/grand/leaf"
+      && rc3ById["team-child-GG"]?.description === "Great-grand",
+    JSON.stringify([rc3ById["team-child-G"], rc3ById["team-child-GG"]]),
+  );
+  check(
+    "same-named descendants on different branches stay distinct by full path",
+    rc3ById["team-child-W1"]?.name === "fixer/worker"
+      && rc3ById["team-child-W2"]?.name === "reviewer/worker"
+      && rc3Members.worker === undefined,
+    JSON.stringify([rc3ById["team-child-W1"], rc3ById["team-child-W2"], rc3Members.worker]),
+  );
+  check(
+    "one-shot, archived (direct and nested), and non-continuable rows are all excluded",
+    ["team-child-O", "team-child-GO", "team-child-A", "team-child-AG", "team-child-E"].every((id) => !(id in rc3ById)),
+    JSON.stringify(Object.keys(rc3ById)),
+  );
+  check(
+    "a catalog row without path falls back to name (direct and nested under an unnamed parent)",
+    rc3ById["team-child-X"]?.name === "elsewhere" && rc3ById["team-child-NG"]?.name === "orphan-name",
+    JSON.stringify([rc3ById["team-child-X"], rc3ById["team-child-NG"]]),
+  );
+  check("a catalog row without path or name falls back to its session id", rc3Members["team-child-N"]?.role === "teammate" && rc3ById["team-child-N"]?.name === "team-child-N", JSON.stringify(rc3Members["team-child-N"]));
   check("…and keeps DSH's creation label as its description", rc3Members["team-child-N"]?.description === "Unnamed", JSON.stringify(rc3Members["team-child-N"]));
-  check("no phase is invented for a current subagent", Object.values(rc3Members).every((m) => !("phase" in m)), JSON.stringify(Object.values(rc3Members)));
+  check("every derived member has role teammate and no invented phase", rc3List.every((m) => m.role === "teammate" && !("phase" in m)), JSON.stringify(rc3List));
   check("a hosted teammate mid-turn is running: true", rc3Members.fixer?.running === true, JSON.stringify(rc3Members.fixer));
   check("a hosted teammate whose turn ended is running: false", rc3Members.reviewer?.running === false, JSON.stringify(rc3Members.reviewer));
-  check("a teammate this process does not host carries no running key", rc3Members.elsewhere !== undefined && !("running" in rc3Members.elsewhere), JSON.stringify(rc3Members.elsewhere));
+  check("unhosted direct and nested descendants carry no running key", rc3Members.elsewhere !== undefined && !("running" in rc3Members.elsewhere) && rc3ById["team-child-G"] !== undefined && !("running" in rc3ById["team-child-G"]), JSON.stringify([rc3Members.elsewhere, rc3ById["team-child-G"]]));
   check(
     "the task board still arrives verbatim",
     rc3.team?.tasks?.length === 2 && rc3.team.tasks[0].writeScopeWarnings.length === 0,
@@ -382,8 +436,9 @@ function bridgeUnknownKeyPrefix() {
 
   console.log("\nthe catalog read is gated on a drawable board");
   // A throwing catalog is the proof that no read happened: one call would turn
-  // the answer into a transient rpc_failed. The gate must not pay the bridge's
-  // `persistence.list()` (every stored session header) for a board nobody draws.
+  // the answer into a transient rpc_failed. The gate avoids periodic
+  // `paseo/subagents` reads (cached `listDescendants` + lazy ancestor reads,
+  // FIELD-NOTES 109) for a board nobody draws.
   const forbiddenCatalog = { throw: "the subagent catalog must not be read for a hidden board" };
   catalog(forbiddenCatalog);
   script(sequenced(rc3Board(false)));

@@ -11,12 +11,14 @@
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
-import type {
-  ConversationRequestRow,
-  ConversationUsageDetail,
-  ModelHealthRow,
-  ModelHealthState,
-  RequestFlag,
+import {
+  computeAggregateTps,
+  computeTps,
+  type ConversationRequestRow,
+  type ConversationUsageDetail,
+  type ModelHealthRow,
+  type ModelHealthState,
+  type RequestFlag,
 } from "../../shared/antigravity/contracts";
 import {
   clockTime,
@@ -48,11 +50,8 @@ function healthTone(state: ModelHealthState): Tone {
 }
 
 function rowTps(row: ConversationRequestRow): number | null {
-  if (row.kind !== "call") return null;
-  if (row.firstTokenSeconds === null || row.generationSeconds === null) return null;
-  const elapsed = row.firstTokenSeconds + row.generationSeconds;
-  if (!(elapsed > 0) || !(row.output > 0)) return null;
-  return row.output / elapsed;
+  if (row.kind !== "call" || !(row.output > 0)) return null;
+  return computeTps(row.output, row.firstTokenSeconds, row.generationSeconds);
 }
 
 function rowCacheHit(row: ConversationRequestRow): number | null {
@@ -334,9 +333,7 @@ export function ConversationBillModal({
     if (!detail) return null;
     const prompt = detail.totals.input + detail.totals.cached;
     const cacheHit = prompt > 0 ? detail.totals.cached / prompt : null;
-    const elapsed = detail.totals.firstTokenSeconds + detail.totals.generationSeconds;
-    const nonCompactionOutput = Math.max(0, detail.totals.output - detail.totals.compactionOutput);
-    const tps = elapsed > 0 && nonCompactionOutput > 0 ? nonCompactionOutput / elapsed : null;
+    const tps = computeAggregateTps(detail.requests);
     const flaggedCount = detail.requests.filter((row) => row.flags.length > 0).length;
     return {
       cacheHit,

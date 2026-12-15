@@ -48,7 +48,7 @@ import { ChildAnchors } from './child-anchors.js';
 import { cancelWithdrawnDelegations as cancelDelegatedWork } from './delegated-cancel.js';
 import { isHumanUserMessage, planRewind, restoresFiles, revertScope, successText, tokenMessageId } from './revert.js';
 import { visibleEvents } from './surface.js';
-import { historyEvents, withImageHostPaths } from './image-host-path.js';
+import { assistantUsage, historyEvents, withImageHostPaths } from './image-host-path.js';
 import { promptSource } from './paseo-system-envelope.js';
 import { parseTranslateParams, runTranslate } from './menu-translate.js';
 import { registerSubagentArchiveTool } from './subagent-archive.js';
@@ -709,7 +709,9 @@ export class PaseoHarnessServer {
      * `token` (every real execution has one) so a reused call id cannot release
      * somebody else's ticket. `root` is the gate root whose lease the ticket
      * holds, so a close can release tickets of descendants it never recorded in
-     * `children` (a child that has not emitted yet).
+     * `children` (a child that has not emitted yet). An `apply_patch` ticket
+     * also lazily holds its own `observedPaths` Set (confirmed writes from
+     * `fs/observed`), released automatically when the ticket leaves this map.
      */
     this.fileMutationTickets = new Map();
     /**
@@ -719,13 +721,6 @@ export class PaseoHarnessServer {
      * @type {Map<string, Set<Promise<void>>>}
      */
     this.activeFileCaptures = new Map();
-    /**
-     * Normalized paths confirmed written by DSH's `fs/observed` event during an
-     * active tool execution, keyed by `exec.token`. Used as fallback evidence if
-     * a cancelled `apply_patch` loses its structured `result.value`.
-     * @type {Map<unknown, Set<string>>}
-     */
-    this.observedWritePaths = new Map();
     /**
      * Pending file-snapshot key (`sessionId:callId`) -> the session id its
      * snapshot is journaled under.
@@ -924,6 +919,16 @@ export class PaseoHarnessServer {
      * @type {Map<string, {provider?: string, model?: string, rewoundSinceUsage?: boolean}>}
      */
     this.lastUsageState = new Map();
+    /**
+     * Weak handles to the open `Session` object that last updated each active
+     * session's usage state, moved into {@link retiredSessions} on close so late
+     * events from a closed `Session` cannot clobber a same-id fast reopen even
+     * before the new agent is created.
+     * @type {Map<string, WeakRef<object>>}
+     */
+    this.lastUsageSessions = new Map();
+    /** Closed/disposed `Session` objects whose late events must never update `lastUsageState`. */
+    this.retiredSessions = new WeakSet();
 
     this.disposers.push(
       ctx.on('session/event', (session, event) => {
@@ -934,20 +939,30 @@ export class PaseoHarnessServer {
         if (event.type === 'tool/result' && event.surfaceOp !== null && typeof event.surfaceOp === 'object' && event.surfaceOp.op === 'replace') {
           return;
         }
-        // Track real usage-bearing assistant turns and unpriced rewinds so
+        const sessionId = String(session.id);
+        // Track real usage-bearing assistant turns/attempts (including stream-only
+        // usage that DSH's `contextPressure` adopts) and unpriced rewinds so
         // `paseo/usage` never pairs stale pressure with a switched model or
         // pre-rewind surface.
-        if (event.type === 'assistant/message' && event.data?.usage !== undefined) {
-          const src = event.data?.message?.source ?? event.data?.source;
-          const reqCtx = session.requestContext?.();
-          this.lastUsageState.set(String(session.id), {
-            provider: typeof src?.provider === 'string' ? src.provider : reqCtx?.provider,
-            model: typeof src?.model === 'string' ? src.model : reqCtx?.model,
-            rewoundSinceUsage: false,
-          });
-        } else if (event.type === 'user/message' && event.data?.source?.kind === 'paseo-rewind') {
-          const prev = this.lastUsageState.get(String(session.id)) ?? {};
-          this.lastUsageState.set(String(session.id), { ...prev, rewoundSinceUsage: true });
+        if (event.type === 'assistant/message' || event.type === 'assistant/attempt') {
+          if (assistantUsage(event) !== undefined && this.#canTrackUsageState(session, sessionId)) {
+            const src = event.data?.message?.source ?? event.data?.source;
+            const reqCtx = session.requestContext?.();
+            this.lastUsageState.set(sessionId, {
+              provider: typeof src?.provider === 'string' ? src.provider : reqCtx?.provider,
+              model: typeof src?.model === 'string' ? src.model : reqCtx?.model,
+              rewoundSinceUsage: false,
+            });
+            this.#rememberUsageSession(sessionId, session);
+          }
+        } else if (
+          event.type === 'user/message'
+          && event.data?.source?.kind === 'paseo-rewind'
+          && this.#canTrackUsageState(session, sessionId)
+        ) {
+          const prev = this.lastUsageState.get(sessionId) ?? {};
+          this.lastUsageState.set(sessionId, { ...prev, rewoundSinceUsage: true });
+          this.#rememberUsageSession(sessionId, session);
         }
         // Register a child before forwarding its first event, so Paseo has the
         // parent edge by the time the event lands and never misattributes it.
@@ -957,17 +972,15 @@ export class PaseoHarnessServer {
           this.observeCatalogChild(session, event);
           // A catalog fact changes the tree below this session; cached listings
           // for its ancestors must miss rather than answer the old shape.
-          const parentId = String(session.id);
           this.subagentCatalogGenerations.set(
-            parentId,
-            (this.subagentCatalogGenerations.get(parentId) ?? 0) + 1,
+            sessionId,
+            (this.subagentCatalogGenerations.get(sessionId) ?? 0) + 1,
           );
         }
         // `job/registered` is appended by DSH's jobs registry to the session log,
         // so it reaches the bridge as an ordinary event; absorbing it here is
         // what gives a later `job_output` read an exact call-id join.
         this.observeJobRegistration(session, event);
-        const sessionId = String(session.id);
         // A prompt-issued message has now reached the surface: it is a normal
         // conversation row from here on, so a rewind must resolve it through
         // `planRewind` instead of the pending-message shortcut.
@@ -1405,6 +1418,8 @@ export class PaseoHarnessServer {
       // same id) and die here with the route row.
       this.callDescriptions.delete(key);
       this.jobRegistrations.delete(key);
+      this.lastUsageState.delete(key);
+      this.lastUsageSessions.delete(key);
       this.closedSessions.delete(key);
     };
 
@@ -1630,16 +1645,16 @@ export class PaseoHarnessServer {
       if (!this.llmFibers.has(provider)) {
         let load = this.llmFiberLoads.get(provider);
         if (load === undefined) {
-          load = (async () => {
+          const pending = (async () => {
             const mod = await import(adapter);
             const fiber = await this.ctx.plugin(mod);
             this.llmFibers.set(provider, fiber);
             return fiber;
-          })();
-          this.llmFiberLoads.set(provider, load);
-          load.finally(() => {
-            if (this.llmFiberLoads.get(provider) === load) this.llmFiberLoads.delete(provider);
+          })().finally(() => {
+            if (this.llmFiberLoads.get(provider) === pending) this.llmFiberLoads.delete(provider);
           });
+          this.llmFiberLoads.set(provider, pending);
+          load = pending;
         }
         await load;
       }
@@ -2992,18 +3007,9 @@ export class PaseoHarnessServer {
           parentSessionId: String(row.parentId),
           ...(row.mode === undefined ? {} : { mode: row.mode }),
           ...(row.label === undefined ? {} : { label: row.label }),
-          // DSH 0.2.2-rc.2+ (`dsh-subagent`'s `SubagentDescendantListEntry`):
-          // `name` is the child's name, unique among its siblings, recorded by
-          // the creator's v3 `subagent/catalog` event. It stays in this reply for
-          // the **team roster**: the plugin builds the newer generation's member
-          // names from it, exactly as DSH's own subagent catalog panel does
-          // (`entry.name ?? entry.id`). It is deliberately not used for a child
-          // row's title — that row is label-only since the 2026-11-15 revert
-          // (`docs/FIELD-NOTES.md` 102), so the `path` this listing also carries
-          // has no consumer and is not sent. Absent on historical entries and on
-          // DSH builds that predate names; the roster then falls back to the
-          // session id, never to `label` (a creation label is a description,
-          // not an identity).
+          // Team roster identity: `path` disambiguates same-name members across
+          // branches; historical entries without it fall back to `name` then
+          // `sessionId`, while `label` stays a description for the child row.
           ...(typeof row.name === 'string' && row.name !== '' ? { name: row.name } : {}),
           ...(typeof row.path === 'string' && row.path !== '' ? { path: row.path } : {}),
           ...(typeof row.depth === 'number' && Number.isSafeInteger(row.depth) ? { depth: row.depth } : {}),
@@ -3587,7 +3593,13 @@ export class PaseoHarnessServer {
     // share. It is required rather than defaulted to `exec`: a fallback object
     // comparison would only exist to make synthetic fixtures work, and a fixture
     // should carry the token instead of production carrying a branch for it.
-    const ticket = { identity: exec.token, release: undefined, root: String(root.id) };
+    const ticket = {
+      identity: exec.token,
+      release: undefined,
+      root: String(root.id),
+      observeWrites: exec.name === 'apply_patch',
+      observedPaths: undefined,
+    };
     this.fileMutationTickets.set(key, ticket);
     try {
       ticket.release = await this.fileMutationGate.enter(String(root.id), exec.signal);
@@ -3644,14 +3656,26 @@ export class PaseoHarnessServer {
 
   /**
    * Record a confirmed filesystem write emitted by DSH's `fs/observed` event
-   * for an active file mutation execution.
+   * on the active admitted `apply_patch` file mutation ticket.
+   *
+   * `fs/observed` also fires for ordinary reads (`read`) and other editing tools
+   * whose commit paths never consult observed paths; attaching the Set lazily to
+   * the `apply_patch` ticket guarantees it is released with the ticket on commit,
+   * cancel, or session close while preserving partial-success evidence.
    *
    * @param {{processPath?: unknown, displayPath?: unknown}} target
-   * @param {{token?: unknown}} exec
+   * @param {{name?: string, callId?: unknown, token?: unknown, agent?: {session?: object}}} exec
    */
   recordObservedFsMutation(target, exec) {
+    if (exec?.name !== 'apply_patch') return;
     const token = exec?.token;
     if (token === undefined || token === null) return;
+    const session = exec?.agent?.session;
+    if (session === undefined || exec.callId === undefined) return;
+    const ticket = this.fileMutationTickets.get(snapshotOwnerKey(session, String(exec.callId)));
+    if (ticket === undefined || ticket.identity !== token || ticket.release === undefined || !ticket.observeWrites) {
+      return;
+    }
     const fsService = this.ctx.get('fs');
     let path;
     if (typeof fsService?.processPath === 'function') {
@@ -3669,12 +3693,8 @@ export class PaseoHarnessServer {
           : undefined;
     }
     if (path === undefined) return;
-    let bucket = this.observedWritePaths.get(token);
-    if (bucket === undefined) {
-      bucket = new Set();
-      this.observedWritePaths.set(token, bucket);
-    }
-    bucket.add(path);
+    ticket.observedPaths ??= new Set();
+    ticket.observedPaths.add(path);
   }
 
   /** Resolve a local tool path via DSH's `fs.resolve` when available, else symlink-aware fallback. */
@@ -3893,13 +3913,19 @@ export class PaseoHarnessServer {
    * @param {{isError?: boolean, code?: unknown, error?: {code?: unknown}, value?: unknown}} [result]
    */
   async commitFileTool(exec, result) {
-    const observed = exec?.token !== undefined ? this.observedWritePaths.get(exec.token) : undefined;
-    if (exec?.token !== undefined) this.observedWritePaths.delete(exec.token);
     try {
       const session = exec?.agent?.session;
       if (session === undefined || exec?.callId === undefined) return;
       const callId = String(exec.callId);
       const key = snapshotOwnerKey(session, callId);
+      const ticket = this.fileMutationTickets.get(key);
+      const observed = exec.name === 'apply_patch'
+        && ticket !== undefined
+        && ticket.identity === exec.token
+        && ticket.observeWrites
+        ? ticket.observedPaths
+        : undefined;
+      if (observed !== undefined) ticket.observedPaths = undefined;
       const record = this.snapshotOwners.get(key);
       if (record === undefined) return;
       this.snapshotOwners.delete(key);
@@ -4027,7 +4053,6 @@ export class PaseoHarnessServer {
    * @param {{callId?: unknown, token?: unknown, agent?: {session?: object}}} exec
    */
   dropFileTool(exec) {
-    if (exec?.token !== undefined) this.observedWritePaths.delete(exec.token);
     try {
       const session = exec?.agent?.session;
       if (session === undefined || exec?.callId === undefined) return;
@@ -5174,6 +5199,12 @@ export class PaseoHarnessServer {
       }
     }
     this.controls.clear();
+    for (const [key, ticket] of [...this.fileMutationTickets]) {
+      this.fileMutationTickets.delete(key);
+      ticket.release?.();
+    }
+    this.lastUsageState.clear();
+    this.lastUsageSessions.clear();
     // Every provider's adapter fiber, not just the last one: with a per-provider
     // map a process that initialized two routes has two loaded adapters, and
     // disposing only the newest leaked the other for the life of the process.
@@ -5861,20 +5892,63 @@ export class PaseoHarnessServer {
     }
   }
 
+  /** Mark a closed/disposed `Session` object so its late events cannot mutate `lastUsageState`. */
+  #retireSessionObject(session) {
+    if (session !== undefined && session !== null && typeof session === 'object') {
+      this.retiredSessions.add(session);
+    }
+  }
+
+  /** Record the open `Session` object for `sessionId` when it changes, so close can retire it. */
+  #rememberUsageSession(sessionId, session) {
+    if (typeof session !== 'object') return;
+    if (this.lastUsageSessions.get(sessionId)?.deref() !== session) {
+      this.lastUsageSessions.set(sessionId, new WeakRef(session));
+    }
+  }
+
+  /**
+   * Whether a usage/rewind `session/event` may update {@link lastUsageState}
+   * for `sessionId`.
+   *
+   * `lastUsageState` is bounded by `#trimSessionRouteTables`, so unrouted or
+   * already-closed/evicted sessions must not create orphan entries, and late
+   * events from a retired `Session` object cannot overwrite a same-id fast
+   * reopen either before or after the new agent is created.
+   *
+   * @param {object} session
+   * @param {string} sessionId
+   * @returns {boolean}
+   */
+  #canTrackUsageState(session, sessionId) {
+    if (typeof session === 'object' && this.retiredSessions.has(session)) return false;
+    const live = this.sessions.get(sessionId);
+    if (live !== undefined) return live.handle?.agent?.session === session;
+    if (this.closedSessions.has(sessionId) || this.teardowns.has(sessionId)) return false;
+    return this.sessionRoutes.has(sessionId) || this.sessionCreations.has(sessionId);
+  }
+
   /**
    * Drop every per-session entry this bridge keeps for one session id.
    *
    * The single list of "what a close must clear", used by `closeSession`
    * for the session and every descendant,
    * so the two cannot drift apart: a table added to the server but not here
-   * survives a close and leaves `owns()` true forever. The four tables that are
-   * deliberately kept across a close (`sessionCwd`, `sessionRoutes`,
-   * `initializedSessions`, `sessionTitles`) do NOT appear here — see
-   * `closeSession`'s doc.
+   * survives a close and leaves `owns()` true forever. Route-lifetime tables
+   * kept across a close for fast reopen/replay (`sessionCwd`, `sessionRoutes`,
+   * `initializedSessions`, `sessionTitles`, `sessionIdentity`,
+   * `callDescriptions`, `jobRegistrations`, plus `lastUsageState` for routed
+   * sessions) are bounded and evicted together in `#trimSessionRouteTables` —
+   * see `closeSession`'s doc.
    *
    * @param {string} sessionId
    */
   #forgetSessionState(sessionId) {
+    this.#retireSessionObject(this.sessions.get(sessionId)?.handle?.agent?.session);
+    this.#retireSessionObject(this.ctx.agents?.get?.(sessionId)?.session);
+    const lastRef = this.lastUsageSessions.get(sessionId);
+    this.lastUsageSessions.delete(sessionId);
+    this.#retireSessionObject(lastRef?.deref());
     this.systemPromptDisposers.get(sessionId)?.();
     this.systemPromptDisposers.delete(sessionId);
     this.sessionSystemPrompts.delete(sessionId);
@@ -5902,6 +5976,14 @@ export class PaseoHarnessServer {
     // are evicted with the session route tables instead
     // (`#trimSessionRouteTables`, same 500-session bound).
     this.toolDescriptions.delete(sessionId);
+    // Usage state for a routed session outlives `session/close` so a same-id
+    // fast reopen (refresh or rewind) preserves the last priced route and
+    // unpriced rewind flag, and is evicted with the route row in
+    // `#trimSessionRouteTables`. An unrouted session (such as a child or direct
+    // live session) has no route row to drive eviction, so drop it on close.
+    if (!this.sessionRoutes.has(sessionId)) {
+      this.lastUsageState.delete(sessionId);
+    }
     // A rewind in flight for this session will finish on its own; dropping the
     // marker only stops a later rewind from being refused on behalf of a session
     // that is already gone. (The `finally` in `revert` deletes it again, safely.)
@@ -6020,6 +6102,10 @@ export class PaseoHarnessServer {
       if (this.sessionCreations.get(sessionId) === creation) {
         this.systemPromptDisposers.get(sessionId)?.();
         this.systemPromptDisposers.delete(sessionId);
+        if (!this.sessionRoutes.has(sessionId) && !this.sessions.has(sessionId)) {
+          this.lastUsageState.delete(sessionId);
+          this.lastUsageSessions.delete(sessionId);
+        }
       }
       throw error;
     } finally {
@@ -6234,6 +6320,7 @@ export class PaseoHarnessServer {
       this.sessions.set(sessionId, rec);
       return rec;
     } catch (error) {
+      this.#retireSessionObject(handle?.agent?.session);
       try {
         control.dispose?.();
       } catch (failure) {

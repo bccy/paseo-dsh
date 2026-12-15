@@ -9,24 +9,27 @@ DSH 给 Lead 会话一个团队：任务板，加上（旧版）队员名单或�
 | DSH | 包 | `agentTeam` wire 视图 | 队员来源 |
 |---|---|---|---|
 | ≤ 0.2.1 | `dsh-experimental-agent-team` | `{members, tasks, failure?}` | 投影自带名单（Lead + teammates） |
-| 0.2.2-rc.2+ | `dsh-agent-team` | `{enabled, tasks, failure?}` | **不在投影里**：包自己的投影注释写明「Current subagents are supplied separately by the existing `subagentCatalog` projection」（`lib/types/projection.d.ts`，`teamProjectionDefinition`）。插件取 Lead 的**可继续直接子代理**（`mode === "continuable"`、`parentSessionId === Lead`），名字取 `name`，没有名字的历史条目退回 session id；`label` 只作 description |
+| 0.2.2-rc.2+ | `dsh-agent-team` | `{enabled, tasks, failure?}` | **不在投影里**：包自己的投影注释写明「Current subagents are supplied separately by the existing `subagentCatalog` projection」（`lib/types/projection.d.ts`，`teamProjectionDefinition`）。插件在 DSH `listDescendants` 的 `continuable` 后代基础上，按桥侧 `#archivedClassifier` 补充过滤已归档条目（`archived !== true`），名字优先取 `path`，缺 `path` 时兼容兜底回退 `name`、再回退 session id；`label` 只作 description |
 
 `shared/team.ts` 用**两个 strict 分支的 union**（`teamProjectionSchema`）解析这两代：既是旧又是新的混合形状、
 或第三种形状，都是带 Zod 原因的 `rpc_failed`，不会被「剥掉未知键」后当成成功。解析后归一化成
 `{enabled, members, tasks, failure?}`（旧代 `enabled` 恒为 true，因为旧投影只在有团队时存在）。
 
-成员语义依据（rc.3）：`dsh-client-ui-agent-team` 的 `TeamBoard.tsx` 只画任务板（`if (!team?.enabled) return null`），
-成员面板是共享的 `subagentCatalog`；`dsh-tool-subagent-control/src/list-agents.ts` 只把 `mode === 'continuable'`
-的行当作可消息成员（one-shot 被省略），名字用 `path`；子代理目录面板用 `entry.name ?? entry.id`
-（`dsh-client-ui-subagent/src/client/SubagentHeaderLineage.tsx` 的 `entryName`）。一步嵌套的子代理（`path` 含 `/`）
-不在 Lead 的成员名单里，它们出现在各自父级的目录层级。
+成员语义依据（DSH 0.3.0-rc.2）：`dsh-client-ui-agent-team` 的 `TeamBoard.tsx` 只画任务板（未启用时 `teamActivities` 返回空数组 `[]`、不渲染任务项），
+成员目录由 `subagentCatalog` 独立提供；DSH 侧 `dsh-agent-team` 的 `TeamTaskBoard.resolveAssignee`
+（`lib/types/task-board.js`）经 `subagents.listDescendants(root.id)` 在整棵子代理树中过滤
+`kind !== 'diagnostic' && mode === 'continuable'` 的后代，并在 `member.path` 存在时写入 `ownerName`。
+因此多级嵌套的可继续后代（`path` 含 `/`）同样属于团队成员，不同分支下的同名成员凭完整 `path` 区分并与
+`TeamTaskView.ownerName` 对齐，`one-shot` 与非 `continuable` 条目则被排除。归档过滤并非 `resolveAssignee` 内建，
+而是本桥 `#archivedClassifier` 在 `paseo/subagents` 中标记 `archived: true`（含归档父级下的后代）并由插件服务端补充排除；
+若无名祖先或旧桥/历史数据导致条目缺少 `path`，插件按 `name ?? sessionId` 作兼容兜底。
 
 ## 数据源
 
 | 数据 | 来源 | 持久 |
 |---|---|---|
 | 任务板、failure、`enabled` | DSH 的 `agentTeam` session projection，经桥已有的 `paseo/projections {sessionId, keys:["agentTeam"]}` 冷读 | 是（只写在 Lead 会话日志里） |
-| 旧代名单 / 新代成员 | 旧代：投影自带；新代：桥的 `paseo/subagents`（DSH 的 `subagents.listDescendants`，插件只读、不登记边、不重放孤儿帧）。**只在看板可画时才读**：`enabled === true` 且有任务；否则 `members: []`，不发这次调用——桥侧每次都要 `persistence.list()` 遍历全部持久会话 header（2026-11-14 第二轮） | 是 |
+| 旧代名单 / 新代成员 | 旧代：投影自带；新代：桥的 `paseo/subagents`（DSH 的 `subagents.listDescendants`，插件只读、不登记边、不重放孤儿帧）。**只在看板可画时才读**：`enabled === true` 且有任务；否则 `members: []`，不发这次调用——避免无看板会话承担周期性目录读取开销（现为带缓存的 `listDescendants` + 懒读祖先，见 FIELD-NOTES 109） | 是 |
 | 成员是否在跑（`running`） | 插件服务端自己：队员 = 本进程托管的同 id 子会话，且已收到过它的 live 帧 | 否（运行时） |
 
 - **订阅** `team.snapshot {agentId}`，事件就是完整快照 `{available, team, error?}`（`shared/team.ts` 的 `defineSubscription`）。
@@ -51,8 +54,8 @@ DSH 给 Lead 会话一个团队：任务板，加上（旧版）队员名单或�
 ## pill
 
 - **可见**：`enabled === true` **且** `tasks.length > 0`——有任务就显示，没任务一律不显示。rc.3 的 `enabled: false`
-  （用户在这个会话里关掉了团队）**即使还有历史任务也不显示**：DSH 自己的任务板对 `enabled: false` 就是
-  `return null`（`dsh-client-ui-agent-team` 的 `TeamBoard.tsx`），任务与开关在新代是两份独立持久状态，
+  （用户在这个会话里关掉了团队）**即使还有历史任务也不显示**：DSH 自己的任务板对 `enabled: false` 直接返回
+  空数组 `[]`、不渲染任务项（`dsh-client-ui-agent-team` 的 `TeamBoard.tsx`），任务与开关在新代是两份独立持久状态，
   所以关掉团队不会删任务。旧代没有这个开关，归一化后恒为 true。2026-11-06 用户决策：起了队员但没建任务时不亮 pill（此时面板只会写「N 名成员 / 暂无共享任务」）；队员数不再参与判断，无看板（`null`）也不显示。**全部任务 `completed` 后只再显示一次，只有点开并关闭面板后才隐藏；不点开时发送新消息不会隐藏**（照 goal 的 seen 机制，UI-v7）：面板关闭（经 `seen-close-gate` 确认）算看过，全部完成后 agent 从 idle 变 running（用户发了下一条消息）**不算**看过；签名 `teamAllDoneKey`（tasks 按 id 排序的 `id:revision`）变化（新增任务 / revision 变化）会重新显示一次。`seen` **存在 agent 的插件元数据里**（键 `dsh.teamSeen`，值就是 `teamAllDoneKey`，见 `shared/pill-metadata.ts` 与 `client/seen-metadata.ts`，2026-11-08 起、2026-11-11 换到元数据）：每次**确认关闭**把该 agent 的签名写一次（`paseo.agents.ref(agentId).setMetadata`），读随 agent 目录快照到达——注册 pill 之前就已知，所以不需要「读完前不推送」；app / 插件 reload、daemon 重启后已看过的全完成看板仍隐藏，不会先闪一下；写失败一条 console 且本会话仍隐藏（只 console 一次、不阻塞 pill）。原来的宿主插件设置文档（`team-pill-seen`、64 条上限、`invalid` 文档 `reset` 修复、跨端写冲突合并）随 0.16 端口删除。**移除 pill（agent 离开 / 无权限 / 终态）只清内存态，已落盘的签名保留**（2026-11-09）：签名只命中用户关过的那块全完成看板，抹掉它只会让重连 / 重试 / 终态恢复后重显示一次；新任务或新 revision 是新签名、照常显示。注意 `task-N` 是 journal 内计数器，同一个签名集合理论上可被 rewind 或重建的看板重新铸出（这一风险在「不移除」的路径上同样存在，旧的 `forget` 只覆盖移除这一条支路）。
   - **「面板关闭」必须是确认过的关闭**（2026-11-06 真机 bug 修复）：宿主打开 popover 时会把内容**重挂载一次**——`AnchoredSurface` 的 `FloatingSurface` 带 `key={placed ? "placed" : "measuring"}`（Paseo 0.15.0 `packages/app/src/components/ui/menu/menu-overlay.tsx:350`，注释在 :265 明说「Remounting on placement…」），先离屏测量再换 key 正式定位。所以 `unmount` 本身不是「用户关了面板」。规则是 `createSeenCloseGate`（`client/seen-close-gate.ts`，与目标 pill 共用，窗口 `SEEN_CLOSE_CONFIRM_MS` = 250ms）：卸载后 250ms 内又挂载 → 取消，不记 seen；卸载后一直没回来 → 记 seen。修复前的实现把任何卸载都当关闭，用户一点开、宿主测量完重挂载，seen 立刻写入 → pill 当场消失、任务板面板根本没显示出来。
   - 顺带：`present()` 只在 `visible` / `label` / `title` / `icon` 真变化时才 `registration.update`（`client/agent-subscriptions` 里的 `publishIfChanged` 已对**相同答案**去重；这里补的是「看板变了、按钮状态没变」仍会推一次 `update` 的情况，白让宿主重建按钮与 popover 页面）。
@@ -119,7 +122,7 @@ DSH 给 Lead 会话一个团队：任务板，加上（旧版）队员名单或�
 
 ## 检查
 
-见 [HARNESS.md](./HARNESS.md)「团队（team）链」：`team-server-check`（假桥；**两代形状 + 投影缺失 + 目录读失败**
+见 [HARNESS.md](./HARNESS.md)「团队（team）链」：`team-server-check`（假桥；**两代形状 + 未归档可继续后代/多级路径/同名不同分支与归档/one-shot 过滤 + 投影缺失 + 目录读失败**
 的用例都在里面）、`team-pill-check`（纯规则，含 `enabled: false` 可见性）、`team-popover-render-check`（jsdom 渲染），
 以及 `tool-call-check` / `locale-check` 的团队段（`locale-check` 的拒句漂移扫描会检查装的哪一代包）。
 

@@ -1,15 +1,12 @@
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import {
   SYSTEM_ACCOUNT_ID,
   UNATTRIBUTED_ACCOUNT_ID,
   type WeeklyPoolEstimate,
   type WeeklyWindow,
 } from "../../shared/antigravity/contracts";
-import { resolvePricingKey } from "../../shared/antigravity/pricing-defaults";
 import { DAILY_HISTORY_DAYS } from "../../shared/usage";
 import {
   CALENDAR_BIN_RANGES as RANGES,
@@ -20,11 +17,19 @@ import {
 import { REAL_CLI_DIR, SHARED_CLI_DIRS, dataDir } from "./paths";
 import type { AccountHistory } from "./accountHistory";
 import { normalizeEmail } from "./activeEmail";
-import { decode, int, message, seconds, text } from "./protobuf";
+import {
+  ConversationDbCache,
+  WalSnapshotBusyError,
+  conversationFileSignature,
+  loadSqlite,
+  openUsageDatabase,
+  type ParsedConversationFile,
+  type SqliteModule,
+} from "./conversationDb";
 import { readTranscriptHead } from "./transcriptHead";
 import { estimateWeeklyPools, resolveWeeklyQuotaWindow, type EstimateCallInput } from "./weeklyQuota";
 
-export { buildCalendarBins };
+export { buildCalendarBins, WalSnapshotBusyError, openUsageDatabase };
 
 /** Tolerance for clock skew between Paseo's turn.before timestamp and agy's step start timestamp. */
 const TURN_START_SKEW_MS = 2_000;
@@ -74,8 +79,21 @@ interface CallRecord extends Generation {
   workspaceName?: string | null;
 }
 
+export interface ConversationTelemetryEntry {
+  conversationId: string;
+  isSubagent: boolean;
+  subagentSpawnAt?: number;
+  snapshot: ParsedConversationFile;
+}
+
+export interface TelemetryIndexSnapshot {
+  conversations: readonly ConversationTelemetryEntry[];
+  parentById: ReadonlyMap<string, string>;
+}
+
 interface CollectedSnapshot {
   records: CallRecord[];
+  conversations: ConversationTelemetryEntry[];
   parentById: Map<string, string>;
 }
 
@@ -208,98 +226,8 @@ export interface UsageStatsReaderOptions {
   beforeRead?: () => Promise<void>;
   /** Injectable wall clock for tests (defaults to `Date.now`). */
   now?: () => number;
-}
-
-interface FileCache {
-  ino: number;
-  size: number;
-  conversationId: string;
-  signature: string;
-  generations: Generation[];
-  stepStarts: ReadonlyMap<string, number>;
-  fallback: number;
-}
-
-type SqliteModule = typeof import("node:sqlite");
-let sqlite: Promise<SqliteModule | null> | null = null;
-
-function loadSqlite(): Promise<SqliteModule | null> {
-  sqlite ??= import("node:sqlite").catch(() => null);
-  return sqlite;
-}
-
-const WAL_SNAPSHOT_RETRY_DELAYS_MS = [5, 15, 30, 60] as const;
-
-export class WalSnapshotBusyError extends Error {
-  constructor(message = "Conversation changed during WAL snapshot") {
-    super(message);
-    this.name = "WalSnapshotBusyError";
-  }
-}
-
-function isEnoent(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "ENOENT");
-}
-
-function sameFileStat(a: fsSync.Stats, b: fsSync.Stats): boolean {
-  return a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
-}
-
-/** An immutable main file never creates sidecars. Replay an outstanding WAL only in a private copy. */
-export async function openUsageDatabase(module: SqliteModule, file: string) {
-  const wal = file + "-wal";
-  for (let attempt = 0; attempt <= WAL_SNAPSHOT_RETRY_DELAYS_MS.length; attempt += 1) {
-    const walStat = fsSync.statSync(wal, { throwIfNoEntry: false });
-    if (!walStat || walStat.size === 0) {
-      const uri = pathToFileURL(file);
-      uri.search = "mode=ro&immutable=1";
-      const db = new module.DatabaseSync(uri.href, { readOnly: true });
-      return { db, close: () => db.close() };
-    }
-    const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "agy-usage-"));
-    let keepDir = false;
-    let snapshotBusy = false;
-    try {
-      const copy = path.join(dir, "usage.db");
-      const before = fsSync.statSync(file);
-      fsSync.copyFileSync(file, copy, fsSync.constants.COPYFILE_FICLONE);
-      try {
-        fsSync.copyFileSync(wal, copy + "-wal", fsSync.constants.COPYFILE_FICLONE);
-      } catch (error) {
-        if (isEnoent(error)) {
-          snapshotBusy = true;
-        } else {
-          throw error;
-        }
-      }
-      if (!snapshotBusy) {
-        const after = fsSync.statSync(file);
-        const afterWal = fsSync.statSync(wal, { throwIfNoEntry: false });
-        if (!afterWal || !sameFileStat(before, after) || !sameFileStat(walStat, afterWal)) {
-          snapshotBusy = true;
-        } else {
-          const db = new module.DatabaseSync(copy, { readOnly: true });
-          keepDir = true;
-          return {
-            db,
-            close: () => {
-              try {
-                db.close();
-              } finally {
-                fsSync.rmSync(dir, { recursive: true, force: true });
-              }
-            },
-          };
-        }
-      }
-    } finally {
-      if (!keepDir) fsSync.rmSync(dir, { recursive: true, force: true });
-    }
-    const delayMs = WAL_SNAPSHOT_RETRY_DELAYS_MS[attempt];
-    if (delayMs === undefined) break;
-    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
-  }
-  throw new WalSnapshotBusyError();
+  /** Optional shared SQLite conversation snapshot cache (shared with sibling telemetry readers). */
+  dbCache?: ConversationDbCache;
 }
 
 async function mapConcurrent<T, R>(
@@ -318,26 +246,6 @@ async function mapConcurrent<T, R>(
   });
   await Promise.all(workers);
   return results;
-}
-
-function readStepTimestamps(db: InstanceType<SqliteModule["DatabaseSync"]>): ReadonlyMap<string, number> {
-  const started = new Map<string, number>();
-  let statement;
-  try {
-    statement = db.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx");
-  } catch (error) {
-    if (error instanceof Error && /no such table: steps/i.test(error.message)) return started;
-    throw error;
-  }
-  const rows = typeof statement.iterate === "function" ? statement.iterate() : statement.all();
-  for (const { idx, metadata } of rows) {
-    const meta = metadata instanceof Uint8Array ? decode(metadata) : null;
-    if (!meta) throw new Error(`Invalid step metadata at idx ${idx}`);
-    const id = text(message(meta, [9]), 7);
-    const at = seconds(message(meta, [1]));
-    if (id && at > 0) started.set(id, at * 1000);
-  }
-  return started;
 }
 
 export interface ConversationMeta {
@@ -471,32 +379,6 @@ export async function readConversationMeta(
   }
 }
 
-function parseGeneration(data: Uint8Array): Generation | null {
-  const root = decode(data);
-  const request = message(root, [1]);
-  const usage = message(request, [4]);
-  if (!usage) return null;
-  const input = int(usage, 2);
-  const output = int(usage, 3);
-  const cached = int(usage, 5);
-  if (input + output + cached === 0) return null;
-  const modelId = text(request, 19)?.trim() || text(message(root, [3]), 28)?.trim() || null;
-  const rawLabel =
-    text(request, 21) ?? text(message(root, [3]), 28) ?? text(request, 19) ?? "Unknown model";
-  const label = rawLabel.trim() || "Unknown model";
-  return {
-    responseId: text(usage, 7),
-    modelId,
-    label,
-    pricingKey: resolvePricingKey(modelId, label),
-    input,
-    cached,
-    output,
-    firstToken: seconds(message(request, [11])),
-    generation: seconds(message(request, [12])),
-  };
-}
-
 function emptyTotals(): AntigravityUsageTotals {
   return {
     requests: 0,
@@ -556,7 +438,7 @@ export class UsageStatsReader {
   private readonly beforeRead?: () => Promise<void>;
   private readonly now: () => number;
 
-  private readonly files = new Map<string, FileCache>();
+  private readonly dbCache: ConversationDbCache;
   private readonly subagentFlags = new Map<string, LineageCacheEntry>();
   private readonly swarmMemberCache = new Map<string, { mtimeMs: number; size: number; members: string[] }>();
   /** Span-based per-conversation account attribution with reorder watermark. */
@@ -580,6 +462,7 @@ export class UsageStatsReader {
     this.getAccountQuota = options?.getAccountQuota;
     this.beforeRead = options?.beforeRead;
     this.now = options?.now ?? Date.now;
+    this.dbCache = options?.dbCache ?? new ConversationDbCache(MAX_CACHED_FILES);
   }
 
   private attributionFile(): string {
@@ -863,56 +746,9 @@ export class UsageStatsReader {
   private async readFile(
     file: string,
     conversationId: string,
-    signature: string,
-    stat: fsSync.Stats,
-  ): Promise<FileCache | null> {
-    const module = await loadSqlite();
-    if (!module) return null;
-    const previous = this.files.get(file);
-    let opened: { db: InstanceType<SqliteModule["DatabaseSync"]>; close: () => void } | null = null;
-    try {
-      opened = await openUsageDatabase(module, file);
-      const db = opened.db;
-      // One read transaction keeps `gen_metadata` and `steps` mutually consistent.
-      db.exec("BEGIN");
-      const generations: Generation[] = [];
-      const statement = db.prepare("SELECT data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx");
-      const rows = typeof statement.iterate === "function" ? statement.iterate() : statement.all();
-      for (const { data } of rows) {
-        if (!(data instanceof Uint8Array)) throw new Error("Invalid generation data");
-        const generation = parseGeneration(data);
-        if (generation) generations.push(generation);
-      }
-      const stepStarts = readStepTimestamps(db);
-      const next: FileCache = {
-        ino: stat.ino,
-        size: stat.size,
-        conversationId,
-        signature,
-        generations,
-        stepStarts,
-        fallback: stat.birthtimeMs || stat.mtimeMs,
-      };
-      this.files.delete(file);
-      this.files.set(file, next);
-      while (this.files.size > MAX_CACHED_FILES) {
-        const oldest = this.files.keys().next().value;
-        if (oldest) this.files.delete(oldest);
-        else break;
-      }
-      return next;
-    } catch (error) {
-      if (!(error instanceof WalSnapshotBusyError)) {
-        console.error(`dsh-paseo/antigravity: could not read usage from ${path.basename(file)}`, error);
-      }
-      return previous && previous.ino === stat.ino && previous.size <= stat.size ? previous : null;
-    } finally {
-      try {
-        opened?.close();
-      } catch {
-        // Already closed.
-      }
-    }
+    preStat?: { stat: fsSync.Stats; wal: fsSync.Stats | null },
+  ): Promise<ParsedConversationFile | null> {
+    return this.dbCache.read(file, conversationId, preStat ? { preStat } : undefined);
   }
 
   private async collect(): Promise<CollectedSnapshot> {
@@ -924,7 +760,7 @@ export class UsageStatsReader {
       fs.readdir(brainRoot).catch(() => [] as string[]),
     ]);
     const names = rawNames.filter((name) => /^[0-9a-f-]{36}\.db$/i.test(name));
-    if (names.length === 0) return { records: [], parentById: new Map() };
+    if (names.length === 0) return { records: [], conversations: [], parentById: new Map() };
     const brainExists = new Set(rawBrainDirs);
     const conversationIds = names.map((name) => name.slice(0, -3));
     const metaByConv = await readConversationMeta(conversationIds, this.cliDir);
@@ -936,31 +772,31 @@ export class UsageStatsReader {
         fs.stat(file).catch(() => null),
         fs.stat(`${file}-wal`).catch(() => null),
       ]);
-      if (!stat) return null;
+      if (!stat?.isFile()) return null;
       return {
         conversationId,
         file,
         stat,
-        signature: `${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.ino ?? 0}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`,
+        wal,
+        signature: conversationFileSignature(stat, wal),
       };
     });
 
     const parentById = new Map<string, string>();
     const lineageById = new Map<string, { isSubagent: boolean; parentId: string | null }>();
-    const caches: Array<{ conversationId: string; cache: FileCache }> = [];
+    const caches: Array<{ conversationId: string; cache: ParsedConversationFile }> = [];
     const seen = new Set<string>();
     let dbReads = 0;
     for (const entry of statEntries) {
       if (!entry) continue;
-      const { conversationId, file, stat, signature } = entry;
-      seen.add(file);
-      let cache = this.files.get(file);
-      if (!cache || cache.signature !== signature) {
+      const { conversationId, file, stat, wal, signature } = entry;
+      seen.add(path.resolve(file));
+      if (!this.dbCache.hasSignature(file, signature)) {
         // Yield to the event loop between SQLite reads so a stats query never starves agent turns.
         if (dbReads > 0) await new Promise<void>((resolve) => setImmediate(resolve));
         dbReads += 1;
-        cache = (await this.readFile(file, conversationId, signature, stat)) ?? undefined;
       }
+      const cache = await this.readFile(file, conversationId, { stat, wal });
       if (!cache) continue;
       caches.push({ conversationId, cache });
     }
@@ -998,26 +834,41 @@ export class UsageStatsReader {
     }
 
     const records: CallRecord[] = [];
+    const conversations: ConversationTelemetryEntry[] = [];
     for (const { conversationId, cache } of caches) {
       const lineage = lineageById.get(conversationId);
       const isSubagent = lineage?.isSubagent === true;
       const meta = metaByConv.get(conversationId);
       // Earliest step timestamp for a subagent/worker, used when an async child finishes after the parent's turn.
       let subagentSpawnAt: number | undefined;
-      if (isSubagent && cache.stepStarts.size > 0) {
+      if (isSubagent && cache.steps.started.size > 0) {
         let earliest = Infinity;
-        for (const ts of cache.stepStarts.values()) {
+        for (const ts of cache.steps.started.values()) {
           if (ts < earliest) earliest = ts;
         }
         if (Number.isFinite(earliest)) subagentSpawnAt = earliest;
       }
-      // A call whose step is missing takes the time of the call before it.
-      let last = cache.fallback;
-      for (const generation of cache.generations) {
-        const at = (generation.responseId && cache.stepStarts.get(generation.responseId)) || last;
-        last = at;
+      conversations.push({
+        conversationId,
+        isSubagent,
+        subagentSpawnAt,
+        snapshot: cache,
+      });
+      // Reuse single-source timestamps computed in conversationDb; include only usage-bearing calls.
+      for (let i = 0; i < cache.generations.length; i += 1) {
+        const generation = cache.generations[i]!;
+        if (!generation.hasUsage) continue;
+        const at = cache.generationTimes[i]!;
         records.push({
-          ...generation,
+          responseId: generation.responseId,
+          modelId: generation.modelId,
+          label: generation.label,
+          pricingKey: generation.pricingKey,
+          input: generation.input,
+          cached: generation.cached,
+          output: generation.output,
+          firstToken: generation.firstTokenSeconds,
+          generation: generation.generationSeconds,
           at,
           conversationId,
           isSubagent,
@@ -1027,17 +878,11 @@ export class UsageStatsReader {
         });
       }
     }
-    for (const file of this.files.keys()) {
-      if (!seen.has(file)) {
-        const removed = this.files.get(file);
-        if (removed) {
-          this.subagentFlags.delete(removed.conversationId);
-          this.swarmMemberCache.delete(removed.conversationId);
-        }
-        this.files.delete(file);
-      }
+    for (const removed of this.dbCache.pruneDirectory(dir, seen)) {
+      this.subagentFlags.delete(removed.conversationId);
+      this.swarmMemberCache.delete(removed.conversationId);
     }
-    return { records, parentById };
+    return { records, conversations, parentById };
   }
 
   private snapshot(): Promise<CollectedSnapshot> {
@@ -1080,18 +925,14 @@ export class UsageStatsReader {
     );
   }
 
-  /** Resolves the configured CLI root directory (exposed for sibling read-only telemetry readers). */
-  cliDirectory(): string {
-    return this.cliDir;
-  }
-
   /** Resolves the account identity for one conversation call timestamp. */
   resolveAccountFor(
     conversationId: string,
     at: number,
     parentById: ReadonlyMap<string, string> = new Map(),
+    fallbackAt?: number,
   ): string | null {
-    return this.accountForConversationCall(conversationId, at, parentById);
+    return this.accountForConversationCall(conversationId, at, parentById, fallbackAt);
   }
 
   /** Resolves a UI account filter value into the internal attribution identity. */
@@ -1103,6 +944,17 @@ export class UsageStatsReader {
   async parentMap(): Promise<ReadonlyMap<string, string>> {
     const { parentById } = await this.snapshot();
     return parentById;
+  }
+
+  /**
+   * Returns all scanned conversation snapshots (including error-only / zero-usage conversations)
+   * with lineage metadata so model-health queries reuse the exact same SQLite read pass.
+   */
+  async telemetrySnapshot(): Promise<TelemetryIndexSnapshot> {
+    await this.beforeRead?.().catch(() => undefined);
+    this.history?.refresh();
+    const { conversations, parentById } = await this.snapshot();
+    return { conversations, parentById };
   }
 
   /** Normalized per-call records across all local Antigravity conversation databases. */
@@ -1163,25 +1015,30 @@ export class UsageStatsReader {
   ): Promise<{ cost: number | null; pricedRequests: number; unpricedRequests: number } | null> {
     const dir = path.join(this.cliDir, SHARED_CLI_DIRS[0]);
     const file = path.join(dir, `${conversationId}.db`);
-    const [stat, wal] = await Promise.all([
-      fs.stat(file).catch(() => null),
-      fs.stat(`${file}-wal`).catch(() => null),
-    ]);
-    if (!stat?.isFile()) return null;
-    const signature = `${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.ino ?? 0}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`;
-    let cache = this.files.get(file);
-    if (!cache || cache.signature !== signature) {
-      cache = (await this.readFile(file, conversationId, signature, stat)) ?? undefined;
-    }
+    const cache = await this.readFile(file, conversationId);
     if (!cache) return null;
     let cost = 0;
     let pricedRequests = 0;
     let unpricedRequests = 0;
-    let last = cache.fallback;
-    for (const generation of cache.generations) {
-      const at = (generation.responseId && cache.stepStarts.get(generation.responseId)) || last;
-      last = at;
-      const priced = priceGeneration(pricer, generation, at);
+    for (let i = 0; i < cache.generations.length; i += 1) {
+      const generation = cache.generations[i]!;
+      if (!generation.hasUsage) continue;
+      const at = cache.generationTimes[i]!;
+      const priced = priceGeneration(
+        pricer,
+        {
+          responseId: generation.responseId,
+          modelId: generation.modelId,
+          label: generation.label,
+          pricingKey: generation.pricingKey,
+          input: generation.input,
+          cached: generation.cached,
+          output: generation.output,
+          firstToken: generation.firstTokenSeconds,
+          generation: generation.generationSeconds,
+        },
+        at,
+      );
       if (priced?.priced) {
         cost += priced.cost;
         pricedRequests += 1;

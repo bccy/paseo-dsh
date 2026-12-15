@@ -199,6 +199,7 @@ function makeSession(overrides = {}) {
     modes: overrides.modes ?? MODES_BUILD_PLAN,
     models: overrides.models ?? MODELS,
     thinkingOptions: [],
+    metrics: overrides.metrics ?? false,
     subsession: overrides.subsession ?? false,
     ...(overrides.agentId === undefined ? {} : { agentId: overrides.agentId }),
     emit: (event) => events.push(event),
@@ -664,6 +665,351 @@ const promptInput = (text) => ({
     });
     set.onStatus('idle', 'stats-stale-window');
     await session.close();
+  }
+
+  // -------------------------------------------------------------------------
+  // 9. retry and same-step usage accounting match DSH token-meter live & replay.
+  // -------------------------------------------------------------------------
+  console.log('retry and same-step usage accounting match DSH token-meter live and on replay');
+  {
+    const { historyEvents } = await import('../dsh-bridge/lib/image-host-path.js');
+    const metricVal = (metrics, label) => metrics?.find((entry) => entry.label === label)?.value;
+    const textChunk = (time, text) => ({ type: 'chunk', time, chunk: { type: 'text-delta', text } });
+    const usageChunk = (time, usage) => ({ type: 'chunk', time, chunk: { type: 'usage', usage } });
+
+    const runLiveAndReplay = async (tag, rows, { emitDeltaOnMessage = true } = {}) => {
+      const live = makeSession({ sessionId: `usage-live-${tag}`, metrics: true });
+      await live.session.open();
+      const set = live.handlers();
+      set.onStatus('running', live.session.id);
+      for (const row of rows) {
+        if (emitDeltaOnMessage && row.type === 'assistant/message') {
+          emitDelta(set, row.data.turn ?? 1, row.data.step ?? 1);
+        }
+        emitEvent(set, row);
+      }
+      set.onStatus('idle', live.session.id);
+      const liveSessionMetrics = live.events.filter((e) => e.type === 'session.metrics').at(-1)?.metrics;
+      const liveTurnMetrics = live.events.filter((e) => e.type === 'session.turn' && e.state === 'completed').at(-1)?.metrics;
+      const liveUsage = live.events.filter((e) => e.type === 'session.usage').at(-1)?.usage;
+      const liveStats = latestStatsRow(live.events)?.item?.data;
+      await live.session.close();
+
+      const projected = historyEvents({ get() {} }, rows);
+      const replay = makeSession({ sessionId: `usage-replay-${tag}`, metrics: true });
+      replay.transport.history = async () => ({ available: true, events: projected });
+      await replay.session.open();
+      await replay.session.replayHistory();
+      const replaySessionMetrics = replay.events.filter((e) => e.type === 'session.metrics').at(-1)?.metrics;
+      const replayTurnMetrics = replay.events.filter((e) => e.type === 'session.turn' && e.state === 'completed').at(-1)?.metrics;
+      await replay.session.close();
+
+      return { liveSessionMetrics, liveTurnMetrics, liveUsage, liveStats, replaySessionMetrics, replayTurnMetrics, projected };
+    };
+
+    const base = Date.now() - 5_000;
+    const attemptUsage = { inputTokens: 100, outputTokens: 8, cacheReadTokens: 12, totalTokens: 120 };
+    const finalUsage = { inputTokens: 40, outputTokens: 10, totalTokens: 50 };
+
+    // 9a. Retried step (`llm/retry-started` between attempt and final message): 120 + 50 = 170, 1 step.
+    const retriedRows = [
+      { type: 'turn/start', seq: 0, time: base, data: { turn: 1 } },
+      { type: 'step/start', seq: 1, time: base, data: { turn: 1, step: 1 } },
+      {
+        type: 'assistant/attempt',
+        seq: 2,
+        time: base + 100,
+        data: {
+          turn: 1,
+          step: 1,
+          stream: [
+            textChunk(base + 50, 'partial'),
+            usageChunk(base + 80, { inputTokens: 10, outputTokens: 1 }),
+            usageChunk(base + 100, attemptUsage),
+          ],
+        },
+      },
+      { type: 'llm/retry', seq: 3, time: base + 105, data: { turn: 1, step: 1, retryId: 'r1', retry: 1 } },
+      { type: 'llm/retry-started', seq: 4, time: base + 110, data: { turn: 1, step: 1, retryId: 'r1', retry: 1 } },
+      {
+        type: 'assistant/message',
+        seq: 5,
+        time: base + 300,
+        data: {
+          turn: 1,
+          step: 1,
+          message: { role: 'assistant', id: 'a1', source: { provider: 'fixture', model: 'alpha' }, content: [{ type: 'text', text: 'OK' }] },
+          stream: [textChunk(base + 150, 'OK'), usageChunk(base + 300, finalUsage)],
+          usage: finalUsage,
+        },
+      },
+      { type: 'turn/end', seq: 6, time: base + 320, data: { turn: 1, reason: { kind: 'completed' } } },
+    ];
+    const retried = await runLiveAndReplay('retried', retriedRows);
+    check('retried step accumulates attempt + final usage live and on replay without duplicating step count', () => {
+      assert.equal(retried.liveStats?.sessionTokens, 170);
+      assert.equal(retried.liveStats?.steps, 1);
+      assert.equal(metricVal(retried.liveSessionMetrics, 'Tokens'), '140 ↑ · 18 ↓');
+      assert.equal(metricVal(retried.replaySessionMetrics, 'Tokens'), '140 ↑ · 18 ↓');
+      assert.equal(metricVal(retried.liveTurnMetrics, 'Tokens'), '140 ↑ · 18 ↓');
+      assert.equal(metricVal(retried.replayTurnMetrics, 'Tokens'), '140 ↑ · 18 ↓');
+      assert.equal(metricVal(retried.liveTurnMetrics, 'Steps'), undefined);
+      assert.equal(metricVal(retried.replayTurnMetrics, 'Steps'), undefined);
+    });
+
+    // 9b. Same-step replacement (no `llm/retry-started`, or mismatched step): final replaces attempt -> 50.
+    const replacedRows = retriedRows.filter((r) => r.type !== 'llm/retry' && r.type !== 'llm/retry-started');
+    const replaced = await runLiveAndReplay('replaced', replacedRows);
+    check('same-step update without llm/retry-started replaces previous attempt usage', () => {
+      assert.equal(replaced.liveStats?.sessionTokens, 50);
+      assert.equal(metricVal(replaced.liveSessionMetrics, 'Tokens'), '40 ↑ · 10 ↓');
+      assert.equal(metricVal(replaced.replaySessionMetrics, 'Tokens'), '40 ↑ · 10 ↓');
+      assert.equal(metricVal(replaced.liveTurnMetrics, 'Tokens'), '40 ↑ · 10 ↓');
+      assert.equal(metricVal(replaced.replayTurnMetrics, 'Tokens'), '40 ↑ · 10 ↓');
+    });
+
+    const mismatchedRetryRows = retriedRows.map((r) =>
+      r.type === 'llm/retry-started' ? { ...r, data: { ...r.data, step: 2 } } : r,
+    );
+    const mismatched = await runLiveAndReplay('mismatched-retry', mismatchedRetryRows);
+    check('mismatched llm/retry-started does not split the active step slot', () => {
+      assert.equal(mismatched.liveStats?.sessionTokens, 50);
+      assert.equal(metricVal(mismatched.liveSessionMetrics, 'Tokens'), '40 ↑ · 10 ↓');
+      assert.equal(metricVal(mismatched.replaySessionMetrics, 'Tokens'), '40 ↑ · 10 ↓');
+    });
+
+    // 9c. Multiple retries + no-usage attempt + stream-only usage fallback on assistant/message.
+    const multiRetryRows = [
+      { type: 'turn/start', seq: 0, time: base, data: { turn: 1 } },
+      {
+        type: 'assistant/attempt',
+        seq: 1,
+        time: base + 100,
+        data: { turn: 1, step: 1, stream: [usageChunk(base + 100, { inputTokens: 100, outputTokens: 10 })] },
+      },
+      { type: 'llm/retry-started', seq: 2, time: base + 120, data: { turn: 1, step: 1, retryId: 'r1', retry: 1 } },
+      {
+        type: 'assistant/attempt',
+        seq: 3,
+        time: base + 150,
+        data: { turn: 1, step: 1, stream: [textChunk(base + 140, 'no usage')] },
+      },
+      { type: 'llm/retry-started', seq: 4, time: base + 180, data: { turn: 1, step: 1, retryId: 'r1', retry: 2 } },
+      {
+        type: 'assistant/attempt',
+        seq: 5,
+        time: base + 220,
+        data: { turn: 1, step: 1, usage: { inputTokens: 60, outputTokens: 5 } }, // legacy top-level usage on attempt
+      },
+      { type: 'llm/retry-started', seq: 6, time: base + 250, data: { turn: 1, step: 1, retryId: 'r1', retry: 3 } },
+      {
+        type: 'assistant/message',
+        seq: 7,
+        time: base + 400,
+        data: {
+          turn: 1,
+          step: 1,
+          message: { role: 'assistant', id: 'a-multi', content: [{ type: 'text', text: 'finally ok' }] },
+          stream: [textChunk(base + 300, 'finally ok'), usageChunk(base + 400, { inputTokens: 40, outputTokens: 15 })],
+        },
+      },
+      { type: 'turn/end', seq: 8, time: base + 420, data: { turn: 1, reason: { kind: 'completed' } } },
+    ];
+    const multi = await runLiveAndReplay('multi-retry', multiRetryRows);
+    check('multiple retries, no-usage attempt, legacy attempt usage and message stream fallback agree live and on replay', () => {
+      assert.equal(multi.liveStats?.sessionTokens, 230);
+      assert.equal(multi.liveStats?.steps, 1);
+      assert.equal(multi.liveStats?.inputTokens, 40);
+      assert.equal(multi.liveStats?.outputTokens, 15);
+      assert.equal(multi.liveUsage?.inputTokens, 40);
+      assert.equal(multi.liveUsage?.outputTokens, 15);
+      assert.equal(metricVal(multi.liveSessionMetrics, 'Tokens'), '200 ↑ · 30 ↓');
+      assert.equal(metricVal(multi.replaySessionMetrics, 'Tokens'), '200 ↑ · 30 ↓');
+      assert.equal(metricVal(multi.liveTurnMetrics, 'Tokens'), '200 ↑ · 30 ↓');
+      assert.equal(metricVal(multi.replayTurnMetrics, 'Tokens'), '200 ↑ · 30 ↓');
+    });
+
+    // 9d. Zero-usage same-step replacement clears previous attempt tokens live and on replay.
+    const zeroReplaceRows = [
+      { type: 'turn/start', seq: 0, time: base, data: { turn: 1 } },
+      {
+        type: 'assistant/attempt',
+        seq: 1,
+        time: base + 100,
+        data: { turn: 1, step: 1, stream: [usageChunk(base + 100, attemptUsage)] },
+      },
+      {
+        type: 'assistant/message',
+        seq: 2,
+        time: base + 200,
+        data: {
+          turn: 1,
+          step: 1,
+          message: { role: 'assistant', id: 'a-zero', content: [{ type: 'text', text: 'zero' }] },
+          stream: [textChunk(base + 150, 'zero')],
+          usage: { inputTokens: 0, outputTokens: 0 },
+        },
+      },
+      { type: 'turn/end', seq: 3, time: base + 220, data: { turn: 1, reason: { kind: 'completed' } } },
+    ];
+    const zeroReplaced = await runLiveAndReplay('zero-replace', zeroReplaceRows);
+    check('same-step zero-usage message replaces previous attempt tokens to zero live and on replay', () => {
+      assert.equal(zeroReplaced.liveStats?.sessionTokens, undefined);
+      assert.equal(metricVal(zeroReplaced.liveSessionMetrics, 'Tokens'), undefined);
+      assert.equal(metricVal(zeroReplaced.replaySessionMetrics, 'Tokens'), undefined);
+      assert.equal(metricVal(zeroReplaced.liveTurnMetrics, 'Tokens'), undefined);
+      assert.equal(metricVal(zeroReplaced.replayTurnMetrics, 'Tokens'), undefined);
+    });
+
+    // 9e. Legacy unkeyed assistant messages (missing turn/step) accumulate independently without overwriting.
+    const unkeyedRows = [
+      { type: 'turn/start', seq: 0, time: base, data: { turn: 1 } },
+      {
+        type: 'assistant/message',
+        seq: 1,
+        time: base + 100,
+        data: { message: { role: 'assistant', id: 'u1', content: [{ type: 'text', text: 'one' }] }, usage: { inputTokens: 20, outputTokens: 5 } },
+      },
+      {
+        type: 'assistant/message',
+        seq: 2,
+        time: base + 200,
+        data: { message: { role: 'assistant', id: 'u2', content: [{ type: 'text', text: 'two' }] }, usage: { inputTokens: 30, outputTokens: 7 } },
+      },
+      { type: 'turn/end', seq: 3, time: base + 220, data: { turn: 1, reason: { kind: 'completed' } } },
+    ];
+    const unkeyed = await runLiveAndReplay('unkeyed', unkeyedRows);
+    check('legacy assistant messages missing turn/step accumulate independently live and on replay', () => {
+      assert.equal(unkeyed.liveStats?.sessionTokens, 62);
+      assert.equal(metricVal(unkeyed.liveSessionMetrics, 'Tokens'), '50 ↑ · 12 ↓');
+      assert.equal(metricVal(unkeyed.replaySessionMetrics, 'Tokens'), '50 ↑ · 12 ↓');
+    });
+
+    // 9f. Failed attempt only (no assistant/message) still reports session.metrics live and on replay.
+    const attemptOnlyRows = [
+      { type: 'turn/start', seq: 0, time: base, data: { turn: 1 } },
+      {
+        type: 'assistant/attempt',
+        seq: 1,
+        time: base + 100,
+        data: { turn: 1, step: 1, stream: [usageChunk(base + 100, attemptUsage)] },
+      },
+      { type: 'turn/end', seq: 2, time: base + 120, data: { turn: 1, reason: { kind: 'error', error: { message: 'boom' } } } },
+    ];
+    const attemptOnly = await runLiveAndReplay('attempt-only', attemptOnlyRows, { emitDeltaOnMessage: false });
+    check('attempt-only failed turn still updates session.metrics live and on replay with 0 steps', () => {
+      assert.equal(metricVal(attemptOnly.liveSessionMetrics, 'Tokens'), '100 ↑ · 8 ↓');
+      assert.equal(metricVal(attemptOnly.replaySessionMetrics, 'Tokens'), '100 ↑ · 8 ↓');
+      assert.equal(metricVal(attemptOnly.liveSessionMetrics, 'Steps'), undefined);
+      assert.equal(metricVal(attemptOnly.replaySessionMetrics, 'Steps'), undefined);
+    });
+
+    // 9g. Interleaved unkeyed legacy usage preserves active keyed slot for both replacement and zero-clear;
+    // malformed usage (negative, fractional, non-safe integer) never pollutes or zeros out valid usage.
+    const interleavedReplaceRows = [
+      { type: 'turn/start', seq: 0, time: base, data: { turn: 1 } },
+      { type: 'assistant/attempt', seq: 1, time: base + 100, data: { turn: 1, step: 1, stream: [usageChunk(base + 100, attemptUsage)] } },
+      { type: 'assistant/message', seq: 2, time: base + 150, data: { message: { role: 'assistant', id: 'u-mid', content: [{ type: 'text', text: 'legacy' }] }, usage: { inputTokens: 25, outputTokens: 5 } } },
+      // Malformed same-step attempt must NOT pollute or zero out the active (1, 1) slot.
+      { type: 'assistant/attempt', seq: 3, time: base + 170, data: { turn: 1, step: 1, stream: [usageChunk(base + 170, { inputTokens: -1, outputTokens: 0 })] } },
+      { type: 'assistant/attempt', seq: 4, time: base + 180, data: { turn: 1, step: 1, stream: [usageChunk(base + 180, { inputTokens: 1.5, outputTokens: 2 })] } },
+      { type: 'assistant/attempt', seq: 5, time: base + 190, data: { turn: 1, step: 1, stream: [usageChunk(base + 190, { inputTokens: Number.MAX_SAFE_INTEGER + 2, outputTokens: 2 })] } },
+      { type: 'assistant/message', seq: 6, time: base + 220, data: { turn: 1, step: 1, message: { role: 'assistant', id: 'a-keyed', content: [{ type: 'text', text: 'ok' }] }, usage: finalUsage } },
+      { type: 'turn/end', seq: 7, time: base + 240, data: { turn: 1, reason: { kind: 'completed' } } },
+    ];
+    const interleavedReplace = await runLiveAndReplay('interleaved-replace', interleavedReplaceRows);
+    check('interleaved unkeyed row preserves keyed slot and malformed samples never pollute valid usage', () => {
+      assert.equal(interleavedReplace.liveStats?.sessionTokens, 80);
+      assert.equal(metricVal(interleavedReplace.liveSessionMetrics, 'Tokens'), '65 ↑ · 15 ↓');
+      assert.equal(metricVal(interleavedReplace.replaySessionMetrics, 'Tokens'), '65 ↑ · 15 ↓');
+    });
+
+    const interleavedZeroRows = [
+      { type: 'turn/start', seq: 0, time: base, data: { turn: 1 } },
+      { type: 'assistant/attempt', seq: 1, time: base + 100, data: { turn: 1, step: 1, stream: [usageChunk(base + 100, attemptUsage)] } },
+      { type: 'assistant/message', seq: 2, time: base + 150, data: { message: { role: 'assistant', id: 'u-mid', content: [{ type: 'text', text: 'legacy' }] }, usage: { inputTokens: 25, outputTokens: 5 } } },
+      { type: 'assistant/message', seq: 3, time: base + 220, data: { turn: 1, step: 1, message: { role: 'assistant', id: 'a-zero', content: [{ type: 'text', text: 'zero' }] }, usage: { inputTokens: 0, outputTokens: 0 } } },
+      { type: 'turn/end', seq: 4, time: base + 240, data: { turn: 1, reason: { kind: 'completed' } } },
+    ];
+    const interleavedZero = await runLiveAndReplay('interleaved-zero', interleavedZeroRows);
+    check('interleaved unkeyed row survives same-step zero-replacement of surrounding keyed slot', () => {
+      assert.equal(interleavedZero.liveStats?.sessionTokens, 30);
+      assert.equal(metricVal(interleavedZero.liveSessionMetrics, 'Tokens'), '25 ↑ · 5 ↓');
+      assert.equal(metricVal(interleavedZero.replaySessionMetrics, 'Tokens'), '25 ↑ · 5 ↓');
+    });
+
+    // 9h. Live llm/retry-started clears matching #streamStats so a retry without a new
+    // timed text delta cannot borrow the abandoned attempt's startedAt/firstTokenAt.
+    const { LOCALE, metricsLabels } = require(path.join(compiled, 'server/locale.js'));
+    const L = metricsLabels(LOCALE);
+
+    // Case 1: old delta -> matching retry-started -> no new timed delta on second attempt -> no stats row, no TTFT/Model time.
+    {
+      const s = makeSession({ sessionId: 'retry-clear-stream-stats', metrics: true });
+      await s.session.open();
+      const set = s.handlers();
+      set.onStatus('running', s.session.id);
+      const t0 = Date.now() - 2_000;
+      emitEvent(set, { type: ASSISTANT_DELTA_EVENT, data: { turn: 1, step: 1, startedAt: t0, firstTextAt: t0 + 80 } });
+      emitEvent(set, { type: 'assistant/attempt', time: t0 + 200, data: { turn: 1, step: 1, stream: [usageChunk(t0 + 200, attemptUsage)] } });
+      emitEvent(set, { type: 'llm/retry-started', time: t0 + 500, data: { turn: 1, step: 1, retryId: 'r1', retry: 1 } });
+      // Second attempt only produced reasoning/tool (no firstTextAt delta) and settled.
+      emitEvent(set, { type: ASSISTANT_DELTA_EVENT, data: { turn: 1, step: 1, startedAt: t0 + 500 } });
+      emitAssistant(set, 1, 1, { time: t0 + 900, stream: timedStream(t0 + 600) });
+      emitTurnEnd(set, 1, 'completed');
+      set.onStatus('idle', s.session.id);
+      const turnMetrics = s.events.filter((e) => e.type === 'session.turn' && e.state === 'completed').at(-1)?.metrics;
+      check('matching llm/retry-started clears prior #streamStats when next attempt has no timed delta', () => {
+        assert.equal(statsRows(s.events).length, 0);
+        assert.equal(metricVal(turnMetrics, L.ttft), undefined);
+        assert.equal(metricVal(turnMetrics, L.modelTime), undefined);
+      });
+      await s.session.close();
+    }
+
+    // Case 2: mismatched llm/retry-started preserves #streamStats for the active step.
+    {
+      const s = makeSession({ sessionId: 'retry-mismatch-stream-stats', metrics: true });
+      await s.session.open();
+      const set = s.handlers();
+      set.onStatus('running', s.session.id);
+      const t0 = Date.now() - 2_000;
+      emitEvent(set, { type: ASSISTANT_DELTA_EVENT, data: { turn: 1, step: 1, startedAt: t0, firstTextAt: t0 + 80 } });
+      emitEvent(set, { type: 'llm/retry-started', time: t0 + 200, data: { turn: 1, step: 2, retryId: 'r-other', retry: 1 } });
+      emitAssistant(set, 1, 1, { time: t0 + 500, stream: timedStream(t0 + 80) });
+      emitTurnEnd(set, 1, 'completed');
+      set.onStatus('idle', s.session.id);
+      const row = latestStatsRow(s.events);
+      const turnMetrics = s.events.filter((e) => e.type === 'session.turn' && e.state === 'completed').at(-1)?.metrics;
+      check('mismatched llm/retry-started keeps the active step #streamStats intact', () => {
+        assert.equal(row?.item?.data?.firstTokenMs, 80);
+        assert.equal(metricVal(turnMetrics, L.modelTime), '0.5s');
+      });
+      await s.session.close();
+    }
+
+    // Case 3: normal second attempt with its own timed delta uses the new window, not the first attempt's.
+    {
+      const s = makeSession({ sessionId: 'retry-new-window-stream-stats', metrics: true });
+      await s.session.open();
+      const set = s.handlers();
+      set.onStatus('running', s.session.id);
+      const t0 = Date.now() - 4_000;
+      emitEvent(set, { type: ASSISTANT_DELTA_EVENT, data: { turn: 1, step: 1, startedAt: t0, firstTextAt: t0 + 500 } });
+      emitEvent(set, { type: 'assistant/attempt', time: t0 + 800, data: { turn: 1, step: 1, stream: [usageChunk(t0 + 800, attemptUsage)] } });
+      emitEvent(set, { type: 'llm/retry-started', time: t0 + 2_000, data: { turn: 1, step: 1, retryId: 'r2', retry: 1 } });
+      emitEvent(set, { type: ASSISTANT_DELTA_EVENT, data: { turn: 1, step: 1, startedAt: t0 + 2_000, firstTextAt: t0 + 2_120 } });
+      emitAssistant(set, 1, 1, { time: t0 + 2_600, stream: timedStream(t0 + 2_120) });
+      emitTurnEnd(set, 1, 'completed');
+      set.onStatus('idle', s.session.id);
+      const row = latestStatsRow(s.events);
+      const turnMetrics = s.events.filter((e) => e.type === 'session.turn' && e.state === 'completed').at(-1)?.metrics;
+      check('second attempt with its own timed delta reports the new firstTokenMs and modelTime', () => {
+        assert.equal(row?.item?.data?.firstTokenMs, 120);
+        assert.equal(metricVal(turnMetrics, L.modelTime), '0.6s');
+      });
+      await s.session.close();
+    }
   }
 
   console.log(`\n  ${passed}/${passed + failed} passed`);

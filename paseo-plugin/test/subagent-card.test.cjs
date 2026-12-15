@@ -2221,3 +2221,145 @@ test("DshSession flushes deferred updates on mid-stream turn/end and discards th
     );
   }
 });
+
+test("DshChildSession live and replayed telemetry agree on stream-only usage while preserving step dedup and inherited prefix filtering", async () => {
+  const { historyEvents } = await import("../../dsh-bridge/lib/image-host-path.js");
+  const streamUsage = (time, outputTokens) => ({ type: "chunk", time, chunk: { type: "usage", usage: { inputTokens: 10, outputTokens } } });
+  const inheritedPrefix = [
+    {
+      type: "assistant/message",
+      seq: 0,
+      time: 500,
+      data: { turn: 0, step: 1, stream: [streamUsage(500, 9999)], message: { content: [{ type: "text", text: "parent" }] } },
+    },
+  ];
+  const ownEvents = [
+    { type: "turn/start", seq: 1, time: 1000, data: { turn: 1 } },
+    {
+      type: "assistant/message",
+      seq: 2,
+      time: 1200,
+      data: { turn: 1, step: 1, stream: [streamUsage(1100, 5), streamUsage(1200, 25)], message: { content: [{ type: "text", text: "first" }] } },
+    },
+    // Same-step replacement overwrites step 1 outputTokens (25 -> 40) without bumping step count.
+    {
+      type: "assistant/message",
+      seq: 3,
+      time: 1300,
+      data: { turn: 1, step: 1, stream: [streamUsage(1300, 40)], message: { content: [{ type: "text", text: "first-final" }] } },
+    },
+    {
+      type: "assistant/message",
+      seq: 4,
+      time: 1500,
+      data: { turn: 1, step: 2, usage: { inputTokens: 20, outputTokens: 60 }, message: { content: [{ type: "text", text: "done" }] } },
+    },
+    { type: "turn/end", seq: 5, time: 1600, data: { turn: 1, reason: { kind: "completed" } } },
+  ];
+
+  const makeChild = (id, emitted) =>
+    new DshChildSession({
+      providerId: `root:sub:${id}`,
+      nativeId: id,
+      emit(event) { emitted.push(event); },
+      log() {},
+      closed: () => false,
+    });
+
+  const liveEmitted = [];
+  const live = makeChild("child-live", liveEmitted);
+  for (const event of [
+    ...ownEvents,
+    // Assistant message without usage (neither top-level nor stream) must not emit session.usage.
+    { type: "assistant/message", seq: 6, time: 1650, data: { turn: 1, step: 3, stream: [], message: { content: [{ type: "text", text: "no-usage" }] } } },
+  ]) {
+    live.event(event);
+  }
+  const liveUsageEvents = liveEmitted.filter((event) => event.type === "session.usage");
+  assert.deepEqual(
+    liveUsageEvents.map((event) => ({ inputTokens: event.usage.inputTokens, outputTokens: event.usage.outputTokens })),
+    [
+      { inputTokens: 10, outputTokens: 25 },
+      { inputTokens: 10, outputTokens: 40 },
+      { inputTokens: 20, outputTokens: 60 },
+    ],
+  );
+
+  const projected = historyEvents({ get() {} }, [...inheritedPrefix, ...ownEvents]);
+  const replayedEmitted = [];
+  const replayed = makeChild("child-replayed", replayedEmitted);
+  replayed.replay(projected, 1);
+  assert.equal(replayedEmitted.filter((event) => event.type === "session.usage").length, 0);
+
+  const extracted = extractSubagentTelemetryFromEvents(projected, 1);
+  assert.equal(live.telemetry().steps, 3);
+  assert.equal(live.telemetry().outputTokens, 100);
+  assert.equal(replayed.telemetry().steps, 2);
+  assert.equal(replayed.telemetry().outputTokens, 100);
+  assert.equal(extracted.steps, 2);
+  assert.equal(extracted.outputTokens, 100);
+});
+
+test("subagent telemetry rejects malformed usage and treats omitted outputTokens as unobserved across live, replay, and extract", async () => {
+  const { historyEvents } = await import("../../dsh-bridge/lib/image-host-path.js");
+  const msg = (seq, step, usage, inStream = false) => ({
+    type: "assistant/message",
+    seq,
+    time: 1000 + seq * 100,
+    data: {
+      turn: 1,
+      step,
+      ...(inStream
+        ? { stream: [{ type: "chunk", time: 1000 + seq * 100, chunk: { type: "usage", usage } }] }
+        : { usage }),
+      message: { content: [{ type: "text", text: `s${seq}` }] },
+    },
+  });
+  const inheritedPrefix = [msg(0, 1, { inputTokens: 10, outputTokens: 999 })];
+  const ownEvents = [
+    { type: "turn/start", seq: 1, time: 1050, data: { turn: 1 } },
+    // Valid step 1 baseline (outputTokens = 18) followed by malformed same-step updates
+    // and a valid input-only update (omitted outputTokens -> unobserved): all must keep 18.
+    msg(2, 1, { inputTokens: 10, outputTokens: 18 }, true),
+    msg(3, 1, { inputTokens: -1, outputTokens: 85 }),
+    msg(4, 1, { inputTokens: 10, outputTokens: 7.7 }),
+    msg(5, 1, { inputTokens: 10, cacheReadTokens: -2, outputTokens: 85 }),
+    msg(6, 1, { inputTokens: 10, cacheWriteTokens: 1.5, outputTokens: 85 }),
+    msg(7, 1, { inputTokens: Number.MAX_SAFE_INTEGER + 2, outputTokens: 85 }),
+    msg(8, 1, { inputTokens: 10, outputTokens: Number.MAX_SAFE_INTEGER + 2 }),
+    msg(9, 1, { inputTokens: 100 }),
+    { type: "turn/end", seq: 10, time: 2000, data: { turn: 1, reason: { kind: "completed" } } },
+  ];
+
+  const makeChild = (id, emitted) =>
+    new DshChildSession({
+      providerId: `root:sub:${id}`,
+      nativeId: id,
+      emit(event) { emitted.push(event); },
+      log() {},
+      closed: () => false,
+    });
+
+  const liveEmitted = [];
+  const live = makeChild("child-malformed-live", liveEmitted);
+  for (const event of ownEvents) live.event(event);
+  // Only the two valid usage records (seq 2 and seq 9) emit session.usage.
+  assert.deepEqual(
+    liveEmitted.filter((e) => e.type === "session.usage").map((e) => e.usage),
+    [{ inputTokens: 10, outputTokens: 18 }, { inputTokens: 100 }],
+  );
+
+  const projected = historyEvents({ get() {} }, [...inheritedPrefix, ...ownEvents]);
+  const replayedEmitted = [];
+  const replayed = makeChild("child-malformed-replay", replayedEmitted);
+  replayed.replay(projected, 1);
+  assert.equal(replayedEmitted.filter((e) => e.type === "session.usage").length, 0);
+
+  const extracted = extractSubagentTelemetryFromEvents(projected, 1);
+  const extractedRaw = extractSubagentTelemetryFromEvents([...inheritedPrefix, ...ownEvents], 1);
+
+  for (const snapshot of [live.telemetry(), replayed.telemetry(), extracted, extractedRaw]) {
+    assert.equal(snapshot.steps, 1);
+    assert.equal(snapshot.outputTokens, 18);
+  }
+});

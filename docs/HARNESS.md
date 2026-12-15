@@ -1,8 +1,61 @@
 # harness 离线检查清单
 
-从 [AGENTS.md](../AGENTS.md)「改完怎么验证」拆出来的逐脚本说明：每个检查断言什么、**动了哪里必跑**。
-拆出去是因为 AGENTS.md 会作为工作区指令整份注入 DSH 会话，而 DSH 的工作区指令总预算是 64 KiB，
-超出时会整份丢弃更外层的 `~/.dsh/AGENTS.md`（FIELD-NOTES 第 77 条）。往这里加条目不占那份预算。
+按改动的路径、功能名或脚本名检索本页，确认必跑项和判据。通用约束见 [AGENTS.md](../AGENTS.md)。
+逐脚本说明集中维护在这里，避免每轮注入长清单。FIELD-NOTES 第 77 条记录的是旧版行为。
+DSH `0.3.0-rc.2` 的指令渲染器分别计算全局与项目预算，实际限额由 `maxBytes` 决定。
+
+## 插件验证顺序
+
+改动 `paseo-plugin/server/*.ts` 或升级 DSH 时，从仓库根目录开始。先确认 `DSH_HOME`、
+`DSH_BINARY` 指向预期环境。改过 `dsh-bridge/` 先按项目规则生成内嵌桥。
+插件加载会将内嵌桥写到所用 profile，过期副本会让验证跑在旧代码上。
+下面以 `.dbg` 为本次专用构建目录，并行任务换用各自的空目录。任一步失败先修复再继续。
+
+```bash
+node harness/bridge-assets-check.mjs
+node -e "require('./harness/plugin-build.cjs').buildPlugin({ dir: '.dbg', quiet: false })"
+cp harness/plugin-check.cjs paseo-plugin/.dbg/
+cd paseo-plugin/.dbg
+node plugin-check.cjs --self-test
+node plugin-check.cjs
+cd ../..
+```
+
+构建器会复制 `server/*.mjs` 等运行资产并标记 CommonJS。`--self-test` 只验证加载和图片块翻译，
+下一条命令须用真实 DSH 跑模型回合，检查能力、事件形状和失败语义，消耗 token。
+验证完只清理本次构建目录。改判据时另跑 `node harness/harness-gates-check.mjs`。
+子会话、插话、MCP 注入、助手流式、图片等假桥检查由下方离线入口统一编译运行。
+
+- `plugin-check`、`route-test`、`tools`、`stream-probe` 和 `rewind-e2e`、`rewind-merge-e2e` 默认用
+  `harness/isolated-dsh-home.cjs` 创建一次性克隆。凭据通过链接使用。显式设置的 `DSH_HOME`
+  会直接使用，只有获准操作真实 profile 时才传 `--allow-real-profile`。启动时核对实际模式。
+- `catalog.mjs`、`probe.mjs` 会使用实际选择的 profile，先核对目标。真实 daemon 验证单独执行，
+  见 [撤回验证](REWIND.md#验证)。用 `turnId` 过滤或在阶段切换时清空事件，避免旧回合误命中。
+- 若叠加 `dsh-web-app` 后 Plan 消失，检查 `dsh --profile <name> --dump-config` 中的 `plan-mode`。
+  确认该行被禁用且需要恢复时，在该 profile 的 `cordis.patch.yml` 末尾按 id 覆盖
+  `- id: plan-mode`，下一行缩进设置 `disabled: false`，保留原 `config.section`。
+  复核合并结果和 `paseo/catalog` 的 `planMode`。
+
+## DSH 升级顺序
+
+只跟目标稳定线。先读 `deepseek-ai/deepseek-harness` 对应版本的 release notes，按
+`harness/dsh-api-contract-check.mjs` 的依赖清单在临时目录用 `npm pack` 对比相关包 `lib/`。
+重点检查提示词变量、插件 schema、工具 API、异步就绪时机以及契约脚本未覆盖的内部服务。
+评估影响后选择对应回归项。下面各步按顺序执行，必需检查失败时先处理失败。
+
+1. 备份配置并记录可回退的安装来源、版本和进程。用 `dsh --version`、`npm ls -g --depth=0`
+   和 `node paseo-plugin/bin/paseo-dsh.mjs doctor` 保存基线，核对终端与 daemon 使用的路径。
+2. 在授权范围内通过原安装渠道升级。npm 全局安装使用 `npm install -g @deepseek-ai/dsh@<version>`，
+   将占位符替换为核对过的目标版本。
+3. 依次运行 `node harness/dsh-api-contract-check.mjs`、`node harness/bridge-assets-check.mjs`、
+   `node paseo-plugin/bin/paseo-dsh.mjs doctor`。版本判定见 `paseo-plugin/server/doctor-core.mjs`
+   的 `isSupportedDshVersion`，包含预发布版本比较和支持线检查。
+4. 接上方[插件验证顺序](#插件验证顺序)的构建、自测和真实回合。`doctor` 只能确认安装条件，
+   仍要验证回合及相关模型目录。按改动补跑 `harness/plugin-build-check.mjs`、`harness/frame-reader-check.mjs`、
+   `harness/transport-frame-check.mjs`、`harness/mcp-http-check.mjs`、`harness/mcp-stdio-check.mjs` 等。
+5. 确认受影响会话已持久化、可接受中断且重启在授权内，再执行 `paseo daemon restart`。
+   重启后核对实际 Web 端口、worker 和 DSH 进程的可执行路径与启动时间（`ps -o lstart= -p <pid>`），
+   确认新进程已加载目标版本。
 
 ## 统一 portable CI（宿主 ≥ 0.19.0，测试 SDK 见 `paseo-plugin/package.json` `devDependencies`）
 
@@ -51,7 +104,7 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
 以下专项使用本机安装的包，单列于 portable CI 之外。替换 `HOME` 时先设置
 `DSH_INSTALL_DIR`、`DSH_PACKAGES_DIR` 和 `PASEO_CLI_ROOT` 指向原安装目录。
 
-- `node harness/bridge-creation-check.mjs` 使用真实 DSH 工厂和注册表验证预设恢复、创建与关闭、失败重试和写租约释放。`BC-C01` 在命令加载降级后切换模型，比较发布时的实际路由、模型和用量镜像。
+- `node harness/bridge-creation-check.mjs` 使用真实 DSH 工厂和注册表验证预设恢复、创建与关闭、失败重试和写租约释放。`BC-C01` 在命令加载降级后切换模型，比较发布时的实际路由、模型和用量镜像；`BL-01`–`BL-03` 另验证并发适配器加载失败无未处理拒绝且隔离其他路由并可重试、已准入 `apply_patch` 写票据内惰性 `observedPaths` 作用域隔离（保留部分写并在提交/取消/重复结束/关闭时释放），以及 `lastUsageState` 复用 `assistantUsage`、随路由淘汰、清理未路由子会话并隔离创建前后同 id 快速重开。
 - `node harness/bridge-misc-check.mjs` 使用本机 DSH 及 Paseo 检查活动子树、归档诊断和宿主消息来源。
 - `paseo-plugin/test/catalog-cache.test.cjs` 的旧句柄迁移用例需要 `PASEO_CLI_ROOT` 指向本机 CLI 包根目录。它使用真实 `AgentManager`、插件适配器和假桥验证重开时的持久化更新。未设置变量时此子例跳过，双环境归档的插件层用例仍会执行。
 - `node harness/rewind-notice-delivery-check.mjs` 用宿主的实际时间线和客户端事件转换路径覆盖 `rewind`、`replacement`、延迟和重复投递。若宿主升级，先核对异步 `getTimelineRows`、`fetchTimeline` 与撤回目标仍有效。
@@ -64,13 +117,13 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   句柄，cleanup 全部释放；open.before / create.before / 多余 close hook 均不能混入。
   改 server 入口或 hook 名称必跑；不创建 profile，不开 provider connection。
 - `harness/timeline-kind-check.cjs`：执行编译的 client entry 与 stream-stats 注册逻辑，
-  拦截实际 `addTimelineRenderer` 的四个 kind，按 `^[a-z][a-z0-9-]*$` 校验。UI 组件不挂载，
-  `requireClient` 桩掉控制台壳与各 Tab 模块（`./client/console-screen`、`./client/console-diagnostics`、
+  拦截实际 `addTimelineRenderer` 的全部 kind（含 DSH 与 Antigravity 渲染器），按 `^[a-z][a-z0-9-]*$` 校验。UI 组件不挂载，
+  `requireClient` 桩掉控制台壳、各 Tab 模块与 Antigravity 的 RN 界面模块（`./client/console-screen`、`./client/console-diagnostics`、
   `./client/console-usage`、`./client/console-pricing`、`./client/console-heatmap`、
   `./client/deepseek-mark-svg`、`./client/use-locale`、`./client/subagent-live`、`DshPluginsContent`、
-  `registerWithLiveTitle`）；
+  `registerWithLiveTitle`，以及 `client/antigravity` 下的 `./switchingFooter` 等界面组件）；
   在内存里把实际注册的 kind 改为大写字符串，必须拒绝（负向变异控制）。新增 renderer 或改动
-  `index.client.tsx` 的顶层 client 导入必跑。
+  `index.client.tsx` / `client/antigravity/index.ts` 的顶层 client 导入必跑。
 - `harness/plugins-lock-check.cjs`：DSH Plugins 页唯一直接写入（启停 bundle，改
   `dsh.profile.bundles`）的 profile 锁协议：`<profile>/package.json.lock`，`wx` 创建、
   内容 `` `${pid}\n` ``，与 DSH 自己的 `@deepseek-ai/dsh-atomic-write` 互斥。断言成功写入
@@ -121,19 +174,31 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   与按 `provider` / `model` 交叉筛选；首字延迟 TTFT `0..300s` 钳制与输出速度 `<=3000 tok/s` 边界过滤；
   371 天每日汇总与连续活跃天数（streak）；以及异步后台预热（background prewarm）与实时
   `indexing` 进度上报。不可用的目录、过期值和缺失文件由 `indexing.incomplete` 分别统计。
+  现已同步覆盖 `parseSessionJsonl` 对齐 DSH `token-meter` 的重试/覆盖语义（`assistant/attempt`、`llm/retry-started`
+  边界、同一步覆盖、流内 `usage` 回退、重试 TTFT 按单次调用从 `llm/retry-started` 起算以去除退避等待，以及旧日志
+  顶层 `usage`/无 `turn/step`/部分缺桶兼容）、fork 派生会话在继承路由元数据时隔离继承前缀的重试/覆盖状态，
+  以及旧 v2 缓存失效并重索引重试记录至 v3。
   在 `paseo-plugin` 运行 `node --test test/usage-stats.test.cjs`。
-  **动了 `shared/usage.ts`、`server/stats-bins.ts`、`server/usage-stats.ts`、`server/antigravity/stats.ts` 或 `index.server.ts` 的用量统计 RPC / 分桶 / 预热接线必跑。**
+  **动了 `shared/usage.ts`、`shared/token-usage.ts`、`server/stats-bins.ts`、`server/usage-stats.ts`、`server/antigravity/stats.ts` 或 `index.server.ts` 的用量统计 RPC / 分桶 / 预热接线必跑。**
+- `paseo-plugin/test/antigravity-telemetry.test.cjs` 与 `paseo-plugin/test/antigravity.test.cjs` 遥测/计费段（随 `offline-checks.cjs` 自动运行）：
+  验证纯失败与缺失 `usage` 会话跨分组一致计入健康度且不污染计费（`antigravity.test.cjs` 同步覆盖计费排除及跨日零用量失败保留自身时间且不推进后续缺时间计费调用）、TTFT 均值（仅计有首字证据）与 TPS（仅计双边完整计时普通请求，健康/会话/近期/详情/brief 与 `client/antigravity/insights.tsx` 共用 `shared/antigravity/contracts.ts` 的 `computeTps`/`computeAggregateTps`）；
+  覆盖时间范围、账号归属、主/子代理筛选与短窗口剪枝；并验证共享只读 SQLite 会话库缓存（`server/antigravity/conversationDb.ts`）
+  冷读降半、热读零查询、不常驻 `step_payload`、响应 WAL 写入失效，以及共享层诊断（含 `readBriefs` 首读坏库）、冷读单坏行保住好行且 `partial` 降级/新文件不作回退、可信缓存遇确定性坏行追加保持原签名按版本去重回退并在修复后自愈。**动了 `server/antigravity/{conversationDb,telemetry,stats,index}.ts`、`client/antigravity/insights.tsx` 或 `shared/antigravity/contracts.ts` 遥测/TPS 必跑。**
+- `paseo-plugin/test/dsh-metrics.test.cjs`（随 `offline-checks.cjs` 自动运行）：验证 `DshTurnMeter` 与会话/回合指标，
+  包含重试 attempt 累计用量且不重复计步、无重试边界的同一步更新覆盖前值，以及宿主未协商指标能力时省略上报。
+  **动了 `server/metrics.ts`、`shared/token-usage.ts` 或 `server/session.ts` 指标接线必跑。**
 - `paseo-plugin/test/subagent-card.test.cjs` — 时间线子代理卡片服务端元数据、跨回合实时推送与状态摘要解析回归
-  （**17 条**；已登记在 `offline-checks.cjs` 的 `pluginTests`，纳入 portable CI）：
+  （已登记在 `offline-checks.cjs` 的 `pluginTests`，纳入 portable CI）：
   `item.metadata.dshSubagent` 只携带观测到的事实（缺失即省略，不伪造，启动回执不作最终报告，且不改
   `detail` 协议形状、过 `ProviderEventSchema.parse`）；跨回合实时完成（`DshSession.subscribeSubagentCards` /
   `dsh.subagent.live`）、重开运行中子代理经 `mergeSubagentState` 后的实时收尾、`DshChildSession.status("idle")`
   无 `turn/end` 时的 telemetry 收尾、`client/subagent-live.ts` 按 `agentId` 共享单订阅与滚动防回弹缓存；
   冷重开无终态子会话收尾为 `canceled`、与活进程加入（`reused: true`）保持 `running` 区分；按 `stepKey`
-  幂等累计 `outputTokens` 防 replay/live 重叠重复计数；以及 `list_agents` 三代输出格式（rc.3+ 纯文本、
+  幂等累计 `outputTokens` 防 replay/live 重叠重复计数，并验证实时与重放（经 `historyEvents`）在仅流内 `usage`、
+  同一步覆盖、畸形用量样本保留前值及继承前缀过滤下遥测一致（无 `usage` 或畸形样本不发 `session.usage`）；以及 `list_agents` 三代输出格式（rc.3+ 纯文本、
   rc.2 树形 JSON、≤0.2.1 名册 JSON，排除 Lead）与 `archive_subagents`（文本/dry-run/JSON）解析器
   （畸形/混合形状一律 fail-closed）。运行：`cd paseo-plugin && node --test test/subagent-card.test.cjs`。
-  **动了 `shared/subagent-card.ts`、`shared/subagent-live.ts`、`client/subagent-live.ts`、
+  **动了 `shared/subagent-card.ts`、`shared/subagent-live.ts`、`shared/token-usage.ts`、`client/subagent-live.ts`、
   `server/timeline.ts` / `server/session.ts` / `server/provider.ts` 的子代理元数据、重放预取或实时推送必跑。**
 - `paseo-plugin/test/timeline-spacing.test.cjs` — 时间线间距、展开区高度上限与显示语言设置回归：
   `TIMELINE_STYLE_DEFAULTS` / `TIMELINE_STYLE_KEYS` / `EXPANDED_MAX_HEIGHT_DEFAULT`（260）与
@@ -413,8 +478,10 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   字段一个不动；attachments 缺失、`imageHostPath` 抛错（无效 ref 抛 `AttachmentError`）、
   返回非字符串、或事件不是 `tool/result` → **原样返回**。`historyEvents` 把同一规则用在
   `history()` 的重放投影上（`{type, seq?, time?, data}`）。还精确断言 `REPLAYED_EVENT_TYPES`
-  就是插件会读回的类型集合（**46 条**；2026-11-15 起含 `subagent/catalog`——rc.3 名册在重放
-  路径上的唯一来源，白名单漏掉它，重载插件后的中文名册就静默失效）。**动了这个模块、桥的三处注入点、
+  就是插件会读回的类型集合（含 `assistant/attempt`、`llm/retry-started`、`model/selection` 与
+  `subagent/catalog` 等）；并覆盖 `assistant/attempt` 与 `assistant/message` 投影在裁掉大体积 `stream`
+  前提取末次 `usage` 与 `firstTokenTime`（不改写原对象、含大体积重试流压测以控制响应体积），以及
+  `assistantUsage(event)` 辅助提取。**动了这个模块、桥的三处注入点、
   `history()` 的事件投影或那份重放白名单必跑**（白名单变了要同步 `timeline-check` 的重放断言）。
 - `harness/sweep-check.cjs` — 原生扫光的几何：mask 曲线的停点、阶梯 alpha 的对称性与平铺、
   1.5s/0.3s/2-3 行程、`steps(48)`。**动了 `client/sweep-*.ts` 必跑。** iOS 上跑不了，这些
@@ -665,7 +732,10 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   `list()`——`stat` 一旦改名，归档子代理会被静默判成未归档（复活缺陷），只有一行窄 stderr。
   它查的是 FIELD-NOTES #58 那种失效：`{{cwd}}` 变量被上游
   删掉，每个回合都在提示词装配阶段抛错，界面只有一条空的 `[error]`，而 **doctor 全程是绿的**
-  （doctor 只查安装完整性，查不出软契约）。**它不查行为**——签名变了但符号还在，这里不会红，
+  （doctor 只查安装完整性，查不出软契约）。另含 `dsh-token-meter` 的 `tokenUsageProjectionDefinition`
+  漂移检查（不计入桥 `EXPECTED` import，直接读取已装 `dsh-token-meter/lib/types/usage-projection.js`，核对
+  `key="tokenUsage"`、`stateVersion=2` 及同一步 `attempt → 覆盖 → llm/retry-started → 最终结算` 四桶结果，
+  不符时提示核对 `shared/token-usage.ts`）。除上述小样本投影漂移检查外，**它不查完整运行时行为**——签名变了但符号还在，这里不会红，
   那由 `plugin-check.cjs` 的真实回合覆盖。**它覆盖的是 import 符号 + 上面那份服务面清单，
   其它实例方法仍不覆盖**（如 live agent 的 `runMaintenance`，类未导出）；升级时这里不会红，
   别当完整门。两个都跑才算数。
@@ -715,7 +785,7 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   （persistence handle/cwd/title/preview→description/updatedAt）与 `paseo/revert` 撤回回执。
   撤回那一半钉住：provider 声明三种撤回能力（`.both`/`.conversation`/`.files`，少一个 Paseo
   就不显示对应菜单）、成功发 `request.completed`、被拒必须 `request.failed`、**canary 恰好一条且
-  出现在回执之前**（顺序即机制，见 AGENTS.md「撤回」一节）、被拒之后没有 canary、连续两次撤回的文案不同
+  出现在回执之前**（见 [撤回与宿主时间线](REWIND.md)）、被拒之后没有 canary、连续两次撤回的文案不同
   （序号递增）、`scope: "files"` 的撤回**不**发 canary（对话没被动过）、`scope: "both"` 的
   文案要点出文件那一半；仍然没有「正在回退，请稍候」这类刷新窗口通知。每条成功撤回还要有**恰好
   一条 completion notice**，文案按 scope 与回执 `restored`/`deleted` 数组计数，且必须在
@@ -982,14 +1052,18 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   `paseo/commands`**，所以它们同时覆盖"close 使进行中的 open 失效"与"provider 身份也是排他的"。
   **动了 `provider.ts` 的 `#openTransaction` / `#assertOpening` / `#openingProviders`，或假桥的
   `DSH_FAKE_HOLD_*` 必跑；open 发出的 `session.config.modes` 必须与 catalog 的 modes 全等（单源）。**
-- `harness/session-state-check.cjs` — 会话状态机（真实编译 `DshSession` + 假传输，**32 条**，不 spawn、
+- `harness/session-state-check.cjs` — 会话状态机（真实编译 `DshSession` + 假传输，不 spawn、
   不读凭据）：`#turnId`/`#turnStarted`/统计 reset、`configure` 的提交顺序与回执回读（被拒不落
   本地值）、切模型后 `thinkingOption` 回写、`DshSessionOptions.modes` 单源、子会话 opened/label
   闸门、`DshChildSession.fail` 守卫、prompt 在 running 后失败仍有回合终态、**统计行只在有首字的
   步骤发布**（无 live 首字不出行、不覆盖 `#lastStats`、换回合清掉未消费的 live 窗口；之后
-  `turn/end` 与上下文刷新重发的仍是上一条带首字的行，且已发布的行必须全部带 `firstTokenMs`）。**动了
+  `turn/end` 与上下文刷新重发的仍是上一条带首字的行，且已发布的行必须全部带 `firstTokenMs`）；
+  另覆盖实时与重放（经 `historyEvents`）重试与同一步用量对齐 DSH `token-meter`（`llm/retry-started`
+  边界累加 `attempt + final` 且不重复计步、无匹配重试边界的同一步更新覆盖前值含清零、流内 `usage` 回退、
+  无 `turn/step` 旧消息独立累加、仅失败 `attempt` 回合仍更新 `session.metrics` 为 0 步）。**动了
   `server/session.ts` 的回合状态、`configure` 的提交顺序/回执回读、`DshSessionOptions.modes`、
-  子会话 opened/label 闸门、`DshChildSession.fail` 或 `#emitStreamStats` 的发布规则必跑。**
+  子会话 opened/label 闸门、`DshChildSession.fail`、`#emitStreamStats`、或 `shared/token-usage.ts` /
+  `server/metrics.ts` 用量计量必跑。**
 - `harness/subagent-check.cjs` — 原生子代理可见性（脚本化假 `dsh` 驱动真实编译插件 +
   一次性 `DSH_HOME`，不 spawn 真 DSH、不连 daemon；**131 条**）：能力位与 `restoration:"parent"`、
   父子/嵌套归属、多子混排、未知子不误归属、子只读拒绝、恢复去重与 provider id 复用、
@@ -1181,12 +1255,13 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   **动了 `server.js` 的 `initialize`/`applySessionTitle`/`createSession`，或插件侧
   `provider.ts`/`session.ts`/`dsh-process.ts` 的 title 透传必跑。**
 - `harness/bridge-entry-check.mjs` — 桥入口 `dsh-bridge/lib/index.js` 的 `startBridge` 工具
-  生命周期接线（模块解析钩子把 `@deepseek-ai/*` 换成 stub，加载**真实**入口）：`tools/execute`
-  → `beginFileMutation` → `captureFileBeforeTool` 的顺序、`post-execute` → commit/finish、
-  `tools/result` → drop/finish、失败路径；另覆盖 `settings/document-updated` →
-  `paseo/settings/changed` 的接线（已暴露 ns 转发、未暴露 ns 不转发、effect dispose 后不再
-  转发）；纯离线、无需 DSH 安装。**动了 `dsh-bridge/lib/index.js` 的 `startBridge` 工具生命周期
-  接线（`beginFileMutation`/`captureFileBeforeTool`/`commitFileTool`/`finishFileMutation`/
+  生命周期接线（模块解析钩子把 `@deepseek-ai/*` 换成 stub，使用 Cordis 4.2 的 `Context.root`，加载**真实**入口）：
+  `fs/observed` → `recordObservedFsMutation`、`tools/execute` → `beginFileMutation` →
+  `captureFileBeforeTool` 的顺序、`post-execute` → commit/finish、`tools/result` → drop/finish、失败路径；
+  另覆盖 `settings/document-updated` → `paseo/settings/changed` 的接线（已暴露 ns 转发、未暴露 ns 不转发、
+  effect dispose 后不再转发）与输出失败仅触发一次 `Context.root` 释放；纯离线、无需 DSH 安装。**动了
+  `dsh-bridge/lib/index.js` 的 `startBridge` 工具生命周期接线（`recordObservedFsMutation`/
+  `beginFileMutation`/`captureFileBeforeTool`/`commitFileTool`/`finishFileMutation`/
   `dropFileTool`/`rememberToolDescription`）或 settings 事件订阅必跑。**
 - `harness/assistant-retry-check.cjs` — 同一 `turn/step` 内**重试**的助手文本：DSH 在已经流出
   文本后失败重试，第二个 attempt 从空快照重新增长，而 Paseo 对"不是前缀的快照"的规则是整段
@@ -1227,10 +1302,8 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
 
 ## 2026-11-03 补齐的登记
 
-下面这些脚本此前没有条目（撤回链的 12 个与 4 个假桥脚本只在 `AGENTS.md` 有一行命令，5 个
-`p003-*` 两处都没有索引，`plugin-check.cjs` 与 `route-test.mjs` 只按 basename 被提及），本轮按
-各自文件头注释补齐。撤回链的执行顺序另见 `AGENTS.md`「撤回（rewind）」一节；这里只写断言与
-触发条件。
+本节记录撤回、假桥、真实 profile 和 `p003-*` 的断言与触发条件。
+执行顺序和真实 daemon 的使用条件见 [撤回验证](REWIND.md#验证)。
 
 ### 撤回链（离线）
 
@@ -1248,9 +1321,11 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   抛错也必须还原，否则后续检查会跑在空 home 上、临时目录也会残留。**动了 `dsh-bridge/lib/revert.js`、`provider.ts`/`session.ts` 的
   撤回分支或 `server.js` 的 revert 事务必跑。**
 - `harness/surface-check.mjs` — 重放折叠（`dsh-bridge/lib/surface.js`）：只折本桥撤回缝
-  （空 `system/message` 替换，含被撤回合的尾随日志事件）、compaction 的 `user/message` 替换
-  不折（折了会丢用户已读的对话）、DSH 系统提示维护不折、无法对当前 surface 解析的替换不改变
-  任何东西（绝不猜）。**动了 `surface.js` 或 `replayHistory` 的折叠必跑。**
+  （`user/message` + `source.kind="paseo-rewind"`，含被撤回合的尾随日志事件；空 `system/message` 替换与非本桥旧标记均不折）、
+  compaction 替换不折（折了会丢用户已读的对话）、DSH 系统提示维护不折、无法对当前 surface 解析的替换不改变
+  任何东西（绝不猜）；另覆盖单节点替换懒索引回归（64 次单点查询阈值后建索引、交错工具结果裁剪、范围替换失效与
+  再次超阈值重建、建表/追加/单点替换引入重复 seq 时的首现语义回退、自替换、`-0`/`NaN` 以及 10,000 次批量单点裁剪）。
+  **动了 `surface.js` 或 `replayHistory` 的折叠必跑。**
 - `harness/file-snapshot-check.mjs` — 撤回的文件层（`dsh-bridge/lib/file-snapshots.js`）：写前
   状态按工具调用捕获、成功才提交；目标之后新建的文件被删、改过的恢复最早 post-target 内容、
   没动过的不碰；从未被编辑工具碰过的 bash/用户改动永不记录；`str_replace_editor` 只认写命令；
@@ -1295,8 +1370,10 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   被撤回合离开 `surface.nodes`/`deriveMessages()`、marker 不进上下文、原始日志只增不删。
   **改了替换事件形状必跑。**
 - `harness/replay-fidelity-probe.mjs <session.v4.jsonl.zstd>` — 用真实多帧 zstd 会话日志跑同一
-  折叠：人类转写必须全部重放，本桥撤回缝只丢自己那一段；日志只读，解不开要报错、不静默当空。
-  **动了 `surface.js` 的折叠或 DSH 日志形状必跑。**
+  折叠，按纯 surface 节点独立推导预期重放序列：对完整回放、人类转写与原始 `tool/result` 同时校验事件对象身份、
+  `seq` 与顺序一致（排除生效的工具裁剪副本与本桥撤回区间、兼容含无 `seq` 头部或残缺结构的旧日志），并以
+  `base.expected` 与目标 `seq` 独立推导合成尾部撤回期望（验证保留无 `seq` 头部、前置事件与撤回缝本身）；
+  日志只读，解不开要报错、不静默当空。**动了 `surface.js` 的折叠或 DSH 日志形状必跑。**
 - `harness/rewind-e2e.mjs` — 真 `dsh --profile paseo` 的 3 回合端到端（耗 token，默认一次性
   `DSH_HOME`）：替换写入、重放折叠、文件回退、记得 BETA。第 3 回合的答案**只取最后一次 `turn/start` 之后的 assistant 文本**，且**先断言
   答案非空**（空答案算失败：旧写法会把"模型什么都没答"判成"不知道被撤内容"，实测假绿过一次），
@@ -1530,19 +1607,19 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
 
 设计见 [TEAM.md](./TEAM.md)。三个新脚本 + 两个既有脚本的团队段；断言数为回填时实跑值。
 
-- `harness/team-server-check.cjs` — 插件 `team.snapshot` 订阅（**43 条**；假桥 `team` 模式 + 一次性 `DSH_HOME`）：只读 `agentTeam`
+- `harness/team-server-check.cjs` — 插件 `team.snapshot` 订阅（假桥 `team` 模式 + 一次性 `DSH_HOME`）：只读 `agentTeam`
   这一个 projection key；无会话 / `null` / `migration-required` / 缺键 → `team: null`；无 `paseo/projections` → 终态
   `bridge_too_old`；未知 key → 终态 `team_unavailable`（且插件前缀与桥源码逐字一致；**rc.3 上 agent-team 服务加载失败、
   投影因此不存在时也是这一条**，不是瞬态 `rpc_failed`）；未知会话 → `session_missing`；
   其它抛错与形状不符 → `rpc_failed`（不清空成空看板，混合形状 `{members, enabled}` 同样红）；DSH 字段原样；
   **`running`**：空闲根的 Lead 为 false、未托管队员无此键、托管中队员回合未结束为 true、已结束为 false、失败成员无此键。
-  **两代形状**（2026-11-14）：rc.3 的 `{enabled, tasks}` 也解析，成员来自假桥脚本化的 `paseo/subagents`
-  （`DSH_FAKE_SUBAGENTS_FILE`）——只取 Lead 的可继续直接子代理（one-shot 与被隔一层的孙代理排除）、没名字的条目
-  退回 session id、`label` 作 description、不编 `phase`、`running` 仍按本进程托管的子会话叠加、`enabled: false`
+  **两代形状**（2026-11-14，2026-12-16 对齐 DSH 0.3.0-rc.2 / `037c361`）：`dsh-agent-team` 的 `{enabled, tasks}` 也解析，成员来自假桥脚本化的 `paseo/subagents`
+  （`DSH_FAKE_SUBAGENTS_FILE`）——DSH 侧 `TeamTaskBoard.resolveAssignee` 经 `listDescendants` 过滤 `kind !== 'diagnostic' && mode === 'continuable'` 并使用 `member.path`，
+  本桥 `#archivedClassifier` 与插件在此基础上补充排除 `archived: true`（含直属与嵌套）并对缺少 `path` 的行提供 `name ?? sessionId` 兼容兜底；
+  用例覆盖多级斜杠路径、不同分支同名按全路径去歧义、无 `path` 兼容夹具与无名父节点下 `name` 回退、缺名退回 `sessionId`、直属及嵌套 `one-shot`/已归档/非 `continuable` 过滤、`label` 作 description、不编 `phase`、`running` 仍按本进程托管的子会话叠加、`enabled: false`
   是正常答案、目录读失败/抛错是瞬态 `rpc_failed` 而不是「0 名成员」。**目录读有门控**（2026-11-14 第二轮）：
   `enabled: false`、`enabled: true` 但无任务、`tasks` 畸形都不发 `paseo/subagents`（用脚本化目录在被调用时抛错证明
-  「没发」），有任务时恰好发一次；理由是桥侧每次读都要遍历全部持久会话 header，而 pill feed 每 4 秒读每个被观察
-  agent。编译同 `goal-server-check`（`.dbg` + 拷入本脚本与
+  「没发」），有任务时恰好发一次；理由是避免无看板会话承担周期性目录读取开销（现为带缓存的 `listDescendants` + 懒读祖先，见 FIELD-NOTES 109）。编译同 `goal-server-check`（`.dbg` + 拷入本脚本与
   `fake-dsh-bridge.mjs`）。**动了 `server/{dsh-process,session,provider}.ts` 的 team 部分、`shared/team.ts`、
   `dsh-bridge/lib/server.js` 的 `paseo/subagents` 或假桥 `team`/`paseo/subagents` 必跑。**
 - `harness/team-pill-check.cjs` — `client/team-polling.ts` 纯规则 + 订阅适配 + "seen" 元数据

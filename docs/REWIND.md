@@ -445,18 +445,30 @@ this.ctx.get('permissionPresets').set(session, name);
 
 ## 验证
 
+改动撤回或 `dsh-bridge/` 时按下列顺序验证。先确认内嵌桥已同步，
+从仓库根目录运行。逐项判据见 [HARNESS](HARNESS.md#撤回链离线)。
+部分离线检查需要本机 DSH 包或宿主类。重放时将示例路径换成获准读取的实际会话日志。
+
 ```bash
-# 纯函数 + 接线（不需要 daemon）
+# 纯函数、接线与真实日志重放
 node harness/revert-check.mjs        # 令牌/区间/前置/回执/文件层/canary 顺序/共享进程接线
 node harness/rewind-notice-check.cjs # 完成提示的客户端半：文案/计数回退、旧 notice 过滤、live 监视器与接线
 node harness/rewind-notice-delivery-check.mjs # 完成报告能否确定到达时间线；降级窗口（--degraded / --degraded-late）；canary 机制半
-node harness/rewind-transaction-check.mjs # 撤销事务：files-only 不 append/flush/prune、重复幂等、files-only 后 both 的 pre-image 仍正确
 node harness/surface-check.mjs       # 只折撤回缝、compaction 保留、尾随事件
 node harness/file-snapshot-check.mjs # 写前备份/新建删除/多工具/救援/上限；读后失败与 journal 失败进回执、损坏对象不写回、isError 已落盘仍记录
+node harness/snapshot-lifecycle-check.mjs # 跨重启续号和旧 journal 歧义拒绝
+node harness/factory-ownership-order-check.mjs # beginOwner 顺序与 runMaintenance 接线
+node harness/file-mutation-gate-check.mjs # freeze 排空在飞写入，超时恢复准入
+node harness/rewind-transaction-check.mjs # files-only 不 append/flush/prune、重复幂等、files-only 后 both 的 pre-image 仍正确
 node harness/rewind-merge-check.mjs  # 父子归并：子/孙编辑落根会话 journal、断链 fail-open、取消策略
 node harness/revert-shape-probe.mjs  # 真实 DSH Session：旧写法必抛、新写法通过、marker 不进上下文
-node harness/replay-fidelity-probe.mjs <session.v4.jsonl.zstd>  # 真实日志重放保真
+node harness/replay-fidelity-probe.mjs /path/to/session.v4.jsonl.zstd
+```
 
+真实模型回合消耗 token。先按 [插件验证顺序](HARNESS.md#插件验证顺序)核对 `DSH_HOME` 隔离，
+确认克隆里禁用了可能召回被撤文本的记忆插件。需要观察带记忆的行为时单独记录例外。
+
+```bash
 # 端到端（真 dsh --profile paseo，3 个真实模型回合；会消耗少量 token）
 node harness/rewind-e2e.mjs
 # 断言：成功回执、文件删除、history 折叠成 1 条用户消息、无 command/run、
@@ -465,12 +477,18 @@ node harness/rewind-e2e.mjs
 # 克隆里按行 id 禁用记忆类插件（默认 dsh-memory），首部打印实际禁用了哪些行；
 # node harness/rewind-e2e.mjs --with-memory   # 保留记忆插件，缺口只作为观察打印，不判红
 node harness/rewind-merge-e2e.mjs    # 父写 + 子代理写 → both 撤回 → 两个文件都删除、子会话无 journal
-
-# 插件层（先按 plugin-check.cjs 头部步骤编译到 .dbg）
-# 复制进 .dbg 后运行：子会话生命周期（adopted 只认中途 turn、重放窗口缓冲、历史不可读）
-cd paseo-plugin/.dbg && node subagent-check.cjs
 ```
 
+最后验证宿主的 `agent-manager.rewind()` 及持久化重放路径。需要运行中的受支持 daemon
+及 #8368 的宿主行为。该检查会在真实 daemon 上创建会话并执行模型回合，一次性 `DSH_HOME`
+无法隔离宿主。取得真实环境授权后才执行下面的命令，缺少授权则记录此项未验证。
+
+```bash
+node harness/rewind-native-check.mjs --allow-real-daemon
+```
+
+子会话生命周期另由 `harness/subagent-check.cjs` 覆盖，运行 `node harness/offline-checks.cjs`
+会构建所需插件和假桥。宿主侧核对撤回前后 DSH session id 一致、无持续 loading。
 真机验收（新会话，能力位只对新会话生效）：发两条消息 → 撤回第二条 → 消息行消失、无
 `/rewind` 行/回合页脚、文件回到消息前、模型不知道被撤内容；重开会话后仍正确。
 canary 的可见性按上一节验：**live 一律看不到**；**Paseo 0.15.0+** 的 replay 清空旧 history，

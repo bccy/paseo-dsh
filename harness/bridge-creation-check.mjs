@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire, registerHooks } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -517,4 +518,364 @@ test('BC-02: closing a reopen blocked behind an older teardown invalidates only 
   assert.equal(server.sessionCreations.size, 0);
   assert.equal(server.teardowns.size, 0);
   await check('A');
+});
+
+function makeLightweightServer(context, extra = {}) {
+  const listeners = new Map();
+  const agents = new Map();
+  const ctx = {
+    on(event, handler) {
+      const set = listeners.get(event) ?? new Set();
+      set.add(handler);
+      listeners.set(event, set);
+      return () => set.delete(handler);
+    },
+    emit(event, ...args) {
+      for (const handler of [...(listeners.get(event) ?? [])]) handler(...args);
+    },
+    agents: { get: (id) => agents.get(id) },
+    llm: { listProviders: () => [{ id: 'fixture' }], resolveCallConfig: async () => {} },
+    get(name) { return this[name]; },
+    ...extra.services,
+  };
+  const wire = extra.transport ?? { notify() {} };
+  const server = new PaseoHarnessServer(ctx, wire, extra.options);
+  context.after(() => server.shutdown());
+  return { ctx, server, agents };
+}
+
+test('BL-01: concurrent adapter load failure emits no unhandled rejection, isolates routes, and retries cleanly', async (context) => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-adapter-'));
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  context.after(async () => {
+    process.off('unhandledRejection', onUnhandled);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // 1. Missing adapter module over PaseoTransport: concurrent failures leave healthy routes alive.
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const wire = new PaseoTransport(input, output);
+  context.after(() => wire.close());
+  const { server } = makeLightweightServer(context, {
+    transport: wire,
+    options: { adapters: { missing: './intentionally-missing-adapter-for-bridge-test.mjs' } },
+  });
+  wire.onRequest((method, request) => server.handleRequest(method, request));
+  wire.start();
+
+  const replies = new Map();
+  let buf = '';
+  output.on('data', (chunk) => {
+    buf += String(chunk);
+    for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      if (line.trim()) {
+        const frame = JSON.parse(line);
+        replies.set(frame.id, frame);
+      }
+    }
+  });
+  const waitReply = async (id) => {
+    while (!replies.has(id)) await once(output, 'data');
+    return replies.get(id);
+  };
+  const sendInit = (id, session, provider) => input.write(`${JSON.stringify({
+    jsonrpc: '2.0', id, method: 'initialize', params: { cwd: root, sessionId: session, provider, model: 'fixture' },
+  })}\n`);
+
+  sendInit(1, 'ok-1', 'fixture');
+  assert.ok((await waitReply(1)).result);
+  sendInit(2, 'miss-1', 'missing');
+  sendInit(3, 'miss-2', 'missing');
+  const [r2, r3] = await Promise.all([waitReply(2), waitReply(3)]);
+  assert.equal(r2.error?.code, -32603);
+  assert.equal(r3.error?.code, -32603);
+  await new Promise((done) => setImmediate(done));
+  assert.equal(unhandled.length, 0);
+  assert.equal(server.llmFiberLoads.size, 0);
+  sendInit(4, 'ok-2', 'fixture');
+  assert.ok((await waitReply(4)).result);
+
+  // 2. Transient plugin mount failure deduplicates concurrent loads and allows retry.
+  const adapterFile = join(root, 'flaky-adapter.mjs');
+  await writeFile(adapterFile, 'export const name = "flaky-adapter"; export function apply() {}\n', 'utf8');
+  const providers = new Set(['fixture']);
+  let attempts = 0;
+  let disposed = 0;
+  let gate = Promise.withResolvers();
+  const { server: retryServer } = makeLightweightServer(context, {
+    services: {
+      llm: { listProviders: () => [...providers].map((id) => ({ id })), resolveCallConfig: async () => {} },
+      async plugin() {
+        const current = ++attempts;
+        await gate.promise;
+        if (current === 1) throw new Error('transient adapter mount failure');
+        providers.add('flaky');
+        return { dispose() { disposed += 1; } };
+      },
+    },
+    options: { adapters: { flaky: pathToFileURL(adapterFile).href } },
+  });
+  const firstWave = Promise.allSettled([
+    retryServer.initialize({ cwd: root, sessionId: 'flaky-1', provider: 'flaky', model: 'm1' }),
+    retryServer.initialize({ cwd: root, sessionId: 'flaky-2', provider: 'flaky', model: 'm1' }),
+  ]);
+  gate.resolve();
+  const [firstA, firstB] = await firstWave;
+  assert.equal(firstA.status, 'rejected');
+  assert.equal(firstB.status, 'rejected');
+  assert.match(String(firstA.reason), /transient adapter mount failure/);
+  assert.equal(attempts, 1);
+  await new Promise((done) => setImmediate(done));
+  assert.equal(unhandled.length, 0);
+  assert.equal(retryServer.llmFiberLoads.size, 0);
+
+  gate = Promise.withResolvers();
+  const secondWave = Promise.all([
+    retryServer.initialize({ cwd: root, sessionId: 'flaky-3', provider: 'flaky', model: 'm1' }),
+    retryServer.initialize({ cwd: root, sessionId: 'flaky-4', provider: 'flaky', model: 'm1' }),
+  ]);
+  gate.resolve();
+  const [retryA, retryB] = await secondWave;
+  assert.equal(retryA.route.provider, 'flaky');
+  assert.equal(retryB.route.provider, 'flaky');
+  assert.equal(attempts, 2);
+  assert.equal(retryServer.llmFiberLoads.size, 0);
+  assert.equal(retryServer.llmFibers.has('flaky'), true);
+  assert.equal(unhandled.length, 0);
+  await retryServer.shutdown();
+  assert.equal(disposed, 1);
+});
+
+test('BL-02: apply_patch tickets scope fs/observed, preserve partial writes, and release on commit, cancel, duplicate end, and close', async (context) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'bridge-observed-work-'));
+  const snapDir = await mkdtemp(join(tmpdir(), 'bridge-observed-snap-'));
+  context.after(async () => {
+    await rm(workDir, { recursive: true, force: true });
+    await rm(snapDir, { recursive: true, force: true });
+  });
+
+  const rootSession = {
+    id: 'obs-root',
+    header: { id: 'obs-root', origin: 'user' },
+    surface: { nodes: [1] },
+    eventAt: (seq) => (seq === 1 ? { seq: 1, type: 'user/message', data: { id: 'u1', source: { kind: 'user' } } } : undefined),
+  };
+  const childSession = { id: 'obs-child', header: { id: 'obs-child', origin: 'subagent', parentSession: 'obs-root' }, surface: { nodes: [1] }, eventAt: () => undefined };
+  const { server } = makeLightweightServer(context, {
+    services: {
+      sessions: { get: (id) => (id === rootSession.id ? rootSession : id === childSession.id ? childSession : undefined) },
+      workingDirectory: { ensure: async () => workDir },
+      fs: { processPath: (target) => target.processPath },
+    },
+  });
+  server.fileSnapshots.rootDir = snapDir;
+  await server.initialize({ sessionId: rootSession.id, cwd: workDir, provider: 'fixture', model: 'fixture' });
+
+  const targetOf = (name) => ({ displayPath: name, processPath: join(workDir, name) });
+  const ticketOf = (session, callId) => server.fileMutationTickets.get(`${session.id}:${callId}`);
+  const twoFilePatch = ['*** Begin Patch', '*** Add File: first.txt', '+first', '*** Add File: second.txt', '+second', '*** End Patch'].join('\n');
+
+  // 1. Reads, non-patch tracked tools, malformed patch, and unadmitted patch never attach observedPaths.
+  for (let i = 0; i < 1000; i++) {
+    server.recordObservedFsMutation(targetOf('read.txt'), { name: 'read', callId: `r-${i}`, token: Symbol('r'), agent: { session: rootSession } });
+  }
+  assert.equal(server.fileMutationTickets.size, 0);
+  for (const [name, args] of [['write', { file_path: 'w.txt' }], ['edit', { file_path: 'e.txt' }], ['str_replace_editor', { command: 'str_replace', path: 's.txt' }]]) {
+    const exec = { name, callId: `call-${name}`, token: Symbol(name), arguments: args, agent: { session: rootSession } };
+    await server.beginFileMutation(exec);
+    server.recordObservedFsMutation(targetOf(`${name}.txt`), exec);
+    assert.equal(ticketOf(rootSession, exec.callId)?.observedPaths, undefined);
+    server.finishFileMutation(exec);
+  }
+  const badPatch = { name: 'apply_patch', callId: 'bad', token: Symbol('bad'), arguments: { input: 'invalid' }, agent: { session: rootSession } };
+  await server.beginFileMutation(badPatch);
+  server.recordObservedFsMutation(targetOf('bad.txt'), badPatch);
+  assert.equal(server.fileMutationTickets.size, 0);
+
+  const unfreeze = await server.fileMutationGate.freeze(rootSession.id, undefined, 500);
+  const abort = new AbortController();
+  const blocked = { name: 'apply_patch', callId: 'blocked', token: Symbol('blocked'), arguments: { input: twoFilePatch }, signal: abort.signal, agent: { session: rootSession } };
+  const entering = server.beginFileMutation(blocked);
+  server.recordObservedFsMutation(targetOf('first.txt'), blocked);
+  assert.equal(ticketOf(rootSession, 'blocked')?.observedPaths, undefined);
+  abort.abort(new Error('cancelled while waiting'));
+  await assert.rejects(entering, /cancelled while waiting/);
+  unfreeze();
+  assert.equal(server.fileMutationTickets.size, 0);
+
+  // 2. Partial-success apply_patch without operations preserves observed write evidence and cleans up on duplicate end.
+  const partial = { name: 'apply_patch', callId: 'partial', token: Symbol('partial'), arguments: { input: twoFilePatch }, agent: { session: rootSession } };
+  await server.beginFileMutation(partial);
+  await server.captureFileBeforeTool(partial);
+  await writeFile(join(workDir, 'first.txt'), 'first\n', 'utf8');
+  server.recordObservedFsMutation(targetOf('first.txt'), partial);
+  server.recordObservedFsMutation(targetOf('second.txt'), { ...partial, token: Symbol('forged') });
+  assert.deepEqual([...ticketOf(rootSession, 'partial').observedPaths], [join(workDir, 'first.txt')]);
+  await server.commitFileTool(partial, { isError: true });
+  assert.equal(ticketOf(rootSession, 'partial')?.observedPaths, undefined);
+  assert.equal(server.finishFileMutation(partial), true);
+  assert.equal(server.finishFileMutation(partial), false);
+  server.recordObservedFsMutation(targetOf('second.txt'), partial);
+  assert.equal(server.fileMutationTickets.size, 0);
+  assert.deepEqual((await server.fileSnapshots.planRestore(rootSession.id, 1)).actions.map((a) => a.path), [join(workDir, 'first.txt')]);
+
+  // 3. Cancel/drop and direct finish both release ticket and observedPaths.
+  for (const useDrop of [true, false]) {
+    const cancelExec = { name: 'apply_patch', callId: `cancel-${useDrop}`, token: Symbol('cancel'), arguments: { input: twoFilePatch }, agent: { session: rootSession } };
+    await server.beginFileMutation(cancelExec);
+    server.recordObservedFsMutation(targetOf('first.txt'), cancelExec);
+    assert.equal(ticketOf(rootSession, cancelExec.callId)?.observedPaths?.size, 1);
+    if (useDrop) server.dropFileTool(cancelExec);
+    assert.equal(server.finishFileMutation(cancelExec), true);
+    assert.equal(server.fileMutationTickets.size, 0);
+  }
+
+  // 4. Close releases root & child tickets while settleAbandoned still journals landed writes.
+  const closePatch = ['*** Begin Patch', '*** Add File: landed.txt', '+landed', '*** End Patch'].join('\n');
+  const rootExec = { name: 'apply_patch', callId: 'close-root', token: Symbol('cr'), arguments: { input: closePatch }, agent: { session: rootSession } };
+  const childExec = { name: 'apply_patch', callId: 'close-child', token: Symbol('cc'), arguments: { input: twoFilePatch }, agent: { session: childSession } };
+  await server.beginFileMutation(rootExec);
+  await server.captureFileBeforeTool(rootExec);
+  await writeFile(join(workDir, 'landed.txt'), 'landed\n', 'utf8');
+  server.recordObservedFsMutation(targetOf('landed.txt'), rootExec);
+  await server.beginFileMutation(childExec);
+  server.recordObservedFsMutation(targetOf('first.txt'), childExec);
+  assert.equal(server.fileMutationTickets.size, 2);
+  server.sessions.set(rootSession.id, { handle: { agent: { id: rootSession.id, session: rootSession }, async dispose() {} } });
+  await server.closeSession({ sessionId: rootSession.id });
+  assert.equal(server.fileMutationTickets.size, 0);
+  assert.equal(server.fileMutationGate.size, 0);
+  server.recordObservedFsMutation(targetOf('landed.txt'), rootExec);
+  server.recordObservedFsMutation(targetOf('first.txt'), childExec);
+  assert.equal(server.fileMutationTickets.size, 0);
+  assert.ok((await server.fileSnapshots.planRestore(rootSession.id, 1)).actions.some((a) => a.path === join(workDir, 'landed.txt')));
+});
+
+test('BL-03: lastUsageState reuses assistantUsage, evicts with routes, drops unrouted children, and isolates fast reopen before and after creation', async (context) => {
+  const root = await mkdtemp(join(tmpdir(), 'bridge-usage-state-'));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const { ctx, server, agents } = makeLightweightServer(context);
+
+  const usageEvent = (provider = 'fixture', model = 'fixture') => ({
+    type: 'assistant/message',
+    seq: 1,
+    time: Date.now(),
+    data: { usage: { inputTokens: 2, outputTokens: 1 }, message: { role: 'assistant', source: { provider, model }, content: [] } },
+  });
+  const streamOnlyMessage = (provider, model) => ({
+    type: 'assistant/message',
+    seq: 2,
+    time: Date.now(),
+    data: {
+      message: { role: 'assistant', source: { provider, model }, content: [] },
+      stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 10, outputTokens: 4 } } }],
+    },
+  });
+  const attemptWithStreamUsage = () => ({
+    type: 'assistant/attempt',
+    seq: 3,
+    time: Date.now(),
+    data: { turn: 1, step: 1, stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 20, outputTokens: 5 } } }] },
+  });
+  const rewindEvent = () => ({
+    type: 'user/message',
+    seq: 4,
+    time: Date.now(),
+    data: { id: 'rw', role: 'user', content: [], source: { kind: 'paseo-rewind' } },
+  });
+
+  // 1. Stream-only assistant/message and assistant/attempt both update lastUsageState; usage-less attempts do not.
+  const streamId = 'stream-usage';
+  await server.initialize({ sessionId: streamId, cwd: root, provider: 'fixture', model: 'm1' });
+  const streamSession = { id: streamId, header: { id: streamId }, events: [], requestContext: () => ({ provider: 'fixture', model: 'm-attempt' }) };
+  ctx.emit('session/event', streamSession, streamOnlyMessage('fixture', 'm-stream'));
+  assert.deepEqual(server.lastUsageState.get(streamId), { provider: 'fixture', model: 'm-stream', rewoundSinceUsage: false });
+  ctx.emit('session/event', streamSession, rewindEvent());
+  ctx.emit('session/event', streamSession, { type: 'assistant/attempt', seq: 5, time: Date.now(), data: { turn: 1, step: 2, stream: [] } });
+  assert.equal(server.lastUsageState.get(streamId)?.rewoundSinceUsage, true);
+  ctx.emit('session/event', streamSession, attemptWithStreamUsage());
+  assert.deepEqual(server.lastUsageState.get(streamId), { provider: 'fixture', model: 'm-attempt', rewoundSinceUsage: false });
+  await server.closeSession({ sessionId: streamId });
+
+  // 2. Evicts with sessionRoutes once cap (500) is exceeded, and ignores late events for evicted ids.
+  for (let i = 0; i < 506; i++) {
+    const id = `evict-${i}`;
+    await server.initialize({ sessionId: id, cwd: root, provider: 'fixture', model: 'fixture' });
+    ctx.emit('session/event', { id, header: { id }, events: [] }, usageEvent());
+    await server.closeSession({ sessionId: id });
+  }
+  assert.equal(server.sessionRoutes.size, 500);
+  assert.equal(server.lastUsageState.size, 500);
+  assert.equal(server.lastUsageState.has(streamId), false);
+  ctx.emit('session/event', { id: streamId, header: { id: streamId }, events: [] }, usageEvent());
+  assert.equal(server.lastUsageState.has(streamId), false);
+
+  // 3. Unrouted children never leak; unrouted live sessions drop on close; initialized child ignores late events after parent close.
+  const parentId = 'parent-u';
+  await server.initialize({ sessionId: parentId, cwd: root, provider: 'fixture', model: 'fixture' });
+  ctx.emit('session/event', { id: 'child-u', header: { id: 'child-u', origin: 'subagent', parentSession: parentId }, events: [] }, usageEvent());
+  assert.equal(server.lastUsageState.has('child-u'), false);
+
+  const directSession = { id: 'direct-live', header: { id: 'direct-live' }, events: [] };
+  const directAgent = { id: 'direct-live', session: directSession };
+  agents.set('direct-live', directAgent);
+  server.sessions.set('direct-live', { handle: { agent: directAgent, async dispose() {} } });
+  ctx.emit('session/event', directSession, usageEvent());
+  assert.equal(server.lastUsageState.has('direct-live'), true);
+  await server.closeSession({ sessionId: 'direct-live' });
+  assert.equal(server.lastUsageState.has('direct-live'), false);
+  ctx.emit('session/event', directSession, usageEvent());
+  assert.equal(server.lastUsageState.has('direct-live'), false);
+
+  const initChildId = 'init-child-u';
+  await server.initialize({ sessionId: initChildId, cwd: root, provider: 'fixture', model: 'fixture' });
+  const initChildSession = { id: initChildId, header: { id: initChildId, origin: 'subagent', parentSession: parentId }, events: [] };
+  ctx.emit('session/event', initChildSession, usageEvent('fixture', 'm1'));
+  await server.closeSession({ sessionId: parentId });
+  ctx.emit('session/event', initChildSession, usageEvent('fixture', 'm2'));
+  assert.equal(server.lastUsageState.get(initChildId)?.model, 'm1');
+
+  // 4. Same-id fast reopen preserves lastUsageState and rejects late events from oldSession
+  //    during teardown, AFTER teardown BEFORE first creation, and AFTER mounting newSession.
+  const reopenId = 'reopen-u';
+  await server.initialize({ sessionId: reopenId, cwd: root, provider: 'fixture', model: 'm1' });
+  const oldSession = { id: reopenId, header: { id: reopenId }, events: [] };
+  const oldAgent = { id: reopenId, session: oldSession };
+  agents.set(reopenId, oldAgent);
+  const finishDispose = Promise.withResolvers();
+  server.sessions.set(reopenId, { handle: { agent: oldAgent, dispose: () => finishDispose.promise } });
+  ctx.emit('session/event', oldSession, usageEvent('fixture', 'm1'));
+  ctx.emit('session/event', oldSession, rewindEvent());
+
+  const closing = server.closeSession({ sessionId: reopenId });
+  await server.initialize({ sessionId: reopenId, cwd: root, provider: 'fixture', model: 'm1' });
+  // Window A: during old teardown after fast reopen initialize.
+  ctx.emit('session/event', oldSession, usageEvent('fixture', 'm1'));
+  assert.equal(server.lastUsageState.get(reopenId)?.rewoundSinceUsage, true);
+
+  finishDispose.resolve();
+  await closing;
+  // Window B: after teardown finished, BEFORE new agent is created.
+  assert.equal(server.teardowns.has(reopenId), false);
+  assert.equal(server.sessions.has(reopenId), false);
+  ctx.emit('session/event', oldSession, usageEvent('fixture', 'm1'));
+  assert.equal(server.lastUsageState.get(reopenId)?.rewoundSinceUsage, true);
+
+  // Window C: after new agent is mounted (and a live entry lacking handle.agent.session rejects stray objects).
+  server.sessions.set(reopenId, { handle: {} });
+  ctx.emit('session/event', { id: reopenId, header: { id: reopenId }, events: [] }, usageEvent('fixture', 'm-stray'));
+  assert.equal(server.lastUsageState.get(reopenId)?.rewoundSinceUsage, true);
+  const newSession = { id: reopenId, header: { id: reopenId }, events: [] };
+  const newAgent = { id: reopenId, session: newSession };
+  agents.set(reopenId, newAgent);
+  server.sessions.set(reopenId, { handle: { agent: newAgent, async dispose() {} } });
+  ctx.emit('session/event', oldSession, usageEvent('fixture', 'm1'));
+  assert.equal(server.lastUsageState.get(reopenId)?.rewoundSinceUsage, true);
+  ctx.emit('session/event', newSession, usageEvent('fixture', 'm2'));
+  assert.deepEqual(server.lastUsageState.get(reopenId), { provider: 'fixture', model: 'm2', rewoundSinceUsage: false });
 });

@@ -40,11 +40,19 @@
  *      waterfall finds no listener, Cordis calls the empty `next` it passes,
  *      and the veto answers `canStop: true` — Paseo releases the runtime and the
  *      background job/subagent/reminder it was asked about dies with it.
+ *   5. **Token-usage projection drift guard** — loads
+ *      `tokenUsageProjectionDefinition` from installed
+ *      `dsh-token-meter/lib/types/usage-projection.js` (not a bridge import, so
+ *      it is kept out of `EXPECTED`) to pin `key === 'tokenUsage'`,
+ *      `stateVersion === 2`, and the four-bucket fold on a fixed same-step
+ *      `attempt → replace → llm/retry-started → final` sample so upstream
+ *      metering changes fail loudly and point to `paseo-plugin/shared/token-usage.ts`.
  *
- * It deliberately does NOT assert behaviour. Signature changes that keep the symbol
- * name are invisible here; `harness/plugin-check.cjs` covers those by driving a
- * real turn. Run both after an upgrade — this one is fast and names the culprit,
- * the other one proves the turn still works.
+ * Aside from that small pure projection-fold guard, it deliberately does NOT
+ * assert full runtime behaviour. Signature changes that keep the symbol name
+ * are invisible here; `harness/plugin-check.cjs` covers those by driving a real
+ * turn. Run both after an upgrade — this one is fast and names the culprit, the
+ * other one proves the turn still works.
  *
  * Pure module: no DSH profile, no daemon, no child processes, no model calls.
  *
@@ -693,6 +701,57 @@ try {
   );
 } catch (error) {
   check('dsh-host-plugin-inventory readPluginInventory arity check', false, error instanceof Error ? error.message : String(error));
+}
+
+// ---- 3e. dsh-token-meter usage projection drift guard ----------------------
+//
+// `paseo-plugin/shared/token-usage.ts` mirrors DSH's `tokenUsageProjectionDefinition`
+// (not a bridge import, so keep it out of `EXPECTED`).
+{
+  const HINT = 'check paseo-plugin/shared/token-usage.ts';
+  const meterDir = join(dshPackages, 'dsh-token-meter');
+  const projPath = join(meterDir, 'lib', 'types', 'usage-projection.js');
+  const usage = (inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens) => ({
+    inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
+  });
+  const stream = (...items) => items.map((u) => ({ type: 'chunk', chunk: { type: 'usage', usage: u } }));
+  try {
+    const ver = JSON.parse(readFileSync(join(meterDir, 'package.json'), 'utf8')).version ?? '?';
+    const { tokenUsageProjectionDefinition: def } = await import(pathToFileURL(projPath).href);
+    if (def == null) throw new Error('tokenUsageProjectionDefinition export is missing');
+    const metaOk = def.key === 'tokenUsage' && def.stateVersion === 2
+      && typeof def.init === 'function' && typeof def.apply === 'function';
+    check(
+      `dsh-token-meter@${ver} tokenUsageProjectionDefinition keeps key="tokenUsage" and stateVersion=2`,
+      metaOk,
+      metaOk ? undefined : `got key=${JSON.stringify(def.key)}, stateVersion=${JSON.stringify(def.stateVersion)}; ${HINT}`,
+    );
+    if (metaOk) {
+      const sample = [
+        { type: 'assistant/attempt', data: { turn: 1, step: 1, stream: stream(usage(100, 10, 20, 5)) } },
+        // Put multiple usage chunks on the surviving attempt so picking the first chunk fails the fold.
+        { type: 'assistant/attempt', data: { turn: 1, step: 1, stream: stream(usage(1, 1, 1, 1), usage(120, 15, 30, 7)) } },
+        { type: 'llm/retry-started', data: { turn: 1, step: 1 } },
+        { type: 'assistant/message', data: { turn: 1, step: 1, usage: usage(40, 12, 8, 3) } },
+      ];
+      const expected = { uncachedInputTokens: 160, outputTokens: 27, cacheReadTokens: 38, cacheWriteTokens: 10 };
+      let state = def.init();
+      for (const event of sample) state = def.apply(state, event);
+      const actual = typeof def.wire?.view === 'function' ? def.wire.view(state) : state?.totals;
+      const ok = actual != null && Object.entries(expected).every(([k, v]) => actual[k] === v);
+      check(
+        `dsh-token-meter@${ver} tokenUsage fold matches attempt→replace→retry-started→final buckets`,
+        ok,
+        ok ? JSON.stringify(actual) : `got=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}; ${HINT}`,
+      );
+    }
+  } catch (error) {
+    check(
+      'dsh-token-meter tokenUsageProjectionDefinition drift guard',
+      false,
+      `${projPath}: ${error instanceof Error ? error.message : String(error)}; ${HINT}`,
+    );
+  }
 }
 
 // ---- 4. the version the bridge was verified against ------------------------

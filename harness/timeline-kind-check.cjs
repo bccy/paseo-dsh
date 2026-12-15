@@ -32,6 +32,7 @@ function readKinds(source) {
     addWorkspaceRowBadgeItem() { return noop; },
     addCommandCenterItem() { return noop; },
     addComposerItem() { return noop; },
+    addChatFooterItem() { return noop; },
     addAttachmentSource() { return noop; },
     addAgentPanel() { return noop; },
     rpc() { return Promise.resolve({ status: 'ready', values: {} }); },
@@ -55,6 +56,7 @@ function readKinds(source) {
         if (name === './steps') return { createStepsViews: () => ({ StepsTimelineRow: () => null, makePopover: () => () => null }) };
         if (name === './stepsModel') return fromBuild(path.join(build, 'client/antigravity/stepsModel.js'));
         if (name === './subagents') return { SUBAGENT_PANEL_ID: 'subagents', SUBAGENT_SCREEN_ID: 'antigravity-subagents', createSubagentViews: () => ({ open: noop, makePopover: () => () => null, SubagentCardRow: () => null, SubagentCheckRow: () => null, SubagentsPanel: () => null, SubagentsScreen: () => null }) };
+        if (name === './switchingFooter') return { makeAccountSwitchingFooter: () => () => null };
         if (name === './timeline') return { FallbackNote: () => null };
         if (name === './transform') {
           const txFile = path.join(build, 'client/antigravity/transform.js');

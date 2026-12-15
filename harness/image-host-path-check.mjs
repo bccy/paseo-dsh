@@ -40,6 +40,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  assistantUsage,
   historyEvents,
   isReplayedEventType,
   REPLAYED_EVENT_TYPES,
@@ -330,12 +331,15 @@ const copyHolds = (extension) => {
   const expected = [
     'tool-workflow/run-start', 'tool-workflow/agent-start',
     'tool-workflow/agent-end', 'tool-workflow/run-end', 'goal/change',
+    'assistant/attempt',
     'assistant/message',
     'command/done',
     'command/run',
     'compaction/end',
     'compaction/start',
     'compaction/summary',
+    'llm/retry-started',
+    'model/selection',
     'agent-preset/selected',
     'subagent/descriptor',
     'subagent/catalog',
@@ -358,6 +362,10 @@ const copyHolds = (extension) => {
   check(
     'isReplayedEventType answers membership, and drops a type-less event',
     isReplayedEventType({ type: 'turn/start' }) === true &&
+      isReplayedEventType({ type: 'assistant/attempt' }) === true &&
+      isReplayedEventType({ type: 'llm/retry-started' }) === true &&
+      isReplayedEventType({ type: 'model/selection' }) === true &&
+      isReplayedEventType({ type: 'llm/retry' }) === false &&
       isReplayedEventType({ type: 'request/header' }) === false &&
       isReplayedEventType({}) === false &&
       isReplayedEventType(null) === false,
@@ -370,10 +378,12 @@ const copyHolds = (extension) => {
   const keep = [
     { type: 'user/message', seq: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] } },
     { type: 'turn/start', seq: 2, data: { turn: 1 } },
-    { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'llm/retry-started', seq: 3, data: { turn: 1, step: 1, retryId: 'r1', retry: 1 } },
+    { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } },
   ];
   const mixed = [
     ...keep,
+    { type: 'llm/retry', seq: 8, data: { turn: 1, step: 1, retryId: 'r1', retry: 1 } },
     { type: 'request/header', seq: 9, data: { header: { tools: [] } } },
     { type: 'agent/inbox/spliced', seq: 10, data: { inserted: [] } },
     { type: 'step/start', seq: 11, data: {} },
@@ -442,6 +452,174 @@ const copyHolds = (extension) => {
         { type: 'assistant/message', seq: 5, data: { turn: 1, message: { content: [] }, stream: null } },
       ]);
       return !('stream' in out[0].data) && out[0].data.turn === 1;
+    })(),
+  );
+
+  // assistant/attempt stream trimming: preserve last usage & firstTokenTime before
+  // dropping the bulky chunk list, and never mutate frozen originals.
+  const frozenAttempt = Object.freeze({
+    type: 'assistant/attempt',
+    seq: 6,
+    time: 1700000000200,
+    data: Object.freeze({
+      turn: 1,
+      step: 1,
+      stream: Object.freeze([
+        Object.freeze({ type: 'chunk', time: 1700000000050, chunk: Object.freeze({ type: 'text-delta', text: 'partial' }) }),
+        Object.freeze({ type: 'chunk', time: 1700000000100, chunk: Object.freeze({ type: 'usage', usage: Object.freeze({ inputTokens: 10, outputTokens: 2 }) }) }),
+        Object.freeze({ type: 'chunk', time: 1700000000150, chunk: Object.freeze({ type: 'usage', usage: Object.freeze({ inputTokens: 100, outputTokens: 8, cacheReadTokens: 12 }) }) }),
+      ]),
+    }),
+  });
+  const frozenBefore = JSON.stringify(frozenAttempt);
+  const attemptOut = historyEvents(ctxWith(undefined), [frozenAttempt]);
+  check(
+    'assistant/attempt drops stream while preserving last usage and firstTokenTime',
+    attemptOut.length === 1 &&
+      !('stream' in attemptOut[0].data) &&
+      attemptOut[0].data.turn === 1 &&
+      attemptOut[0].data.step === 1 &&
+      attemptOut[0].data.firstTokenTime === 1700000000050 &&
+      attemptOut[0].data.usage?.inputTokens === 100 &&
+      attemptOut[0].data.usage?.outputTokens === 8 &&
+      attemptOut[0].data.usage?.cacheReadTokens === 12,
+    JSON.stringify(attemptOut[0]?.data),
+  );
+  check(
+    'assistant/attempt projection never mutates the original frozen event',
+    JSON.stringify(frozenAttempt) === frozenBefore && Array.isArray(frozenAttempt.data.stream),
+  );
+
+  // assistant/attempt without any usage in stream must not invent a usage key,
+  // while legacy top-level usage survives when stream has no usage chunk.
+  const noUsageAttempt = historyEvents(ctxWith(undefined), [
+    {
+      type: 'assistant/attempt',
+      seq: 7,
+      data: {
+        turn: 1,
+        step: 2,
+        stream: [{ type: 'chunk', time: 1700000000300, chunk: { type: 'text-delta', text: 'x' } }],
+      },
+    },
+    {
+      type: 'assistant/attempt',
+      seq: 8,
+      data: {
+        turn: 1,
+        step: 3,
+        usage: { inputTokens: 25, outputTokens: 4 },
+        stream: [],
+      },
+    },
+  ]);
+  check(
+    'assistant/attempt omits usage when unmeasured and keeps legacy top-level usage fallback',
+    !('stream' in noUsageAttempt[0].data) &&
+      !('usage' in noUsageAttempt[0].data) &&
+      noUsageAttempt[0].data.firstTokenTime === 1700000000300 &&
+      !('stream' in noUsageAttempt[1].data) &&
+      noUsageAttempt[1].data.usage?.inputTokens === 25 &&
+      noUsageAttempt[1].data.usage?.outputTokens === 4,
+    JSON.stringify(noUsageAttempt.map((e) => e.data)),
+  );
+
+  // assistant/message without top-level usage falls back to stream's last usage;
+  // when top-level usage exists, top-level wins (matching DSH usageOf).
+  const msgFallback = historyEvents(ctxWith(undefined), [
+    {
+      type: 'assistant/message',
+      seq: 9,
+      data: {
+        turn: 1,
+        step: 4,
+        message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+        stream: [
+          { type: 'chunk', time: 1700000000400, chunk: { type: 'text-delta', text: 'ok' } },
+          { type: 'chunk', time: 1700000000410, chunk: { type: 'usage', usage: { inputTokens: 11, outputTokens: 1 } } },
+          { type: 'chunk', time: 1700000000450, chunk: { type: 'usage', usage: { inputTokens: 44, outputTokens: 6 } } },
+        ],
+      },
+    },
+    {
+      type: 'assistant/message',
+      seq: 10,
+      data: {
+        turn: 1,
+        step: 5,
+        message: { role: 'assistant', content: [{ type: 'text', text: 'top' }] },
+        usage: { inputTokens: 70, outputTokens: 9 },
+        stream: [
+          { type: 'chunk', time: 1700000000500, chunk: { type: 'text-delta', text: 'top' } },
+          { type: 'chunk', time: 1700000000510, chunk: { type: 'usage', usage: { inputTokens: 999, outputTokens: 999 } } },
+        ],
+      },
+    },
+  ]);
+  check(
+    'assistant/message falls back to stream usage when top-level is absent and prefers top-level when present',
+    !('stream' in msgFallback[0].data) &&
+      msgFallback[0].data.firstTokenTime === 1700000000400 &&
+      msgFallback[0].data.usage?.inputTokens === 44 &&
+      msgFallback[0].data.usage?.outputTokens === 6 &&
+      !('stream' in msgFallback[1].data) &&
+      msgFallback[1].data.firstTokenTime === 1700000000500 &&
+      msgFallback[1].data.usage?.inputTokens === 70 &&
+      msgFallback[1].data.usage?.outputTokens === 9,
+    JSON.stringify(msgFallback.map((e) => e.data)),
+  );
+
+  // Large retry stream pressure check (65 x 1 MiB attempt streams must shrink well below 64 MiB).
+  const bigChunk = { type: 'chunk', time: 1700000001000, chunk: { type: 'text-delta', text: 'x'.repeat(1024 * 1024) } };
+  const bigUsage = { type: 'chunk', time: 1700000001100, chunk: { type: 'usage', usage: { inputTokens: 100, outputTokens: 8, cacheReadTokens: 12 } } };
+  const bigAttempts = Array.from({ length: 65 }, (_, idx) => ({
+    type: 'assistant/attempt',
+    seq: idx,
+    time: 1700000001200 + idx,
+    data: { turn: 1, step: idx + 1, stream: [bigChunk, bigUsage] },
+  }));
+  const trimmedAttempts = historyEvents(ctxWith(undefined), bigAttempts);
+  const trimmedBytes = Buffer.byteLength(JSON.stringify(trimmedAttempts));
+  check(
+    '65 x 1 MiB assistant/attempt streams shrink far below the 64 MiB transport ceiling',
+    trimmedAttempts.length === 65 &&
+      trimmedBytes < 100_000 &&
+      trimmedAttempts.every((e) => !('stream' in e.data) && e.data.usage?.inputTokens === 100 && e.data.firstTokenTime === 1700000001000),
+    `bytes=${trimmedBytes}, count=${trimmedAttempts.length}`,
+  );
+
+  // assistantUsage(event): reusable helper for bridge server latest-usage routing.
+  check(
+    'assistantUsage follows DSH usageOf rules without scanning firstTokenTime',
+    (() => {
+      const fromAttemptStream = assistantUsage(frozenAttempt);
+      const fromAttemptLegacy = assistantUsage({ type: 'assistant/attempt', data: { usage: { inputTokens: 12, outputTokens: 3 } } });
+      const fromMessageTop = assistantUsage({
+        type: 'assistant/message',
+        data: {
+          usage: { inputTokens: 70, outputTokens: 9 },
+          stream: [{ type: 'chunk', time: 1, chunk: { type: 'usage', usage: { inputTokens: 999, outputTokens: 999 } } }],
+        },
+      });
+      const fromMessageStream = assistantUsage({
+        type: 'assistant/message',
+        data: {
+          stream: [
+            { type: 'chunk', time: 1, chunk: { type: 'usage', usage: { inputTokens: 10, outputTokens: 1 } } },
+            { type: 'chunk', time: 2, chunk: { type: 'usage', usage: { inputTokens: 44, outputTokens: 6 } } },
+          ],
+        },
+      });
+      return (
+        fromAttemptStream?.inputTokens === 100 &&
+        fromAttemptStream?.cacheReadTokens === 12 &&
+        fromAttemptLegacy?.inputTokens === 12 &&
+        fromMessageTop?.inputTokens === 70 &&
+        fromMessageStream?.inputTokens === 44 &&
+        assistantUsage({ type: 'assistant/attempt', data: { stream: [] } }) === undefined &&
+        assistantUsage({ type: 'tool/result', data: { usage: { inputTokens: 1 } } }) === undefined &&
+        assistantUsage(null) === undefined
+      );
     })(),
   );
 }

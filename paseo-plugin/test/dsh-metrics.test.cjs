@@ -518,3 +518,50 @@ test("dsh provider omits session.metrics and turn metrics when host did not nego
     "must never emit session.metrics when capability was not negotiated",
   );
 });
+
+test("DshTurnMeter accumulates retried attempts without duplicating step counts and replaces same-step updates", () => {
+  const meter = new DshTurnMeter();
+
+  // Retried step: attempt (100/8/12) + llm/retry-started + final (40/10) -> 1 step, 140 in / 18 out.
+  meter.begin(1_000);
+  meter.recordAttempt({ turn: 1, step: 1 }, { input: 100, output: 8, cacheRead: 12, cacheWrite: 0 });
+  meter.recordRetryStarted({ turn: 1, step: 1 });
+  meter.recordStep({
+    turn: 1,
+    step: 1,
+    model: "fixture-model",
+    tokens: { input: 40, output: 10, cacheRead: 0, cacheWrite: 0 },
+    modelMs: 500,
+    ttftMs: 100,
+    decodeMs: 200,
+  });
+  const retried = metricMap(meter.finish(2_000, null, "en"));
+  assert.equal(retried.Steps, undefined);
+  assert.equal(retried.Tokens.value, "140 ↑ · 18 ↓");
+
+  // Same-step replacement without llm/retry-started: attempt (100/8/12) replaced by final (40/10),
+  // and duplicate step record does not double-count Steps or Tokens.
+  meter.begin(3_000);
+  meter.recordAttempt({ turn: 1, step: 1 }, { input: 100, output: 8, cacheRead: 12, cacheWrite: 0 });
+  meter.recordStep({
+    turn: 1,
+    step: 1,
+    model: "fixture-model",
+    tokens: { input: 40, output: 10, cacheRead: 0, cacheWrite: 0 },
+    modelMs: 400,
+    ttftMs: 100,
+    decodeMs: 200,
+  });
+  meter.recordStep({
+    turn: 1,
+    step: 1,
+    model: "fixture-model",
+    tokens: { input: 45, output: 12, cacheRead: 0, cacheWrite: 0 },
+    modelMs: 420,
+    ttftMs: 100,
+    decodeMs: 200,
+  });
+  const replaced = metricMap(meter.finish(4_000, null, "en"));
+  assert.equal(replaced.Steps, undefined);
+  assert.equal(replaced.Tokens.value, "45 ↑ · 12 ↓");
+});

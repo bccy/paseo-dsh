@@ -311,30 +311,6 @@ export function withImageHostPaths(ctx, event) {
   return { ...event, data: { ...data, message: { ...message, content: next } } };
 }
 
-/**
- * One event's `data`, without the streaming-typing record DSH keeps on an
- * assistant message.
- *
- * `data.stream` is DSH's own transcript of how the message arrived: one entry
- * per streamed frame (`{type: "chunk" | "reasoning-chunks" | "text" |
- * "tool-call", dt: [...]}`), which the typing animation replays. Nothing on the
- * Paseo side reads it — the plugin's `#assistantMessage` builds its row from
- * `data.message.content`, `data.turn` and `data.step` only — and it is not small:
- * on a real 9802-event session it is 22.7 MB of a 43.4 MB `paseo/history`
- * response, 52.3% of the whole replay. A rewind re-reads that response in full
- * (Paseo's adapter is append-only, so a rewind is a close + reopen), which is
- * most of why a rewind took seconds.
- *
- * **Only the replay projection drops it, never the log.** The event handed here
- * is a throwaway projection of one stored event; DSH's own persisted record
- * keeps `stream` intact, because it is DSH's data and other readers (the live
- * typing stream, a future exporter) are entitled to it. The original object is
- * never mutated: a new `data` is built by rest-spread, and an event without
- * `stream` is returned as-is rather than gaining a `stream: undefined` key.
- *
- * @param {{type?: string, data?: unknown}} event - one stored event.
- * @returns {unknown} the same `data` reference, or a copy without `stream`.
- */
 /** Extract first-token timestamp from compact `data.stream` before dropping chunks. */
 function streamFirstTokenTime(stream) {
   if (!Array.isArray(stream)) return undefined;
@@ -361,18 +337,97 @@ function streamFirstTokenTime(stream) {
   return undefined;
 }
 
+/**
+ * Extract the last provider usage sample embedded in a compact `data.stream`.
+ *
+ * Mirrors `@deepseek-ai/dsh-llm`'s `lastAssistantStreamChunk(stream, 'usage')?.usage`
+ * so the replay projection preserves usage on `assistant/attempt` (where DSH
+ * 0.3.0-rc.2 writes usage only inside `stream`) and `assistant/message` fallback
+ * records before dropping the bulky chunk array.
+ *
+ * @param {unknown} stream - compact stream record array.
+ * @returns {Record<string, unknown> | undefined}
+ */
+function streamLastUsage(stream) {
+  if (!Array.isArray(stream)) return undefined;
+  for (let index = stream.length - 1; index >= 0; index -= 1) {
+    const candidate = stream[index];
+    if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+    if (candidate.type !== 'chunk') continue;
+    const chunk = candidate.chunk;
+    if (chunk === null || typeof chunk !== 'object' || Array.isArray(chunk)) continue;
+    if (chunk.type !== 'usage') continue;
+    const usage = chunk.usage;
+    return usage !== null && typeof usage === 'object' && !Array.isArray(usage) ? usage : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Extract the provider usage record for an `assistant/message` or `assistant/attempt`
+ * event without scanning first-token timestamps.
+ *
+ * Follows DSH `dsh-token-meter`'s `usageOf` rule:
+ * - `assistant/message`: prefers top-level `data.usage`, falling back to the last
+ *   `usage` chunk in `data.stream`.
+ * - `assistant/attempt`: prefers the last `usage` chunk in `data.stream`, falling
+ *   back to top-level `data.usage` (bridge-projected replay copies and legacy logs).
+ *
+ * @param {unknown} event - one session event, `{type, data}`.
+ * @returns {Record<string, unknown> | undefined}
+ */
+export function assistantUsage(event) {
+  if (event === null || typeof event !== 'object') return undefined;
+  if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return undefined;
+  const data = event.data;
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return undefined;
+  const topUsage =
+    data.usage !== null && typeof data.usage === 'object' && !Array.isArray(data.usage)
+      ? data.usage
+      : undefined;
+  if (event.type === 'assistant/message') {
+    return topUsage ?? streamLastUsage(data.stream);
+  }
+  return streamLastUsage(data.stream) ?? topUsage;
+}
+
+/**
+ * Project one `assistant/message` or `assistant/attempt` event's `data` for
+ * `paseo/history` replay: preserve resolved `usage` (via {@link assistantUsage})
+ * and `firstTokenTime` first, then strip the bulky `data.stream` chunk array.
+ *
+ * Only the outgoing wire copy is trimmed — the persisted log and the caller's
+ * original event object are never mutated, and events without `stream` return
+ * `data` unchanged.
+ *
+ * @param {{type?: string, data?: unknown}} event - one stored event.
+ * @returns {unknown} the original `data` reference, or a trimmed copy without `stream`.
+ */
 export function withoutAssistantStream(event) {
   if (event === null || typeof event !== 'object') return event;
-  if (event.type !== 'assistant/message') return event.data;
+  if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return event.data;
   const data = event.data;
-  if (data === null || typeof data !== 'object') return data;
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return data;
   // `in` rather than `!== undefined`: a present-but-undefined key would still be
   // a key this projection invented, and a log written by another producer may
   // legitimately carry `stream: null`. Both are "has no stream chunks".
   if (!('stream' in data)) return data;
-  const firstTokenTime = streamFirstTokenTime(data.stream);
+  const hasFirstTokenTime =
+    typeof data.firstTokenTime === 'number' && Number.isFinite(data.firstTokenTime);
+  const firstTokenTime = hasFirstTokenTime ? undefined : streamFirstTokenTime(data.stream);
+  const resolvedUsage = assistantUsage(event);
+  // Copy `usage` onto the projection whenever `assistantUsage` resolved it from
+  // `stream` (stream-first on `assistant/attempt`, fallback on `assistant/message`);
+  // when `assistantUsage` selected `data.usage` itself, `rest` already carries it.
+  const extractedUsage =
+    resolvedUsage !== undefined && resolvedUsage !== data.usage ? resolvedUsage : undefined;
   const { stream: _stream, ...rest } = data;
-  return firstTokenTime === undefined ? rest : { ...rest, firstTokenTime };
+  if (firstTokenTime === undefined && extractedUsage === undefined) return rest;
+  return {
+    ...rest,
+    ...(firstTokenTime === undefined ? {} : { firstTokenTime }),
+    ...(extractedUsage === undefined ? {} : { usage: { ...extractedUsage } }),
+  };
 }
 
 /**
@@ -397,13 +452,15 @@ export function withoutAssistantStream(event) {
  *   member labels the rows after it read) and `turn/end`; everything else in
  *   its `default:` branch yields zero rows.
  * - `DshSession.replayHistory` reads `user/message` itself (for the human's
- *   turns) before delegating the rest to the builder.
- * - `DshSession.replaySubagents` replays each native child's log from this same
- *   response, and there `DshChildSession.replay` also reads `turn/start` (to
- *   know a turn is still open, so a child killed mid-turn closes as `canceled`
- *   rather than pulsing forever) and `subagent/descriptor` (through
- *   `labelFromHistory`, the child's only durable title — without it a replayed
- *   child opens as "加载中…" forever).
+ *   turns), plus `assistant/attempt` and `llm/retry-started` to match DSH
+ *   `dsh-token-meter`'s retry-aware token accounting (`assistant/attempt`'s
+ *   bulky `stream` is stripped after preserving `usage` and `firstTokenTime`).
+ * - `DshSession.replaySubagents` and `#seedSubagentReplayState` replay each
+ *   native child's log from this same response: `DshChildSession.replay` reads
+ *   `turn/start` (so a child killed mid-turn closes as `canceled` rather than
+ *   pulsing forever) and `subagent/descriptor` (the child's durable title),
+ *   while `extractSubagentTelemetryFromEvents` (`shared/subagent-card.ts`)
+ *   reads `model/selection` to restore the child's selected model.
  *
  * `command/*` and `compaction/*` look exotic but are each only a handful of
  * events in a whole session: they are kept because the plugin renders them, not
@@ -413,8 +470,9 @@ export function withoutAssistantStream(event) {
  * **`system/message` is deliberately absent.** It is a surface node (it can
  * carry a `surfaceOp`), so the fold needs it, but no consumer above reads it
  * back; it is dropped only because the fold already ran (see
- * {@link historyEvents}). The same holds for `developer/message` and the
- * `assistant/attempt`, `step/*`, `request/*` family.
+ * {@link historyEvents}). The same holds for `developer/message`, `llm/retry`
+ * (only `llm/retry-started` opens a new billable attempt boundary) and the
+ * `step/*`, `request/*` family.
  *
  * A whitelist rather than a blacklist is the point: a type this list has never
  * heard of is dropped, so a future DSH event type that starts mattering shows up
@@ -431,6 +489,7 @@ export const REPLAYED_EVENT_TYPES = new Set([
   'goal/change',
   'assistant/message',
   'assistant/attempt',
+  'llm/retry-started',
   'model/selection',
   'tool/call',
   'tool/result',

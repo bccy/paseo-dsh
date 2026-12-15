@@ -10,6 +10,12 @@
  */
 import type { ProviderMetric } from "@getpaseo/plugin/server/provider";
 import { LOCALE, metricsLabels, type Locale, type MetricsCopy } from "./locale";
+import {
+  TokenUsageFold,
+  usageBucketsFromRecord,
+  usageStepKeyOf,
+  type TokenUsageBuckets,
+} from "../shared/token-usage";
 
 const MAX_PLAUSIBLE_TOKENS_PER_SECOND = 3000;
 const MIN_SPEED_DECODE_MS = 50;
@@ -17,16 +23,11 @@ const CACHE_HIT_OK_PERCENT = 50;
 
 export type TimeInterval = readonly [start: number, end: number];
 
-export interface MeasuredTokens {
-  /** Uncached prompt tokens. */
-  input: number;
-  /** Generated tokens, reasoning included. */
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-}
+export type MeasuredTokens = TokenUsageBuckets;
 
 export interface MeasuredStep {
+  turn?: number;
+  step?: number;
   model: string | null;
   tokens: MeasuredTokens | null;
   /** Full model request window (`completedAt - startedAt`) when observed live. */
@@ -46,24 +47,9 @@ export interface SessionMetricTotals {
   steps: number;
 }
 
-function nonNegative(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-}
-
-/** Extract DSH's per-step token buckets from an `assistant/message` usage record. */
+/** Extract DSH's per-step token buckets from an `assistant/message` or `assistant/attempt` usage record. */
 export function measuredTokensFromUsage(usage: Record<string, unknown> | undefined): MeasuredTokens | null {
-  if (!usage) return null;
-  const input = nonNegative(usage.inputTokens);
-  const output = nonNegative(usage.outputTokens);
-  const cacheRead = nonNegative(usage.cacheReadTokens);
-  const cacheWrite = nonNegative(usage.cacheWriteTokens);
-  if (input === null && output === null && cacheRead === null && cacheWrite === null) return null;
-  return {
-    input: input ?? 0,
-    output: output ?? 0,
-    cacheRead: cacheRead ?? 0,
-    cacheWrite: cacheWrite ?? 0,
-  };
+  return usageBucketsFromRecord(usage);
 }
 
 export function formatMetricDuration(ms: number): string | null {
@@ -162,19 +148,6 @@ function sumAll(values: readonly (number | null)[]): number | null {
   return total;
 }
 
-function sumTokens(steps: readonly MeasuredStep[]): MeasuredTokens | null {
-  if (steps.length === 0) return null;
-  const total: MeasuredTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  for (const step of steps) {
-    if (!step.tokens) return null;
-    total.input += step.tokens.input;
-    total.output += step.tokens.output;
-    total.cacheRead += step.tokens.cacheRead;
-    total.cacheWrite += step.tokens.cacheWrite;
-  }
-  return total;
-}
-
 function averageSpeed(steps: readonly MeasuredStep[]): string | null {
   let outputTokens = 0;
   let decodeMs = 0;
@@ -200,6 +173,8 @@ function averageSpeed(steps: readonly MeasuredStep[]): string | null {
 export class DshTurnMeter {
   #startedAt: number | null = null;
   #steps: MeasuredStep[] = [];
+  #stepIndices = new Map<string, number>();
+  #usageFold = new TokenUsageFold();
   #toolStarts = new Map<string, number>();
   #toolIntervals: TimeInterval[] = [];
   #toolCalls = 0;
@@ -212,13 +187,39 @@ export class DshTurnMeter {
   reset(): void {
     this.#startedAt = null;
     this.#steps = [];
+    this.#stepIndices.clear();
+    this.#usageFold.reset();
     this.#toolStarts.clear();
     this.#toolIntervals = [];
     this.#toolCalls = 0;
   }
 
+  recordRetryStarted(data: Record<string, unknown>): void {
+    this.#usageFold.onRetryStarted(data);
+  }
+
+  recordAttempt(data: Record<string, unknown>, tokens: MeasuredTokens | null): void {
+    if (tokens === null) return;
+    this.#usageFold.applyBuckets(usageStepKeyOf(data), tokens);
+  }
+
   recordStep(step: MeasuredStep): void {
-    this.#steps.push(step);
+    const key = usageStepKeyOf({ turn: step.turn, step: step.step });
+    if (key !== null) {
+      const mapKey = `${key.turn}:${key.step}`;
+      const existingIndex = this.#stepIndices.get(mapKey);
+      if (existingIndex !== undefined) {
+        this.#steps[existingIndex] = step;
+      } else {
+        this.#stepIndices.set(mapKey, this.#steps.length);
+        this.#steps.push(step);
+      }
+    } else {
+      this.#steps.push(step);
+    }
+    if (step.tokens !== null) {
+      this.#usageFold.applyBuckets(key, step.tokens);
+    }
   }
 
   toolStarted(callId: string, at: number | null): void {
@@ -252,6 +253,10 @@ export class DshTurnMeter {
     const steps = this.#steps;
     const startedAt = this.#startedAt;
     const toolCalls = this.#toolCalls;
+    const tokens =
+      steps.length > 0 && steps.every((step) => step.tokens !== null)
+        ? { ...this.#usageFold.totals }
+        : null;
     const toolMs =
       this.#toolIntervals.length === 0
         ? null
@@ -262,7 +267,6 @@ export class DshTurnMeter {
 
     const labels: MetricsCopy = metricsLabels(locale);
     const lastModel = [...steps].reverse().find((s) => s.model)?.model ?? fallbackModel;
-    const tokens = sumTokens(steps);
     const modelMs = sumAll(steps.map((s) => s.modelMs));
     const ttftTotal = sumAll(steps.map((s) => s.ttftMs));
     const elapsedMs =

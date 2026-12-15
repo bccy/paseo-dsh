@@ -889,6 +889,50 @@ export type RequestFlag = z.infer<typeof requestFlagSchema>;
 
 export const MAX_RECENT_CALLS = 20;
 
+/**
+ * Shared speed formula across speed popover, briefs, model health, and conversation audit:
+ * `output / (firstTokenSeconds + generationSeconds)`; returns null when timing is incomplete
+ * (either duration missing) or total elapsed time is non-positive.
+ */
+export function computeTps(
+  output: number,
+  firstTokenSeconds: number | null,
+  generationSeconds: number | null,
+  compactionOutput = 0,
+): number | null {
+  if (firstTokenSeconds === null || generationSeconds === null) return null;
+  const totalSeconds = firstTokenSeconds + generationSeconds;
+  if (!(totalSeconds > 0)) return null;
+  const effectiveOutput = Math.max(0, output - compactionOutput);
+  return effectiveOutput / totalSeconds;
+}
+
+/**
+ * Aggregates speed over request rows using only ordinary `"call"` rows that carry complete
+ * timing evidence (`firstTokenSeconds !== null && generationSeconds !== null` and sum > 0),
+ * so untimed or single-sided-timing calls never distort numerator output or denominator time.
+ */
+export function computeAggregateTps(
+  rows: readonly {
+    kind?: "call" | "compaction";
+    output: number;
+    firstTokenSeconds: number | null;
+    generationSeconds: number | null;
+  }[],
+): number | null {
+  let output = 0;
+  let elapsed = 0;
+  for (const row of rows) {
+    if (row.kind === "compaction") continue;
+    if (row.firstTokenSeconds === null || row.generationSeconds === null) continue;
+    const total = row.firstTokenSeconds + row.generationSeconds;
+    if (!(total > 0)) continue;
+    output += Math.max(0, row.output);
+    elapsed += total;
+  }
+  return elapsed > 0 ? output / elapsed : null;
+}
+
 export const callSampleSchema = z.object({
   at: z.number(),
   model: z.string().nullable(),

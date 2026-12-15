@@ -3650,8 +3650,9 @@ export async function readAgentGoal(agentId: string): Promise<{
  * are accepted (`shared/team.ts`): `{members, tasks}` from
  * `dsh-experimental-agent-team` and `{enabled, tasks}` from `dsh-agent-team`.
  * The newer generation carries no roster, so for it the session half supplies
- * `members` separately from the Lead's continuable direct children
- * (`DshSession.team` → the bridge's `paseo/subagents`).
+ * `members` separately from the Lead's non-archived continuable descendants,
+ * named by `path ?? name ?? sessionId` (`DshSession.team` → the bridge's
+ * `paseo/subagents`).
  *
  * Parsing is done here with the shared union: an answer that is neither
  * generation is a transient `rpc_failed` with the Zod reason, never a silently
@@ -3690,9 +3691,10 @@ export async function readAgentTeam(agentId: string): Promise<{
       };
     }
     // The newer generation has no roster in the projection; its members are the
-    // named continuable direct children the session half derived from the
-    // subagent catalog. `undefined` there is an internal inconsistency, not an
-    // empty roster: report it instead of drawing "0 名成员".
+    // non-archived continuable descendants (named by `path ?? name ?? sessionId`)
+    // the session half derived from the subagent catalog. `undefined` there is
+    // an internal inconsistency, not an empty roster: report it instead of
+    // drawing "0 名成员".
     if ("enabled" in parsed.data) {
       const roster = teamMemberSchema.array().safeParse(result.members);
       if (!roster.success) {

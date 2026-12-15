@@ -1,8 +1,8 @@
-import fs from "node:fs/promises";
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import {
   MAX_RECENT_CALLS,
+  UNATTRIBUTED_ACCOUNT_ID,
+  computeTps,
   type AgentSpeedBrief,
   type AgentTelemetry,
   type CallSample,
@@ -14,76 +14,40 @@ import {
   type SessionTelemetryUsage,
   type StatsScope,
 } from "../../shared/antigravity/contracts";
-import { resolvePricingKey } from "../../shared/antigravity/pricing-defaults";
 import { buildCalendarBins } from "../stats-bins";
 import type { ContextReader } from "./context";
-import { REAL_CLI_DIR, SHARED_CLI_DIRS } from "./paths";
-import { decode, int, message, seconds, text } from "./protobuf";
 import {
-  WalSnapshotBusyError,
-  openUsageDatabase,
+  ConversationDbCache,
+  parseGenerationRecord,
+  readStepRecords,
+  resolveGenerationTimes,
+  type CheckpointStepRecord,
+  type ParsedConversationFile,
+  type ParsedGenerationRecord,
+  type ParsedStepRecords,
+  type ToolStepRecord,
+} from "./conversationDb";
+import { REAL_CLI_DIR, SHARED_CLI_DIRS } from "./paths";
+import {
   readConversationMeta,
   type AntigravityPricerCallback,
   type UsageStatsReader,
 } from "./stats";
 import type { PaseoApi } from "./types";
 
-const STEP_TYPE_CHECKPOINT = 23;
-const STEP_TYPE_GENERIC = 132;
-const CHECKPOINT_DONE_WITH_COMPACTION_STATUS = 5;
+export {
+  parseGenerationRecord,
+  readStepRecords,
+  type CheckpointStepRecord,
+  type ParsedGenerationRecord,
+  type ParsedStepRecords,
+  type ToolStepRecord,
+};
+
 const MAX_TELEMETRY_CACHE_FILES = 1_500;
 const HEALTH_CONCURRENCY = 12;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DAEMON_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-
-type SqliteModule = typeof import("node:sqlite");
-
-async function loadSqlite(): Promise<SqliteModule | null> {
-  try {
-    return await import("node:sqlite");
-  } catch {
-    return null;
-  }
-}
-
-export interface ParsedGenerationRecord {
-  idx: number;
-  responseId: string | null;
-  modelId: string | null;
-  label: string;
-  pricingKey: string;
-  input: number;
-  cached: number;
-  output: number;
-  thinking: number;
-  firstTokenSeconds: number;
-  generationSeconds: number;
-  retries: number;
-  error: boolean;
-}
-
-export interface CheckpointStepRecord {
-  stepIdx: number;
-  createdAtMs: number | null;
-  isCompaction: boolean;
-  requestId: string | null;
-  input: number;
-  cached: number;
-  output: number;
-  thinking: number;
-  hasUsage: boolean;
-}
-
-export interface ToolStepRecord {
-  stepIdx: number;
-  durationSeconds: number | null;
-}
-
-export interface ParsedStepRecords {
-  started: Map<string, number>;
-  checkpoints: CheckpointStepRecord[];
-  toolSteps: ToolStepRecord[];
-}
 
 export interface ResolvedConversationCall {
   kind: "call" | "compaction";
@@ -100,155 +64,29 @@ export interface ResolvedConversationCall {
   thinking: number;
   firstTokenSeconds: number;
   generationSeconds: number;
+  hasFirstToken: boolean;
+  hasGeneration: boolean;
   retries: number;
   error: boolean;
   isCompaction: boolean;
 }
 
-interface ParsedConversationFile {
-  signature: string;
-  updatedAtMs: number;
-  generations: ParsedGenerationRecord[];
-  steps: ParsedStepRecords;
+function hasCompleteTiming(
+  call: Pick<ParsedGenerationRecord, "hasFirstToken" | "hasGeneration" | "firstTokenSeconds" | "generationSeconds">,
+): boolean {
+  return call.hasFirstToken && call.hasGeneration && call.firstTokenSeconds + call.generationSeconds > 0;
 }
 
 /**
- * Shared speed definition across speed popover, model health, and conversation audit:
- * `output / (firstTokenSeconds + generationSeconds)`; null when total time is 0.
- */
-export function computeTps(
-  output: number,
-  firstTokenSeconds: number | null,
-  generationSeconds: number | null,
-  compactionOutput = 0,
-): number | null {
-  if (firstTokenSeconds === null || generationSeconds === null) return null;
-  const totalSeconds = firstTokenSeconds + generationSeconds;
-  if (totalSeconds <= 0) return null;
-  const effectiveOutput = Math.max(0, output - compactionOutput);
-  return effectiveOutput / totalSeconds;
-}
-
-/** Decodes one `gen_metadata.data` protobuf row; includes retries, thinking tokens, and error state. */
-export function parseGenerationRecord(idx: number, data: Uint8Array): ParsedGenerationRecord | null {
-  const root = decode(data);
-  if (!root) return null;
-  const request = message(root, [1]);
-  if (!request) return null;
-  const usage = message(request, [4]);
-  const errorText = text(root, 5)?.trim() ?? "";
-  const error = errorText.length > 0;
-  if (!usage && !error) return null;
-  const input = Math.max(0, int(usage, 2));
-  const output = Math.max(0, int(usage, 3));
-  const cached = Math.max(0, int(usage, 5));
-  if (input + output + cached === 0 && !error) return null;
-  const thinking = Math.max(0, int(usage, 9));
-  const responseId = text(usage, 7)?.trim() || null;
-  const modelId = text(request, 19)?.trim() || text(message(root, [3]), 28)?.trim() || null;
-  const rawLabel =
-    text(request, 21) ?? text(message(root, [3]), 28) ?? text(request, 19) ?? "Unknown model";
-  const label = rawLabel.trim() || "Unknown model";
-  return {
-    idx,
-    responseId,
-    modelId,
-    label,
-    pricingKey: resolvePricingKey(modelId, label),
-    input,
-    cached,
-    output,
-    thinking,
-    firstTokenSeconds: Math.max(0, seconds(message(request, [11]))),
-    generationSeconds: Math.max(0, seconds(message(request, [12]))),
-    retries: Math.max(0, Math.trunc(int(request, 14))),
-    error,
-  };
-}
-
-export function readStepRecords(db: DatabaseSync): ParsedStepRecords {
-  const started = new Map<string, number>();
-  const checkpoints: CheckpointStepRecord[] = [];
-  const toolSteps: ToolStepRecord[] = [];
-  const colRows = db.prepare("PRAGMA table_info(steps)").all() as Array<{ name?: unknown }>;
-  const cols = new Set(colRows.map((c) => (typeof c.name === "string" ? c.name : "")));
-  if (!cols.has("metadata")) return { started, checkpoints, toolSteps };
-
-  const hasIdx = cols.has("idx");
-  const hasStepType = cols.has("step_type");
-  const hasStatus = cols.has("status");
-  const hasPayload = cols.has("step_payload");
-  const selectCols = [
-    hasIdx ? "idx" : "rowid AS idx",
-    "metadata",
-    ...(hasStepType ? ["step_type"] : []),
-    ...(hasStatus ? ["status"] : []),
-    ...(hasPayload ? ["step_payload"] : []),
-  ];
-  const rows = db
-    .prepare(`SELECT ${selectCols.join(", ")} FROM steps ORDER BY idx`)
-    .all() as Array<{
-    idx?: unknown;
-    step_type?: unknown;
-    status?: unknown;
-    metadata?: unknown;
-    step_payload?: unknown;
-  }>;
-
-  for (const row of rows) {
-    const idx = typeof row.idx === "number" ? row.idx : -1;
-    if (idx < 0) continue;
-    const metaBytes = row.metadata instanceof Uint8Array ? row.metadata : null;
-    const meta = metaBytes ? decode(new Uint8Array(metaBytes)) : null;
-    const createdSec = seconds(message(meta, [1]));
-    const createdAtMs = createdSec > 0 ? createdSec * 1000 : null;
-    const meta9 = message(meta, [9]);
-    const stepReqId = text(meta9, 7)?.trim() || text(meta9, 11)?.trim() || null;
-
-    if (stepReqId && createdAtMs !== null) {
-      started.set(stepReqId, createdAtMs);
-    }
-
-    const stepType = typeof row.step_type === "number" ? row.step_type : 0;
-    if (stepType === STEP_TYPE_CHECKPOINT) {
-      const status = typeof row.status === "number" ? row.status : 0;
-      const payloadBytes = row.step_payload instanceof Uint8Array ? row.step_payload : null;
-      const payload = payloadBytes ? decode(new Uint8Array(payloadBytes)) : null;
-      const summary = text(message(payload, [30]), 5)?.trim() ?? "";
-      const isCompaction = summary.length > 0 || status === CHECKPOINT_DONE_WITH_COMPACTION_STATUS;
-      const input = Math.max(0, int(meta9, 2));
-      const output = Math.max(0, int(meta9, 3));
-      const cached = Math.max(0, int(meta9, 5));
-      const thinking = Math.max(0, int(meta9, 9));
-      const hasUsage = input + output + cached > 0;
-      checkpoints.push({
-        stepIdx: idx,
-        createdAtMs,
-        isCompaction,
-        requestId: stepReqId,
-        input,
-        cached,
-        output,
-        thinking,
-        hasUsage,
-      });
-    } else if (stepType === STEP_TYPE_GENERIC) {
-      const endedSec = seconds(message(meta, [8])) || seconds(message(meta, [7]));
-      const durationSeconds = createdSec > 0 && endedSec > 0 ? Math.max(0, endedSec - createdSec) : null;
-      toolSteps.push({ stepIdx: idx, durationSeconds });
-    }
-  }
-  return { started, checkpoints, toolSteps };
-}
-
-/**
- * Resolves timestamps for `generations` and merges `CHECKPOINT` compaction steps with non-zero usage,
- * attributing each compaction to the closest preceding generation call (or following one if none precedes).
+ * Resolves timestamps for `generations` (reusing precomputed `generationTimes` when passed) and
+ * merges `CHECKPOINT` compaction steps with non-zero usage, attributing each compaction to the
+ * closest preceding generation call (or following one if none precedes).
  */
 export function resolveConversationCalls(
   generations: readonly ParsedGenerationRecord[],
   steps: Pick<ParsedStepRecords, "started" | "checkpoints">,
   fallbackAt: number,
+  generationTimes?: readonly number[],
 ): {
   calls: ResolvedConversationCall[];
   genCalls: ResolvedConversationCall[];
@@ -256,30 +94,31 @@ export function resolveConversationCalls(
   compactionsCount: number;
   lastCompactionAfterRequests: number | null;
 } {
-  let lastAt = fallbackAt;
-  const genCalls: ResolvedConversationCall[] = generations.map((gen) => {
-    const at = (gen.responseId && steps.started.get(gen.responseId)) || lastAt;
-    lastAt = at;
-    return {
-      kind: "call",
-      at,
-      orderIndex: gen.idx,
-      responseId: gen.responseId,
-      modelId: gen.modelId,
-      label: gen.label,
-      pricingKey: gen.pricingKey,
-      priceable: true,
-      input: gen.input,
-      cached: gen.cached,
-      output: gen.output,
-      thinking: gen.thinking,
-      firstTokenSeconds: gen.firstTokenSeconds,
-      generationSeconds: gen.generationSeconds,
-      retries: gen.retries,
-      error: gen.error,
-      isCompaction: false,
-    };
-  });
+  const times =
+    generationTimes && generationTimes.length === generations.length
+      ? generationTimes
+      : resolveGenerationTimes(generations, steps.started, fallbackAt, fallbackAt);
+  const genCalls: ResolvedConversationCall[] = generations.map((gen, i) => ({
+    kind: "call",
+    at: times[i]!,
+    orderIndex: gen.idx,
+    responseId: gen.responseId,
+    modelId: gen.modelId,
+    label: gen.label,
+    pricingKey: gen.pricingKey,
+    priceable: gen.hasUsage,
+    input: gen.input,
+    cached: gen.cached,
+    output: gen.output,
+    thinking: gen.thinking,
+    firstTokenSeconds: gen.firstTokenSeconds,
+    generationSeconds: gen.generationSeconds,
+    hasFirstToken: gen.hasFirstToken,
+    hasGeneration: gen.hasGeneration,
+    retries: gen.retries,
+    error: gen.error,
+    isCompaction: false,
+  }));
 
   const sortedGens = [...genCalls].sort((a, b) => a.at - b.at || a.orderIndex - b.orderIndex);
   const attributeGen = (ckptAt: number): ResolvedConversationCall | null => {
@@ -321,6 +160,8 @@ export function resolveConversationCalls(
       thinking: ckpt.thinking,
       firstTokenSeconds: 0,
       generationSeconds: 0,
+      hasFirstToken: false,
+      hasGeneration: false,
       retries: 0,
       error: false,
       isCompaction: ckpt.isCompaction,
@@ -431,80 +272,23 @@ async function mapConcurrent<T, R>(
 
 export class TelemetryReader {
   private readonly cliDir: string;
-  private readonly files = new Map<string, ParsedConversationFile>();
+  private readonly dbCache: ConversationDbCache;
   private readonly now: () => number;
 
-  constructor(options?: { cliDir?: string; now?: () => number }) {
+  constructor(options?: { cliDir?: string; now?: () => number; dbCache?: ConversationDbCache }) {
     this.cliDir = options?.cliDir ?? REAL_CLI_DIR;
     this.now = options?.now ?? Date.now;
+    this.dbCache = options?.dbCache ?? new ConversationDbCache(MAX_TELEMETRY_CACHE_FILES);
   }
 
   private conversationsDir(): string {
     return path.join(this.cliDir, SHARED_CLI_DIRS[0]);
   }
 
-  private remember(file: string, entry: ParsedConversationFile): void {
-    this.files.delete(file);
-    this.files.set(file, entry);
-    while (this.files.size > MAX_TELEMETRY_CACHE_FILES) {
-      const oldest = this.files.keys().next().value;
-      if (oldest) this.files.delete(oldest);
-      else break;
-    }
-  }
-
   async readConversationFile(conversationId: string): Promise<ParsedConversationFile | null> {
     if (!UUID_RE.test(conversationId)) return null;
     const file = path.join(this.conversationsDir(), `${conversationId}.db`);
-    const [stat, wal] = await Promise.all([
-      fs.stat(file).catch(() => null),
-      fs.stat(`${file}-wal`).catch(() => null),
-    ]);
-    if (!stat?.isFile()) {
-      this.files.delete(file);
-      return null;
-    }
-    const updatedAtMs = Math.max(stat.mtimeMs, wal?.mtimeMs ?? 0);
-    const signature = `${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.ino ?? 0}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`;
-    const cached = this.files.get(file);
-    if (cached && cached.signature === signature) return cached;
-
-    const sqlite = await loadSqlite();
-    if (!sqlite) return null;
-    try {
-      const opened = await openUsageDatabase(sqlite, file);
-      try {
-        const gens: ParsedGenerationRecord[] = [];
-        try {
-          const rows = opened.db
-            .prepare("SELECT rowid AS idx, data FROM gen_metadata ORDER BY rowid")
-            .all() as Array<{ idx?: unknown; data?: unknown }>;
-          for (let i = 0; i < rows.length; i += 1) {
-            const row = rows[i]!;
-            const data = row.data instanceof Uint8Array ? row.data : null;
-            if (!data) continue;
-            const parsed = parseGenerationRecord(typeof row.idx === "number" ? row.idx : i, new Uint8Array(data));
-            if (parsed) gens.push(parsed);
-          }
-        } catch {
-          // Table may not exist on brand-new conversations.
-        }
-        const steps = readStepRecords(opened.db);
-        const entry: ParsedConversationFile = {
-          signature,
-          updatedAtMs,
-          generations: gens,
-          steps,
-        };
-        this.remember(file, entry);
-        return entry;
-      } finally {
-        await opened.close();
-      }
-    } catch (error) {
-      if (error instanceof WalSnapshotBusyError) return cached ?? null;
-      return cached ?? null;
-    }
+    return this.dbCache.read(file, conversationId);
   }
 
   /** Lightweight per-agent speed + cache brief for bottom composer pills. */
@@ -519,13 +303,20 @@ export class TelemetryReader {
       if (!convId) return;
       const parsed = await this.readConversationFile(convId);
       if (!parsed || parsed.generations.length === 0) return;
-      const resolved = resolveConversationCalls(parsed.generations, parsed.steps, parsed.updatedAtMs);
+      const resolved = resolveConversationCalls(
+        parsed.generations,
+        parsed.steps,
+        parsed.updatedAtMs,
+        parsed.generationTimes,
+      );
       const last = resolved.genCalls.at(-1);
       if (!last) return;
       const prompt = last.input + last.cached;
       briefs[agentId] = {
         conversationId: convId,
-        tps: computeTps(last.output, last.firstTokenSeconds, last.generationSeconds),
+        tps: hasCompleteTiming(last)
+          ? computeTps(last.output, last.firstTokenSeconds, last.generationSeconds)
+          : null,
         cacheHit: prompt > 0 ? last.cached / prompt : null,
         at: last.at,
         endAt: last.at + (last.firstTokenSeconds + last.generationSeconds) * 1000,
@@ -549,7 +340,12 @@ export class TelemetryReader {
     const parsed = await this.readConversationFile(convId);
     if (!parsed) return null;
 
-    const resolved = resolveConversationCalls(parsed.generations, parsed.steps, parsed.updatedAtMs);
+    const resolved = resolveConversationCalls(
+      parsed.generations,
+      parsed.steps,
+      parsed.updatedAtMs,
+      parsed.generationTimes,
+    );
     const session: SessionTelemetryUsage = {
       requests: 0,
       input: 0,
@@ -570,7 +366,8 @@ export class TelemetryReader {
       string,
       { model: string | null; label: string; requests: number; tokens: number; cost: number; pricedRequests: number }
     >();
-    let timedOutput = 0;
+    let tpsOutput = 0;
+    let tpsElapsedSeconds = 0;
     let peakTps: number | null = null;
 
     for (const call of resolved.calls) {
@@ -580,14 +377,20 @@ export class TelemetryReader {
       session.output += call.output;
       session.thinking += call.thinking;
       if (call.kind === "call") {
-        session.timedRequests += 1;
-        session.firstTokenSeconds += call.firstTokenSeconds;
+        if (call.hasFirstToken) {
+          session.timedRequests += 1;
+          session.firstTokenSeconds += call.firstTokenSeconds;
+        }
         session.generationSeconds += call.generationSeconds;
         if (call.error) session.errors += 1;
         session.retries += call.retries;
-        timedOutput += call.output;
-        const tps = computeTps(call.output, call.firstTokenSeconds, call.generationSeconds);
-        if (tps !== null && (peakTps === null || tps > peakTps)) peakTps = tps;
+        if (hasCompleteTiming(call)) {
+          const elapsed = call.firstTokenSeconds + call.generationSeconds;
+          tpsOutput += call.output;
+          tpsElapsedSeconds += elapsed;
+          const tps = computeTps(call.output, call.firstTokenSeconds, call.generationSeconds);
+          if (tps !== null && (peakTps === null || tps > peakTps)) peakTps = tps;
+        }
       }
       const priced = priceCall(pricer, call);
       if (priced?.priced) {
@@ -609,13 +412,14 @@ export class TelemetryReader {
     }
 
     const recentCalls = resolved.genCalls.slice(-MAX_RECENT_CALLS);
-    let recentOutput = 0;
-    let recentFirstTokenSeconds = 0;
-    let recentGenSeconds = 0;
+    let recentTpsOutput = 0;
+    let recentTpsElapsedSeconds = 0;
     const recent: CallSample[] = recentCalls.map((call) => {
-      recentOutput += call.output;
-      recentFirstTokenSeconds += call.firstTokenSeconds;
-      recentGenSeconds += call.generationSeconds;
+      const complete = hasCompleteTiming(call);
+      if (complete) {
+        recentTpsOutput += call.output;
+        recentTpsElapsedSeconds += call.firstTokenSeconds + call.generationSeconds;
+      }
       const denom = call.input + call.cached;
       return {
         at: call.at,
@@ -627,7 +431,7 @@ export class TelemetryReader {
         thinking: call.thinking,
         firstTokenSeconds: call.firstTokenSeconds,
         generationSeconds: call.generationSeconds,
-        tps: computeTps(call.output, call.firstTokenSeconds, call.generationSeconds),
+        tps: complete ? computeTps(call.output, call.firstTokenSeconds, call.generationSeconds) : null,
         cacheHit: denom > 0 ? call.cached / denom : null,
         ...(call.error ? { error: true } : {}),
         ...(call.retries > 0 ? { retries: call.retries } : {}),
@@ -691,8 +495,8 @@ export class TelemetryReader {
       updatedAt: hasRecords ? new Date(parsed.updatedAtMs).toISOString() : null,
       recent,
       averages: {
-        tps: computeTps(timedOutput, session.firstTokenSeconds, session.generationSeconds),
-        recentTps: computeTps(recentOutput, recentFirstTokenSeconds, recentGenSeconds),
+        tps: tpsElapsedSeconds > 0 ? tpsOutput / tpsElapsedSeconds : null,
+        recentTps: recentTpsElapsedSeconds > 0 ? recentTpsOutput / recentTpsElapsedSeconds : null,
         peakTps,
         firstTokenSeconds: session.timedRequests > 0 ? session.firstTokenSeconds / session.timedRequests : null,
         cacheHit: sessionPrompt > 0 ? session.cached / sessionPrompt : null,
@@ -720,6 +524,7 @@ export class TelemetryReader {
   ): Promise<{ models: ModelHealthRow[]; generatedAt: string }> {
     const now = this.now();
     const scope = input.scope ?? "all";
+    const isToday = input.range === "today";
     let firstStart: number;
     let lastEnd: number;
     if (input.range === "weekly") {
@@ -730,25 +535,13 @@ export class TelemetryReader {
       const bins = buildCalendarBins(now, input.range);
       firstStart = bins[0]!.start;
       const windowEnd = bins[bins.length - 1]!.end;
-      lastEnd = input.range === "today" ? windowEnd : Math.max(windowEnd, now + 60_000);
+      lastEnd = isToday ? windowEnd : Math.max(windowEnd, now + 60_000);
     }
 
-    const allRecs = await stats.allRecords();
+    const { conversations, parentById } = await stats.telemetrySnapshot();
     const filterAccount = stats.resolveFilterIdentity(input.accountId, now);
-    const candidateConvs = new Set<string>();
-    for (const rec of allRecs) {
-      if (scope === "main" && rec.isSubagent) continue;
-      if (scope === "subagent" && !rec.isSubagent) continue;
-      if (rec.at < firstStart || rec.at > lastEnd) continue;
-      if (filterAccount && rec.accountId !== filterAccount) continue;
-      candidateConvs.add(rec.conversationId);
-    }
-
-    const parentById = await stats.parentMap();
-    const parsedList = await mapConcurrent([...candidateConvs], HEALTH_CONCURRENCY, async (convId) => ({
-      convId,
-      parsed: await this.readConversationFile(convId),
-    }));
+    const inWindow = (at: number): boolean =>
+      isToday ? at >= firstStart && at < lastEnd : at >= firstStart && at <= lastEnd;
 
     const byModel = new Map<
       string,
@@ -766,66 +559,149 @@ export class TelemetryReader {
         output: number;
         compactions: number;
         compactionOutput: number;
+        tpsOutput: number;
+        tpsElapsedSeconds: number;
       }
     >();
 
-    for (const { convId, parsed } of parsedList) {
-      if (!parsed) continue;
-      const resolved = resolveConversationCalls(parsed.generations, parsed.steps, parsed.updatedAtMs);
+    const includeCall = (
+      convId: string,
+      subagentSpawnAt: number | undefined,
+      at: number,
+      label: string,
+      pricingKey: string,
+      inputTokens: number,
+      cachedTokens: number,
+      outputTokens: number,
+    ) => {
+      if (!inWindow(at)) return null;
+      if (filterAccount) {
+        const acc = stats.resolveAccountFor(convId, at, parentById, subagentSpawnAt);
+        if ((acc ?? UNATTRIBUTED_ACCOUNT_ID) !== filterAccount) return null;
+      }
+      let row = byModel.get(label);
+      if (!row) {
+        row = {
+          label,
+          pricingKey,
+          requests: 0,
+          errors: 0,
+          retries: 0,
+          timedRequests: 0,
+          firstTokenSeconds: 0,
+          generationSeconds: 0,
+          input: 0,
+          cached: 0,
+          output: 0,
+          compactions: 0,
+          compactionOutput: 0,
+          tpsOutput: 0,
+          tpsElapsedSeconds: 0,
+        };
+        byModel.set(label, row);
+      }
+      row.requests += 1;
+      row.input += inputTokens;
+      row.cached += cachedTokens;
+      row.output += outputTokens;
+      return row;
+    };
+
+    const accumulateGeneration = (
+      convId: string,
+      subagentSpawnAt: number | undefined,
+      at: number,
+      gen: Pick<
+        ParsedGenerationRecord,
+        | "label"
+        | "pricingKey"
+        | "input"
+        | "cached"
+        | "output"
+        | "hasFirstToken"
+        | "hasGeneration"
+        | "firstTokenSeconds"
+        | "generationSeconds"
+        | "error"
+        | "retries"
+      >,
+    ) => {
+      const row = includeCall(
+        convId,
+        subagentSpawnAt,
+        at,
+        gen.label,
+        gen.pricingKey,
+        gen.input,
+        gen.cached,
+        gen.output,
+      );
+      if (!row) return;
+      if (gen.hasFirstToken) {
+        row.timedRequests += 1;
+        row.firstTokenSeconds += gen.firstTokenSeconds;
+      }
+      row.generationSeconds += gen.generationSeconds;
+      if (hasCompleteTiming(gen)) {
+        row.tpsOutput += gen.output;
+        row.tpsElapsedSeconds += gen.firstTokenSeconds + gen.generationSeconds;
+      }
+      if (gen.error) row.errors += 1;
+      row.retries += gen.retries;
+    };
+
+    for (const conv of conversations) {
+      if (scope === "main" && conv.isSubagent) continue;
+      if (scope === "subagent" && !conv.isSubagent) continue;
+      const parsed = conv.snapshot;
+      if (parsed.minCallAtMs === null || parsed.maxCallAtMs === null) continue;
+      if (parsed.maxCallAtMs < firstStart) continue;
+      if (isToday ? parsed.minCallAtMs >= lastEnd : parsed.minCallAtMs > lastEnd) continue;
+
+      if (!parsed.hasUsageCheckpoints) {
+        // Fast path: reuse single-source generationTimes with zero sorting and zero temporary objects.
+        for (let i = 0; i < parsed.generations.length; i += 1) {
+          const gen = parsed.generations[i]!;
+          accumulateGeneration(conv.conversationId, conv.subagentSpawnAt, parsed.generationTimes[i]!, gen);
+        }
+        continue;
+      }
+
+      const resolved = resolveConversationCalls(
+        parsed.generations,
+        parsed.steps,
+        parsed.updatedAtMs,
+        parsed.generationTimes,
+      );
       for (const call of resolved.calls) {
-        if (input.range === "today") {
-          if (call.at < firstStart || call.at >= lastEnd) continue;
-        } else if (call.at < firstStart || call.at > lastEnd) {
-          continue;
-        }
-        if (filterAccount) {
-          const acc = stats.resolveAccountFor(convId, call.at, parentById);
-          if (acc !== filterAccount) continue;
-        }
-        let row = byModel.get(call.label);
-        if (!row) {
-          row = {
-            label: call.label,
-            pricingKey: call.pricingKey,
-            requests: 0,
-            errors: 0,
-            retries: 0,
-            timedRequests: 0,
-            firstTokenSeconds: 0,
-            generationSeconds: 0,
-            input: 0,
-            cached: 0,
-            output: 0,
-            compactions: 0,
-            compactionOutput: 0,
-          };
-          byModel.set(call.label, row);
-        }
-        row.requests += 1;
-        row.input += call.input;
-        row.cached += call.cached;
-        row.output += call.output;
         if (call.kind === "compaction") {
+          const row = includeCall(
+            conv.conversationId,
+            conv.subagentSpawnAt,
+            call.at,
+            call.label,
+            call.pricingKey,
+            call.input,
+            call.cached,
+            call.output,
+          );
+          if (!row) continue;
           if (call.isCompaction) row.compactions += 1;
           row.compactionOutput += call.output;
         } else {
-          row.timedRequests += 1;
-          row.firstTokenSeconds += call.firstTokenSeconds;
-          row.generationSeconds += call.generationSeconds;
-          if (call.error) row.errors += 1;
-          row.retries += call.retries;
+          accumulateGeneration(conv.conversationId, conv.subagentSpawnAt, call.at, call);
         }
       }
     }
 
     const models: ModelHealthRow[] = [...byModel.values()]
-      .map((row) => {
+      .map(({ tpsOutput, tpsElapsedSeconds, ...row }) => {
         const prompt = row.input + row.cached;
         return {
           ...row,
           successRate: row.requests > 0 ? Math.max(0, 1 - row.errors / row.requests) : null,
           avgFirstTokenSeconds: row.timedRequests > 0 ? row.firstTokenSeconds / row.timedRequests : null,
-          tps: computeTps(row.output, row.firstTokenSeconds, row.generationSeconds, row.compactionOutput),
+          tps: tpsElapsedSeconds > 0 ? tpsOutput / tpsElapsedSeconds : null,
           cacheHit: prompt > 0 ? row.cached / prompt : null,
           state: classifyModelHealthState(row.requests, row.errors, row.retries),
         };
@@ -875,7 +751,12 @@ export class TelemetryReader {
       };
     }
 
-    const resolved = resolveConversationCalls(parsed.generations, parsed.steps, parsed.updatedAtMs);
+    const resolved = resolveConversationCalls(
+      parsed.generations,
+      parsed.steps,
+      parsed.updatedAtMs,
+      parsed.generationTimes,
+    );
     const annotated = computeRequestFlags(resolved.calls);
     let unpricedRequests = 0;
 
@@ -894,15 +775,17 @@ export class TelemetryReader {
       if (isPriced && cost !== null) {
         totals.cost += cost;
         totals.pricedRequests += 1;
-      } else {
+      } else if (call.input + call.cached + call.output > 0) {
         unpricedRequests += 1;
       }
       if (call.kind === "compaction") {
         if (call.isCompaction) totals.compactions += 1;
         totals.compactionOutput += call.output;
       } else {
-        totals.timedRequests += 1;
-        totals.firstTokenSeconds += call.firstTokenSeconds;
+        if (call.hasFirstToken) {
+          totals.timedRequests += 1;
+          totals.firstTokenSeconds += call.firstTokenSeconds;
+        }
         totals.generationSeconds += call.generationSeconds;
         if (call.error) totals.errors += 1;
         totals.retries += call.retries;
@@ -924,8 +807,8 @@ export class TelemetryReader {
         kind: call.kind,
         responseModel: call.kind === "call" ? call.modelId : null,
         thinking: call.thinking,
-        firstTokenSeconds: call.kind === "call" ? call.firstTokenSeconds : null,
-        generationSeconds: call.kind === "call" ? call.generationSeconds : null,
+        firstTokenSeconds: call.kind === "call" && call.hasFirstToken ? call.firstTokenSeconds : null,
+        generationSeconds: call.kind === "call" && call.hasGeneration ? call.generationSeconds : null,
         retries: call.retries,
         error: call.error,
         gapSeconds,

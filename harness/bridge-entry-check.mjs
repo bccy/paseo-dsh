@@ -75,7 +75,7 @@ const chain = { default() { return chain; } };
 export default { object() { return chain; }, string() { return chain; }, dict() { return chain; } };
 `),
   cordis: dataUrl(`
-export const Context = {};
+export const Context = { root: Symbol.for('cordis.root') };
 `),
   cmdline: dataUrl(`
 export function exitOnStdinEnd() {}
@@ -115,6 +115,7 @@ export class PaseoHarnessServer {
   async commitFileTool(exec, result) { record({ method: 'commitFileTool', label: exec?.__label, result }); }
   dropFileTool(exec) { record({ method: 'dropFileTool', label: exec?.__label }); exec.__owned = false; }
   finishFileMutation(exec) { record({ method: 'finishFileMutation', label: exec?.__label }); exec.__owned = false; }
+  recordObservedFsMutation(target, exec) { record({ method: 'recordObservedFsMutation', label: exec?.__label, target }); }
   rememberToolDescription(exec) { record({ method: 'rememberToolDescription', label: exec?.__label }); }
   settingsNamespaceTracked(ns) { record({ method: 'settingsNamespaceTracked', ns }); return ns === 'exposed'; }
   async handleRequest() { return {}; }
@@ -149,6 +150,7 @@ export async function resolve(specifier, context, next) {
 }
 `;
 register(`data:text/javascript,${encodeURIComponent(resolveHook)}`);
+const { Context } = await import('@deepseek-ai/cordis');
 
 const results = [];
 const check = (name, pass, detail) => {
@@ -208,7 +210,7 @@ const ctx = {
     eventHandlers.set(event, handlers);
     return () => handlers.delete(handler);
   },
-  root: { fiber: { dispose() {} } },
+  [Context.root]: { fiber: { dispose() {} } },
 };
 
 let applyError;
@@ -245,11 +247,12 @@ check(
   fsHandlers !== undefined && toolsHandlers !== undefined,
   [...scopes.keys()].join(', ') || '(none)',
 );
-for (const event of ['tools/execute', 'tools/post-execute', 'tools/result']) {
+for (const event of ['fs/observed', 'tools/execute', 'tools/post-execute', 'tools/result']) {
   check(`fs scope registers ${event}`, fsHandlers?.has(event) === true);
 }
 check('tools scope registers tools/execute', toolsHandlers?.has('tools/execute') === true);
 
+const fsObserved = fsHandlers?.get('fs/observed');
 const fsExecute = fsHandlers?.get('tools/execute');
 const fsPostExecute = fsHandlers?.get('tools/post-execute');
 const fsResult = fsHandlers?.get('tools/result');
@@ -259,6 +262,17 @@ const reset = () => {
   writeFileSync(callLog, '');
 };
 const recorded = (label) => readCalls().filter((call) => call.label === label).map((call) => call.method);
+
+reset();
+fsObserved?.({ displayPath: 'a.txt', processPath: '/tmp/a.txt' }, { kind: 'present' }, { __label: 'observed' });
+const observedCalls = readCalls().filter((call) => call.label === 'observed');
+check(
+  'fs/observed forwards the target and execution to recordObservedFsMutation',
+  observedCalls.length === 1
+    && observedCalls[0].method === 'recordObservedFsMutation'
+    && observedCalls[0].target?.processPath === '/tmp/a.txt',
+  JSON.stringify(observedCalls),
+);
 
 // Success path: ticket -> snapshot -> next.
 reset();
@@ -396,7 +410,7 @@ const { failTransport } = await import(stubs.transport);
 const exit = process.exit;
 const shutdown = [];
 try {
-  ctx.root.fiber.dispose = () => { shutdown.push("disposed"); };
+  ctx[Context.root].fiber.dispose = () => { shutdown.push("disposed"); };
   process.exit = code => { shutdown.push(code); };
   failTransport?.(new Error("output closed"));
   failTransport?.(new Error("duplicate output error"));

@@ -48,6 +48,7 @@ import { AccountHistory } from "./accountHistory";
 import { AccountService } from "./accounts";
 import { ArtifactReader } from "./artifacts";
 import { ContextReader } from "./context";
+import { ConversationDbCache } from "./conversationDb";
 import { FallbackController } from "./fallback";
 import {
   PendingSwitches,
@@ -103,6 +104,7 @@ export function registerAntigravityServer(
   const service = new AccountService(history);
   const pending = new PendingSwitches();
   const context = new ContextReader();
+  const conversationDb = new ConversationDbCache();
   const stats = new UsageStatsReader({
     getAccountLabels: () => service.accountLabels(),
     accountHistory: history,
@@ -110,6 +112,7 @@ export function registerAntigravityServer(
     getAccountQuota: (at) => service.currentUsageAccounts(at),
     // Refresh the identity timeline before every stats read so usage queries see the live account.
     beforeRead: () => service.syncUsageIdentity(),
+    dbCache: conversationDb,
   });
 
   // The sidebar must reflect the Google account that actually served usage: the persisted timeline
@@ -131,7 +134,7 @@ export function registerAntigravityServer(
   };
   const subagents = new SubagentReader(context);
   const artifacts = new ArtifactReader(context, subagents);
-  const telemetry = new TelemetryReader();
+  const telemetry = new TelemetryReader({ dbCache: conversationDb });
   let activePricer: AntigravityPricerCallback | undefined;
   const orchestrator = new OrchestratorSettings(service);
   const detectPresence = opts.detectPresence ?? (() => detectAntigravityPresence());

@@ -29,6 +29,13 @@ const check = (name, pass, detail) => {
 const userMessage = (seq, sourceKind = 'user') => ({ seq, type: 'user/message', surfaceOp: 'append', data: { id: `u${seq}`, source: { kind: sourceKind }, content: [{ type: 'text', text: `u${seq}` }] } });
 const assistantMessage = (seq) => ({ seq, type: 'assistant/message', surfaceOp: 'append', data: { message: { id: `a${seq}`, role: 'assistant', content: [{ type: 'text', text: `a${seq}` }] } } });
 const systemMessage = (seq, text = 'SYS') => ({ seq, type: 'system/message', surfaceOp: 'append', data: { message: { id: `s${seq}`, role: 'system', content: text === '' ? [] : [{ type: 'text', text }], source: { kind: 'system-prompt' } } } });
+const toolResult = (seq) => ({ seq, type: 'tool/result', surfaceOp: 'append', data: { callId: `c${seq}`, content: `out-${seq}` } });
+const prunedToolResult = (seq, targetSeq) => ({
+  seq,
+  type: 'tool/result',
+  surfaceOp: { op: 'replace', startSeq: targetSeq, endSeq: targetSeq },
+  data: { callId: `c${targetSeq}`, content: '[pruned]' },
+});
 const logOnly = (seq, type) => ({ seq, type, data: {} });
 
 /** The rewind marker this bridge appends (source kind is the durable identity). */
@@ -221,6 +228,174 @@ console.log('an empty system replacement is not a rewind seam any more');
   check('missing, nonnumeric and fractional seqs survive while out-of-order covered integers still drop',
     sameEvents([...events, ...irregular, logOnly(4, 'late'), logOnly(12, 'late')],
       [events[0], events[1], events[2], events[10], events[11], events[14], events[15], ...irregular]));
+}
+
+console.log('single-node lazy index: pruning, range invalidation, duplicates and batch');
+{
+  const sameEvents = (input, expected) => {
+    const actual = visibleEvents(input);
+    return actual.length === expected.length && actual.every((event, index) => event === expected[index]);
+  };
+
+  // Interleaved single-node prunes, compaction range replace (index invalidation),
+  // subsequent single-node prune (lazy rebuild), and rewind across pruned nodes.
+  const mixed = [
+    systemMessage(0),
+    userMessage(1),
+    toolResult(2),
+    assistantMessage(3),
+    prunedToolResult(4, 2),
+    compactionCheckpoint(5, 1, 3, [1, 4, 3]),
+    userMessage(6),
+    toolResult(7),
+    prunedToolResult(8, 7),
+    assistantMessage(9),
+    logOnly(10, 'turn/end'),
+    // Rewind targeting node 6..9 (node 7 was replaced by 8 on the surface).
+    rewindSeam(11, 6, 9, [6, 8, 9]),
+    userMessage(12),
+    toolResult(13),
+    // Unresolvable single-node and range replaces must leave index intact.
+    prunedToolResult(14, 999),
+    rewindSeam(15, 999, 12, []),
+    rewindSeam(16, 13, 12, []),
+    rewindSeam(17, NaN, NaN, []),
+    prunedToolResult(18, 13),
+  ];
+  check('mixed tool pruning, range invalidation, rebuild and rewind keep exact rows',
+    JSON.stringify(seqs(visibleEvents(mixed))) === JSON.stringify([0, 1, 2, 3, 5, 11, 12, 13, 14, 15, 16, 17]),
+    JSON.stringify(seqs(visibleEvents(mixed))));
+
+  // Duplicate seqs and self-replaces preserve first-occurrence indexOf semantics.
+  const duplicates = [
+    toolResult(1),
+    toolResult(1),
+    prunedToolResult(2, 1),
+    prunedToolResult(3, 1),
+    userMessage(4),
+    { seq: 4, type: 'system/message', surfaceOp: { op: 'replace', startSeq: 4, endSeq: 4 }, data: {} },
+    rewindSeam(5, 4, 4, [4]),
+  ];
+  check('duplicate appended seqs and self-replaces preserve first-occurrence semantics',
+    sameEvents(duplicates, [duplicates[0], duplicates[1], duplicates[6]]));
+
+  // Single-node replace introducing a duplicate seq falls back cleanly.
+  const introducedDup = [
+    toolResult(1),
+    toolResult(2),
+    prunedToolResult(2, 1),
+    prunedToolResult(3, 2),
+    prunedToolResult(4, 2),
+  ];
+  check('single-node replace introducing duplicate seq drops every pruned copy',
+    sameEvents(introducedDup, [introducedDup[0]]));
+
+  // Negative zero and NaN surface nodes.
+  const specialNumbers = [
+    toolResult(-0),
+    userMessage(NaN),
+    prunedToolResult(1, 0),
+    prunedToolResult(2, NaN),
+    rewindSeam(3, NaN, 1, []),
+    rewindSeam(4, 1, 1, [1]),
+  ];
+  check('-0 and NaN surface nodes keep exact surviving rows',
+    sameEvents(specialNumbers, [specialNumbers[0], specialNumbers[1], specialNumbers[5]]));
+
+  // Above-threshold (>64) indexed path: build index, maintain on append,
+  // invalidate & reset on compaction range replace, rebuild after another >64
+  // single-node prunes, then rewind across indexed pruned nodes.
+  {
+    const run = [];
+    const expected = [];
+    for (let i = 0; i < 70; i++) {
+      const ev = toolResult(i);
+      run.push(ev);
+      expected.push(ev);
+    }
+    for (let i = 0; i < 70; i++) run.push(prunedToolResult(70 + i, i));
+    const u140 = userMessage(140);
+    const a141 = assistantMessage(141);
+    const cp142 = compactionCheckpoint(142, 70, 141, []);
+    run.push(u140, a141, cp142);
+    expected.push(u140, a141, cp142);
+    for (let i = 0; i < 70; i++) {
+      const ev = toolResult(143 + i);
+      run.push(ev);
+      expected.push(ev);
+    }
+    for (let i = 0; i < 70; i++) run.push(prunedToolResult(213 + i, 143 + i));
+    const rw288 = rewindSeam(288, 283, 286, [283, 285, 286]);
+    run.push(userMessage(283), toolResult(284), prunedToolResult(285, 284), assistantMessage(286), logOnly(287, 'turn/end'), rw288);
+    expected.push(rw288);
+    check('above-threshold (>64) indexing, range invalidation, rebuild and rewind keep exact rows',
+      sameEvents(run, expected));
+  }
+
+  // Above-threshold (>64) duplicate-seq fallback across build, append, and single-replace.
+  {
+    // A: duplicate already in nodes when lookup 64 triggers buildNodePositions.
+    const dupOnBuild = [toolResult(0), toolResult(0)];
+    const expBuild = [dupOnBuild[0], dupOnBuild[1]];
+    for (let i = 1; i <= 65; i++) {
+      const ev = toolResult(i);
+      dupOnBuild.push(ev);
+      expBuild.push(ev);
+    }
+    for (let i = 1; i <= 64; i++) dupOnBuild.push(prunedToolResult(100 + i, i));
+    dupOnBuild.push(prunedToolResult(200, 0), prunedToolResult(201, 0));
+    check('duplicate seq present when crossing the 64-lookup threshold falls back cleanly',
+      sameEvents(dupOnBuild, expBuild));
+
+    // B: duplicate introduced via append while the index is active (>64).
+    const dupOnAppend = [];
+    const expAppend = [];
+    for (let i = 0; i < 70; i++) {
+      const ev = toolResult(i);
+      dupOnAppend.push(ev);
+      expAppend.push(ev);
+    }
+    for (let i = 0; i < 66; i++) dupOnAppend.push(prunedToolResult(100 + i, i));
+    const dupNode = toolResult(69);
+    dupOnAppend.push(dupNode);
+    expAppend.push(dupNode);
+    dupOnAppend.push(prunedToolResult(200, 69), prunedToolResult(201, 69));
+    check('duplicate seq appended while indexed (>64) falls back to first-occurrence semantics',
+      sameEvents(dupOnAppend, expAppend));
+
+    // C: duplicate introduced via single-node replace while the index is active (>64).
+    const dupOnReplace = [];
+    const expReplace = [];
+    for (let i = 0; i < 70; i++) {
+      const ev = toolResult(i);
+      dupOnReplace.push(ev);
+      if (i !== 69) expReplace.push(ev);
+    }
+    for (let i = 0; i < 65; i++) dupOnReplace.push(prunedToolResult(100 + i, i));
+    // Replace node 66 with seq 69 -> surface now has two 69s and seq 69 enters prunedToolResults.
+    dupOnReplace.push(prunedToolResult(69, 66), prunedToolResult(200, 69), prunedToolResult(201, 69));
+    check('duplicate seq introduced by indexed single-node replace (>64) falls back cleanly',
+      sameEvents(dupOnReplace, expReplace));
+  }
+
+  // Batch pruning sanity (10,000 single-node prunes).
+  const batchSize = 10_000;
+  const batch = [];
+  for (let i = 0; i < batchSize; i++) batch.push(toolResult(i));
+  for (let i = 0; i < batchSize; i++) {
+    batch.push(logOnly(batch.length, 'compaction/prune'));
+    batch.push(prunedToolResult(batch.length, i));
+  }
+  const keptBatch = visibleEvents(batch);
+  check(
+    '10,000 single-node tool prunes retain all originals and drop all pruned copies',
+    keptBatch.length === 2 * batchSize
+      && keptBatch[0].seq === 0
+      && keptBatch[batchSize - 1].seq === batchSize - 1
+      && keptBatch[batchSize].type === 'compaction/prune'
+      && keptBatch.every((event) => event.type !== 'tool/result' || event.surfaceOp === 'append'),
+    `len=${keptBatch.length}`,
+  );
 }
 
 const failed = results.filter((result) => !result.pass);

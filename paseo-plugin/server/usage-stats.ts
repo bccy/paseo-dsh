@@ -67,11 +67,19 @@ import {
   findBinIndex,
   localDayKey,
 } from "./stats-bins";
+import {
+  extractAssistantUsageRecord,
+  TokenUsageFold,
+  totalUsageTokens,
+  usageBucketsFromRecord,
+  usageStepKeyOf,
+} from "../shared/token-usage";
 
 export { buildCalendarBins, localDayKey };
 
-// v2: seeded/fork sessions no longer re-count their fork-inherited event prefix.
-const CACHE_VERSION = 2 as const;
+// v3: align token usage extraction and retry/same-step folding with DSH `dsh-token-meter`
+// (`assistant/attempt` stream usage, `assistant/message` stream fallback, `llm/retry-started` boundary).
+const CACHE_VERSION = 3 as const;
 const DEFAULT_CACHE_FILENAME = "paseo-dsh-usage-v1.json";
 const DEFAULT_CONCURRENCY = 8;
 const DEFAULT_PREWARM_DELAY_MS = 3_000;
@@ -301,6 +309,8 @@ function decompressZstdViaCli(buffer: Buffer, filePath?: string): Promise<Buffer
 const TYPE_PREFIX = '{"type":"';
 const RELEVANT_PREFIXES = [
   '{"type":"assistant/message"',
+  '{"type":"assistant/attempt"',
+  '{"type":"llm/retry-started"',
   '{"type":"step/start"',
   '{"type":"request/context"',
   '{"type":"model/selection"',
@@ -313,6 +323,8 @@ const RELEVANT_PREFIXES = [
 function lineMayBeRelevant(line: string): boolean {
   return (
     line.indexOf('"assistant/message"') !== -1 ||
+    line.indexOf('"assistant/attempt"') !== -1 ||
+    line.indexOf('"llm/retry-started"') !== -1 ||
     line.indexOf('"step/start"') !== -1 ||
     line.indexOf('"request/context"') !== -1 ||
     line.indexOf('"model/selection"') !== -1
@@ -393,7 +405,12 @@ export function parseSessionJsonl(
   /** Last inherited `session/end-seed` seq; only events after it are child-owned. */
   let inheritedCut: number | undefined;
   const calls: CachedCallRecord[] = [];
+  const usageFold = new TokenUsageFold();
+  /** Index in `calls` for `usageFold`'s active keyed `(turn, step)` replacement slot, if materialized. */
+  let activeCallIndex: number | null = null;
   const stepStarts = new Map<string, number>();
+  /** Currently open `(turn, step)` from `step/start`, guarding per-call retry TTFT updates. */
+  let activeStepKey: string | null = null;
   let lastContext: { provider?: string; model?: string; contextWindow?: number } | null = null;
   let lastSelection: { provider?: string; model?: string } | null = null;
 
@@ -477,30 +494,22 @@ export function parseSessionJsonl(
     if (isRecord(event)) {
       if (typeof event.type === "string") sawRecord = true;
       // Seeded sessions: everything at or before the inherited cut is the fork
-      // parent's history, already counted in the parent file.
+      // parent's history, already counted in the parent file. Keep only routing
+      // metadata (`request/context`, `model/selection`) so child-owned attempts
+      // that lack a `finish` chunk still inherit the active route without leaking
+      // any parent usage, step timings, or replacement slots.
       if (inheritedCut !== undefined && !(typeof event.seq === "number" && event.seq > inheritedCut)) {
+        if (event.type === "request/context" || event.type === "model/selection") {
+          processRouteMetadata(event);
+        }
         continue;
       }
       processEvent(event);
     }
   }
 
-  function processEvent(event: Record<string, unknown>): void {
+  function processRouteMetadata(event: Record<string, unknown>): void {
     const type = event.type;
-    if (type === "step/start") {
-      const data = isRecord(event.data) ? event.data : null;
-      if (
-        data &&
-        typeof event.time === "number" &&
-        Number.isFinite(event.time) &&
-        typeof data.turn === "number" &&
-        typeof data.step === "number"
-      ) {
-        stepStarts.set(`${data.turn}:${data.step}`, event.time);
-      }
-      return;
-    }
-
     if (type === "request/context") {
       const data = isRecord(event.data) ? event.data : null;
       if (!data) return;
@@ -521,92 +530,161 @@ export function parseSessionJsonl(
       const provider = nonEmptyString(data.provider) ?? lastSelection?.provider;
       const model = nonEmptyString(data.model) ?? lastSelection?.model;
       lastSelection = { provider, model };
+    }
+  }
+
+  function processEvent(event: Record<string, unknown>): void {
+    const type = event.type;
+    if (type === "step/start") {
+      const data = isRecord(event.data) ? event.data : null;
+      const key = data ? usageStepKeyOf(data) : null;
+      if (key !== null) {
+        const keyStr = `${key.turn}:${key.step}`;
+        activeStepKey = keyStr;
+        if (typeof event.time === "number" && Number.isFinite(event.time)) {
+          stepStarts.set(keyStr, event.time);
+        }
+      }
       return;
     }
 
-    if (type !== "assistant/message") return;
+    if (type === "request/context" || type === "model/selection") {
+      processRouteMetadata(event);
+      return;
+    }
+
+    if (type === "llm/retry-started") {
+      const data = isRecord(event.data) ? event.data : null;
+      if (!data) return;
+      if (usageFold.onRetryStarted(data)) {
+        activeCallIndex = null;
+      }
+      // Per-call TTFT (`shared/usage.ts:75`): DSH `dsh-llm-retry` appends
+      // `llm/retry-started` right after `cancellableDelay` finishes and right
+      // before `dsh-agent-loop` dispatches the next attempt (distinct from
+      // upstream `dsh-session-stats`, which measures per-step TTFT from
+      // `step/start`). Only advance the start timestamp for the currently active
+      // step and never move it backwards, so stray/mismatched retry markers
+      // cannot invent or overwrite unrelated step starts.
+      const key = usageStepKeyOf(data);
+      if (key !== null && typeof event.time === "number" && Number.isFinite(event.time)) {
+        const keyStr = `${key.turn}:${key.step}`;
+        const prevStart = stepStarts.get(keyStr);
+        if (activeStepKey === keyStr && prevStart !== undefined && event.time >= prevStart) {
+          stepStarts.set(keyStr, event.time);
+        }
+      }
+      return;
+    }
+
+    if (type !== "assistant/message" && type !== "assistant/attempt") return;
 
     const data = isRecord(event.data) ? event.data : null;
     if (!data) return;
-    const usage = isRecord(data.usage) ? data.usage : null;
-    if (!usage) return;
 
-    const input = nonNegNumber(usage.inputTokens);
-    const cached = nonNegNumber(usage.cacheReadTokens);
-    const cacheWrite = nonNegNumber(usage.cacheWriteTokens);
-    const output = nonNegNumber(usage.outputTokens);
-    if (input + cached + cacheWrite + output <= 0) return;
+    const buckets = usageBucketsFromRecord(extractAssistantUsageRecord(type, data));
+    const stepKey = usageStepKeyOf(data);
+    const step = usageFold.applyBuckets(stepKey, buckets);
+    if (step.mode === "none" || buckets === null) return;
 
-    // Extract first-token time (using DSH's own reader) and final `finish` chunk metadata.
-    const stream = Array.isArray(data.stream) ? data.stream : undefined;
-    const firstTokenMs = stream ? assistantStreamFirstTokenTime(stream) : undefined;
+    const { input, cacheRead: cached, cacheWrite, output } = buckets;
+    let record: CachedCallRecord | null = null;
+    if (totalUsageTokens(buckets) > 0) {
+      // Extract first-token time (using DSH's own reader) and final `finish` chunk metadata.
+      const stream = Array.isArray(data.stream) ? data.stream : undefined;
+      const firstTokenMs = stream
+        ? assistantStreamFirstTokenTime(stream)
+        : typeof data.firstTokenTime === "number" && Number.isFinite(data.firstTokenTime)
+          ? data.firstTokenTime
+          : undefined;
 
-    let finishTimeMs: number | undefined;
-    let finishProvider: string | undefined;
-    let finishModel: string | undefined;
+      let finishTimeMs: number | undefined;
+      let finishProvider: string | undefined;
+      let finishModel: string | undefined;
 
-    if (stream) {
-      for (let i = stream.length - 1; i >= 0; i -= 1) {
-        const rec = stream[i];
-        if (!isRecord(rec) || rec.type !== "chunk" || !isRecord(rec.chunk)) continue;
-        if (rec.chunk.type !== "finish") continue;
-        if (typeof rec.time === "number" && Number.isFinite(rec.time)) {
-          finishTimeMs = rec.time;
+      if (stream) {
+        for (let i = stream.length - 1; i >= 0; i -= 1) {
+          const rec = stream[i];
+          if (!isRecord(rec) || rec.type !== "chunk" || !isRecord(rec.chunk)) continue;
+          if (rec.chunk.type !== "finish") continue;
+          if (typeof rec.time === "number" && Number.isFinite(rec.time)) {
+            finishTimeMs = rec.time;
+          }
+          const replayState = isRecord(rec.chunk.replayState) ? rec.chunk.replayState : undefined;
+          const response = replayState && isRecord(replayState.response) ? replayState.response : undefined;
+          if (response) {
+            finishProvider = nonEmptyString(response.provider);
+            finishModel = nonEmptyString(response.model);
+          }
+          break;
         }
-        const replayState = isRecord(rec.chunk.replayState) ? rec.chunk.replayState : undefined;
-        const response = replayState && isRecord(replayState.response) ? replayState.response : undefined;
-        if (response) {
-          finishProvider = nonEmptyString(response.provider);
-          finishModel = nonEmptyString(response.model);
+      }
+
+      const message = isRecord(data.message) ? data.message : undefined;
+      const messageSource = message && isRecord(message.source) ? message.source : undefined;
+      const sourceProvider = messageSource ? nonEmptyString(messageSource.provider) : undefined;
+      const sourceModel = messageSource ? nonEmptyString(messageSource.model) : undefined;
+
+      const provider = finishProvider ?? sourceProvider ?? lastContext?.provider ?? lastSelection?.provider ?? "unknown";
+      const model = finishModel ?? sourceModel ?? lastContext?.model ?? lastSelection?.model ?? "unknown";
+
+      const eventTimeMs = typeof event.time === "number" && Number.isFinite(event.time) ? event.time : undefined;
+      const at = eventTimeMs ?? finishTimeMs ?? firstTokenMs ?? fallbackTimeMs;
+      if (at !== undefined && Number.isFinite(at) && at > 0) {
+        // TTFT: `firstChunk.time - stepStart.time` matched by same (turn, step), clamped 0..300s.
+        let firstTokenSec: number | undefined;
+        if (stepKey !== null && firstTokenMs !== undefined) {
+          const stepStartMs = stepStarts.get(`${stepKey.turn}:${stepKey.step}`);
+          if (stepStartMs !== undefined) {
+            const rawSec = (firstTokenMs - stepStartMs) / 1000;
+            firstTokenSec = roundMillis(Math.min(USAGE_MAX_TTFT_SECONDS, Math.max(0, rawSec)));
+          }
         }
-        break;
+
+        // Generation duration: `finish.time - firstChunk.time` (fallback to event.time), excluding speed > 3000 tok/s.
+        let generationSec: number | undefined;
+        const decodeEndMs = finishTimeMs ?? eventTimeMs;
+        if (decodeEndMs !== undefined && firstTokenMs !== undefined && output > 0) {
+          const rawGenSec = (decodeEndMs - firstTokenMs) / 1000;
+          if (rawGenSec > 0) {
+            const tps = output / rawGenSec;
+            if (tps <= USAGE_MAX_TPS) {
+              generationSec = roundMillis(rawGenSec);
+            }
+          }
+        }
+
+        const built: CachedCallRecord = {
+          at,
+          provider,
+          model,
+          input,
+          cached,
+          output,
+        };
+        if (cacheWrite > 0) built.cacheWrite = cacheWrite;
+        if (lastContext?.contextWindow !== undefined) built.contextWindow = lastContext.contextWindow;
+        if (firstTokenSec !== undefined) built.firstTokenSec = firstTokenSec;
+        if (generationSec !== undefined) built.generationSec = generationSec;
+        record = built;
       }
     }
 
-    const provider = finishProvider ?? lastContext?.provider ?? lastSelection?.provider ?? "unknown";
-    const model = finishModel ?? lastContext?.model ?? lastSelection?.model ?? "unknown";
-
-    const eventTimeMs = typeof event.time === "number" && Number.isFinite(event.time) ? event.time : undefined;
-    const at = eventTimeMs ?? finishTimeMs ?? firstTokenMs ?? fallbackTimeMs;
-    if (at === undefined || !Number.isFinite(at) || at <= 0) return;
-
-    // TTFT: `firstChunk.time - stepStart.time` matched by same (turn, step), clamped 0..300s.
-    let firstTokenSec: number | undefined;
-    if (typeof data.turn === "number" && typeof data.step === "number" && firstTokenMs !== undefined) {
-      const stepStartMs = stepStarts.get(`${data.turn}:${data.step}`);
-      if (stepStartMs !== undefined) {
-        const rawSec = (firstTokenMs - stepStartMs) / 1000;
-        firstTokenSec = roundMillis(Math.min(USAGE_MAX_TTFT_SECONDS, Math.max(0, rawSec)));
-      }
+    // Legacy unkeyed rows append independently without touching the active keyed
+    // replacement slot; only valid non-empty records enter `calls`.
+    if (stepKey === null) {
+      if (record !== null) calls.push(record);
+      return;
     }
-
-    // Generation duration: `finish.time - firstChunk.time` (fallback to event.time), excluding speed > 3000 tok/s.
-    let generationSec: number | undefined;
-    const decodeEndMs = finishTimeMs ?? eventTimeMs;
-    if (decodeEndMs !== undefined && firstTokenMs !== undefined && output > 0) {
-      const rawGenSec = (decodeEndMs - firstTokenMs) / 1000;
-      if (rawGenSec > 0) {
-        const tps = output / rawGenSec;
-        if (tps <= USAGE_MAX_TPS) {
-          generationSec = roundMillis(rawGenSec);
-        }
-      }
+    if (step.mode === "append") activeCallIndex = null;
+    if (activeCallIndex !== null) {
+      calls.splice(activeCallIndex, 1);
+      activeCallIndex = null;
     }
-
-    const record: CachedCallRecord = {
-      at,
-      provider,
-      model,
-      input,
-      cached,
-      output,
-    };
-    if (cacheWrite > 0) record.cacheWrite = cacheWrite;
-    if (lastContext?.contextWindow !== undefined) record.contextWindow = lastContext.contextWindow;
-    if (firstTokenSec !== undefined) record.firstTokenSec = firstTokenSec;
-    if (generationSec !== undefined) record.generationSec = generationSec;
-
-    calls.push(record);
+    if (record !== null) {
+      calls.push(record);
+      activeCallIndex = calls.length - 1;
+    }
   }
 
   if (!sawRecord) throw new Error("session log contains no readable records");

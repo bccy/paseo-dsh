@@ -468,7 +468,7 @@ test("engine counts only fork-owned events in seeded files and caches seeded fil
 
     // Bumped cache version invalidates older caches and records the seeded outcome.
     const diskCache = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-    assert.equal(diskCache.version, 2);
+    assert.equal(diskCache.version, 3);
     const seededEntry = diskCache.files["proj-a/sess-seeded/session.v4.jsonl.zstd"];
     assert.equal(seededEntry.isSubagent, true);
     assert.equal(seededEntry.calls.length, 1);
@@ -577,12 +577,12 @@ test("engine parses zstd + jsonl, caches incrementally, invalidates on edit, pru
     assert.equal(first.corrupt, 1);
     assert.equal(first.pruned, 0);
 
-    // Cache file exists with version 1 and no leftover .tmp files
+    // Cache file exists with current schema version and no leftover .tmp files
     assert.equal(fs.existsSync(cachePath), true);
     const cacheDirFiles = fs.readdirSync(path.dirname(cachePath));
     assert.deepEqual(cacheDirFiles, ["paseo-dsh-usage-v1.json"]);
     const diskCache = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-    assert.equal(diskCache.version, 2);
+    assert.equal(diskCache.version, 3);
     assert.equal(Object.keys(diskCache.files).length, 3);
     assert.equal(diskCache.files["proj-a/sess-main/session.v4.jsonl.zstd"].isSubagent, false);
     assert.equal(diskCache.files["proj-a/sess-sub/session.jsonl"].isSubagent, true);
@@ -897,7 +897,7 @@ test("legacy empty cache entries are rechecked for partial messages before repor
   context.after(() => engine.dispose());
   fs.mkdirSync(path.dirname(engine.cachePath), { recursive: true });
   fs.writeFileSync(engine.cachePath, JSON.stringify({
-    version: 2, files: { "legacy.jsonl": { mtimeMs, size, isSubagent: false, calls: [] } },
+    version: 3, files: { "legacy.jsonl": { mtimeMs, size, isSubagent: false, calls: [] } },
   }));
   const partial = await engine.daily();
   assert.deepEqual(partial.indexing.incomplete, { directories: 0, staleFiles: 1, missingFiles: 0 });
@@ -2207,4 +2207,361 @@ test("[v0.4.2] top conversation attribution ignores filtered-out accounts for ac
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("parseSessionJsonl aligns assistant/attempt, retry boundaries, same-step replacement, stream fallback and legacy formats with DSH token-meter", () => {
+  const base = 1_760_100_000_000;
+  const textChunk = (time, text) => ({ type: "chunk", time, chunk: { type: "text-delta", text } });
+  const usageChunk = (time, usage) => ({ type: "chunk", time, chunk: { type: "usage", usage } });
+  const sumTokens = (calls) =>
+    calls.reduce((acc, c) => acc + c.input + c.cached + (c.cacheWrite ?? 0) + c.output, 0);
+
+  // 1. Retried step: attempt stream usage (last usage chunk wins) + llm/retry-started + final message = 120 + 50 = 170.
+  const attemptUsage = { inputTokens: 100, outputTokens: 8, cacheReadTokens: 12, totalTokens: 120 };
+  const finalUsage = { inputTokens: 40, outputTokens: 10, totalTokens: 50 };
+  const retriedLines = [
+    sessionHeader({ id: "retry-1" }),
+    { type: "step/start", seq: 0, time: base, data: { turn: 1, step: 1 } },
+    { type: "request/context", seq: 1, time: base + 10, data: { provider: "configured", model: "requested-model" } },
+    // Non-canonical key order exercises `lineMayBeRelevant` fallback for `assistant/attempt`.
+    JSON.stringify({
+      seq: 2,
+      time: base + 1_000,
+      data: {
+        turn: 1,
+        step: 1,
+        stream: [
+          textChunk(base + 500, "partial"),
+          usageChunk(base + 800, { inputTokens: 10, outputTokens: 1 }),
+          usageChunk(base + 1_000, attemptUsage),
+        ],
+      },
+      type: "assistant/attempt",
+    }),
+    { type: "llm/retry", seq: 3, time: base + 1_010, data: { turn: 1, step: 1, retryId: "r1", retry: 1 } },
+    // Non-canonical key order for `llm/retry-started` as well.
+    JSON.stringify({ seq: 4, time: base + 2_000, data: { turn: 1, step: 1, retryId: "r1", retry: 1 }, type: "llm/retry-started" }),
+    {
+      type: "assistant/message",
+      seq: 5,
+      time: base + 3_500,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { role: "assistant", id: "a1", source: { provider: "configured", model: "requested-model" }, content: [{ type: "text", text: "OK" }] },
+        stream: [textChunk(base + 2_500, "OK"), usageChunk(base + 3_500, finalUsage)],
+        usage: finalUsage,
+      },
+    },
+  ];
+  const retried = parseSessionJsonl(
+    retriedLines.map((l) => (typeof l === "string" ? l : JSON.stringify(l))).join("\n"),
+    base,
+  );
+  assert.equal(retried.calls.length, 2);
+  assert.equal(sumTokens(retried.calls), 170);
+  assert.equal(retried.calls[0].provider, "configured");
+  assert.equal(retried.calls[0].model, "requested-model");
+  assert.equal(retried.calls[0].input, 100);
+  assert.equal(retried.calls[0].cached, 12);
+  assert.equal(retried.calls[0].output, 8);
+  assert.equal(retried.calls[0].firstTokenSec, 0.5);
+  assert.equal(retried.calls[1].input, 40);
+  assert.equal(retried.calls[1].output, 10);
+  // Retried call TTFT is measured from `llm/retry-started` (base + 2000 -> base + 2500 = 0.5s), not initial step/start.
+  assert.equal(retried.calls[1].firstTokenSec, 0.5);
+
+  // 2. Same-step replacement (no `llm/retry-started` or mismatched step): final replaces attempt -> 1 call, 50 tokens.
+  const sameStep = parseSessionJsonl(
+    retriedLines
+      .filter((l) => {
+        const s = typeof l === "string" ? l : JSON.stringify(l);
+        return !s.includes('"llm/retry');
+      })
+      .map((l) => (typeof l === "string" ? l : JSON.stringify(l)))
+      .join("\n"),
+    base,
+  );
+  assert.equal(sameStep.calls.length, 1);
+  assert.equal(sumTokens(sameStep.calls), 50);
+
+  const mismatchedRetry = parseSessionJsonl(
+    retriedLines
+      .map((l) => {
+        if (typeof l === "string" && l.includes("llm/retry-started")) {
+          return JSON.stringify({ type: "llm/retry-started", seq: 4, time: base + 2_000, data: { turn: 1, step: 2, retryId: "r1", retry: 1 } });
+        }
+        return typeof l === "string" ? l : JSON.stringify(l);
+      })
+      .join("\n"),
+    base,
+  );
+  assert.equal(mismatchedRetry.calls.length, 1);
+  assert.equal(sumTokens(mismatchedRetry.calls), 50);
+
+  // 3. Multiple retries, no-usage attempt, legacy attempt top-level usage, and message stream usage fallback.
+  const multiLines = [
+    sessionHeader({ id: "retry-multi" }),
+    { type: "request/context", seq: 0, time: base, data: { provider: "prov-a", model: "model-a" } },
+    { type: "assistant/attempt", seq: 1, time: base + 100, data: { turn: 1, step: 1, stream: [usageChunk(base + 100, { inputTokens: 100, outputTokens: 10 })] } },
+    { type: "llm/retry-started", seq: 2, time: base + 110, data: { turn: 1, step: 1, retryId: "r1", retry: 1 } },
+    { type: "assistant/attempt", seq: 3, time: base + 150, data: { turn: 1, step: 1, stream: [textChunk(base + 140, "no usage")] } },
+    { type: "llm/retry-started", seq: 4, time: base + 160, data: { turn: 1, step: 1, retryId: "r1", retry: 2 } },
+    { type: "assistant/attempt", seq: 5, time: base + 200, data: { turn: 1, step: 1, usage: { inputTokens: 60, outputTokens: 5 } } },
+    { type: "llm/retry-started", seq: 6, time: base + 210, data: { turn: 1, step: 1, retryId: "r1", retry: 3 } },
+    {
+      type: "assistant/message",
+      seq: 7,
+      time: base + 300,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        stream: [
+          textChunk(base + 250, "ok"),
+          usageChunk(base + 270, { inputTokens: 1, outputTokens: 1 }),
+          usageChunk(base + 300, { inputTokens: 40, outputTokens: 15 }),
+        ],
+      },
+    },
+  ];
+  const multi = parseSessionJsonl(multiLines.map((l) => JSON.stringify(l)).join("\n"), base);
+  assert.equal(multi.calls.length, 3);
+  assert.equal(sumTokens(multi.calls), 230);
+
+  // 4. Same-step edge cases: no-usage message preserves attempt; zero-usage message clears attempt;
+  // identical usage message upgrades metadata without duplicating; unkeyed legacy messages append independently.
+  const edgeLines = [
+    sessionHeader({ id: "retry-edges" }),
+    { type: "request/context", seq: 0, time: base, data: { provider: "ctx-p", model: "ctx-m" } },
+    // Step 1: attempt 120, then no-usage message -> preserves 120.
+    { type: "assistant/attempt", seq: 1, time: base + 100, data: { turn: 1, step: 1, stream: [usageChunk(base + 100, attemptUsage)] } },
+    { type: "assistant/message", seq: 2, time: base + 150, data: { turn: 1, step: 1, message: { role: "assistant", content: [] }, stream: [] } },
+    // Step 2: attempt 120, then explicit zero-usage message -> cleared (0 calls for step 2).
+    { type: "assistant/attempt", seq: 3, time: base + 200, data: { turn: 1, step: 2, stream: [usageChunk(base + 200, attemptUsage)] } },
+    { type: "assistant/message", seq: 4, time: base + 250, data: { turn: 1, step: 2, usage: { inputTokens: 0, outputTokens: 0 }, stream: [] } },
+    // Step 3: attempt 50, then identical-usage message with finish response -> still 1 call, upgraded provider/model.
+    { type: "assistant/attempt", seq: 5, time: base + 300, data: { turn: 1, step: 3, stream: [usageChunk(base + 300, finalUsage)] } },
+    {
+      type: "assistant/message",
+      seq: 6,
+      time: base + 350,
+      data: {
+        turn: 1,
+        step: 3,
+        usage: finalUsage,
+        stream: [
+          { type: "chunk", time: base + 350, chunk: { type: "finish", replayState: { response: { provider: "fin-p", model: "fin-m" } } } },
+        ],
+      },
+    },
+    // Legacy unkeyed messages (no turn/step): each appends independently without overwriting step 3 or each other.
+    { type: "assistant/message", seq: 7, time: base + 400, data: { usage: { inputTokens: 10, outputTokens: 5 }, stream: [] } },
+    { type: "assistant/message", seq: 8, time: base + 450, data: { usage: { inputTokens: 20, outputTokens: 5 }, stream: [] } },
+  ];
+  const edges = parseSessionJsonl(edgeLines.map((l) => JSON.stringify(l)).join("\n"), base);
+  assert.equal(edges.calls.length, 4);
+  assert.equal(edges.calls[0].input, 100); // step 1 preserved
+  assert.equal(edges.calls[1].provider, "fin-p"); // step 3 upgraded without duplicating
+  assert.equal(edges.calls[1].model, "fin-m");
+  assert.equal(edges.calls[1].input, 40);
+  assert.equal(edges.calls[2].input, 10); // legacy unkeyed 1
+  assert.equal(edges.calls[3].input, 20); // legacy unkeyed 2
+  assert.equal(sumTokens(edges.calls), 120 + 50 + 15 + 25);
+});
+
+test("seeded fork session isolates retry/replacement state from inherited prefix while inheriting route metadata", () => {
+  const base = 1_760_200_000_000;
+  const usageChunk = (time, usage) => ({ type: "chunk", time, chunk: { type: "usage", usage } });
+  const lines = [
+    sessionHeader({ id: "fork-retry", origin: "subagent", delegationDepth: 1, isSeeded: true }),
+    { type: "request/context", seq: 0, time: base - 10_000, data: { provider: "inherited-prov", model: "inherited-model", contextWindow: 128_000 } },
+    // Parent prefix has a retry attempt & message on (turn: 1, step: 1) that must NOT count or affect child's (1, 1).
+    { type: "assistant/attempt", seq: 1, time: base - 9_000, data: { turn: 1, step: 1, stream: [usageChunk(base - 9_000, { inputTokens: 9000, outputTokens: 900 })] } },
+    { type: "llm/retry-started", seq: 2, time: base - 8_500, data: { turn: 1, step: 1, retryId: "p1", retry: 1 } },
+    { type: "assistant/message", seq: 3, time: base - 8_000, data: { turn: 1, step: 1, usage: { inputTokens: 8000, outputTokens: 800 }, stream: [] } },
+    { type: "session/end-seed", seq: 4, time: base - 7_000, data: { inherited: true } },
+    // Child-owned retry on same (turn: 1, step: 1) without a fresh request/context.
+    { type: "assistant/attempt", seq: 5, time: base - 2_000, data: { turn: 1, step: 1, stream: [usageChunk(base - 2_000, { inputTokens: 100, outputTokens: 10 })] } },
+    { type: "llm/retry-started", seq: 6, time: base - 1_500, data: { turn: 1, step: 1, retryId: "c1", retry: 1 } },
+    { type: "assistant/message", seq: 7, time: base - 1_000, data: { turn: 1, step: 1, usage: { inputTokens: 40, outputTokens: 5 }, stream: [] } },
+  ];
+  const parsed = parseSessionJsonl(lines.map((l) => JSON.stringify(l)).join("\n"), base);
+  assert.equal(parsed.isSubagent, true);
+  assert.equal(parsed.calls.length, 2);
+  assert.equal(parsed.calls[0].provider, "inherited-prov");
+  assert.equal(parsed.calls[0].model, "inherited-model");
+  assert.equal(parsed.calls[0].input, 100);
+  assert.equal(parsed.calls[1].input, 40);
+  assert.equal(parsed.calls.reduce((n, c) => n + c.input + c.output, 0), 155);
+});
+
+test("engine invalidates stale v2 cache and re-indexes retried attempts into v3", async (context) => {
+  const dir = makeTempDir();
+  context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sessionsDir = path.join(dir, "sessions");
+  const cachePath = usageCachePath(dir);
+  const fixedNow = new Date(2026, 10, 20, 14, 30, 0, 0).getTime();
+  const relPath = "proj-r/sess-retry/session.jsonl";
+  const filePath = writeSessionFile(
+    sessionsDir,
+    relPath,
+    [
+      sessionHeader({ id: "sess-retry" }),
+      { type: "request/context", seq: 0, time: fixedNow - 10_000, data: { provider: "configured", model: "requested-model" } },
+      {
+        type: "assistant/attempt",
+        seq: 1,
+        time: fixedNow - 9_000,
+        data: {
+          turn: 1,
+          step: 1,
+          stream: [{ type: "chunk", time: fixedNow - 9_000, chunk: { type: "usage", usage: { inputTokens: 100, outputTokens: 8, cacheReadTokens: 12 } } }],
+        },
+      },
+      { type: "llm/retry-started", seq: 2, time: fixedNow - 8_500, data: { turn: 1, step: 1, retryId: "r1", retry: 1 } },
+      {
+        type: "assistant/message",
+        seq: 3,
+        time: fixedNow - 8_000,
+        data: { turn: 1, step: 1, usage: { inputTokens: 40, outputTokens: 10 }, stream: [] },
+      },
+    ],
+    { mtimeMs: fixedNow - 60_000 },
+  );
+  const stat = fs.statSync(filePath);
+  fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+  // Pre-seed a stale v2 cache with matching mtime/size that missed the failed attempt (only 50 tokens).
+  fs.writeFileSync(
+    cachePath,
+    JSON.stringify({
+      version: 2,
+      files: {
+        [relPath]: {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          isSubagent: false,
+          calls: [{ at: fixedNow - 8_000, provider: "configured", model: "requested-model", input: 40, cached: 0, output: 10 }],
+        },
+      },
+    }),
+  );
+
+  const engine = new UsageStatsEngine({ dshHome: dir, pricer: UNPRICED_PRICER, now: () => fixedNow });
+  context.after(() => engine.dispose());
+  const report = await engine.refresh();
+  assert.equal(report.parsed, 1);
+  const stats = await engine.stats({ range: "today" });
+  assert.equal(stats.totals.requests, 2);
+  assert.equal(stats.totals.totalTokens, 170);
+  const upgraded = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+  assert.equal(upgraded.version, 3);
+});
+
+test("parseSessionJsonl keeps keyed slot across unkeyed rows, enforces safe-int buckets, and guards per-call retry TTFT", () => {
+  const base = 1_760_300_000_000;
+  const textChunk = (time, text) => ({ type: "chunk", time, chunk: { type: "text-delta", text } });
+  const usageChunk = (time, usage) => ({ type: "chunk", time, chunk: { type: "usage", usage } });
+
+  // 1. keyed(1,1) -> unkeyed -> same keyed(1,1) replacement: preserves replacement slot and orders calls by final settlement time.
+  const interleavedReplace = parseSessionJsonl(
+    [
+      sessionHeader({ id: "interleaved-replace" }),
+      { type: "request/context", seq: 0, time: base, data: { provider: "p", model: "m" } },
+      { type: "assistant/attempt", seq: 1, time: base + 100, data: { turn: 1, step: 1, stream: [usageChunk(base + 100, { inputTokens: 100, outputTokens: 20 })] } },
+      { type: "assistant/message", seq: 2, time: base + 200, data: { usage: { inputTokens: 25, outputTokens: 5 }, stream: [] } },
+      { type: "assistant/message", seq: 3, time: base + 300, data: { turn: 1, step: 1, usage: { inputTokens: 40, outputTokens: 10 }, stream: [] } },
+    ].map((e) => JSON.stringify(e)).join("\n"),
+    base,
+  );
+  assert.equal(interleavedReplace.calls.length, 2);
+  assert.deepEqual(
+    interleavedReplace.calls.map((c) => ({ at: c.at, input: c.input, output: c.output })),
+    [
+      { at: base + 200, input: 25, output: 5 },
+      { at: base + 300, input: 40, output: 10 },
+    ],
+  );
+
+  // 2. keyed(1,1) -> unkeyed -> same keyed(1,1) zero-usage replacement: removes keyed call, keeps unkeyed.
+  const interleavedZero = parseSessionJsonl(
+    [
+      sessionHeader({ id: "interleaved-zero" }),
+      { type: "assistant/attempt", seq: 1, time: base + 100, data: { turn: 1, step: 1, stream: [usageChunk(base + 100, { inputTokens: 100, outputTokens: 20 })] } },
+      { type: "assistant/message", seq: 2, time: base + 200, data: { usage: { inputTokens: 25, outputTokens: 5 }, stream: [] } },
+      { type: "assistant/message", seq: 3, time: base + 300, data: { turn: 1, step: 1, usage: { inputTokens: 0, outputTokens: 0 }, stream: [] } },
+    ].map((e) => JSON.stringify(e)).join("\n"),
+    base,
+  );
+  assert.equal(interleavedZero.calls.length, 1);
+  assert.equal(interleavedZero.calls[0].at, base + 200);
+  assert.equal(interleavedZero.calls[0].input, 25);
+
+  // 3. Safe non-negative integer bucket validation + legacy partial-field compatibility:
+  // malformed samples (negative, fractional, non-safe integer) must not pollute or zero out valid usage.
+  const validated = parseSessionJsonl(
+    [
+      sessionHeader({ id: "safe-int" }),
+      { type: "assistant/attempt", seq: 1, time: base + 100, data: { turn: 1, step: 1, stream: [usageChunk(base + 100, { inputTokens: 80, outputTokens: 20 })] } },
+      { type: "assistant/message", seq: 2, time: base + 110, data: { turn: 1, step: 1, usage: { inputTokens: -1, outputTokens: 0 }, stream: [] } },
+      { type: "assistant/message", seq: 3, time: base + 120, data: { turn: 1, step: 1, usage: { inputTokens: 1.5, outputTokens: 10 }, stream: [] } },
+      { type: "assistant/message", seq: 4, time: base + 130, data: { turn: 1, step: 1, usage: { inputTokens: Number.MAX_SAFE_INTEGER + 2, outputTokens: 10 }, stream: [] } },
+      // Legacy partial-field logs (only inputTokens or only outputTokens present) stay accepted.
+      { type: "assistant/message", seq: 5, time: base + 200, data: { turn: 1, step: 2, usage: { inputTokens: 15 }, stream: [] } },
+      { type: "assistant/message", seq: 6, time: base + 300, data: { turn: 1, step: 3, usage: { outputTokens: 9 }, stream: [] } },
+    ].map((e) => JSON.stringify(e)).join("\n"),
+    base,
+  );
+  assert.deepEqual(
+    validated.calls.map((c) => ({ input: c.input, output: c.output })),
+    [
+      { input: 80, output: 20 },
+      { input: 15, output: 0 },
+      { input: 0, output: 9 },
+    ],
+  );
+
+  // 4. Per-call retry TTFT: active-step retry after a no-usage failure excludes backoff wait,
+  // while stray/mismatched/backwards llm/retry-started events cannot overwrite stepStarts.
+  const ttft = parseSessionJsonl(
+    [
+      sessionHeader({ id: "retry-ttft" }),
+      // Stray retry-started for a step that never had step/start must not invent a start time.
+      { type: "llm/retry-started", seq: 0, time: base - 5_000, data: { turn: 9, step: 9, retryId: "stray", retry: 1 } },
+      { type: "step/start", seq: 1, time: base, data: { turn: 1, step: 1 } },
+      // First attempt fails with no usage, then waits 5s backoff before retry-started at base + 5000.
+      { type: "assistant/attempt", seq: 2, time: base + 500, data: { turn: 1, step: 1, stream: [] } },
+      { type: "llm/retry-started", seq: 3, time: base + 5_000, data: { turn: 1, step: 1, retryId: "r1", retry: 1 } },
+      // Backwards timestamp and mismatched step retry-started must be ignored.
+      { type: "llm/retry-started", seq: 4, time: base + 1_000, data: { turn: 1, step: 1, retryId: "r-back", retry: 2 } },
+      { type: "llm/retry-started", seq: 5, time: base + 5_200, data: { turn: 1, step: 2, retryId: "r-other", retry: 1 } },
+      {
+        type: "assistant/message",
+        seq: 6,
+        time: base + 6_500,
+        data: {
+          turn: 1,
+          step: 1,
+          usage: { inputTokens: 30, outputTokens: 10 },
+          stream: [textChunk(base + 5_400, "ok")],
+        },
+      },
+      // Step 9:9 never had step/start, so its firstTokenSec stays undefined despite the stray retry-started above.
+      {
+        type: "assistant/message",
+        seq: 7,
+        time: base + 7_000,
+        data: {
+          turn: 9,
+          step: 9,
+          usage: { inputTokens: 10, outputTokens: 5 },
+          stream: [textChunk(base + 6_900, "x")],
+        },
+      },
+    ].map((e) => JSON.stringify(e)).join("\n"),
+    base,
+  );
+  assert.equal(ttft.calls.length, 2);
+  assert.equal(ttft.calls[0].firstTokenSec, 0.4); // (base + 5400 - (base + 5000)) / 1000
+  assert.equal(ttft.calls[1].firstTokenSec, undefined);
 });

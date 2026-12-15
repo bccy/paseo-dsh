@@ -60,9 +60,17 @@ import { assistantStreamFirstTokenTime } from "./first-token";
 import {
   buildSessionMetrics,
   DshTurnMeter,
-  measuredTokensFromUsage,
   type MeasuredTokens,
 } from "./metrics";
+import {
+  extractAssistantUsageRecord,
+  isSafeNonNegInt,
+  isValidUsageRecord,
+  TokenUsageFold,
+  usageBucketsFromRecord,
+  usageStepKeyOf,
+  validUsageOutputTokens,
+} from "../shared/token-usage";
 import {
   extractSubagentTelemetryFromEvents,
   formatSubagentModel,
@@ -910,8 +918,8 @@ export class DshSession {
   #childBufferWarned = false;
   /** Guards {@link #flushPendingChildren} against re-entrant invocation. */
   #flushing = false;
-  /** Session totals shown in the collapsed stats line. */
-  #totals = { input: 0, cache: 0, cacheWrite: 0, output: 0 };
+  /** Session token totals matching DSH `dsh-token-meter`'s retry-aware fold. */
+  #usageFold = new TokenUsageFold();
   #seenTurns = new Set<number>();
   #seenSteps = new Set<string>();
   /** Most recent reply's token buckets, for `Cache (last reply)` in session metrics. */
@@ -1856,14 +1864,12 @@ export class DshSession {
    *   projection (`{members, tasks}`); this method only overlays `running`.
    * - `dsh-agent-team` (DSH 0.2.2-rc.2+) carries no roster — its own projection
    *   comment defers to the `subagentCatalog` projection. The roster is
-   *   therefore derived here from the Lead's **continuable direct children**
-   *   (the model-facing rule in `dsh-tool-subagent-control/src/list-agents.ts`
-   *   omits every non-continuable row, and DSH's subagent panel draws one level
-   *   per catalog), with `name` as the row's only identity — the same key
-   *   `SubagentHeaderLineage.tsx` uses (`entry.name ?? entry.id`). No `phase` is
-   *   emitted: that generation expresses it for historical roster records only,
-   *   and inventing `active` would be the same silent degradation as inventing
-   *   `running`.
+   *   therefore derived here from the Lead's non-archived **continuable
+   *   descendants** (`paseo/subagents` via `subagents.listDescendants`), taking
+   *   `row.path`, then `row.name`, then `row.sessionId` as the member name. No
+   *   `phase` is emitted: that generation expresses it for historical roster
+   *   records only, and inventing `active` would be the same silent degradation
+   *   as inventing `running`.
    *
    * A catalog read that fails is **not** an empty roster: it answers a transient
    * `rpc_failed`, so the pill keeps its last board instead of claiming a team
@@ -1894,7 +1900,8 @@ export class DshSession {
       });
       return { ...result, team: { ...projection, members: overlaid } };
     }
-    // The newer generation: the roster is the Lead's continuable direct children.
+    // The newer generation: the roster is the Lead's non-archived continuable
+    // descendants, naming each row by `row.path`, then `row.name` / `row.sessionId`.
     //
     // **Read the catalog only when the board is drawable**: `enabled === true`
     // and at least one task. The roster feeds nothing else — the pill's rule
@@ -1903,11 +1910,11 @@ export class DshSession {
     // a member and the read buys nothing. The decision uses the projection's own
     // two fields; it does not consult that client module.
     //
-    // The read is not cheap and must not land on sessions that never used a
-    // team: the bridge's `paseo/subagents` calls `sessionPersistence.list()`
-    // (every stored session header) before answering, and the pill feed reads
-    // every watched agent every four seconds. rc.3's base composes `agent-team`
-    // for every session, so without this gate the cost would follow all of them.
+    // Avoid extra RPC churn on sessions that never used a team: `paseo/subagents`
+    // queries `subagents.listDescendants` across the bridge, and the pill feed
+    // polls every watched agent every four seconds. Because base composes
+    // `agent-team` for every session, gating on `enabled` + non-empty `tasks`
+    // keeps idle sessions free of periodic subagent catalog RPCs.
     //
     // A malformed `tasks` (not an array) is not a reason to read either: the
     // provider's union reports the shape as `rpc_failed`.
@@ -2151,24 +2158,38 @@ export class DshSession {
       const timestamp = replayTimestamp(event);
       if (timestamp !== undefined) lastTimestamp = timestamp;
       const eventTime = typeof event.time === "number" && Number.isFinite(event.time) ? event.time : null;
-      // Seed the session totals so a resumed agent keeps its 轮/步/token line.
+      // Seed the session totals so a resumed agent keeps its 轮/步/token line
+      // and matches DSH `dsh-token-meter` across same-step replacements and retries.
+      if (event.type === "llm/retry-started") {
+        this.#usageFold.onRetryStarted(data);
+        if (replayTurnOpen) replayMeter.recordRetryStarted(data);
+        continue;
+      }
       if (event.type === "assistant/attempt") {
-        this.#accumulateUsageOnly(data);
+        const buckets = usageBucketsFromRecord(extractAssistantUsageRecord("assistant/attempt", data));
+        if (buckets !== null) {
+          this.#usageFold.applyBuckets(usageStepKeyOf(data), buckets);
+          if (replayTurnOpen) replayMeter.recordAttempt(data, buckets);
+        }
         continue;
       }
       if (event.type === "assistant/message") {
-        this.#accumulateTotals(data);
+        const buckets = usageBucketsFromRecord(extractAssistantUsageRecord("assistant/message", data));
+        this.#accumulateAssistantMessage(data, buckets);
         if (replayTurnOpen) {
-          const tokens = measuredTokensFromUsage(isRecord(data.usage) ? data.usage : undefined);
           const firstTokenAt = firstTokenTimestampOf(data);
           const decodeMs =
             firstTokenAt !== undefined && eventTime !== null && eventTime >= firstTokenAt
               ? eventTime - firstTokenAt
               : null;
           const stepModel = assistantMessageModel(data);
+          const turn = typeof data.turn === "number" ? data.turn : undefined;
+          const step = typeof data.step === "number" ? data.step : undefined;
           replayMeter.recordStep({
+            ...(turn === undefined ? {} : { turn }),
+            ...(step === undefined ? {} : { step }),
             model: stepModel,
-            tokens,
+            tokens: buckets,
             modelMs: null,
             ttftMs: null,
             decodeMs,
@@ -4144,17 +4165,47 @@ export class DshSession {
       }
       return;
     }
-    // DSH reports token accounting on the assistant message and nowhere else, so
-    // without this the composer's usage readout never had anything to show.
-    // `#emitUsage` merges it with the known context occupancy because Paseo
-    // replaces its whole usage record per event.
+    // DSH reports token accounting on `assistant/attempt` (stream usage) and
+    // `assistant/message` (top-level usage or stream fallback), separated across
+    // retries by `llm/retry-started`. `#emitUsage` merges per-step counts with
+    // context occupancy because Paseo replaces its whole usage record per event.
+    if (event.type === "llm/retry-started") {
+      const data = isRecord(event.data) ? event.data : {};
+      this.#usageFold.onRetryStarted(data);
+      this.#turnMeter.recordRetryStarted(data);
+      const retryKey = usageStepKeyOf(data);
+      if (
+        retryKey !== null &&
+        this.#streamStats !== undefined &&
+        this.#streamStats.turn === retryKey.turn &&
+        this.#streamStats.step === retryKey.step
+      ) {
+        this.#streamStats = undefined;
+      }
+    }
     if (event.type === "assistant/attempt") {
       const data = isRecord(event.data) ? event.data : {};
-      this.#accumulateUsageOnly(data);
+      const buckets = usageBucketsFromRecord(extractAssistantUsageRecord("assistant/attempt", data));
+      if (buckets !== null) {
+        const step = this.#usageFold.applyBuckets(usageStepKeyOf(data), buckets);
+        this.#turnMeter.recordAttempt(data, buckets);
+        if (step.changed) this.#emitSessionMetrics();
+      }
     }
+    // Extract `assistant/message` usage once and share across `session.usage`,
+    // totals accumulation, turn metrics, and stream stats so `data.stream` is
+    // never scanned more than once per settled step.
+    let liveAssistantData: Record<string, unknown> | undefined;
+    let liveAssistantUsage: Record<string, unknown> | undefined;
+    let liveAssistantBuckets: MeasuredTokens | null = null;
     if (event.type === "assistant/message") {
-      const data = isRecord(event.data) ? event.data : {};
-      if (isRecord(data.usage)) this.#emitUsage(providerUsage(data.usage));
+      liveAssistantData = isRecord(event.data) ? event.data : {};
+      const extractedUsage = extractAssistantUsageRecord("assistant/message", liveAssistantData);
+      liveAssistantBuckets = usageBucketsFromRecord(extractedUsage);
+      if (liveAssistantBuckets !== null && extractedUsage !== undefined) {
+        liveAssistantUsage = extractedUsage;
+        this.#emitUsage(providerUsage(extractedUsage));
+      }
     }
     if (["assistant/message", "assistant/attempt", "tool/result", "step/end", "request/context", "request/header"].includes(event.type)) {
       this.#queueUsageRefresh();
@@ -4234,18 +4285,18 @@ export class DshSession {
     if (event.type === "tool/call" || event.type === "tool/result" || event.type === "subagent/catalog") {
       this.#syncChildRosters();
     }
-    if (event.type === "assistant/message") {
-      const data = isRecord(event.data) ? event.data : {};
+    if (liveAssistantData !== undefined) {
       const liveStreamStats = this.#streamStats;
       const completedAt = typeof event.time === "number" ? event.time : undefined;
-      this.#accumulateTotals(data);
-      this.#recordLiveTurnStep(data, completedAt, liveStreamStats);
+      const firstTokenAt = firstTokenTimestampOf(liveAssistantData);
+      this.#accumulateAssistantMessage(liveAssistantData, liveAssistantBuckets);
+      this.#recordLiveTurnStep(liveAssistantData, liveAssistantBuckets, firstTokenAt, completedAt, liveStreamStats);
       this.#emitSessionMetrics();
       // DSH's own settlement timestamp closes the decode window. It rides the
       // event envelope (`{type, seq, time, data}`), which the bridge forwards
       // verbatim on the live channel, so no extra field has to be plumbed through
       // the transient delta payload.
-      this.#emitStreamStats(data, completedAt);
+      this.#emitStreamStats(liveAssistantData, liveAssistantUsage, firstTokenAt, completedAt);
     }
     if (event.type === "turn/end" && this.#turnId !== null && this.#lastStats !== undefined) {
       // Republish the turn's tool totals on the last *measured* row. A step that
@@ -4282,17 +4333,20 @@ export class DshSession {
    * measured by the model's clock rather than this process's. Output tokens come
    * from the step's own usage record.
    */
-  #emitStreamStats(data: Record<string, unknown>, completedAt?: number): void {
+  #emitStreamStats(
+    data: Record<string, unknown>,
+    usage: Record<string, unknown> | undefined,
+    durableFirstTokenAt: number | undefined,
+    completedAt?: number,
+  ): void {
     const stats = this.#streamStats;
     this.#streamStats = undefined;
-    const usage = isRecord(data.usage) ? data.usage : undefined;
     const outputTokens = typeof usage?.outputTokens === "number" ? usage.outputTokens : undefined;
-    // The first token's time, read straight out of this event's own durable stream.
-    // `assistant/message` carries the whole timed chunk list, so both ends of the
-    // decode window arrive in one event and nothing has to be correlated across
-    // frames. `assistantStreamFirstTokenTime` is DSH's own reader (text, reasoning
-    // and tool-call deltas all count), the same one `dsh-session-stats` uses.
-    const firstTokenAt = assistantStreamFirstTokenTime(data.stream) ?? stats?.firstTokenAt;
+    // The first token's time, read once from this event's own durable stream (or
+    // bridge-preserved scalar). `assistantStreamFirstTokenTime` is DSH's own
+    // reader (text, reasoning and tool-call deltas all count), the same one
+    // `dsh-session-stats` uses.
+    const firstTokenAt = durableFirstTokenAt ?? stats?.firstTokenAt;
     if (firstTokenAt === undefined) return;
     const firstTokenMs = stats === undefined ? undefined : Math.max(0, firstTokenAt - stats.startedAt);
     // No live snapshot, no 首字: the durable stream may name the first token but
@@ -4337,41 +4391,25 @@ export class DshSession {
     this.#emitStatsRow();
   }
 
-  /** Fold usage from a failed/retried `assistant/attempt` without bumping step counts. */
-  #accumulateUsageOnly(data: Record<string, unknown>): void {
-    const usage = isRecord(data.usage) ? data.usage : undefined;
-    if (usage === undefined) return;
-    if (typeof usage.inputTokens === "number") this.#totals.input += usage.inputTokens;
-    if (typeof usage.cacheReadTokens === "number") this.#totals.cache += usage.cacheReadTokens;
-    if (typeof usage.cacheWriteTokens === "number") this.#totals.cacheWrite += usage.cacheWriteTokens;
-    if (typeof usage.outputTokens === "number") this.#totals.output += usage.outputTokens;
-  }
-
   /** Fold one assistant message's turn, step and usage into the session totals. */
-  #accumulateTotals(data: Record<string, unknown>): void {
+  #accumulateAssistantMessage(data: Record<string, unknown>, buckets: MeasuredTokens | null): void {
     const turn = typeof data.turn === "number" ? data.turn : undefined;
     const step = typeof data.step === "number" ? data.step : undefined;
     if (turn !== undefined) this.#seenTurns.add(turn);
     if (turn !== undefined && step !== undefined) this.#seenSteps.add(`${turn}:${step}`);
-    const usage = isRecord(data.usage) ? data.usage : undefined;
-    if (usage === undefined) return;
-    const parsed = measuredTokensFromUsage(usage);
-    if (parsed !== null) this.#lastReplyTokens = parsed;
-    if (typeof usage.inputTokens === "number") this.#totals.input += usage.inputTokens;
-    if (typeof usage.cacheReadTokens === "number") this.#totals.cache += usage.cacheReadTokens;
-    if (typeof usage.cacheWriteTokens === "number") this.#totals.cacheWrite += usage.cacheWriteTokens;
-    if (typeof usage.outputTokens === "number") this.#totals.output += usage.outputTokens;
+    this.#usageFold.applyBuckets(usageStepKeyOf(data), buckets);
+    if (buckets !== null) this.#lastReplyTokens = buckets;
   }
 
   /** Record one live assistant step into the active turn's native metrics meter. */
   #recordLiveTurnStep(
     data: Record<string, unknown>,
+    tokens: MeasuredTokens | null,
+    durableFirstTokenAt: number | undefined,
     completedAt: number | undefined,
     liveStreamStats: { turn: number; step: number; startedAt: number; firstTokenAt?: number } | undefined,
   ): void {
-    const usage = isRecord(data.usage) ? data.usage : undefined;
-    const tokens = measuredTokensFromUsage(usage);
-    const firstTokenAt = firstTokenTimestampOf(data) ?? liveStreamStats?.firstTokenAt;
+    const firstTokenAt = durableFirstTokenAt ?? liveStreamStats?.firstTokenAt;
     const ttftMs =
       liveStreamStats !== undefined && firstTokenAt !== undefined
         ? Math.max(0, firstTokenAt - liveStreamStats.startedAt)
@@ -4385,7 +4423,11 @@ export class DshSession {
         ? completedAt - liveStreamStats.startedAt
         : null;
     const stepModel = assistantMessageModel(data) ?? this.#route.model;
+    const turn = typeof data.turn === "number" ? data.turn : undefined;
+    const step = typeof data.step === "number" ? data.step : undefined;
     this.#turnMeter.recordStep({
+      ...(turn === undefined ? {} : { turn }),
+      ...(step === undefined ? {} : { step }),
       model: stepModel,
       tokens,
       modelMs,
@@ -4397,12 +4439,13 @@ export class DshSession {
   /** Emit deduplicated native `session.metrics` when Paseo negotiated the capability. */
   #emitSessionMetrics(): void {
     if (!this.#metricsEnabled || this.#closed) return;
+    const totals = this.#usageFold.totals;
     const metrics = buildSessionMetrics(
       {
-        input: this.#totals.input,
-        output: this.#totals.output,
-        cache: this.#totals.cache,
-        cacheWrite: this.#totals.cacheWrite,
+        input: totals.input,
+        output: totals.output,
+        cache: totals.cacheRead,
+        cacheWrite: totals.cacheWrite,
         turns: this.#seenTurns.size,
         steps: this.#seenSteps.size,
       },
@@ -4426,13 +4469,14 @@ export class DshSession {
    * prompt-side total.
    */
   #sessionFields(): Record<string, number> {
-    const promptTokens = this.#totals.input + this.#totals.cache + this.#totals.cacheWrite;
-    const tokens = promptTokens + this.#totals.output;
+    const totals = this.#usageFold.totals;
+    const promptTokens = totals.input + totals.cacheRead + totals.cacheWrite;
+    const tokens = promptTokens + totals.output;
     return {
       turns: this.#seenTurns.size,
       steps: this.#seenSteps.size,
       ...(tokens > 0 ? { sessionTokens: tokens } : {}),
-      ...(promptTokens > 0 ? { cacheHit: this.#totals.cache / promptTokens } : {}),
+      ...(promptTokens > 0 ? { cacheHit: totals.cacheRead / promptTokens } : {}),
     };
   }
 
@@ -5132,6 +5176,7 @@ export class DshChildSession {
   #observeTelemetryEvent(
     event: { type: string; time?: unknown; data?: unknown },
     inOwnSuffix: boolean,
+    resolvedAssistantUsage?: Record<string, unknown> | null,
   ): boolean {
     const data = isRecord(event.data) ? event.data : {};
     if (event.type === "subagent/descriptor") {
@@ -5177,11 +5222,13 @@ export class DshChildSession {
           ? `${turn}:${step}`
           : `anon:${++this.#telemetryAnonStep}`;
       this.#telemetrySteps.add(stepKey);
-      if (isRecord(data.usage)) {
-        const out = data.usage.outputTokens;
-        if (typeof out === "number" && Number.isFinite(out) && out >= 0) {
-          this.#telemetryStepOutputTokens.set(stepKey, out);
-        }
+      const usage =
+        resolvedAssistantUsage !== undefined
+          ? (resolvedAssistantUsage ?? undefined)
+          : extractAssistantUsageRecord("assistant/message", data);
+      const out = validUsageOutputTokens(usage);
+      if (out !== undefined) {
+        this.#telemetryStepOutputTokens.set(stepKey, out);
       }
       const message = isRecord(data.message) ? data.message : undefined;
       if (message !== undefined) {
@@ -5250,10 +5297,14 @@ export class DshChildSession {
       // the status path by turn id.
       this.#announceTurnStarted();
     }
+    let resolvedAssistantUsage: Record<string, unknown> | null | undefined;
     if (event.type === "assistant/message") {
       const data = isRecord(event.data) ? event.data : {};
-      if (isRecord(data.usage)) {
-        this.#lastUsage = providerUsage(data.usage);
+      const extracted = extractAssistantUsageRecord("assistant/message", data);
+      const validUsage = isValidUsageRecord(extracted) ? extracted : undefined;
+      resolvedAssistantUsage = validUsage ?? null;
+      if (validUsage !== undefined) {
+        this.#lastUsage = providerUsage(validUsage);
         this.#options.emit({
           type: "session.usage",
           sessionId: this.id,
@@ -5262,7 +5313,7 @@ export class DshChildSession {
         });
       }
     }
-    if (this.#observeTelemetryEvent(event, true)) {
+    if (this.#observeTelemetryEvent(event, true, resolvedAssistantUsage)) {
       if (event.type === "turn/end" && outputError && this.#telemetryStatus === "completed") this.#telemetryStatus = "failed";
       this.#notifyTelemetry();
     }
@@ -5821,9 +5872,9 @@ export function renderPromptAttachmentAsText(block: ProviderContent): string {
  */
 function providerUsage(raw: Record<string, unknown>): ProviderUsage {
   return {
-    ...(typeof raw.inputTokens === "number" ? { inputTokens: raw.inputTokens } : {}),
-    ...(typeof raw.cacheReadTokens === "number" ? { cachedInputTokens: raw.cacheReadTokens } : {}),
-    ...(typeof raw.outputTokens === "number" ? { outputTokens: raw.outputTokens } : {}),
+    ...(isSafeNonNegInt(raw.inputTokens) ? { inputTokens: raw.inputTokens } : {}),
+    ...(isSafeNonNegInt(raw.cacheReadTokens) ? { cachedInputTokens: raw.cacheReadTokens } : {}),
+    ...(isSafeNonNegInt(raw.outputTokens) ? { outputTokens: raw.outputTokens } : {}),
   };
 }
 
