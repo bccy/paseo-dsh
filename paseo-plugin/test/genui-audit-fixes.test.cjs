@@ -1015,13 +1015,21 @@ test("P3-2 & Console Settings: narrowed isRenderUiToolName, bilingual GenUI copy
   );
 });
 
-test("Single entry point: contributeGenUiClient does not register duplicate settings screen or sidebar item", () => {
+test("Single entry point: contributeGenUiClient registers zero standalone screens/panels/settings/sidebar and routes commands into DSH Console", () => {
   const originalLoad = Module._load;
   const genuiIndexPath = require.resolve("../client/genui/index.tsx");
   delete require.cache[genuiIndexPath];
+  const requestedSections = [];
+  const requestedConsoleTabs = [];
   const stubs = {
     "react-native": { Platform: { OS: "web" }, StyleSheet: { hairlineWidth: 1, create: (s) => s } },
-    "./gallery": { GalleryScreen: () => null, GalleryWorkspacePanel: () => null },
+    "./gallery": { GenUiConsoleTab: () => null },
+    "./console-tab-copy": {
+      requestGenUiSection: (sec) => {
+        requestedSections.push(sec);
+        return requestedSections.length;
+      },
+    },
     "./live-ui": {
       GenUiBuildingRow: () => null,
       LiveUi: () => null,
@@ -1031,7 +1039,13 @@ test("Single entry point: contributeGenUiClient does not register duplicate sett
     },
     "./queue-pill": { registerQueuePills: () => () => {} },
     "./settings": { GenUiSettingsContent: () => null },
-    "../console-screen": { CONSOLE_SCREEN_ID: "dsh-console", requestConsoleTab: () => 1 },
+    "../console-screen": {
+      CONSOLE_SCREEN_ID: "dsh-console",
+      requestConsoleTab: (tab) => {
+        requestedConsoleTabs.push(tab);
+        return requestedConsoleTabs.length;
+      },
+    },
   };
   Module._load = function load(id, ...args) {
     return Object.hasOwn(stubs, id) ? stubs[id] : originalLoad.call(this, id, ...args);
@@ -1044,7 +1058,14 @@ test("Single entry point: contributeGenUiClient does not register duplicate sett
     delete require.cache[genuiIndexPath];
   }
 
-  const registered = { settingsScreens: [], sidebarHeaderItems: [], screens: [], panels: [], commands: [] };
+  const registered = {
+    settingsScreens: [],
+    sidebarHeaderItems: [],
+    screens: [],
+    panels: [],
+    commands: new Map(),
+    slash: new Map(),
+  };
   const noop = () => {};
   const fakeClient = {
     playAudio: async () => {},
@@ -1066,20 +1087,91 @@ test("Single entry point: contributeGenUiClient does not register duplicate sett
       registered.settingsScreens.push(spec.id);
       return noop;
     },
-    addSlashCommand: () => noop,
+    addSlashCommand: (spec) => {
+      registered.slash.set(spec.name, spec);
+      return noop;
+    },
     addCommandCenterItem: (spec) => {
-      registered.commands.push(spec.id);
+      registered.commands.set(spec.id, spec);
       return noop;
     },
   };
   const dispose = contributeGenUiClient(fakeClient);
-  dispose();
 
   assert.deepEqual(registered.settingsScreens, [], "must not register a duplicate standalone settings screen");
   assert.deepEqual(registered.sidebarHeaderItems, [], "must not register a duplicate gallery sidebar item");
-  assert.deepEqual(registered.screens, ["genui-gallery"]);
-  assert.deepEqual(registered.panels, ["genui-gallery"]);
-  assert.ok(registered.commands.includes("genui-open-settings"));
+  assert.deepEqual(registered.screens, [], "must not register a standalone gallery screen");
+  assert.deepEqual(registered.panels, [], "must not register a standalone gallery workspace panel");
+  assert.equal(registered.commands.has("genui-open-workspace-gallery"), false);
+
+  const opened = [];
+  registered.slash.get("genui-gallery").onSubmit({ openScreen: (input) => opened.push(input) });
+  registered.commands.get("genui-open-settings").onSelect({ openScreen: (input) => opened.push(input) });
+  assert.deepEqual(opened, [
+    { screenId: "dsh-console", params: { tab: "genui" } },
+    { screenId: "dsh-console", params: { tab: "genui" } },
+  ]);
+  assert.deepEqual(requestedConsoleTabs, ["genui", "genui"]);
+  assert.deepEqual(requestedSections, ["gallery", "settings"]);
+
+  dispose();
+});
+
+test("Integrated GenUI console copy, bilingual group search, and every Playground/component starter compiles cleanly", () => {
+  const { COMPONENTS } = require("../shared/genui/core/catalog.ts");
+  const { GALLERY_GROUPS } = require("../shared/genui/logic/gallery-search.ts");
+  const {
+    buildComponentStarterSpec,
+    filterGalleryComponents,
+    galleryGroupLabel,
+    getGenUiConsoleCopy,
+    getPlaygroundTemplates,
+    requestGenUiSection,
+    consumePendingGenUiSection,
+    resetGenUiSectionRequestsForTests,
+  } = require("../client/genui/console-tab-copy.ts");
+
+  resetGenUiSectionRequestsForTests();
+  requestGenUiSection("gallery");
+  assert.equal(consumePendingGenUiSection()?.section, "gallery");
+  assert.equal(consumePendingGenUiSection(), null);
+
+  const zhCopy = getGenUiConsoleCopy("zh-CN");
+  const enCopy = getGenUiConsoleCopy("en");
+  assert.notEqual(zhCopy.tabGallery, enCopy.tabGallery);
+  assert.notEqual(zhCopy.tabPlayground, enCopy.tabPlayground);
+  assert.ok(zhCopy.subtitle(88, 0).includes("88"));
+
+  for (const group of GALLERY_GROUPS) {
+    assert.ok(galleryGroupLabel(group, "zh-CN").length > 0);
+    assert.notEqual(galleryGroupLabel(group, "zh-CN"), galleryGroupLabel(group, "en"));
+  }
+
+  // Bilingual search matches Chinese group labels and English names.
+  assert.ok(filterGalleryComponents("图表", "zh-CN").includes("Chart"));
+  assert.ok(filterGalleryComponents("布局", "zh-CN").includes("Card"));
+  assert.ok(filterGalleryComponents("Decision", "zh-CN").includes("Decision"));
+
+  // Every built-in Playground template in zh-CN and en compiles with zero errors.
+  for (const locale of ["zh-CN", "en"]) {
+    for (const tpl of getPlaygroundTemplates(locale)) {
+      const res = compile(tpl.code);
+      assert.ok(
+        res.program !== null && res.diagnostics.every((d) => d.severity !== "error"),
+        `Playground template ${locale}/${tpl.id} failed to compile: ${JSON.stringify(res.diagnostics)}`,
+      );
+    }
+  }
+
+  // Every catalog component starter spec compiles cleanly.
+  for (const name of Object.keys(COMPONENTS)) {
+    const zhSpec = buildComponentStarterSpec(name, "zh-CN");
+    const res = compile(zhSpec);
+    assert.ok(
+      res.program !== null && res.diagnostics.every((d) => d.severity !== "error"),
+      `Starter spec for ${name} failed to compile: ${JSON.stringify(res.diagnostics)}`,
+    );
+  }
 });
 
 test("P1-1: GenUiSettingsContent never loops on fresh useSettings objects, disables during save, and never stalls on same-revision saves", async () => {

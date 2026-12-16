@@ -38,7 +38,6 @@ import { ConsoleUsageTab } from "./console-usage";
 import { DEEPSEEK_MARK_SVG } from "./deepseek-mark-svg";
 import { PluginsBoundary, PluginsFailedCard, formatBoundaryError, report } from "./dsh-plugins-guard";
 import { DshPluginsContent } from "./dsh-plugins-page";
-import { GENUI_GALLERY_SCREEN_ID } from "../shared/genui/settings";
 import { GenUiSettingsContent } from "./genui/settings";
 import type { Locale } from "./locale";
 import { useCurrentLocale, useLocaleText } from "./use-locale";
@@ -615,14 +614,7 @@ function DshConsoleBody({
             renderGenUi ? (
               renderGenUi(tabContext)
             ) : (
-              <GenUiSettingsContent
-                theme={theme}
-                onOpenGallery={
-                  openScreen
-                    ? () => openScreen({ screenId: GENUI_GALLERY_SCREEN_ID })
-                    : undefined
-                }
-              />
+              <GenUiSettingsContent theme={theme} />
             )
           ) : (
             <ConsoleSettingsTab

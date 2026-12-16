@@ -20,10 +20,6 @@ export interface GenUiSettingsCopy {
   readonly extraFoldersHint: string;
   readonly applyFoldersLabel: string;
   readonly saveAction: string;
-  readonly gallerySection: string;
-  readonly openGalleryLabel: string;
-  readonly openGalleryHint: string;
-  readonly openGalleryAction: string;
 }
 
 export function getGenUiSettingsCopy(locale: string): GenUiSettingsCopy {
@@ -43,10 +39,6 @@ export function getGenUiSettingsCopy(locale: string): GenUiSettingsCopy {
       extraFoldersHint: "除当前工作区、线程存储目录和 /tmp 外，允许 Load、Snippet 和 Image 读取的目录路径（多个目录用逗号或换行分隔）。",
       applyFoldersLabel: "保存目录配置",
       saveAction: "保存",
-      gallerySection: "组件画廊",
-      openGalleryLabel: "打开 Gen-UI 组件画廊",
-      openGalleryHint: "预览内置交互组件效果并在线调试 ```ui 语法。",
-      openGalleryAction: "打开",
     };
   }
   return {
@@ -64,10 +56,6 @@ export function getGenUiSettingsCopy(locale: string): GenUiSettingsCopy {
     extraFoldersHint: "Comma-separated folders, besides the workspace, thread storage and /tmp, that Load, Snippet and Image can read.",
     applyFoldersLabel: "Apply folder changes",
     saveAction: "Save",
-    gallerySection: "Component gallery",
-    openGalleryLabel: "Open Gen-UI Gallery",
-    openGalleryHint: "Preview built-in components and experiment with live ```ui specs.",
-    openGalleryAction: "Open",
   };
 }
 
@@ -98,10 +86,8 @@ function diffSettingsPatch(
 
 export function GenUiSettingsContent({
   theme,
-  onOpenGallery,
 }: {
   readonly theme: Pick<PluginSurfaceProps["theme"], "colors">;
-  readonly onOpenGallery?: () => void;
 }) {
   const locale = useCurrentLocale();
   const copy = getGenUiSettingsCopy(locale);
@@ -207,19 +193,6 @@ export function GenUiSettingsContent({
         </SettingsCard>
       </SettingsSection>
 
-      {onOpenGallery ? (
-        <SettingsSection title={copy.gallerySection}>
-          <SettingsCard>
-            <SettingsAction
-              label={copy.openGalleryLabel}
-              hint={copy.openGalleryHint}
-              actionLabel={copy.openGalleryAction}
-              onPress={onOpenGallery}
-            />
-          </SettingsCard>
-        </SettingsSection>
-      ) : null}
-
       <SettingsSection title={copy.filesSection}>
         <SettingsCard>
           <SettingsInput
@@ -242,8 +215,4 @@ export function GenUiSettingsContent({
       </SettingsSection>
     </View>
   );
-}
-
-export function GenUiSettingsScreen({ theme }: PluginSurfaceProps) {
-  return <GenUiSettingsContent theme={theme} />;
 }

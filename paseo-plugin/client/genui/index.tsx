@@ -7,9 +7,9 @@
  *   ```` ```app ```` Markdown fences replay seamlessly, while historic persisted `render_ui`
  *   plugin items remain bound to their original `pluginId` by the Paseo host).
  * - Reply-queue composer pills.
- * - Optional Gallery screen, workspace panel, slash commands (`/genui`, `/genui-demo`,
- *   `/genui-gallery`), and Command Center entries (GenUI settings live exclusively inside
- *   the DSH Console `GenUI` tab; no duplicate standalone settings screen or sidebar item).
+ * - Slash commands (`/genui`, `/genui-demo`, `/genui-gallery`) and Command Center
+ *   shortcuts that open directly inside the unified DSH Console `GenUI` tab (no
+ *   standalone gallery screen, workspace panel, sidebar item, or duplicate settings screen).
  *
  * Also re-exports `splitAssistantGenUiSegments` & `splitAssistantGenUiTimeline` so
  * `index.client.tsx`'s unified `assistant_message` transformer routes prose segments
@@ -42,16 +42,26 @@ import {
   GENUI_GALLERY_PANEL_ID,
   GENUI_GALLERY_SCREEN_ID,
 } from "../../shared/genui/settings";
-import {
-  GalleryScreen,
-  GalleryWorkspacePanel,
-} from "./gallery";
+import { requestGenUiSection } from "./console-tab-copy";
+import { GenUiConsoleTab } from "./gallery";
 import { GenUiBuildingRow, LiveUi, SpecBlockView, TimelineBlockItem, TimelineTextItem } from "./live-ui";
 import { registerQueuePills } from "./queue-pill";
 import { GenUiSettingsContent } from "./settings";
 import type { WorkspaceLayout } from "./web";
 
 export { GENUI_GALLERY_PANEL_ID, GENUI_GALLERY_SCREEN_ID };
+
+export function createGenUiPlayAudio(client: PluginClientContext): (dataUrl: string) => Promise<void> {
+  return async (dataUrl: string) => {
+    const comma = dataUrl.indexOf(",");
+    if (comma === -1) return;
+    const header = dataUrl.slice(0, comma);
+    const mimeMatch = /^data:([^;]+);base64$/i.exec(header);
+    const mimeType = mimeMatch?.[1] ?? "audio/wav";
+    const base64 = dataUrl.slice(comma + 1);
+    await client.playAudio({ base64, mimeType });
+  };
+}
 
 export interface ContributeGenUiClientOptions {
   /**
@@ -70,15 +80,7 @@ export function contributeGenUiClient(
   options: ContributeGenUiClientOptions = {},
 ): () => void {
   const cleanups: Array<() => void> = [];
-  const playAudio = async (dataUrl: string) => {
-    const comma = dataUrl.indexOf(",");
-    if (comma === -1) return;
-    const header = dataUrl.slice(0, comma);
-    const mimeMatch = /^data:([^;]+);base64$/i.exec(header);
-    const mimeType = mimeMatch?.[1] ?? "audio/wav";
-    const base64 = dataUrl.slice(comma + 1);
-    await client.playAudio({ base64, mimeType });
-  };
+  const playAudio = createGenUiPlayAudio(client);
 
   const host = client as PluginClientContext & { workspaceLayout?: WorkspaceLayout };
   const workspaceLayout =
@@ -124,21 +126,9 @@ export function contributeGenUiClient(
 
   if (options.registerSurfaces !== false) {
     cleanups.push(
-      client.addScreen({
-        id: GENUI_GALLERY_SCREEN_ID,
-        title: "Gen-UI Gallery",
-        Component: (props) => <GalleryScreen {...props} playAudio={playAudio} />,
-      }),
-      client.addWorkspacePanel({
-        id: GENUI_GALLERY_PANEL_ID,
-        title: "Gen-UI Gallery",
-        icon: "LayoutGrid",
-        locations: ["workspace", "explorer"],
-        Component: (props) => <GalleryWorkspacePanel {...props} playAudio={playAudio} />,
-      }),
       client.addSlashCommand({
         name: "genui",
-        description: "Enable Generative UI inline components for this agent",
+        description: "为当前会话启用 GenUI 交互组件指令",
         argumentHint: "[prompt]",
         context: "agent",
         async onSubmit({ args, paseo, rpc, agent }) {
@@ -157,7 +147,7 @@ export function contributeGenUiClient(
       }),
       client.addSlashCommand({
         name: "genui-demo",
-        description: "Insert a live interactive Gen-UI block into this chat",
+        description: "在当前会话插入一张 GenUI 交互演示卡片",
         argumentHint: "[ComponentName]",
         context: "agent",
         async onSubmit({ args, rpc, agent }) {
@@ -169,38 +159,32 @@ export function contributeGenUiClient(
       }),
       client.addSlashCommand({
         name: "genui-gallery",
-        description: "Open the Gen-UI Component Gallery & Playground",
+        description: "打开控制台内的 GenUI 组件画廊与在线调试台",
         argumentHint: "",
         context: "workspace",
         onSubmit({ openScreen }) {
-          openScreen({ screenId: GENUI_GALLERY_SCREEN_ID });
+          requestGenUiSection("gallery");
+          requestConsoleTab("genui");
+          openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui" } });
         },
       }),
       client.addCommandCenterItem({
         id: "genui-open-gallery",
-        title: "Gen-UI: Open Component Gallery",
+        title: "GenUI：打开组件画廊与调试台",
         icon: "LayoutGrid",
-        keywords: ["genui", "gallery", "charts", "diagrams", "ui"],
+        keywords: ["genui", "gallery", "playground", "charts", "diagrams", "ui", "画廊", "组件"],
         context: "global",
         onSelect({ openScreen }) {
-          openScreen({ screenId: GENUI_GALLERY_SCREEN_ID });
-        },
-      }),
-      client.addCommandCenterItem({
-        id: "genui-open-workspace-gallery",
-        title: "Gen-UI: Open Gallery Panel in Workspace",
-        icon: "LayoutGrid",
-        keywords: ["genui", "panel", "playground"],
-        context: "workspace",
-        onSelect({ workspaceLayout }) {
-          workspaceLayout.open({ panelId: GENUI_GALLERY_PANEL_ID });
+          requestGenUiSection("gallery");
+          requestConsoleTab("genui");
+          openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui" } });
         },
       }),
       client.addCommandCenterItem({
         id: "genui-insert-demo",
-        title: "Gen-UI: Insert Interactive Demo Block",
+        title: "GenUI：插入交互演示卡片",
         icon: "Sparkles",
-        keywords: ["genui", "demo", "ui"],
+        keywords: ["genui", "demo", "ui", "演示"],
         context: "agent",
         async onSelect({ rpc, agent }) {
           await rpc(appendDemoRpc, { agentId: agent.id });
@@ -208,11 +192,12 @@ export function contributeGenUiClient(
       }),
       client.addCommandCenterItem({
         id: "genui-open-settings",
-        title: "Gen-UI: Open Settings",
+        title: "GenUI：打开设置与组件画廊",
         icon: "Settings",
-        keywords: ["genui", "settings", "web lookups"],
+        keywords: ["genui", "settings", "web lookups", "设置", "画廊"],
         context: "global",
         onSelect({ openScreen }) {
+          requestGenUiSection("settings");
           requestConsoleTab("genui");
           openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui" } });
         },
@@ -231,12 +216,14 @@ export {
   GENUI_BLOCK_KIND,
   GENUI_TEXT_KIND,
   GenUiBuildingRow,
+  GenUiConsoleTab,
   GenUiSettingsContent,
   LiveUi,
   SpecBlockView,
   TimelineBlockItem,
   TimelineTextItem,
   hasGenUiFenceCandidate,
+  requestGenUiSection,
   splitAssistantGenUiSegments,
   splitAssistantGenUiTimeline,
   splitTimelineMessage,

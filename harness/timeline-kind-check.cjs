@@ -96,9 +96,7 @@ function readKinds(source) {
         if (name === 'react-native') return {};
         if (name === './gallery') {
           return {
-            GalleryScreen: () => null,
-            GallerySidebarItem: () => null,
-            GalleryWorkspacePanel: () => null,
+            GenUiConsoleTab: () => null,
           };
         }
         if (name === './live-ui') {

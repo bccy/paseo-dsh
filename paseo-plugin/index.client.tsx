@@ -47,7 +47,9 @@ import {
 } from "./client/assistant-stream-blocks";
 import {
   contributeGenUiClient,
+  createGenUiPlayAudio,
   GENUI_BLOCK_KIND,
+  GenUiConsoleTab,
   splitAssistantGenUiTimeline,
 } from "./client/genui";
 import { contributeGoalPill } from "./client/goal-pill";
@@ -749,6 +751,15 @@ function buildContributions(client: PluginClientContext): () => void {
       />
     );
   };
+  const genuiPlayAudio = createGenUiPlayAudio(client);
+  const renderGenUi = ({ theme, layout, compact }: ConsoleTabRenderContext) => (
+    <GenUiConsoleTab
+      theme={theme}
+      compact={compact}
+      platform={layout.platform}
+      playAudio={genuiPlayAudio}
+    />
+  );
   const ConsoleScreen = (props: PluginScreenProps) => {
     const caps = useSyncExternalStore(subscribeCapabilities, getCapabilities);
     return (
@@ -758,6 +769,7 @@ function buildContributions(client: PluginClientContext): () => void {
         capabilities={caps}
         onEnsureCapabilities={ensureCapabilities}
         renderAntigravity={renderAntigravity}
+        renderGenUi={renderGenUi}
         renderEnvironment={renderEnvironment}
       />
     );
@@ -773,6 +785,7 @@ function buildContributions(client: PluginClientContext): () => void {
         initialTab="settings"
         subscribeTabRequests={false}
         renderAntigravity={renderAntigravity}
+        renderGenUi={renderGenUi}
         renderEnvironment={renderEnvironment}
       />
     );
