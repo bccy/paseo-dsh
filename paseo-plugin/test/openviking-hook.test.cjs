@@ -114,7 +114,7 @@ test("openviking-hook: Paseo UTF-16 framing handles emoji, mixed batches, closed
   assert.equal(r3.kind, "human");
   assert.equal(r3.text, quoteBody);
 
-  // 6. Legacy <paseo-system> envelopes
+  // 6. Legacy <paseo-system> envelopes + delegated agent-message & process reminder filtering
   const legNotif =
     '<paseo-system version="1" kind="agent-notification" message-id="m1" source-agent-id="a1" event="finished">\nAgent a1 finished.\n</paseo-system>';
   assert.equal(hook.classifyAndCleanInput(legNotif, policy).kind, "pure_machine");
@@ -122,6 +122,29 @@ test("openviking-hook: Paseo UTF-16 framing handles emoji, mixed batches, closed
   const r4 = hook.classifyAndCleanInput(legMix, policy);
   assert.equal(r4.kind, "human");
   assert.equal(r4.text, "帮我查 NAS");
+
+  // 6b. Delegated Paseo agent-message (including leading space in body), embedded reminders, and subagent env
+  const agentMsg = fmtPaseo("agent-message", "am1", "你是独立只读审查人，请检查代码契约。");
+  assert.equal(hook.classifyAndCleanInput(agentMsg, policy).kind, "pure_machine");
+  const leadingSpaceAgent = fmtPaseo("agent-message", "am2", " 你是带前导空格的委派任务");
+  assert.equal(hook.classifyAndCleanInput(leadingSpaceAgent, policy).kind, "pure_machine");
+  const mixAgentAndHuman = `${agentMsg}\n\n${fmtPaseo("user-message", "u4", "先查下日志")}`;
+  assert.deepEqual(hook.classifyAndCleanInput(mixAgentAndHuman, policy), { kind: "human", text: "先查下日志" });
+  const userWithEmbeddedReminder = fmtPaseo(
+    "user-message",
+    "u5",
+    "<system-reminder>internal</system-reminder>\n（过程纪律提醒）你已连续 10 轮只调用工具，请同步进展。\n请顺便看下端口",
+  );
+  assert.deepEqual(hook.classifyAndCleanInput(userWithEmbeddedReminder, policy), { kind: "human", text: "请顺便看下端口" });
+  assert.equal(hook.classifyAndCleanInput("（过程纪律提醒）你已连续 10 轮只调用工具，请同步进展。", policy).kind, "pure_machine");
+  const real3LineNudge = "【进度提醒续 · 来自 Harness 的自动提醒，不是用户的新指令】\r\n你刚才只写了进度汇报，当前任务还没有完成，这一轮不会因为这次汇报而结束。\r\n请继续完成当前任务：该继续思考就继续思考，该调用工具就继续调用工具，不要停下来等用户确认。";
+  assert.equal(hook.classifyAndCleanInput(real3LineNudge, policy).kind, "pure_machine");
+  assert.deepEqual(hook.classifyAndCleanInput(`${real3LineNudge}\n顺便看下磁盘空间`, policy), { kind: "human", text: "顺便看下磁盘空间" });
+  const wrappedLeadingSpaceAgent = `<USER_REQUEST>\n${leadingSpaceAgent}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>`;
+  assert.equal(hook.classifyAndCleanInput(hook.extractTranscriptUserContent(wrappedLeadingSpaceAgent), policy).kind, "pure_machine");
+  assert.equal(hook.isDelegatedSubagentEnv({ ANTIGRAVITY_CONVERSATION_ID: "sub-1", ANTIGRAVITY_ROOT_CONVERSATION_ID: "root-1" }), true);
+  assert.equal(hook.isDelegatedSubagentEnv({ ANTIGRAVITY_CONVERSATION_ID: "root-1", ANTIGRAVITY_ROOT_CONVERSATION_ID: "root-1" }), false);
+  assert.equal(hook.isDelegatedSubagentEnv({ ANTIGRAVITY_CONVERSATION_ID: "sub-1", ANTIGRAVITY_ROOT_CONVERSATION_ID: "root-1", OPENVIKING_ALLOW_SUBAGENT: "1" }), false);
 
   // 7. Unmarked multiline human text mentioning Agent/finished must NOT be misclassified
   const r5 = hook.classifyAndCleanInput("Agent 12345678 这个代理为什么 finished 了？", policy);
@@ -169,19 +192,31 @@ test("openviking-hook: generic follow-up gate, ASCII word boundary, dedupe, XML 
   assert.equal(b3.injectedKeys.length, 1);
   assert.match(b3.msg, /更新后新版正文/);
 
-  // Incremental byte-offset compaction scanner across multi-byte UTF-8 boundary
+  // Incremental JSONL compaction scanner: ignores literal markers in tool output & catches real AGY CHECKPOINT rows
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ov-hook-test-"));
   try {
     const tp = path.join(tmpDir, "transcript.jsonl");
-    await fsp.writeFile(tp, `${"中文内容".repeat(40)}\n`, "utf8");
+    await fsp.writeFile(
+      tp,
+      `${JSON.stringify({ type: "GENERIC", content: `${"中文内容".repeat(40)} "CONTEXT_COMPACTION" "COMPACTION" <CONTEXT_SUMMARY>` })}\n`,
+      "utf8",
+    );
     const c1 = hook.detectCompactionState(tp, {});
     assert.equal(c1.meta.count, 0);
-    await fsp.appendFile(tp, '{"type":"CONTEXT_COMPACTION","content":"<CONTEXT_SUMMARY>ok</CONTEXT_SUMMARY>"}\n', "utf8");
+    await fsp.appendFile(
+      tp,
+      `${JSON.stringify({ type: "CHECKPOINT", source: "SYSTEM", content: "# Resuming from a compaction\n\nsummary" })}\n`,
+      "utf8",
+    );
     const c2 = hook.detectCompactionState(tp, c1.meta);
-    assert.equal(c2.meta.count, 2);
+    assert.equal(c2.meta.count, 1);
     assert.notEqual(c2.sig, c1.sig);
+    await fsp.appendFile(tp, '{"type":"CONTEXT_COMPACTION","content":"<CONTEXT_SUMMARY>ok</CONTEXT_SUMMARY>"}\n', "utf8");
     const c3 = hook.detectCompactionState(tp, c2.meta);
-    assert.equal(c3.sig, c2.sig);
+    assert.equal(c3.meta.count, 2);
+    assert.notEqual(c3.sig, c2.sig);
+    const c4 = hook.detectCompactionState(tp, c3.meta);
+    assert.equal(c4.sig, c3.sig);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
@@ -336,6 +371,76 @@ test("openviking-hook hardening: bundled asset parity, non-object hooks.json gua
     const merged = JSON.parse(await fsp.readFile(hooksPath, "utf8"));
     assert.equal(merged["openviking-memory"].enabled, false);
     assert.ok(Array.isArray(merged["openviking-memory"].PreInvocation));
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R4 regression: oversized escaped Unicode CONTEXT_SUMMARY across 64KiB chunk boundary & incremental >16MiB turn cache", async () => {
+  const hook = await import(pathToFileURL(HOOK_MODULE_PATH).href);
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ov-r4-hook-"));
+  try {
+    // 1. P2-D: >512KiB SYSTEM_MESSAGE with \u003cCONTEXT_SUMMARY\u003e split right across 64KiB chunk boundary
+    const tf1 = path.join(tmpDir, "escaped-compaction.jsonl");
+    const prefix = '{"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"';
+    const padLen = 65536 - prefix.length - 3; // splits \u003c across the 65536-byte boundary
+    const line = prefix + "x".repeat(padLen) + "\\u003cCONTEXT_SUMMARY\\u003e" + "y".repeat(600 * 1024) + '"}\n';
+    fs.writeFileSync(tf1, line);
+    const comp = hook.detectCompactionState(tf1, {});
+    assert.equal(comp.meta.count, 1);
+
+    // 2. P2-B: cachedTurn uses incremental delta scan and NEVER reuses old offset across >16MiB gap
+    const tf2 = path.join(tmpDir, "turn-cache.jsonl");
+    const uLine = JSON.stringify({ type: "USER_INPUT", content: "<USER_REQUEST>\n重复问题\n</USER_REQUEST>" }) + "\n";
+    fs.writeFileSync(tf2, uLine + JSON.stringify({ type: "GENERIC", content: "small" }) + "\n");
+    const first = hook.readLatestUserTurn(tf2, "重复问题", null);
+    assert.equal(first?.start, 0);
+    assert.ok(first?.verifiedEnd > 0);
+
+    // Append small tool row -> incremental cache hit preserves start=0 and advances verifiedEnd
+    fs.appendFileSync(tf2, JSON.stringify({ type: "GENERIC", content: "more" }) + "\n");
+    const second = hook.readLatestUserTurn(tf2, "重复问题", first);
+    assert.equal(second?.start, 0);
+    assert.equal(second?.key, first.key);
+    assert.ok(second.verifiedEnd > first.verifiedEnd);
+
+    // Append a NEW identical USER_INPUT followed by >16.5MiB padding so new USER_INPUT falls beyond 16MiB window
+    fs.appendFileSync(tf2, uLine);
+    const bigLine = JSON.stringify({ type: "GENERIC", content: "z".repeat(1024 * 1024) }) + "\n";
+    for (let i = 0; i < 17; i++) fs.appendFileSync(tf2, bigLine);
+    const third = hook.readLatestUserTurn(tf2, "重复问题", second);
+    assert.equal(third, null);
+
+    // 3. P2-3: Exact 65536-byte / 131072-byte delta alignment & trailing partial USER_INPUT completion
+    for (const targetDelta of [65535, 65536, 65537, 131072]) {
+      const tfAlign = path.join(tmpDir, `align-${targetDelta}.jsonl`);
+      fs.writeFileSync(tfAlign, uLine);
+      const t0 = hook.readLatestUserTurn(tfAlign, "重复问题", null);
+      assert.equal(t0?.start, 0);
+      const newU = uLine;
+      const padNeed = targetDelta - Buffer.byteLength(newU);
+      const padPrefix = '{"type":"GENERIC","content":"';
+      const padSuffix = '"}\n';
+      const filler = "a".repeat(padNeed - padPrefix.length - padSuffix.length);
+      fs.appendFileSync(tfAlign, newU + padPrefix + filler + padSuffix);
+      assert.equal(fs.statSync(tfAlign).size - t0.verifiedEnd, targetDelta);
+      const t1 = hook.readLatestUserTurn(tfAlign, "重复问题", t0);
+      assert.equal(t1?.start, t0.verifiedEnd, `exact delta=${targetDelta} must locate new USER_INPUT`);
+      assert.notEqual(t1?.key, t0.key);
+    }
+
+    // Trailing partial line before completion must not hide newly completed USER_INPUT
+    const tfPartial = path.join(tmpDir, "partial-end.jsonl");
+    const halfA = uLine.slice(0, 20);
+    const halfB = uLine.slice(20);
+    fs.writeFileSync(tfPartial, uLine + halfA);
+    const p0 = hook.readLatestUserTurn(tfPartial, "重复问题", null);
+    assert.equal(p0?.start, 0);
+    assert.equal(p0?.verifiedEnd, Buffer.byteLength(uLine));
+    fs.appendFileSync(tfPartial, halfB);
+    const p1 = hook.readLatestUserTurn(tfPartial, "重复问题", p0);
+    assert.equal(p1?.start, Buffer.byteLength(uLine));
+    assert.notEqual(p1?.key, p0.key);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
