@@ -718,10 +718,10 @@ function SubagentCard({
     .filter(Boolean)
     .join(" · ");
 
-  const iconSize = compact ? 14 : 16;
+  const iconBoxSize = compact ? 24 : 26;
+  const iconGlyphSize = compact ? 13 : 14;
   const tokenColors = colors as unknown as TokenColors;
   const sepBox = separatorStyle(tokenColors);
-  const sublineIndent = iconSize + spacing.gap;
   const singleLineTaskPreview = taskPreview.replace(/\s+/g, " ").trim();
   const collapsedSummaryLine = [errorPreview, factLine].filter(Boolean).join(" · ");
   const sublineText = expanded
@@ -729,20 +729,15 @@ function SubagentCard({
     : collapsedSummaryLine || singleLineTaskPreview;
   const sublineIsError = !expanded && errorPreview !== "";
   const isActiveState = liveSubagent.status === "running";
-  const cardBorderColor = withAlpha(colors.border, 0.65);
 
   return (
     <View
       testID={SUBAGENT_CARD_TEST_ID}
       style={{
-        backgroundColor: withAlpha(colors.surface1, 0.55),
-        borderRadius: 8,
+        backgroundColor: withAlpha(colors.surface1, 0.72),
+        borderRadius: 10,
         borderWidth: hairline,
-        borderColor: cardBorderColor,
-        borderLeftWidth: 2,
-        borderLeftColor: isActiveState ? statusColor : withAlpha(statusColor, 0.55),
-        paddingHorizontal: 10,
-        paddingVertical: 7,
+        borderColor: colors.border,
         marginVertical: 3,
         overflow: "hidden",
       }}
@@ -756,112 +751,120 @@ function SubagentCard({
         onPress={() => {
           if (canExpand) toggle();
         }}
-        style={{ gap: 2 }}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+        }}
       >
         <View
+          testID={SUBAGENT_CARD_ICON_TEST_ID}
           style={{
-            flexDirection: "row",
+            width: iconBoxSize,
+            height: iconBoxSize,
+            borderRadius: 7,
+            backgroundColor: withAlpha(statusColor, isActiveState ? 0.14 : 0.1),
             alignItems: "center",
-            gap: spacing.gap,
-            minHeight: spacing.minHeight,
+            justifyContent: "center",
+            flexShrink: 0,
           }}
         >
-          <View
-            testID={SUBAGENT_CARD_ICON_TEST_ID}
-            style={{
-              width: iconSize,
-              height: iconSize,
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-            }}
-          >
-            <Icon
-              name={isFork ? "GitFork" : "Bot"}
-              size={iconSize}
-              color={statusColor}
-            />
-          </View>
+          <Icon
+            name={isFork ? "GitFork" : "Bot"}
+            size={iconGlyphSize}
+            color={statusColor}
+          />
+        </View>
 
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <View
             style={{
               flexDirection: "row",
               alignItems: "center",
-              flex: 1,
-              minWidth: 0,
+              gap: spacing.gap,
+              minHeight: 20,
             }}
           >
-            <Text
-              numberOfLines={1}
-              style={{
-                fontSize: ROW_FONT_SIZE,
-                lineHeight: spacing.lineHeight,
-                fontWeight: "500",
-                color:
-                  liveSubagent.status === "failed"
-                    ? colors.statusDanger
-                    : isActiveState
-                      ? colors.foreground
-                      : colors.foregroundMuted,
-                flexShrink: 1,
-              }}
-            >
-              {primaryTitle}
-            </Text>
-            {secondaryLabel !== "" ? (
-              <>
-                <View style={sepBox} />
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    fontSize: ROW_FONT_SIZE,
-                    lineHeight: spacing.lineHeight,
-                    color: colors.foregroundMuted,
-                    flexShrink: 2,
-                    minWidth: 0,
-                  }}
-                >
-                  {secondaryLabel}
-                </Text>
-              </>
-            ) : null}
-          </View>
-
-          <Badge
-            colors={colors}
-            tone={statusTone}
-            icon={statusIcon}
-            label={statusLabel}
-            style={{ height: 18, paddingHorizontal: 6, gap: 4, flexShrink: 0 }}
-          />
-          {canExpand ? (
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 2,
-                flexShrink: 0,
+                flex: 1,
+                minWidth: 0,
               }}
             >
               <Text
+                numberOfLines={1}
                 style={{
-                  ...font.caption,
-                  color: colors.foregroundMuted,
+                  fontSize: ROW_FONT_SIZE,
+                  lineHeight: 20,
+                  fontWeight: "500",
+                  color:
+                    liveSubagent.status === "failed"
+                      ? colors.statusDanger
+                      : isActiveState
+                        ? colors.foreground
+                        : colors.foregroundMuted,
+                  flexShrink: 1,
                 }}
               >
-                {expanded ? copy.collapse : copy.expand}
+                {primaryTitle}
               </Text>
-              <Icon
-                name={expanded ? "ChevronUp" : "ChevronDown"}
-                size={13}
-                color={colors.foregroundMuted}
-              />
+              {secondaryLabel !== "" ? (
+                <>
+                  <View style={sepBox} />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: ROW_FONT_SIZE,
+                      lineHeight: 20,
+                      color: colors.foregroundMuted,
+                      flexShrink: 2,
+                      minWidth: 0,
+                    }}
+                  >
+                    {secondaryLabel}
+                  </Text>
+                </>
+              ) : null}
             </View>
-          ) : null}
-        </View>
 
-        {sublineText !== "" ? (
-          <View style={{ marginLeft: sublineIndent }}>
+            <Badge
+              colors={colors}
+              tone={statusTone}
+              icon={statusIcon}
+              label={statusLabel}
+              style={{ height: 18, paddingHorizontal: 6, gap: 4, flexShrink: 0 }}
+            />
+            {canExpand ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 2,
+                  flexShrink: 0,
+                }}
+              >
+                <Text
+                  style={{
+                    ...font.caption,
+                    color: colors.foregroundMuted,
+                  }}
+                >
+                  {expanded ? copy.collapse : copy.expand}
+                </Text>
+                <Icon
+                  name={expanded ? "ChevronUp" : "ChevronDown"}
+                  size={13}
+                  color={colors.foregroundMuted}
+                />
+              </View>
+            ) : null}
+          </View>
+
+          {sublineText !== "" ? (
             <Text
               numberOfLines={1}
               style={{
@@ -872,17 +875,18 @@ function SubagentCard({
             >
               {sublineText}
             </Text>
-          </View>
-        ) : null}
+          ) : null}
+        </View>
       </Pressable>
 
       {expanded && canExpand ? (
         <View
           style={{
-            marginTop: 6,
+            paddingHorizontal: 10,
             paddingTop: 8,
+            paddingBottom: 9,
             borderTopWidth: hairline,
-            borderTopColor: cardBorderColor,
+            borderTopColor: colors.border,
           }}
         >
           <AnimatedBodyParagraph animate durationMs={260}>

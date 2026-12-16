@@ -542,24 +542,18 @@ export function createSubagentViews(
     const fullTask = detail?.entries.find((entry) => entry.kind === "task")?.text || summary?.task || card.task;
     const reportText = detail?.report?.trim() ?? "";
     const metaText = summary ? metaLine(summary, t, locale, pricing.data) : "";
-    const sublineIndent = 16 + spacing.gap;
     const summaryLine = [activity, metaText].filter((part): part is string => Boolean(part)).join(" · ");
     const fallbackTaskLine = !expanded && !summaryLine ? card.task.replace(/\s+/g, " ").trim() : "";
     const sublineText = summaryLine || fallbackTaskLine;
     const isActiveState = state === "running" || state === "starting";
-    const cardBorderColor = withAlpha(colors.border, 0.65);
 
     return (
       <View
         style={{
-          backgroundColor: withAlpha(colors.surface1, 0.55),
-          borderRadius: 8,
+          backgroundColor: withAlpha(colors.surface1, 0.72),
+          borderRadius: 10,
           borderWidth: StyleSheet.hairlineWidth,
-          borderColor: cardBorderColor,
-          borderLeftWidth: 2,
-          borderLeftColor: isActiveState ? statusColor : withAlpha(statusColor, 0.55),
-          paddingHorizontal: 10,
-          paddingVertical: 7,
+          borderColor: colors.border,
           marginVertical: 3,
           overflow: "hidden",
         }}
@@ -570,94 +564,102 @@ export function createSubagentViews(
           accessibilityLabel={`${title} · ${t(`subagents.state.${state}`)}`}
           accessibilityState={{ expanded }}
           onPress={() => setExpanded((prev) => !prev)}
-          style={{ gap: 2 }}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 10,
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+          }}
         >
           <View
             style={{
-              flexDirection: "row",
+              width: 26,
+              height: 26,
+              borderRadius: 7,
+              backgroundColor: withAlpha(statusColor, isActiveState ? 0.14 : 0.1),
               alignItems: "center",
-              gap: spacing.gap,
-              minHeight: spacing.minHeight,
+              justifyContent: "center",
+              flexShrink: 0,
             }}
           >
-            <View
-              style={{
-                width: 16,
-                height: 16,
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
-            >
-              <Icon name="Bot" size={15} color={statusColor} />
-            </View>
+            <Icon name="Bot" size={14} color={statusColor} />
+          </View>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                flex: 1,
-                minWidth: 0,
+                gap: spacing.gap,
+                minHeight: 20,
               }}
             >
-              <Text
-                numberOfLines={1}
+              <View
                 style={{
-                  fontSize: ROW_FONT_SIZE,
-                  lineHeight: spacing.lineHeight,
-                  fontWeight: "500",
-                  color:
-                    state === "failed"
-                      ? colors.statusDanger
-                      : isActiveState
-                        ? colors.foreground
-                        : colors.foregroundMuted,
-                  flexShrink: 1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  flex: 1,
+                  minWidth: 0,
                 }}
               >
-                {title}
-              </Text>
-              {isSwarm ? (
-                <Badge
-                  colors={colors}
-                  label={t("subagents.swarmTag")}
-                  tone="neutral"
-                  style={{ marginLeft: 6, height: 18, paddingHorizontal: 6, flexShrink: 0 }}
-                />
-              ) : typeLabel && resolvedRole ? (
-                <>
-                  <View style={separatorStyle(tokenColors)} />
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      fontSize: ROW_FONT_SIZE,
-                      lineHeight: spacing.lineHeight,
-                      color: colors.foregroundMuted,
-                      flexShrink: 2,
-                      minWidth: 0,
-                    }}
-                  >
-                    {typeLabel}
-                  </Text>
-                </>
-              ) : null}
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: ROW_FONT_SIZE,
+                    lineHeight: 20,
+                    fontWeight: "500",
+                    color:
+                      state === "failed"
+                        ? colors.statusDanger
+                        : isActiveState
+                          ? colors.foreground
+                          : colors.foregroundMuted,
+                    flexShrink: 1,
+                  }}
+                >
+                  {title}
+                </Text>
+                {isSwarm ? (
+                  <Badge
+                    colors={colors}
+                    label={t("subagents.swarmTag")}
+                    tone="neutral"
+                    style={{ marginLeft: 6, height: 18, paddingHorizontal: 6, flexShrink: 0 }}
+                  />
+                ) : typeLabel && resolvedRole ? (
+                  <>
+                    <View style={separatorStyle(tokenColors)} />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: ROW_FONT_SIZE,
+                        lineHeight: 20,
+                        color: colors.foregroundMuted,
+                        flexShrink: 2,
+                        minWidth: 0,
+                      }}
+                    >
+                      {typeLabel}
+                    </Text>
+                  </>
+                ) : null}
+              </View>
+              <Badge
+                colors={colors}
+                tone={statusTone}
+                icon={statusBadgeIcon(state, statusColor)}
+                label={t(`subagents.state.${state}`)}
+                style={{ height: 18, paddingHorizontal: 6, gap: 4, flexShrink: 0 }}
+              />
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+                <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+                  {expanded ? t("subagents.less") : t("subagents.more")}
+                </Text>
+                <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={13} color={colors.foregroundMuted} />
+              </View>
             </View>
-            <Badge
-              colors={colors}
-              tone={statusTone}
-              icon={statusBadgeIcon(state, statusColor)}
-              label={t(`subagents.state.${state}`)}
-              style={{ height: 18, paddingHorizontal: 6, gap: 4, flexShrink: 0 }}
-            />
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
-              <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
-                {expanded ? t("subagents.less") : t("subagents.more")}
-              </Text>
-              <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={13} color={colors.foregroundMuted} />
-            </View>
-          </View>
 
-          {sublineText ? (
-            <View style={{ marginLeft: sublineIndent }}>
+            {sublineText ? (
               <Text
                 numberOfLines={1}
                 style={
@@ -672,17 +674,18 @@ export function createSubagentViews(
               >
                 {sublineText}
               </Text>
-            </View>
-          ) : null}
+            ) : null}
+          </View>
         </Pressable>
 
         {expanded ? (
           <View
             style={{
-              marginTop: 6,
+              paddingHorizontal: 10,
               paddingTop: 8,
+              paddingBottom: 9,
               borderTopWidth: StyleSheet.hairlineWidth,
-              borderTopColor: cardBorderColor,
+              borderTopColor: colors.border,
             }}
           >
             <AnimatedBodyParagraph animate durationMs={260}>

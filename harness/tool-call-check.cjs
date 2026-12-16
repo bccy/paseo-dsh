@@ -5561,14 +5561,14 @@ console.log("Phase 4: subagent expandable card & status chips (data layer + real
     const cardRoot = findAllIn(runningTree, (el) => el.props?.testID === SUBAGENT_CARD_TEST_ID)[0];
     const cardRootStyle = flatStyle(cardRoot?.props.style);
     check(
-      "SubagentCard root uses light-washed micro-card with 8px radius and 2px left status rail",
-      cardRootStyle.borderRadius === 8 &&
-        cardRootStyle.borderLeftWidth === 2 &&
+      "SubagentCard root uses uniform 10px rounded washed card without uneven 2px left border",
+      cardRootStyle.borderRadius === 10 &&
+        cardRootStyle.borderLeftWidth === undefined &&
         typeof cardRootStyle.backgroundColor === "string" &&
         cardRootStyle.backgroundColor.startsWith("rgba("),
     );
     const iconBox = findAllIn(runningTree, (el) => el.props?.testID === SUBAGENT_CARD_ICON_TEST_ID)[0];
-    equal("SubagentCard icon slot is compact 16x16", [flatStyle(iconBox?.props.style).width, flatStyle(iconBox?.props.style).height], [16, 16]);
+    equal("SubagentCard icon tile is 26x26 rounded square", [flatStyle(iconBox?.props.style).width, flatStyle(iconBox?.props.style).height, flatStyle(iconBox?.props.style).borderRadius], [26, 26, 7]);
     equal("SubagentCard uses Bot icon for subagent", findAllIn(iconBox, (el) => el.type === "Icon")[0]?.props.name, "Bot");
     equal("running SubagentCard uses StatusRingMark in status badge", findAllIn(runningTree, (el) => el.type === "StatusRingMark").length, 1);
     equal("collapsed SubagentCard hides expanded body", findAllIn(runningTree, (el) => el.props?.testID === SUBAGENT_CARD_BODY_TEST_ID).length, 0);

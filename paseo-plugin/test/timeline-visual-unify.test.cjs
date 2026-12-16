@@ -724,21 +724,28 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   };
   const subCollapsed = rt.render("sub-card", { type: SubagentCardRow, props: subCardProps });
   const subCardRootStyle = flatStyle(subCollapsed.props.style);
-  assert.equal(subCardRootStyle.backgroundColor, withAlpha(theme.colors.surface1, 0.55));
-  assert.equal(subCardRootStyle.borderRadius, 8);
+  assert.equal(subCardRootStyle.backgroundColor, withAlpha(theme.colors.surface1, 0.72));
+  assert.equal(subCardRootStyle.borderRadius, 10);
   assert.equal(subCardRootStyle.borderWidth, 1);
-  assert.equal(subCardRootStyle.borderColor, withAlpha(theme.colors.border, 0.65));
-  assert.equal(subCardRootStyle.borderLeftWidth, 2);
-  assert.equal(subCardRootStyle.borderLeftColor, theme.colors.accent, "running SubagentCardRow keeps vivid 2px status rail");
-  assert.equal(subCardRootStyle.paddingHorizontal, 10);
-  assert.equal(subCardRootStyle.paddingVertical, 7);
+  assert.equal(subCardRootStyle.borderColor, theme.colors.border);
+  assert.equal(subCardRootStyle.borderLeftWidth, undefined, "uniform 4-side rounded border with no thick left bar");
   assert.equal(subCardRootStyle.marginVertical, 3);
   assert.equal(subCardRootStyle.overflow, "hidden");
 
   const subHead = findAll(subCollapsed, (n) => n.type === "Pressable")[0];
   const subHeadChildren = Array.isArray(subHead.props.children) ? subHead.props.children.filter(Boolean) : [subHead.props.children];
-  assert.equal(subHeadChildren.length, 2, "collapsed SubagentCardRow renders head row + 1 merged subline container");
-  const collapsedSublineTexts = findAll(subHeadChildren[1], (n) => n.type === "Text");
+  assert.equal(subHeadChildren.length, 2, "SubagentCardRow header renders tinted icon tile + content column");
+  const iconTileStyle = flatStyle(subHeadChildren[0].props.style);
+  assert.equal(iconTileStyle.width, 26);
+  assert.equal(iconTileStyle.height, 26);
+  assert.equal(iconTileStyle.borderRadius, 7);
+  assert.equal(iconTileStyle.backgroundColor, withAlpha(theme.colors.accent, 0.14));
+
+  const subContentChildren = Array.isArray(subHeadChildren[1].props.children)
+    ? subHeadChildren[1].props.children.filter(Boolean)
+    : [subHeadChildren[1].props.children];
+  assert.equal(subContentChildren.length, 2, "collapsed SubagentCardRow content renders title row + 1 merged subline");
+  const collapsedSublineTexts = findAll(subContentChildren[1], (n) => n.type === "Text");
   assert.equal(collapsedSublineTexts.length, 1, "collapsed subline must render a single Text line");
   assert.equal(collapsedSublineTexts[0].props.numberOfLines, 1);
   const collapsedSublineStr = textOf(collapsedSublineTexts[0]);
@@ -763,20 +770,25 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
     },
   });
   const subFallbackHead = findAll(subFallbackTree, (n) => n.type === "Pressable")[0];
-  const subFallbackChildren = Array.isArray(subFallbackHead.props.children) ? subFallbackHead.props.children.filter(Boolean) : [subFallbackHead.props.children];
-  const subFallbackTexts = findAll(subFallbackChildren[1], (n) => n.type === "Text");
+  const subFallbackCols = Array.isArray(subFallbackHead.props.children) ? subFallbackHead.props.children.filter(Boolean) : [subFallbackHead.props.children];
+  const subFallbackContent = Array.isArray(subFallbackCols[1].props.children)
+    ? subFallbackCols[1].props.children.filter(Boolean)
+    : [subFallbackCols[1].props.children];
+  const subFallbackTexts = findAll(subFallbackContent[1], (n) => n.type === "Text");
   assert.equal(subFallbackTexts.length, 1, "fallback collapsed subline must still be a single Text line");
   assert.equal(subFallbackTexts[0].props.numberOfLines, 1);
   assert.equal(textOf(subFallbackTexts[0]), longTaskPrompt);
 
-  // Settled state softens left 2px status rail to 0.55 alpha.
+  // Settled state softens tinted icon tile alpha to 0.1.
   const prevSubagentsList = currentSubagentsList;
   currentSubagentsList = [{ ...prevSubagentsList[0], state: "done", phase: "idle" }];
   const subDoneTree = rt.render("sub-card-done", { type: SubagentCardRow, props: subCardProps });
+  const subDoneHead = findAll(subDoneTree, (n) => n.type === "Pressable")[0];
+  const subDoneIconTile = (Array.isArray(subDoneHead.props.children) ? subDoneHead.props.children : [subDoneHead.props.children])[0];
   assert.equal(
-    flatStyle(subDoneTree.props.style).borderLeftColor,
-    withAlpha(theme.colors.statusSuccess, 0.55),
-    "settled SubagentCardRow softens 2px left rail to 0.55 alpha",
+    flatStyle(subDoneIconTile.props.style).backgroundColor,
+    withAlpha(theme.colors.statusSuccess, 0.1),
+    "settled SubagentCardRow softens icon tile tint to 0.1 alpha",
   );
   currentSubagentsList = prevSubagentsList;
 
@@ -791,7 +803,7 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
     (n) =>
       n.type === "View" &&
       flatStyle(n.props.style).borderTopWidth === 1 &&
-      flatStyle(n.props.style).borderTopColor === withAlpha(theme.colors.border, 0.65),
+      flatStyle(n.props.style).borderTopColor === theme.colors.border,
   );
   assert.equal(expandedDividerViews.length, 1, "expanded SubagentCardRow separates body with hairline top border");
   const innerRailViews = findAll(
@@ -811,7 +823,7 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   const bgDetailQuery = capturedQueries.find((q) => q.queryKey?.[1] === "subagent");
   assert.equal(bgDetailQuery.refetchInterval, false, "backgrounded SubagentCardRow must pause 3s detail polling");
 
-  // 6. DSH SubagentCard: 100% aligned light-washed micro-card + 2px status rail + max 2 collapsed lines.
+  // 6. DSH SubagentCard: 100% aligned uniform 10px rounded card + tinted icon tile + max 2 collapsed lines.
   const dshSubCompletedTree = rt.render("dsh-sub-done", {
     type: SubagentCard,
     props: {
@@ -830,20 +842,25 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
     },
   });
   const dshDoneStyle = flatStyle(dshSubCompletedTree.props.style);
-  assert.equal(dshDoneStyle.backgroundColor, withAlpha(theme.colors.surface1, 0.55));
-  assert.equal(dshDoneStyle.borderRadius, 8);
+  assert.equal(dshDoneStyle.backgroundColor, withAlpha(theme.colors.surface1, 0.72));
+  assert.equal(dshDoneStyle.borderRadius, 10);
   assert.equal(dshDoneStyle.borderWidth, 1);
-  assert.equal(dshDoneStyle.borderColor, withAlpha(theme.colors.border, 0.65));
-  assert.equal(dshDoneStyle.borderLeftWidth, 2);
-  assert.equal(dshDoneStyle.borderLeftColor, withAlpha(theme.colors.statusSuccess, 0.55));
-  assert.equal(dshDoneStyle.paddingHorizontal, 10);
-  assert.equal(dshDoneStyle.paddingVertical, 7);
+  assert.equal(dshDoneStyle.borderColor, theme.colors.border);
+  assert.equal(dshDoneStyle.borderLeftWidth, undefined);
   assert.equal(dshDoneStyle.marginVertical, 3);
   assert.equal(dshDoneStyle.overflow, "hidden");
   const dshDoneHead = findAll(dshSubCompletedTree, (n) => n.type === "Pressable")[0];
-  const dshDoneHeadChildren = Array.isArray(dshDoneHead.props.children) ? dshDoneHead.props.children.filter(Boolean) : [dshDoneHead.props.children];
-  assert.equal(dshDoneHeadChildren.length, 2);
-  const dshDoneSubTexts = findAll(dshDoneHeadChildren[1], (n) => n.type === "Text");
+  const dshDoneHeadCols = Array.isArray(dshDoneHead.props.children) ? dshDoneHead.props.children.filter(Boolean) : [dshDoneHead.props.children];
+  assert.equal(dshDoneHeadCols.length, 2);
+  const dshDoneIconStyle = flatStyle(dshDoneHeadCols[0].props.style);
+  assert.equal(dshDoneIconStyle.width, 26);
+  assert.equal(dshDoneIconStyle.height, 26);
+  assert.equal(dshDoneIconStyle.borderRadius, 7);
+  assert.equal(dshDoneIconStyle.backgroundColor, withAlpha(theme.colors.statusSuccess, 0.1));
+  const dshDoneContent = Array.isArray(dshDoneHeadCols[1].props.children)
+    ? dshDoneHeadCols[1].props.children.filter(Boolean)
+    : [dshDoneHeadCols[1].props.children];
+  const dshDoneSubTexts = findAll(dshDoneContent[1], (n) => n.type === "Text");
   assert.equal(dshDoneSubTexts.length, 1, "DSH SubagentCard collapsed subline renders a single Text");
   assert.equal(dshDoneSubTexts[0].props.numberOfLines, 1);
   assert.ok(
@@ -851,7 +868,7 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
     "DSH SubagentCard collapsed subline shows fact summary and hides verbose task when facts exist",
   );
 
-  // DSH SubagentCard running with no facts falls back to 1-line task preview and vivid 2px accent rail; expanded uses top divider.
+  // DSH SubagentCard running with no facts falls back to 1-line task preview and vivid icon tint; expanded uses top divider.
   const dshSubRunningProps = {
     colors: theme.colors,
     subagent: {
@@ -862,10 +879,13 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
     },
   };
   const dshSubRunningCollapsed = rt.render("dsh-sub-run", { type: SubagentCard, props: dshSubRunningProps });
-  assert.equal(flatStyle(dshSubRunningCollapsed.props.style).borderLeftColor, theme.colors.accent);
   const dshRunHead = findAll(dshSubRunningCollapsed, (n) => n.type === "Pressable")[0];
-  const dshRunChildren = Array.isArray(dshRunHead.props.children) ? dshRunHead.props.children.filter(Boolean) : [dshRunHead.props.children];
-  const dshRunSubTexts = findAll(dshRunChildren[1], (n) => n.type === "Text");
+  const dshRunCols = Array.isArray(dshRunHead.props.children) ? dshRunHead.props.children.filter(Boolean) : [dshRunHead.props.children];
+  assert.equal(flatStyle(dshRunCols[0].props.style).backgroundColor, withAlpha(theme.colors.accent, 0.14));
+  const dshRunContent = Array.isArray(dshRunCols[1].props.children)
+    ? dshRunCols[1].props.children.filter(Boolean)
+    : [dshRunCols[1].props.children];
+  const dshRunSubTexts = findAll(dshRunContent[1], (n) => n.type === "Text");
   assert.equal(dshRunSubTexts.length, 1);
   assert.equal(textOf(dshRunSubTexts[0]), longTaskPrompt);
 
@@ -877,7 +897,7 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
     (n) =>
       n.type === "View" &&
       flatStyle(n.props.style).borderTopWidth === 1 &&
-      flatStyle(n.props.style).borderTopColor === withAlpha(theme.colors.border, 0.65),
+      flatStyle(n.props.style).borderTopColor === theme.colors.border,
   );
   assert.equal(dshExpandedDivider.length, 1, "expanded DSH SubagentCard separates body with hairline top divider");
   assert.equal(
