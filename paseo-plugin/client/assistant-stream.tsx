@@ -1,15 +1,26 @@
 /**
- * Battery-friendly 30fps `0 -> 1` continuous ink-bloom renderer for live
- * streaming assistant replies (`dsh-assistant-stream`), matching
- * `inline-thinking.tsx`'s calm wave feel with compact 1-line transparent
- * lookahead, zero movement flicker, and zero completion screen flash.
+ * Battery-friendly 30Hz lockstep `0 -> 1` continuous ink-bloom & velocity-limited
+ * linear height glider for live streaming assistant replies (`dsh-assistant-stream`),
+ * matching `inline-thinking.tsx`'s calm wave feel with compact transparent lookahead,
+ * zero 3:2 pulldown jitter, zero mode-switch surges, and zero completion screen flash.
  *
  * @module dsh-paseo/client/assistant-stream
  */
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { Animated, Easing, PixelRatio, Platform, Text, View, type LayoutChangeEvent, type TextLayoutEventData, type TextStyle } from "react-native";
+import {
+  Animated,
+  Easing,
+  PixelRatio,
+  Platform,
+  Text,
+  View,
+  type LayoutChangeEvent,
+  type TextLayoutEventData,
+  type TextStyle,
+  type ViewStyle,
+} from "react-native";
 import { useAppActive } from "./app-active";
 import { normalizeRowTimestamp, yieldRowPulse } from "./newest";
 import { claimCascadeDelay } from "./row-cascade";
@@ -18,12 +29,10 @@ import {
   INK_BLOOM_DURATION_MS,
   INK_BLOOM_MIN_ALPHA,
   INK_CALM_FRAME_INTERVAL_MS,
-  INK_FAST_FRAME_INTERVAL_MS,
   INK_FRAME_INTERVAL_MS,
   INK_WAVE_MIN_WIDTH,
   INK_WAVE_WIDTH,
   SMOOTH_HEIGHT_EPSILON_PT,
-  SMOOTH_HEIGHT_LINE_PX,
   SMOOTH_HEIGHT_VEL_EPSILON,
   applyInlineStylesToRuns,
   buildWaveInkRuns,
@@ -39,15 +48,13 @@ import {
   retainedDisplayPrefixAfterMarkupStrip,
   sanitizeStreamingMarkdownPrefix,
   stepDynamicWaveWidth,
-  stepHeightWithFloor,
-  stepPacedSublineTarget,
+  stepLinearHeight,
   stepRevealPacer,
   stepTailWaves,
   totalBlockDisplayLength,
   updateStreamingMarkdownBlocks,
   type InkAlphaRun,
   type InkBlockKind,
-  type PacedSublineTargetState,
   type StreamingMarkdownBlock,
   type StyledInlineSpan,
   type TailWave,
@@ -60,6 +67,39 @@ export interface AssistantStreamData {
   /** Stable host message identifier so timestamp merges never reset an active stream. */
   messageId?: string;
 }
+
+/**
+ * Optional layout/style overrides for embedding streaming prose inside
+ * multi-segment layouts (e.g. prose + GenUI blocks) without doubled vertical
+ * padding while keeping default `StreamingAssistantMessage` props 100% compatible.
+ */
+export interface StreamingProseStyleOverrides {
+  /** Override vertical padding around prose content (default `12`). */
+  paddingVertical?: number;
+  /** Override top padding specifically (takes precedence over `paddingVertical`). */
+  paddingTop?: number;
+  /** Override bottom padding specifically (takes precedence over `paddingVertical`). */
+  paddingBottom?: number;
+  /** Optional style applied to the outer clipping/wrapper `<View>`. */
+  containerStyle?: ViewStyle;
+  /** Optional style merged into the inner prose body `<View>`. */
+  bodyStyle?: ViewStyle;
+  /** Optional outer `testID` (defaults to `"assistant-message"` on `StreamingAssistantMessage`). */
+  testID?: string;
+}
+
+export interface StreamingProseBodyProps extends StreamingProseStyleOverrides {
+  text: string;
+  phase: "streaming" | "complete";
+  messageId?: string;
+  agentId: string;
+  timestamp: Date | number | string;
+  theme?: PluginTimelineItemProps<AssistantStreamData>["theme"];
+  layout?: PluginTimelineItemProps<AssistantStreamData>["layout"];
+}
+
+export type StreamingAssistantMessageProps = PluginTimelineItemProps<AssistantStreamData> &
+  StreamingProseStyleOverrides;
 
 const ASSISTANT_PADDING_VERTICAL = 12;
 const NATURAL_BODY_STYLE = { paddingVertical: ASSISTANT_PADDING_VERTICAL };
@@ -676,9 +716,9 @@ interface SettledBlockCache {
  * Isolated prose block list (`React.memo`).
  *
  * Always stays mounted inside the same inner `<View>` so `RichMarkdownBlock`
- * never changes parent fiber or remounts. During 60Hz vertical height glide,
- * odd height-only ticks keep prose props referentially identical so React
- * bails out of the entire prose tree in O(1) with zero CoreText work.
+ * never changes parent fiber or remounts. During height-only settle frames,
+ * unchanged prose props let React bail out of the entire prose tree in O(1)
+ * with zero CoreText work.
  */
 const ProseBlocksContent = memo(function ProseBlocksContent({
   fullBlocks,
@@ -993,7 +1033,6 @@ interface StreamLoopState {
   rafId: number | null;
   delayTimer: ReturnType<typeof setTimeout> | null;
   lastFrame: number | null;
-  lastInkStepMs: number | null;
   lastRenderedHeight: number;
   loopActive: boolean;
   seenRich: Set<number>;
@@ -1008,7 +1047,6 @@ interface StreamLoopState {
   sublineTargetFloor: number;
   sublineTargetActive: boolean;
   sublineTargetBlockOffset: number;
-  pacedSublineState: PacedSublineTargetState | null;
   allowSublineTarget: boolean;
   activeSublineBlockOffset: number;
   visibleBottomBlockOffset: number;
@@ -1027,14 +1065,12 @@ function stopStreamState(st: StreamLoopState) {
     st.rafId = null;
   }
   st.lastFrame = null;
-  st.lastInkStepMs = null;
 }
 
 function resetSublineState(st: StreamLoopState) {
   st.sublineTargetFloor = 0;
   st.sublineTargetActive = false;
   st.sublineTargetBlockOffset = -1;
-  st.pacedSublineState = null;
 }
 
 function resetHeightTracking(st: StreamLoopState, resetBlockOffset = true) {
@@ -1080,21 +1116,27 @@ function resolveTargetHeight(st: StreamLoopState): number {
   );
 }
 
-export function StreamingAssistantMessage({
-  item,
+function useStreamingProseElement({
+  text,
+  phase,
+  messageId: rawMessageId,
   agentId,
   timestamp,
   theme,
   layout,
-}: PluginTimelineItemProps<AssistantStreamData>): ReactElement {
-  const isComplete = item.data.phase === "complete";
+  paddingVertical,
+  paddingTop,
+  paddingBottom,
+  containerStyle,
+  bodyStyle,
+  testID,
+}: StreamingProseBodyProps): ReactElement {
+  const isComplete = phase === "complete";
   const rowAt = normalizeRowTimestamp(timestamp);
   const reducedMotion = prefersReducedMotion();
   const hasRaf = typeof globalThis.requestAnimationFrame === "function";
   const messageId =
-    typeof item.data.messageId === "string" && item.data.messageId.length > 0
-      ? item.data.messageId
-      : undefined;
+    typeof rawMessageId === "string" && rawMessageId.length > 0 ? rawMessageId : undefined;
   const rowKey = messageId !== undefined ? `assistant:${agentId}:id:${messageId}` : `assistant:${agentId}`;
   const cascadeKey =
     messageId !== undefined
@@ -1112,7 +1154,7 @@ export function StreamingAssistantMessage({
   const stateRef = useRef<StreamLoopState | null>(null);
   const innerDomRef = useRef<View | null>(null);
 
-  const normalizedItemText = useMemo(() => item.data.text.replace(/\r\n?/g, "\n"), [item.data.text]);
+  const normalizedItemText = useMemo(() => text.replace(/\r\n?/g, "\n"), [text]);
   const prevStateForParse = stateRef.current;
   const parseIdentityCompatible =
     prevStateForParse !== null &&
@@ -1198,7 +1240,6 @@ export function StreamingAssistantMessage({
         rafId: null,
         delayTimer: null,
         lastFrame: null,
-        lastInkStepMs: null,
         lastRenderedHeight: 0,
         loopActive: false,
         seenRich: new Set<number>(),
@@ -1213,7 +1254,6 @@ export function StreamingAssistantMessage({
         sublineTargetFloor: 0,
         sublineTargetActive: false,
         sublineTargetBlockOffset: -1,
-        pacedSublineState: null,
         allowSublineTarget: false,
         activeSublineBlockOffset: -1,
         visibleBottomBlockOffset: -1,
@@ -1400,12 +1440,10 @@ export function StreamingAssistantMessage({
 
   // Sub-line target applies while streaming whenever the cursor's active trailing
   // block is a plain `paragraph` AND any trailing mounted block after it is also a
-  // plain `paragraph` (or an empty code block). Adjacent plain paragraphs hand off
-  // seamlessly across paragraph gaps via `stepPacedSublineTarget`, whereas a trailing
-  // `RichMarkdownBlock` or non-empty non-paragraph Ink block (`code`, `blockquote`,
-  // `bullet`, `ordered`, `heading`) releases the paragraph cap early while it is still
-  // pre-mounting in <=44-char lookahead so the spring absorbs its upcoming height
-  // smoothly instead of surging the instant the cursor crosses into it.
+  // plain `paragraph` (or an empty code block). Releasing the sub-line cap early
+  // before a trailing RichMarkdownBlock or non-paragraph Ink block (`code`, `blockquote`,
+  // `bullet`, `ordered`, `heading`) feeds straight into the unified velocity-limited
+  // linear glider with continuous velocity and bounded acceleration (zero mode-switch surge).
   let trailingAllowsSubline = false;
   let activeBlockIsParagraph = false;
   let activeSublineBlockOffset = -1;
@@ -1441,12 +1479,6 @@ export function StreamingAssistantMessage({
   if (!trailingAllowsSubline) {
     s.sublineTargetActive = false;
     s.sublineTargetBlockOffset = -1;
-    // Keep `pacedSublineState` across the `cursorFloat >= targetLen` boundary on
-    // completed plain paragraphs so the 60Hz tick can finish pacing any >1-line
-    // remaining height smoothly before releasing to the pure spring.
-    if (!isComplete || !activeBlockIsParagraph) {
-      s.pacedSublineState = null;
-    }
   }
 
   const currentTargetHeight = resolveTargetHeight(s);
@@ -1546,9 +1578,6 @@ export function StreamingAssistantMessage({
       } else if (!s.allowSublineTarget || !sublineWindowOpen) {
         s.sublineTargetActive = false;
         s.sublineTargetBlockOffset = -1;
-        if (!s.isComplete) {
-          s.pacedSublineState = null;
-        }
         if (acceptedBottom) {
           const safePredicted =
             typeof predictedBottomPt === "number" && Number.isFinite(predictedBottomPt) && predictedBottomPt > bottomPt
@@ -1608,19 +1637,17 @@ export function StreamingAssistantMessage({
     // (which runs without a new render) never leaves the restarted rAF dead on frame 1.
     s.loopActive = true;
 
-    // Single rAF loop with two independent phase-anchored budgets sharing the exact
-    // same VSync timestamp `rafTs`:
-    // - `heightBudget`: locks outer container height glide to exact 60.000Hz (`1000/60`)
-    // - `proseBudget`: locks prose ink-wave updates to exact 30.000Hz (`1000/30`, or
-    //   20.000Hz when slow) without either budget ever perturbing the other's anchor.
-    let heightBudget: FrameBudgetState | null = null;
-    let proseBudget: FrameBudgetState | null = null;
-    let lastProseIntervalMs = 0;
+    // Single lockstep VSync budget driving BOTH ink-bloom prose and linear height
+    // glide on the exact same 30.000Hz beat (`1000/30` ms; steps down to 20.000Hz
+    // during calm slow tails). Locking prose + height to 30Hz eliminates 60Hz/30Hz
+    // beat interference, halves React/Yoga/ScrollView commits, and keeps normal
+    // per-frame height increments safely above iOS's 0.5pt scroll threshold.
+    let frameBudget: FrameBudgetState | null = null;
+    let lastFrameIntervalMs = 0;
     const tick = (rafTs?: number) => {
       s.rafId = null;
       if (!s.loopActive) {
         s.lastFrame = null;
-        s.lastInkStepMs = null;
         return;
       }
       const now =
@@ -1635,39 +1662,10 @@ export function StreamingAssistantMessage({
         !s.heightSettledAfterComplete &&
         activeTargetHeight > 0 &&
         (heightGap > SMOOTH_HEIGHT_EPSILON_PT || Math.abs(s.heightVel) > SMOOTH_HEIGHT_VEL_EPSILON);
-      const heightMoving = heightActive && (heightGap >= 0.8 || s.heightVel >= 10);
+      const heightMoving = heightActive && (heightGap >= 0.8 || s.heightVel >= 12);
       const textAlreadyDone =
         s.targetLen <= 0 ||
         (s.cursorFloat >= s.targetLen + s.waveWidth - 0.05 && s.tailWaves.length === 0);
-
-      const peakAlphaSlopePerSec = (1.5 * Math.max(0, s.rate)) / Math.max(1, s.waveWidth);
-      const proseIntervalMs =
-        !heightMoving && peakAlphaSlopePerSec <= 1.45
-          ? INK_CALM_FRAME_INTERVAL_MS
-          : INK_FRAME_INTERVAL_MS;
-
-      let heightFrame = null;
-      if (heightActive) {
-        const heightIntervalMs = heightMoving ? INK_FAST_FRAME_INTERVAL_MS : proseIntervalMs;
-        heightFrame = advanceFrameBudget(heightBudget, now, heightIntervalMs);
-      } else {
-        heightBudget = null;
-        s.lastFrame = null;
-      }
-
-      let proseFrame = null;
-      if (!textAlreadyDone) {
-        if (proseBudget !== null && lastProseIntervalMs !== 0 && lastProseIntervalMs !== proseIntervalMs) {
-          proseBudget = { anchorMs: proseBudget.lastActualMs, lastActualMs: proseBudget.lastActualMs };
-        }
-        proseFrame = advanceFrameBudget(proseBudget, now, proseIntervalMs);
-      } else {
-        // Reset prose phase/timestamp immediately once text finishes so a subsequent
-        // resumed chunk never consumes a stale multi-second `dt`.
-        proseBudget = null;
-        s.lastInkStepMs = null;
-        lastProseIntervalMs = 0;
-      }
 
       if (textAlreadyDone && !heightActive) {
         const settleHeight = s.isComplete ? s.measuredHeight : activeTargetHeight;
@@ -1680,22 +1678,42 @@ export function StreamingAssistantMessage({
         s.lastRenderedHeight = settleHeight > 0 ? roundToPhysicalPixel(settleHeight) : 0;
         s.heightVel = 0;
         s.lastFrame = null;
-        s.lastInkStepMs = null;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
 
-      if (heightFrame === null && proseFrame === null) {
+      const peakAlphaSlopePerSec = (1.5 * Math.max(0, s.rate)) / Math.max(1, s.waveWidth);
+      const frameIntervalMs =
+        !heightMoving && peakAlphaSlopePerSec <= 1.45
+          ? INK_CALM_FRAME_INTERVAL_MS
+          : INK_FRAME_INTERVAL_MS;
+
+      if (frameBudget !== null && lastFrameIntervalMs !== 0 && lastFrameIntervalMs !== frameIntervalMs) {
+        frameBudget = { anchorMs: frameBudget.lastActualMs, lastActualMs: frameBudget.lastActualMs };
+      }
+      const frame = advanceFrameBudget(frameBudget, now, frameIntervalMs);
+      if (frame === null) {
         s.rafId = globalThis.requestAnimationFrame(tick);
         return;
       }
 
+      frameBudget = frame.state;
+      const spedUpCadence = lastFrameIntervalMs > frameIntervalMs;
+      lastFrameIntervalMs = frameIntervalMs;
+      const rawStepDt =
+        s.lastFrame === null
+          ? Math.min(34, frameIntervalMs)
+          : Math.min(80, Math.max(1, now - s.lastFrame));
+      // When stepping up from calm 20Hz (50ms) to 30Hz (33.3ms) at burst onset,
+      // cap the first step to the new cadence so acceleration never opens with a 1.5x lurch.
+      const stepDt = spedUpCadence ? Math.min(rawStepDt, frameIntervalMs) : rawStepDt;
+      s.lastFrame = now;
+
       // FastDOM Read-Before-Write on Web: sample clean previous-frame geometry at
-      // the top of rAF (ZERO forced synchronous reflow) on 30Hz prose ticks to keep
+      // the top of rAF (ZERO forced synchronous reflow) on 30Hz ticks to keep
       // `measuredHeight` & the emergency visible-bottom safety floor fresh.
       if (
         Platform?.OS === "web" &&
-        proseFrame !== null &&
         s.everStreamed &&
         !s.heightSettledAfterComplete &&
         s.measuredHeight > 0
@@ -1710,28 +1728,16 @@ export function StreamingAssistantMessage({
       }
 
       let textDone = textAlreadyDone;
-      const shouldStepProse = proseFrame !== null;
-      if (proseFrame !== null) {
-        proseBudget = proseFrame.state;
-        const spedUpCadence = lastProseIntervalMs > proseIntervalMs;
-        lastProseIntervalMs = proseIntervalMs;
-        const rawInkDt =
-          s.lastInkStepMs === null
-            ? Math.min(34, proseIntervalMs)
-            : Math.min(80, Math.max(1, now - s.lastInkStepMs));
-        // When stepping up from calm 20Hz (50ms) to 30Hz (33.3ms) at burst onset,
-        // cap the first step to the new cadence so acceleration never opens with a 1.5x lurch.
-        const inkDt = spedUpCadence ? Math.min(rawInkDt, proseIntervalMs) : rawInkDt;
-        s.lastInkStepMs = now;
-
-        const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, inkDt, s.isComplete, s.waveWidth);
+      const shouldStepProse = !textAlreadyDone;
+      if (shouldStepProse) {
+        const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, stepDt, s.isComplete, s.waveWidth);
         let nextCursor = step.cursorUtf16;
         // Dynamically expand/contract the ink wave (~1.2 to ~5.5 lines) with live
         // reveal rate while keeping `settledFloor` strictly monotonic so already-solid
         // glyphs never dim back down when the wave widens.
         const nextWaveWidth =
           nextCursor < s.targetLen
-            ? stepDynamicWaveWidth(s.waveWidth, step.rateCps, inkDt)
+            ? stepDynamicWaveWidth(s.waveWidth, step.rateCps, stepDt)
             : s.waveWidth;
         s.waveWidth = nextWaveWidth;
 
@@ -1746,7 +1752,7 @@ export function StreamingAssistantMessage({
           const b = blocksNow[bi];
           if (b !== undefined && b.displayStart < s.cursorFloat && b.ink === null) {
             const spanLen = Math.max(1, b.displayEnd - b.displayStart);
-            const richStep = (spanLen * Math.min(inkDt, 80)) / 320;
+            const richStep = (spanLen * Math.min(stepDt, 80)) / 320;
             nextCursor = Math.min(b.displayEnd, Math.max(nextCursor, s.cursorFloat + richStep));
           }
         }
@@ -1757,7 +1763,7 @@ export function StreamingAssistantMessage({
           s.settledFloor,
           Math.min(s.targetLen, Math.floor(s.cursorFloat - s.waveWidth)),
         );
-        const advancedTails = stepTailWaves(s.tailWaves, baseSettled, s.cursorFloat, inkDt, s.waveWidth);
+        const advancedTails = stepTailWaves(s.tailWaves, baseSettled, s.cursorFloat, stepDt, s.waveWidth);
         s.tailWaves = advancedTails.tailWaves;
         s.settledFloor = advancedTails.settledFloor;
         textDone = s.cursorFloat >= s.targetLen + s.waveWidth - 0.05 && s.tailWaves.length === 0;
@@ -1767,56 +1773,35 @@ export function StreamingAssistantMessage({
           s.tailWaves = [];
           s.rate = 0;
           if (s.isComplete) s.textSettledAfterComplete = true;
-          proseBudget = null;
-          s.lastInkStepMs = null;
-          lastProseIntervalMs = 0;
         }
       }
 
-      let heightDone = !heightActive;
+      // Re-evaluate target height AFTER prose advancement so unlocking remaining
+      // height on completion begins gliding immediately on the same 30Hz beat.
+      const stepTargetHeight = resolveTargetHeight(s);
+      const shouldStepHeight =
+        s.everStreamed &&
+        !s.heightSettledAfterComplete &&
+        stepTargetHeight > 0 &&
+        (stepTargetHeight - s.displayHeight > SMOOTH_HEIGHT_EPSILON_PT ||
+          Math.abs(s.heightVel) > SMOOTH_HEIGHT_VEL_EPSILON);
+      let heightDone = !shouldStepHeight;
       let heightVisiblyChanged = false;
-      if (heightFrame !== null) {
-        heightBudget = heightFrame.state;
-        const hDt =
-          s.lastFrame === null ? Math.min(34, INK_FAST_FRAME_INTERVAL_MS) : Math.max(1, now - s.lastFrame);
-        s.lastFrame = now;
-        const rawStepTarget = resolveTargetHeight(s);
+      if (shouldStepHeight) {
         const sublineWindowActive = isSublineWindowActive(s);
-        const keepPacedDrain =
-          (s.sublineTargetActive || s.pacedSublineState !== null) &&
-          rawStepTarget - s.displayHeight > SMOOTH_HEIGHT_LINE_PX;
-        let effectiveStepTarget = rawStepTarget;
-        if (((s.sublineTargetActive && sublineWindowActive) || keepPacedDrain) && rawStepTarget > 0) {
-          const nextPaced = stepPacedSublineTarget(
-            s.pacedSublineState,
-            rawStepTarget,
-            s.displayHeight,
-            s.rate,
-            now,
-            hDt,
-            s.visibleBottomHeight,
-          );
-          s.pacedSublineState = nextPaced;
-          effectiveStepTarget = nextPaced.pacedTarget;
-        } else {
-          s.pacedSublineState = null;
-        }
-        const hStep = stepHeightWithFloor(
-          s.displayHeight,
-          s.heightVel,
-          effectiveStepTarget,
-          s.visibleBottomHeight,
-          hDt,
-          s.sublineTargetActive && sublineWindowActive ? 0 : s.predictedBottomHeight,
-        );
+        const hStep = stepLinearHeight(s.displayHeight, s.heightVel, stepTargetHeight, stepDt, {
+          rateCps: s.rate,
+          visibleFloorHeight: s.visibleBottomHeight,
+          predictedFloorHeight:
+            s.sublineTargetActive && sublineWindowActive ? 0 : s.predictedBottomHeight,
+        });
         s.displayHeight = hStep.height;
         s.heightVel = hStep.velocity;
-        heightDone =
-          hStep.settled && rawStepTarget - effectiveStepTarget <= SMOOTH_HEIGHT_EPSILON_PT;
+        heightDone = hStep.settled;
         const nextRenderedHeight = quantizeNativeScrollHeight(
           s.displayHeight,
           s.lastRenderedHeight,
-          effectiveStepTarget,
+          stepTargetHeight,
           heightDone,
           Platform?.OS !== "web",
           roundToPhysicalPixel,
@@ -1825,18 +1810,10 @@ export function StreamingAssistantMessage({
           s.lastRenderedHeight = nextRenderedHeight;
           heightVisiblyChanged = true;
         }
-      } else if (!heightActive) {
-        // Re-evaluate target AFTER prose advancement: if cursor just reached `targetLen`
-        // on complete and unlocked remaining natural height, NEVER hard-assign `displayHeight`
-        // (bypassing the spring) — keep `heightDone = false` so the 60Hz spring chases smoothly!
-        const idleTarget = resolveTargetHeight(s);
-        if (idleTarget > s.displayHeight + SMOOTH_HEIGHT_EPSILON_PT) {
-          heightDone = false;
-        } else {
-          s.displayHeight = idleTarget;
-          if (idleTarget > 0) s.lastRenderedHeight = roundToPhysicalPixel(idleTarget);
-          s.heightVel = 0;
-        }
+      } else if (s.everStreamed && !s.heightSettledAfterComplete) {
+        s.displayHeight = stepTargetHeight;
+        if (stepTargetHeight > 0) s.lastRenderedHeight = roundToPhysicalPixel(stepTargetHeight);
+        s.heightVel = 0;
       }
 
       if (textDone && heightDone) {
@@ -1846,7 +1823,6 @@ export function StreamingAssistantMessage({
           resetHeightTracking(s);
         }
         s.lastFrame = null;
-        s.lastInkStepMs = null;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
@@ -1895,8 +1871,8 @@ export function StreamingAssistantMessage({
     hasRaf &&
     (!isComplete || textNeedsLoop || heightNeedsLoop);
   const keepHeightClip = trackNativeFloor && s.measuredHeight > 0;
-  // Use the quantized `lastRenderedHeight` so 30Hz prose re-renders never leak a
-  // sub-0.5pt height delta to iOS `RCTScrollViewComponentView` between 60Hz commits.
+  // Use the quantized `lastRenderedHeight` so commits never leak a sub-0.5pt
+  // height delta to iOS `RCTScrollViewComponentView`.
   const clippedHeight = keepHeightClip
     ? s.lastRenderedHeight > 0
       ? s.lastRenderedHeight
@@ -1910,19 +1886,44 @@ export function StreamingAssistantMessage({
     ? Math.max(4, Math.min(28, Math.round(((s.rate > 0 ? s.rate : 42) * 0.08) / 4) * 4))
     : 0;
 
+  const hasBodyStyleOverride =
+    paddingVertical !== undefined ||
+    paddingTop !== undefined ||
+    paddingBottom !== undefined ||
+    bodyStyle !== undefined;
+  const resolvedNaturalBodyStyle = useMemo<ViewStyle>(() => {
+    if (!hasBodyStyleOverride) return NATURAL_BODY_STYLE;
+    const basePadV = paddingVertical !== undefined ? paddingVertical : ASSISTANT_PADDING_VERTICAL;
+    return {
+      ...bodyStyle,
+      paddingVertical: basePadV,
+      ...(paddingTop !== undefined ? { paddingTop } : null),
+      ...(paddingBottom !== undefined ? { paddingBottom } : null),
+    };
+  }, [hasBodyStyleOverride, paddingVertical, paddingTop, paddingBottom, bodyStyle]);
+  const resolvedClippedBodyStyle = useMemo<ViewStyle>(() => {
+    if (!hasBodyStyleOverride) return CLIPPED_BODY_STYLE;
+    return {
+      ...resolvedNaturalBodyStyle,
+      position: "absolute",
+      top: 0,
+      left: 0,
+      right: 0,
+    };
+  }, [hasBodyStyleOverride, resolvedNaturalBodyStyle]);
+  const outerStyle: ViewStyle | undefined =
+    clippedHeight !== undefined
+      ? containerStyle !== undefined
+        ? { ...containerStyle, position: "relative", height: clippedHeight, overflow: "hidden" }
+        : { position: "relative", height: clippedHeight, overflow: "hidden" }
+      : containerStyle;
+
   return (
-    <View
-      testID="assistant-message"
-      style={
-        clippedHeight !== undefined
-          ? { position: "relative", height: clippedHeight, overflow: "hidden" }
-          : undefined
-      }
-    >
+    <View testID={testID} style={outerStyle}>
       <View
         ref={innerDomRef}
         collapsable={false}
-        style={clippedHeight !== undefined ? CLIPPED_BODY_STYLE : NATURAL_BODY_STYLE}
+        style={clippedHeight !== undefined ? resolvedClippedBodyStyle : resolvedNaturalBodyStyle}
         onLayout={handleInnerLayout}
       >
         <ProseBlocksContent
@@ -1953,4 +1954,42 @@ export function StreamingAssistantMessage({
       </View>
     </View>
   );
+}
+
+/**
+ * Reusable streaming prose renderer for standalone messages and multi-segment
+ * layouts (e.g. interleaved prose + GenUI segments with custom vertical padding).
+ */
+export function StreamingProseBody(props: StreamingProseBodyProps): ReactElement {
+  return useStreamingProseElement(props);
+}
+
+export function StreamingAssistantMessage({
+  item,
+  agentId,
+  timestamp,
+  theme,
+  layout,
+  paddingVertical,
+  paddingTop,
+  paddingBottom,
+  containerStyle,
+  bodyStyle,
+  testID = "assistant-message",
+}: StreamingAssistantMessageProps): ReactElement {
+  return useStreamingProseElement({
+    text: item.data.text,
+    phase: item.data.phase,
+    messageId: item.data.messageId,
+    agentId,
+    timestamp,
+    theme,
+    layout,
+    paddingVertical,
+    paddingTop,
+    paddingBottom,
+    containerStyle,
+    bodyStyle,
+    testID,
+  });
 }

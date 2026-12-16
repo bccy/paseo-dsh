@@ -73,6 +73,15 @@ export interface SmoothHeightStep {
   readonly settled: boolean;
 }
 
+export interface LinearHeightGlideOptions {
+  /** Live character reveal rate (chars/s) anchoring linear vertical cruise speed. */
+  readonly rateCps?: number;
+  /** Hard safety floor protecting actually-visible glyphs (`alpha >= 0.05`) from clipping. */
+  readonly visibleFloorHeight?: number;
+  /** Optional +1-line predicted floor for gentle C1 velocity pre-warming (never hard-snaps). */
+  readonly predictedFloorHeight?: number;
+}
+
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})\s*([A-Za-z0-9_-]*)/;
 const STANDALONE_IMAGE_RE = /^\s*!\[[^\]]*\]\([^)\s]+(?:\s+"[^"]*")?\)\s*$/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
@@ -109,11 +118,16 @@ const PENDING_SYNTAX_PREFIX_RE = /^ {0,3}(?:#+|[-*+]\s*$|\d+[.)]?\s*$|>\s*$)/;
 
 /**
  * Exact 30.000Hz theoretical frame period (`1000 / 30` ms = 2 vsyncs at 60Hz,
- * 4 vsyncs at 120Hz). Combined with `advanceFrameBudget`'s deadline tolerance,
- * this locks cleanly onto 30.0fps with zero 3:2 pulldown alternation.
+ * 4 vsyncs at 120Hz). Both prose ink-bloom and container height glide lock onto
+ * this single VSync beat so normal speeds naturally exceed iOS's 0.5pt scroll
+ * threshold with zero 3:2 pulldown jitter and half the React/Yoga commits.
  */
 export const INK_FRAME_INTERVAL_MS = 1000 / 30;
-/** Exact 60.000Hz theoretical frame period (`1000 / 60` ms) for smooth vertical height glides. */
+/**
+ * Legacy 60.000Hz theoretical frame period (`1000 / 60` ms), kept exported for
+ * backwards compatibility with older harnesses; active streaming now commits
+ * height and prose in lockstep on `INK_FRAME_INTERVAL_MS` (30Hz) / `INK_CALM_FRAME_INTERVAL_MS` (20Hz).
+ */
 export const INK_FAST_FRAME_INTERVAL_MS = 1000 / 60;
 /** Exact 20.000Hz theoretical frame period (`1000 / 20` ms = 3 vsyncs at 60Hz, 6 at 120Hz) for calm slow fades. */
 export const INK_CALM_FRAME_INTERVAL_MS = 1000 / 20;
@@ -147,8 +161,6 @@ export const PACER_OPENING_RATE_CPS = 42;
 const PACER_ACCEL_EXP_RATE = 5.3;
 const PACER_ACCEL_BASE_CPS_PER_SEC = 500;
 const VISIBLE_FLOOR_CUSHION_BAND_PT = 16;
-const VISIBLE_FLOOR_PULL_TAU_MS = 36;
-const PREDICTED_FLOOR_MAX_OMEGA_BOOST = 3.5;
 /**
  * Minimum native height commit step (> 0.5pt) so every committed height change
  * crosses BOTH RN iOS `RCTScrollViewComponentView.mm:1111` (`ABS(deltaY) > 0.5`,
@@ -161,19 +173,33 @@ export const INK_TAIL_SETTLE_MS = INK_GLYPH_FADE_MS;
 export const INK_BLOOM_DURATION_MS = 540;
 export const INK_BLOOM_MIN_ALPHA = 0.005;
 /**
- * Critically-damped natural angular frequency (rad/s) for normal single-line wraps
- * (`gap <= 1 line`, zero overshoot) plus smoothstep high-throughput chase ceiling
- * (`SMOOTH_HEIGHT_MAX_OMEGA`) engaged gently across 1 to 3 lines of lag so
- * fast bursts stay inside the transparent lookahead cushion without jerk spikes.
+ * Velocity-Limited Linear Glider constants:
+ * Single unified C1-continuous tracker across paragraphs, code blocks, lists,
+ * headings, and rich blocks — zero dual-mode spring switches or omega jumps.
  */
-export const SMOOTH_HEIGHT_OMEGA = 10.5;
-export const SMOOTH_HEIGHT_MAX_OMEGA = 24;
 export const SMOOTH_HEIGHT_LINE_PX = 21;
-const SMOOTH_HEIGHT_RAMP_SPAN_PT = SMOOTH_HEIGHT_LINE_PX * 2;
 export const SMOOTH_HEIGHT_EPSILON_PT = 0.5;
 export const SMOOTH_HEIGHT_VEL_EPSILON = 4;
-/** Keep gradient span count bounded (~21 steps) while preserving full silky ink-wave smoothness. */
-const INK_ALPHA_MERGE_TOLERANCE = 0.048;
+const GLIDER_BASE_GAIN = 4.6;
+const GLIDER_EXCESS_GAIN = 8.8;
+const GLIDER_END_GAIN = 8.5;
+const GLIDER_BASE_ACCEL_PT_S2 = 1450;
+const GLIDER_ACCEL_VEL_RATE = 7.5;
+const GLIDER_BASE_DECEL_PT_S2 = 1200;
+const GLIDER_DECEL_VEL_RATE = 9.0;
+const GLIDER_COMFORT_BAND_PT = SMOOTH_HEIGHT_LINE_PX * 2.0;
+/**
+ * Lightweight alpha merge tolerance (~9 discrete gradient levels across 0..1),
+ * cutting nested `<Text>` runs and iOS CoreText layout cost by >50% while
+ * keeping the ink wave perceptually silky smooth.
+ */
+export const INK_ALPHA_MERGE_TOLERANCE = 0.105;
+/** Fixed monotonic 9-step gradient ladder aligned with `VISIBLE_FLOOR_ALPHA_MIN` (0.05). */
+const INK_ALPHA_VISIBLE_THRESHOLD = 0.05;
+const INK_ALPHA_FAINT_STEP = 0.04;
+const INK_ALPHA_VISIBLE_STEPS = 8;
+const INK_ALPHA_VISIBLE_BASE = 0.15;
+const INK_ALPHA_VISIBLE_STRIDE = 0.11;
 
 /** Self-regulating ink-wave width (`rateCps * INK_GLYPH_FADE_MS`) with tanh soft-knee compression. */
 export function stepDynamicWaveWidth(
@@ -240,13 +266,38 @@ export function resolveBlockLookaheadChars(
   return baseLookahead;
 }
 
-/** Exact discrete critically-damped spring step for streaming container height (zero overshoot). */
-export function stepSmoothHeight(
+/**
+ * C1-continuous linear-parabolic zero-overshoot braking speed limit for
+ * remaining distance `gap` under maximum deceleration `decelPtPerSec2`.
+ */
+function linearGliderBrakingEnvelope(gap: number, decelPtPerSec2: number): number {
+  if (gap <= 0) return 0;
+  const dLin = decelPtPerSec2 / (GLIDER_END_GAIN * GLIDER_END_GAIN);
+  if (gap <= dLin) return GLIDER_END_GAIN * gap;
+  return Math.sqrt(2 * decelPtPerSec2 * (gap - dLin * 0.5));
+}
+
+/**
+ * Unified Velocity-Limited Linear Glider for streaming container height.
+ *
+ * Replaces the dual-mode spring (`10.5 -> 24` omega jump + `allowSublineTarget`
+ * mode toggle) with a single C1-continuous velocity-tracked controller:
+ * - Anchors cruise speed to live character reveal pace (`rateCps`) within a
+ *   2-line comfort band so steady prose and +16pt paragraph breaks glide nearly
+ *   linearly without surges.
+ * - Uses C1-smooth excess catch-up + bounded acceleration/deceleration ramps so
+ *   code blocks, lists, headings, rich blocks, and bursts accelerate smoothly
+ *   with zero mode-switch discontinuity.
+ * - Enforces a linear-parabolic zero-overshoot braking envelope, a soft 16pt
+ *   visible-floor cushion band, and a hard safety floor so visible glyphs
+ *   (`alpha >= 0.05`) are never clipped.
+ */
+export function stepLinearHeight(
   currentHeight: number,
   currentVelocity: number,
   targetHeight: number,
   dtMs: number,
-  omega?: number,
+  options?: LinearHeightGlideOptions,
 ): SmoothHeightStep {
   if (!Number.isFinite(targetHeight) || targetHeight <= 0) {
     return { height: 0, velocity: 0, settled: true };
@@ -254,45 +305,135 @@ export function stepSmoothHeight(
   if (!Number.isFinite(currentHeight) || currentHeight <= 0 || currentHeight >= targetHeight) {
     return { height: targetHeight, velocity: 0, settled: true };
   }
-  if (!Number.isFinite(dtMs) || dtMs <= 0) {
-    return { height: currentHeight, velocity: Number.isFinite(currentVelocity) ? currentVelocity : 0, settled: false };
-  }
-
-  const gap = targetHeight - currentHeight;
-  let resolvedOmega: number;
-  if (omega !== undefined) {
-    resolvedOmega = omega;
-  } else if (gap > SMOOTH_HEIGHT_LINE_PX) {
-    // C1-continuous smoothstep between 1 line (21pt) and 3 lines (63pt) of lag:
-    // preserves the calm 10.5 rad/s single-line feel and halves acceleration jerk
-    // on 2-line wraps while still keeping sustained fast bursts inside the buffer.
-    const u = Math.max(0, Math.min(1, (gap - SMOOTH_HEIGHT_LINE_PX) / SMOOTH_HEIGHT_RAMP_SPAN_PT));
-    const s = u * u * (3 - 2 * u);
-    resolvedOmega = SMOOTH_HEIGHT_OMEGA + (SMOOTH_HEIGHT_MAX_OMEGA - SMOOTH_HEIGHT_OMEGA) * s;
-  } else {
-    resolvedOmega = SMOOTH_HEIGHT_OMEGA;
-  }
-  const dtSec = Math.min(dtMs, 80) / 1000;
   const vel = Number.isFinite(currentVelocity) && currentVelocity > 0 ? currentVelocity : 0;
-  const x = currentHeight - targetHeight; // strictly negative while growing
-  const exp = Math.exp(-resolvedOmega * dtSec);
-  const coeff = vel + resolvedOmega * x;
-  const nextX = (x + coeff * dtSec) * exp;
-  const nextVel = (vel - resolvedOmega * coeff * dtSec) * exp;
-  const nextHeight = Math.min(targetHeight, Math.max(currentHeight, targetHeight + nextX));
+  if (!Number.isFinite(dtMs) || dtMs <= 0) {
+    return { height: currentHeight, velocity: vel, settled: false };
+  }
 
-  if (targetHeight - nextHeight <= SMOOTH_HEIGHT_EPSILON_PT && Math.abs(nextVel) <= SMOOTH_HEIGHT_VEL_EPSILON) {
+  const clampedDt = Math.min(dtMs, 80);
+  const dtSec = clampedDt / 1000;
+  const gap = targetHeight - currentHeight;
+  const rateCps =
+    options?.rateCps !== undefined && Number.isFinite(options.rateCps) && options.rateCps > 0
+      ? options.rateCps
+      : 0;
+  const safeFloor =
+    options?.visibleFloorHeight !== undefined &&
+    Number.isFinite(options.visibleFloorHeight) &&
+    options.visibleFloorHeight > 0
+      ? Math.min(targetHeight, options.visibleFloorHeight)
+      : 0;
+  const safePredicted =
+    options?.predictedFloorHeight !== undefined &&
+    Number.isFinite(options.predictedFloorHeight) &&
+    options.predictedFloorHeight > 0
+      ? Math.min(targetHeight, options.predictedFloorHeight)
+      : 0;
+
+  const textPaceVel = rateCps > 0 ? (rateCps * SMOOTH_HEIGHT_LINE_PX) / 20 : 0;
+  let desiredVel: number;
+  if (textPaceVel > 0) {
+    // Cruise near `textPaceVel` within 2 lines of headroom (<= +14% trim across
+    // +16pt paragraph gaps); beyond 2 lines, C1-smooth catch-up absorbs larger
+    // blocks or bursts without any discrete mode switch.
+    const ratio = Math.min(1, gap / GLIDER_COMFORT_BAND_PT);
+    const overComfort = Math.max(0, gap - GLIDER_COMFORT_BAND_PT);
+    const smoothOver = (overComfort * overComfort) / (overComfort + 12);
+    desiredVel = textPaceVel * (0.98 + 0.14 * ratio) + smoothOver * 7.2;
+  } else {
+    const excess = Math.max(0, gap - SMOOTH_HEIGHT_LINE_PX);
+    const smoothExcess = (excess * excess) / (excess + 12);
+    desiredVel = gap * GLIDER_BASE_GAIN + smoothExcess * GLIDER_EXCESS_GAIN;
+  }
+
+  // Gentle C1 velocity & acceleration pre-warm when cached next wrapped line sits ahead of `currentHeight`.
+  let predAccelBoost = 0;
+  if (safePredicted > currentHeight) {
+    const predGap = safePredicted - currentHeight;
+    const pu = Math.max(0, Math.min(1, predGap / SMOOTH_HEIGHT_LINE_PX));
+    const ps = pu * pu * (3 - 2 * pu);
+    desiredVel += (95 + textPaceVel * 0.35) * ps;
+    predAccelBoost = 550 * ps;
+  }
+
+  // Soft 16pt pre-chase cushion above actually-visible glyphs (`safeFloor`).
+  let floorAccelBoost = 0;
+  const cushionTarget =
+    safeFloor > 0 ? Math.min(targetHeight, safeFloor + VISIBLE_FLOOR_CUSHION_BAND_PT) : 0;
+  if (cushionTarget > currentHeight) {
+    const deficit = cushionTarget - currentHeight;
+    const prox = Math.max(0, Math.min(1, deficit / VISIBLE_FLOOR_CUSHION_BAND_PT));
+    const s = prox * prox * (3 - 2 * prox);
+    const baseFlow = Math.max(textPaceVel, vel);
+    const cushionVel = baseFlow * (1 + 0.25 * s) + (deficit / 0.024) * s;
+    if (cushionVel > desiredVel) desiredVel = cushionVel;
+    floorAccelBoost = (6000 + baseFlow * 10) * s;
+  }
+
+  const refSpeed = Math.max(vel, textPaceVel, desiredVel * 0.5);
+  const aDec = GLIDER_BASE_DECEL_PT_S2 + refSpeed * GLIDER_DECEL_VEL_RATE;
+  const brakeVel = linearGliderBrakingEnvelope(gap, aDec);
+  const maxStepVel = gap / dtSec;
+  const targetVel = Math.min(desiredVel, brakeVel, maxStepVel);
+
+  let nextVel: number;
+  if (targetVel >= vel) {
+    const aAcc =
+      GLIDER_BASE_ACCEL_PT_S2 + refSpeed * GLIDER_ACCEL_VEL_RATE + floorAccelBoost + predAccelBoost;
+    nextVel = Math.min(targetVel, vel + aAcc * dtSec);
+  } else {
+    nextVel = Math.max(targetVel, vel - aDec * dtSec);
+  }
+  if ((vel + nextVel) * 0.5 > maxStepVel) {
+    nextVel = Math.max(0, 2 * maxStepVel - vel);
+  }
+  nextVel = Math.min(nextVel, brakeVel);
+
+  let nextHeight = Math.min(
+    targetHeight,
+    Math.max(currentHeight, currentHeight + (vel + nextVel) * 0.5 * dtSec),
+  );
+  let hitHardFloor = false;
+
+  // Final hard safety floor: strictly protects actually-visible glyphs (`safeFloor`).
+  if (safeFloor > nextHeight) {
+    nextHeight = safeFloor;
+    hitHardFloor = true;
+    const pullVel = (nextHeight - currentHeight) / dtSec;
+    const remBrake = linearGliderBrakingEnvelope(Math.max(0, targetHeight - nextHeight), aDec);
+    nextVel = Math.max(nextVel, Math.min(pullVel, remBrake));
+  }
+
+  const settled =
+    !hitHardFloor &&
+    nextHeight >= safeFloor &&
+    ((targetHeight - nextHeight <= SMOOTH_HEIGHT_EPSILON_PT &&
+      Math.abs(nextVel) <= SMOOTH_HEIGHT_VEL_EPSILON) ||
+      nextHeight >= targetHeight - 0.01);
+  if (settled) {
     return { height: targetHeight, velocity: 0, settled: true };
   }
-  return { height: nextHeight, velocity: Math.max(0, nextVel), settled: false };
+  return {
+    height: nextHeight,
+    velocity: nextHeight >= targetHeight ? 0 : Math.max(0, nextVel),
+    settled: false,
+  };
+}
+
+/** Backwards-compatible alias delegating to the unified velocity-limited linear glider. */
+export function stepSmoothHeight(
+  currentHeight: number,
+  currentVelocity: number,
+  targetHeight: number,
+  dtMs: number,
+): SmoothHeightStep {
+  return stepLinearHeight(currentHeight, currentVelocity, targetHeight, dtMs);
 }
 
 /**
- * Unified 60Hz height step combining the adaptive critically-damped spring,
- * an early soft pre-chase cushion (16pt ahead of `Math.max(visibleFloorHeight,
- * predictedFloorHeight)`), and a final hard safety floor on `visibleFloorHeight`
- * so visible glyphs (`alpha >= 0.05`) are never clipped while cached line
- * prediction absorbs upcoming wraps ~80ms BEFORE the wave crosses into them.
+ * Unified floor-protected linear height step delegating to `stepLinearHeight`.
+ * Accepts an optional trailing `rateCps` so live streaming paces vertically in
+ * lockstep with character flow while keeping existing positional callers valid.
  */
 export function stepHeightWithFloor(
   currentHeight: number,
@@ -301,78 +442,13 @@ export function stepHeightWithFloor(
   visibleFloorHeight: number,
   dtMs: number,
   predictedFloorHeight = 0,
+  rateCps = 0,
 ): SmoothHeightStep {
-  if (!Number.isFinite(measuredHeight) || measuredHeight <= 0) {
-    return { height: 0, velocity: 0, settled: true };
-  }
-  const safeFloor =
-    Number.isFinite(visibleFloorHeight) && visibleFloorHeight > 0
-      ? Math.min(measuredHeight, visibleFloorHeight)
-      : 0;
-  const safePredicted =
-    Number.isFinite(predictedFloorHeight) && predictedFloorHeight > 0
-      ? Math.min(measuredHeight, predictedFloorHeight)
-      : 0;
-
-  // Gently pre-tighten spring angular frequency (bounded within SMOOTH_HEIGHT_MAX_OMEGA)
-  // when the cached next physical line (`safePredicted`) sits ahead of `currentHeight`,
-  // preserving pure C1 second-order spring dynamics with zero position-step jerk.
-  let omegaOverride: number | undefined;
-  if (safePredicted > currentHeight && measuredHeight > currentHeight) {
-    const gap = measuredHeight - currentHeight;
-    let baseOmega = SMOOTH_HEIGHT_OMEGA;
-    if (gap > SMOOTH_HEIGHT_LINE_PX) {
-      const u = Math.max(0, Math.min(1, (gap - SMOOTH_HEIGHT_LINE_PX) / SMOOTH_HEIGHT_RAMP_SPAN_PT));
-      baseOmega = SMOOTH_HEIGHT_OMEGA + (SMOOTH_HEIGHT_MAX_OMEGA - SMOOTH_HEIGHT_OMEGA) * (u * u * (3 - 2 * u));
-    }
-    const predGap = safePredicted - currentHeight;
-    const pu = Math.max(0, Math.min(1, predGap / SMOOTH_HEIGHT_LINE_PX));
-    const predBoost = PREDICTED_FLOOR_MAX_OMEGA_BOOST * (pu * pu * (3 - 2 * pu));
-    omegaOverride = Math.min(SMOOTH_HEIGHT_MAX_OMEGA, baseOmega + predBoost);
-  }
-
-  const hStep = stepSmoothHeight(currentHeight, currentVelocity, measuredHeight, dtMs, omegaOverride);
-  let nextHeight = hStep.height;
-  let nextVel = hStep.velocity;
-  let hitHardFloor = false;
-
-  const clampedDt = Number.isFinite(dtMs) && dtMs > 0 ? Math.min(dtMs, 80) : 0;
-  const dtSec = Math.max(0.001, clampedDt / 1000);
-
-  // Early soft pre-chase cushion across the full 16pt band above actual `safeFloor`
-  // so imminent wraps are absorbed smoothly BEFORE hitting the hard safety floor.
-  const cushionTarget =
-    safeFloor > 0 ? Math.min(measuredHeight, safeFloor + VISIBLE_FLOOR_CUSHION_BAND_PT) : 0;
-  if (clampedDt > 0 && cushionTarget > nextHeight) {
-    const prox = Math.max(0, Math.min(1, (cushionTarget - nextHeight) / VISIBLE_FLOOR_CUSHION_BAND_PT));
-    const smoothProx = prox * prox * (3 - 2 * prox);
-    const blend = (1 - Math.exp(-clampedDt / VISIBLE_FLOOR_PULL_TAU_MS)) * smoothProx;
-    const lifted = nextHeight + (cushionTarget - nextHeight) * blend;
-    if (lifted > nextHeight) {
-      nextHeight = lifted;
-      const pullVel = (nextHeight - currentHeight) / dtSec;
-      const critCap = SMOOTH_HEIGHT_MAX_OMEGA * Math.max(0, measuredHeight - nextHeight);
-      nextVel = Math.max(nextVel, Math.min(pullVel, critCap));
-    }
-  }
-
-  // Final hard safety floor: strictly protects actually-visible glyphs (`safeFloor`).
-  if (safeFloor > nextHeight) {
-    nextHeight = safeFloor;
-    hitHardFloor = true;
-    const pullVel = (nextHeight - currentHeight) / dtSec;
-    const critCap = SMOOTH_HEIGHT_MAX_OMEGA * Math.max(0, measuredHeight - nextHeight);
-    nextVel = Math.max(nextVel, Math.min(pullVel, critCap));
-  }
-
-  const settled =
-    (hStep.settled && !hitHardFloor && nextHeight >= safeFloor) ||
-    (measuredHeight - nextHeight <= SMOOTH_HEIGHT_EPSILON_PT &&
-      Math.abs(nextVel) <= SMOOTH_HEIGHT_VEL_EPSILON);
-  if (settled) {
-    return { height: measuredHeight, velocity: 0, settled: true };
-  }
-  return { height: nextHeight, velocity: nextHeight >= measuredHeight ? 0 : Math.max(0, nextVel), settled: false };
+  return stepLinearHeight(currentHeight, currentVelocity, measuredHeight, dtMs, {
+    rateCps,
+    visibleFloorHeight,
+    predictedFloorHeight,
+  });
 }
 
 export interface NativeTextLineMetrics {
@@ -514,95 +590,24 @@ export function computeNativeLineFloorTargets(input: {
   };
 }
 
-export interface PacedSublineTargetState {
-  readonly pacedTarget: number;
-  readonly lastRawTarget: number;
-  readonly lastRawChangeMs: number;
-  readonly slopeEmaPtPerSec: number;
-}
-
 /**
- * Zero-steady-lag slew limiter for continuous sub-line targets:
- * - On steady intra-paragraph ramps (`delta <= 8pt`), learns the true real-time
- *   pt/s slope via time-invariant EMA and tracks `rawTarget` with 0pt lag.
- * - On abrupt step jumps (e.g. a +16pt paragraph gap or short-line wrap), spreads
- *   the jump smoothly at `<= 1.22x` cruising slope (without feeding back spring
- *   velocity) so scroll speed never surges to 2x across paragraph breaks.
+ * Quantize continuous smoothstep ink alpha onto a strictly monotonic 9-level
+ * ladder (`0.04, 0.14, 0.25, ..., 0.91`), keeping adjacent transitions within
+ * ~0.10-0.11 while guaranteeing zero cross-frame backwards dimming and cutting
+ * nested `<Text>` run count by >50%.
  */
-export function stepPacedSublineTarget(
-  prev: PacedSublineTargetState | null,
-  rawTarget: number,
-  currentHeight: number,
-  rateCps: number,
-  nowMs: number,
-  dtMs: number,
-  visibleFloorHeight = 0,
-): PacedSublineTargetState {
-  const safeRaw = Number.isFinite(rawTarget) && rawTarget > 0 ? rawTarget : 0;
-  const safeH = Number.isFinite(currentHeight) && currentHeight > 0 ? currentHeight : 0;
-  const safeFloor =
-    Number.isFinite(visibleFloorHeight) && visibleFloorHeight > 0
-      ? Math.min(safeRaw, visibleFloorHeight)
-      : 0;
-  const safeRate = Number.isFinite(rateCps) && rateCps > 0 ? rateCps : 0;
-  const clampedDt = Number.isFinite(dtMs) && dtMs > 0 ? Math.min(dtMs, 80) : 0;
-  const textEstPtPerSec = (safeRate * SMOOTH_HEIGHT_LINE_PX) / 20;
-
-  if (prev === null || prev.pacedTarget <= 0 || safeRaw < prev.pacedTarget - 1) {
-    return {
-      pacedTarget: Math.max(safeFloor, safeRaw),
-      lastRawTarget: safeRaw,
-      lastRawChangeMs: nowMs,
-      slopeEmaPtPerSec: textEstPtPerSec,
-    };
-  }
-
-  let slopeEma = prev.slopeEmaPtPerSec;
-  let lastRawTarget = prev.lastRawTarget;
-  let lastRawChangeMs = prev.lastRawChangeMs;
-  if (safeRaw > lastRawTarget + 0.05) {
-    const rawDelta = safeRaw - lastRawTarget;
-    const elapsedMs = Math.max(16, nowMs - lastRawChangeMs);
-    // Sampling-interval-aware continuity threshold: rejects discrete +16pt paragraph
-    // gaps at normal speeds while still learning genuine 300..450 cps bursts at 30Hz.
-    const expectedWindowDelta = (textEstPtPerSec * Math.min(elapsedMs, 100)) / 1000;
-    const maxContinuousDelta = Math.max(8, expectedWindowDelta * 1.45 + 3);
-    if (rawDelta <= maxContinuousDelta) {
-      const instRate = (rawDelta * 1000) / elapsedMs;
-      const blend = 1 - Math.exp(-Math.min(elapsedMs, 120) / 220);
-      slopeEma = slopeEma > 0 ? slopeEma + (instRate - slopeEma) * blend : instRate;
-    }
-    lastRawTarget = safeRaw;
-    lastRawChangeMs = nowMs;
-  }
-
-  const baseSlope =
-    slopeEma > 0 ? Math.max(slopeEma, textEstPtPerSec * 0.55) : textEstPtPerSec;
-  // When dense short paragraphs or high-density bursts push `safeRaw` more than
-  // 2 lines (42pt) ahead of `prev.pacedTarget`, add proportional smooth catch-up
-  // so height glides continuously instead of waiting for +37pt hard-floor snaps.
-  // Normal +16pt paragraph gaps stay well under 42pt (`excessBacklog === 0`).
-  const excessBacklog = Math.max(0, safeRaw - prev.pacedTarget - SMOOTH_HEIGHT_LINE_PX * 2);
-  const catchupRate = excessBacklog * 4.5;
-  const capRatePtPerSec = (baseSlope > 0 ? baseSlope * 1.18 + 4 : 75) + catchupRate;
-  const maxStep = (capRatePtPerSec * clampedDt) / 1000;
-  // Never let the slew limiter hold `pacedTarget` below the real visible floor plus
-  // 2 lines of spring headroom (`min(safeRaw, safeFloor + 42pt)`), so high-density
-  // short-paragraph bursts keep spring momentum smooth across odd/even 60Hz frames
-  // instead of stalling on hard-floor snaps. Normal long paragraphs stay 3 lines ahead (untouched).
-  const floorWithHeadroom =
-    safeFloor > 0 ? Math.min(safeRaw, safeFloor + SMOOTH_HEIGHT_LINE_PX * 2) : 0;
-  const pacedTarget = Math.min(
-    safeRaw,
-    Math.max(safeH, floorWithHeadroom, prev.pacedTarget + maxStep),
+export function quantizeInkAlpha(rawAlpha: number): number {
+  if (!Number.isFinite(rawAlpha) || rawAlpha <= INK_BLOOM_MIN_ALPHA) return 0;
+  if (rawAlpha >= 0.995) return 1;
+  if (rawAlpha < INK_ALPHA_VISIBLE_THRESHOLD) return INK_ALPHA_FAINT_STEP;
+  const bucket = Math.min(
+    INK_ALPHA_VISIBLE_STEPS - 1,
+    Math.floor(
+      ((rawAlpha - INK_ALPHA_VISIBLE_THRESHOLD) / (0.995 - INK_ALPHA_VISIBLE_THRESHOLD)) *
+        INK_ALPHA_VISIBLE_STEPS,
+    ),
   );
-
-  return {
-    pacedTarget,
-    lastRawTarget,
-    lastRawChangeMs,
-    slopeEmaPtPerSec: slopeEma,
-  };
+  return Number((INK_ALPHA_VISIBLE_BASE + bucket * INK_ALPHA_VISIBLE_STRIDE).toFixed(3));
 }
 
 /**
@@ -1021,16 +1026,13 @@ export function buildWaveInkRuns(
         }
       }
     }
-    const alpha = Number((t * t * (3 - 2 * t)).toFixed(3));
-    if (alpha <= INK_BLOOM_MIN_ALPHA && pos >= activeTailEnd) {
+    const rawAlpha = t * t * (3 - 2 * t);
+    if (rawAlpha <= INK_BLOOM_MIN_ALPHA && pos >= activeTailEnd) {
       transparentStart = pos;
       break;
     }
-    if (alpha <= INK_BLOOM_MIN_ALPHA) {
-      pushSpan(pos, nextPos, 0);
-    } else {
-      pushSpan(pos, nextPos, alpha);
-    }
+    const alpha = quantizeInkAlpha(rawAlpha);
+    pushSpan(pos, nextPos, alpha);
     pos = nextPos;
   }
 
