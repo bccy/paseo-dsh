@@ -2,7 +2,7 @@
 // queued parts, then send them or clear them.
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { PluginButtonContentProps, PluginButtonRegistration } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { composeReply } from "../../shared/genui/logic/reply";
@@ -86,6 +86,7 @@ function QueuePopover({
   const agentId = context.context === "agent" ? context.agentId : null;
   const queue = useReplyQueue(agentId);
   const sending = useQueueSending(agentId);
+  const toast = useToast();
   if (agentId === null) return null;
 
   return (
@@ -110,7 +111,9 @@ function QueuePopover({
               await send(text);
               removeQueuedSnapshot(agentId, snapshot);
               close();
-            }).catch(() => undefined);
+            }).catch((cause: unknown) => {
+              toast.error(cause instanceof Error ? cause.message : String(cause));
+            });
           }}
           style={{
             paddingHorizontal: 12,

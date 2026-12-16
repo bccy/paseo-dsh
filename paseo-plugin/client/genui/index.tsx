@@ -147,7 +147,7 @@ export function contributeGenUiClient(
             const response = await rpc(genuiInstructionsRpc, {});
             instructions = response.instructions;
           } catch {
-            instructions = buildFullInstructions(true);
+            instructions = buildFullInstructions(false);
           }
           const prompt = args.trim()
             ? `${instructions}\n\n${args.trim()}`

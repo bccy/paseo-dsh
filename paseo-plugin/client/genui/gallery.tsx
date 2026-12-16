@@ -99,6 +99,8 @@ function GalleryBody({
   const listGallery = useRpc(galleryListRpc);
   const [files, setFiles] = useState<string[]>([]);
   const [filesLoaded, setFilesLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [activeGroup, setActiveGroup] = useState<ComponentGroup>("Layout");
   const [selectedComponent, setSelectedComponent] = useState<ComponentName | null>(
     initialComponent && isComponent(initialComponent) ? initialComponent : null,
@@ -109,6 +111,7 @@ function GalleryBody({
 
   useEffect(() => {
     let live = true;
+    setLoadError(null);
     void listGallery({})
       .then((res) => {
         if (live) {
@@ -116,13 +119,16 @@ function GalleryBody({
           setFilesLoaded(true);
         }
       })
-      .catch(() => {
-        if (live) setFilesLoaded(true);
+      .catch((cause: unknown) => {
+        if (live) {
+          setLoadError(cause instanceof Error ? cause.message : String(cause));
+          setFilesLoaded(true);
+        }
       });
     return () => {
       live = false;
     };
-  }, [listGallery]);
+  }, [listGallery, reloadNonce]);
 
   const byComponent = useMemo(() => {
     const map = new Map<ComponentName, string[]>();
@@ -328,7 +334,53 @@ function GalleryBody({
             </View>
           </View>
 
-          {filesLoaded && files.length === 0 ? (
+          {filesLoaded && loadError !== null ? (
+            <View
+              style={{
+                borderRadius: 10,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: theme.colors.statusDanger,
+                backgroundColor: theme.colors.surface1,
+                padding: 12,
+                gap: 8,
+              }}
+            >
+              <Text style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "600" }}>
+                {isZh ? "加载画廊示例失败" : "Could not load gallery examples"}
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>{loadError}</Text>
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <Pressable
+                  onPress={() => setReloadNonce((n) => n + 1)}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                    borderRadius: 8,
+                    backgroundColor: theme.colors.accent,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
+                    {isZh ? "重试" : "Retry"}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => setMode("playground")}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                    borderRadius: 8,
+                    backgroundColor: theme.colors.surface2,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: theme.colors.border,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
+                    {isZh ? "打开 Playground" : "Open Playground"}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : filesLoaded && files.length === 0 ? (
             <View
               style={{
                 borderRadius: 10,

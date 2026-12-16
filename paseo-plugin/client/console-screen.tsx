@@ -395,7 +395,7 @@ function DshConsoleBody({
   const dshVisible = capabilities ? capabilities.dshVisible : true;
   const antigravityVisible = capabilities ? capabilities.antigravityVisible : false;
   const visibleTabs = useMemo(() => visibleConsoleTabs(capabilities), [capabilities]);
-  const fallbackTab = visibleTabs[0] ?? "settings";
+  const fallbackTab = defaultConsoleTab(capabilities);
   const resolvedInitialTab = initialTab ?? fallbackTab;
 
   const paramTab = parseConsoleTab(params?.tab);

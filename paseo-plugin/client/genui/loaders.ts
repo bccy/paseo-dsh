@@ -50,10 +50,19 @@ interface CachedLoadedEntry {
   readonly bytes: number;
 }
 
+interface InFlightLoadEntry {
+  readonly promise: Promise<LoadedData>;
+  readonly version: number;
+  subscribers: number;
+}
+
 const LOADED_CACHE = new Map<string, CachedLoadedEntry>();
+const IN_FLIGHT_LOADS = new Map<string, InFlightLoadEntry>();
+const LATEST_KEY_VERSION = new Map<string, number>();
 const MAX_LOADED = 200;
 export const MAX_LOADED_BYTES = 16 * 1024 * 1024;
 let loadedBytes = 0;
+let nextLoadVersion = 1;
 
 function normalizeBlockScope(blockKey?: string | null): string {
   return typeof blockKey === "string" && blockKey.length > 0 ? blockKey : "default";
@@ -105,9 +114,70 @@ function rememberLoaded(key: string, loaded: LoadedData): void {
   }
 }
 
+function acquireSharedLoad(
+  cacheKey: string,
+  fetcher: () => Promise<LoadedData>,
+): { readonly promise: Promise<LoadedData>; readonly release: () => void } {
+  const existing = IN_FLIGHT_LOADS.get(cacheKey);
+  if (existing !== undefined) {
+    existing.subscribers += 1;
+    let released = false;
+    return {
+      promise: existing.promise,
+      release: () => {
+        if (released) return;
+        released = true;
+        existing.subscribers = Math.max(0, existing.subscribers - 1);
+        if (existing.subscribers === 0 && IN_FLIGHT_LOADS.get(cacheKey) === existing) {
+          IN_FLIGHT_LOADS.delete(cacheKey);
+        }
+      },
+    };
+  }
+
+  const version = nextLoadVersion++;
+  LATEST_KEY_VERSION.set(cacheKey, version);
+  let entry!: InFlightLoadEntry;
+  const promise = fetcher().then(
+    (loaded) => {
+      if (IN_FLIGHT_LOADS.get(cacheKey) === entry) {
+        IN_FLIGHT_LOADS.delete(cacheKey);
+      }
+      if (entry.subscribers > 0 && LATEST_KEY_VERSION.get(cacheKey) === version) {
+        rememberLoaded(cacheKey, loaded);
+      }
+      return loaded;
+    },
+    (cause: unknown) => {
+      if (IN_FLIGHT_LOADS.get(cacheKey) === entry) {
+        IN_FLIGHT_LOADS.delete(cacheKey);
+      }
+      throw cause;
+    },
+  );
+  entry = { promise, version, subscribers: 1 };
+  IN_FLIGHT_LOADS.set(cacheKey, entry);
+
+  let released = false;
+  return {
+    promise,
+    release: () => {
+      if (released) return;
+      released = true;
+      entry.subscribers = Math.max(0, entry.subscribers - 1);
+      if (entry.subscribers === 0 && IN_FLIGHT_LOADS.get(cacheKey) === entry) {
+        IN_FLIGHT_LOADS.delete(cacheKey);
+      }
+    },
+  };
+}
+
 export function clearLoadedCacheForTests(): void {
   LOADED_CACHE.clear();
+  IN_FLIGHT_LOADS.clear();
+  LATEST_KEY_VERSION.clear();
   loadedBytes = 0;
+  nextLoadVersion += 1;
 }
 
 export function getLoadedCacheStatsForTests(): { readonly count: number; readonly bytes: number } {
@@ -208,12 +278,14 @@ export function useLoadedData(
     if (missing.length === 0) return;
 
     let live = true;
+    const releases: Array<() => void> = [];
     for (const request of missing) {
       const key = dataKey(request);
       const cacheKey = loadedCacheKey(scopeKey, blockScope, key);
-      loaders.data(request.path, request.raw).then(
+      const shared = acquireSharedLoad(cacheKey, () => loaders.data(request.path, request.raw));
+      releases.push(shared.release);
+      shared.promise.then(
         (loaded) => {
-          rememberLoaded(cacheKey, loaded);
           if (!live) return;
           setDataState((previous) => {
             const nextMap = previous.scopeBlockId === scopeBlockId ? new Map(previous.map) : new Map<string, LoadedData>();
@@ -234,6 +306,7 @@ export function useLoadedData(
     }
     return () => {
       live = false;
+      for (const release of releases) release();
     };
   }, [loaders, requestsKey, scopeKey, blockScope, scopeBlockId]);
 
@@ -307,12 +380,14 @@ export function useTextLoader(
             : { ok: false, error: `${path} is not a text file` };
       const cached = readCachedLoaded(key);
       if (cached !== undefined) return toText(cached);
+      const shared = acquireSharedLoad(key, () => loaders.data(path, true));
       try {
-        const loaded = await loaders.data(path, true);
-        rememberLoaded(key, loaded);
+        const loaded = await shared.promise;
         return toText(loaded);
       } catch (cause) {
         return { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
+      } finally {
+        shared.release();
       }
     },
     [loaders, scopeKey, blockScope],

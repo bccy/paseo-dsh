@@ -174,6 +174,14 @@ export interface GenUiServerHandle {
   readonly settings: PluginSettings<typeof genuiSettings.schema>;
   readonly getSettings: () => Promise<GenUiSettingsValues>;
   /**
+   * Dispatch from an existing `agent.turn.before` hook to advance per-agent turn
+   * epochs so any in-flight auto-repair from an older turn immediately aborts.
+   */
+  readonly handleTurnBefore: (
+    event: PluginHookEvents["agent.turn.before"],
+    context: PluginHookContext | PluginHandlerContext,
+  ) => void;
+  /**
    * Dispatch from an existing `agent.turn.after` hook to trigger one-shot repair
    * of broken ```` ```ui ```` blocks in completed top-level agent replies.
    */
@@ -259,6 +267,8 @@ export function contributeGenUiServer(
   };
 
   const repairedTurns = new Map<string, "checking" | "sent">();
+  const turnEpochByAgent = new Map<string, number>();
+  let turnEpochSeq = 0;
 
   const rememberTurnState = (key: string, state: "checking" | "sent"): void => {
     repairedTurns.delete(key);
@@ -282,10 +292,39 @@ export function contributeGenUiServer(
     readonly item: { readonly type: string; readonly text?: string };
   };
 
-  const selectTurnEntries = (entries: readonly TailEntry[], turnId: string): readonly TailEntry[] => {
-    const hasTurnIds = entries.some((entry) => typeof entry.turnId === "string" && entry.turnId.length > 0);
-    if (!hasTurnIds) return entries;
-    return entries.filter((entry) => entry.turnId === turnId);
+  const selectStrictTurnEntries = (entries: readonly TailEntry[], turnId: string): readonly TailEntry[] =>
+    entries.filter((entry) => entry.turnId === turnId);
+
+  const hasRepairMarkerInTail = (entries: readonly TailEntry[], turnId: string): boolean => {
+    for (const entry of entries) {
+      if (
+        entry.item.type === "user_message" &&
+        typeof entry.item.text === "string" &&
+        entry.item.text.startsWith(REPAIR_MARKER) &&
+        (entry.turnId === turnId || entry.turnId == null || entry.turnId === "")
+      ) {
+        return true;
+      }
+    }
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i]!;
+      if (entry.item.type === "user_message") {
+        return typeof entry.item.text === "string" && entry.item.text.startsWith(REPAIR_MARKER);
+      }
+    }
+    return false;
+  };
+
+  const handleTurnBefore: GenUiServerHandle["handleTurnBefore"] = (event, context) => {
+    options.onContext?.(context);
+    const agentId = event?.agent?.id;
+    if (typeof agentId !== "string" || agentId === "") return;
+    turnEpochByAgent.delete(agentId);
+    turnEpochByAgent.set(agentId, ++turnEpochSeq);
+    if (turnEpochByAgent.size > 1000) {
+      const oldest = turnEpochByAgent.keys().next().value;
+      if (oldest !== undefined) turnEpochByAgent.delete(oldest);
+    }
   };
 
   const handleTurnAfter: GenUiServerHandle["handleTurnAfter"] = async (event, context) => {
@@ -296,8 +335,11 @@ export function contributeGenUiServer(
     if (event.agent?.metadata?.[GENUI_SKIP_METADATA_KEY] === true) return;
     if (typeof context?.paseo?.agents?.ref !== "function") return;
 
+    const startEpoch = turnEpochByAgent.get(event.agent.id) ?? 0;
+
     const current = await readSettingsValues();
     if (!current.autoInstructions || !current.autoRepair) return;
+    if ((turnEpochByAgent.get(event.agent.id) ?? 0) !== startEpoch) return;
 
     const agent = context.paseo.agents.ref(event.agent.id);
     const currentSnapshot = typeof agent.current === "function" ? agent.current() : undefined;
@@ -310,22 +352,17 @@ export function contributeGenUiServer(
     try {
       const page = await agent.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
       if (page.error || !Array.isArray(page.entries) || page.entries.length === 0) return;
+      if ((turnEpochByAgent.get(event.agent.id) ?? 0) !== startEpoch) return;
 
-      const entries = selectTurnEntries(page.entries as readonly TailEntry[], turnId);
+      const rawEntries = page.entries as readonly TailEntry[];
+      // Check REPAIR_MARKER before filtering by turnId so an untagged repair prompt still stops loops.
+      if (hasRepairMarkerInTail(rawEntries, turnId)) return;
+
+      // Require confirmed turnId match; never fall back to the whole page when turnIds are missing.
+      const entries = selectStrictTurnEntries(rawEntries, turnId);
       if (entries.length === 0) return;
 
       const items = entries.map((entry) => entry.item);
-      if (
-        items.some(
-          (item) =>
-            item.type === "user_message" &&
-            typeof item.text === "string" &&
-            item.text.startsWith(REPAIR_MARKER),
-        )
-      ) {
-        return;
-      }
-
       const lastUser = items.findLastIndex((item) => item.type === "user_message");
       const reply = items
         .slice(lastUser + 1)
@@ -339,30 +376,26 @@ export function contributeGenUiServer(
       );
       if (request === null) return;
 
-      // Re-verify right before sending so a new user turn started while loading files is never interrupted.
-      const liveSnapshot = typeof agent.current === "function" ? agent.current() : undefined;
-      if (liveSnapshot?.activeTurn || liveSnapshot?.status === "running") return;
+      // Re-verify right before sending: refetch first so Paseo updates `agent.current()`,
+      // then check live status, turn epoch, opt-out metadata, and latest tail turnId.
       const latestPage = await agent.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
       if (latestPage.error || !Array.isArray(latestPage.entries) || latestPage.entries.length === 0) return;
+      if ((turnEpochByAgent.get(event.agent.id) ?? 0) !== startEpoch) return;
+
+      const liveSnapshot = typeof agent.current === "function" ? agent.current() : undefined;
+      if (liveSnapshot?.activeTurn || liveSnapshot?.status === "running") return;
+      if (liveSnapshot?.metadata?.[GENUI_SKIP_METADATA_KEY] === true) return;
+
       const latestEntries = latestPage.entries as readonly TailEntry[];
-      const latestTurnEntries = selectTurnEntries(latestEntries, turnId);
+      if (hasRepairMarkerInTail(latestEntries, turnId)) return;
+      const latestTurnEntries = selectStrictTurnEntries(latestEntries, turnId);
       if (latestTurnEntries.length === 0) return;
       const latestTailTurnId = [...latestEntries]
         .reverse()
         .find((entry) => typeof entry.turnId === "string" && entry.turnId.length > 0)?.turnId;
-      if (latestTailTurnId !== undefined && latestTailTurnId !== turnId) return;
-      if (
-        latestTurnEntries.some(
-          (entry) =>
-            entry.item.type === "user_message" &&
-            typeof entry.item.text === "string" &&
-            entry.item.text.startsWith(REPAIR_MARKER),
-        )
-      ) {
-        return;
-      }
+      if (latestTailTurnId !== turnId) return;
 
-      await agent.send(request);
+      await agent.send(request, { activeTurnBehavior: "queue" });
       rememberTurnState(turnKey, "sent");
     } finally {
       if (repairedTurns.get(turnKey) === "checking") {
@@ -642,6 +675,7 @@ export function contributeGenUiServer(
   return {
     settings,
     getSettings: readSettingsValues,
+    handleTurnBefore,
     handleTurnAfter,
     handlePermissionBefore,
     prepareDshSession,
@@ -650,6 +684,7 @@ export function contributeGenUiServer(
     dispose: () => {
       unsubscribeSettings();
       repairedTurns.clear();
+      turnEpochByAgent.clear();
       for (const cleanup of hookCleanups) cleanup();
     },
   };

@@ -223,6 +223,10 @@ export default function contribute(server: PluginServerContext) {
   const genui = contributeGenUiServer(server, { onContext: capture });
   const cleanups = CAPTURE_HOOKS.map((name) =>
     server.addHook(name, async (event: unknown, context: PluginHandlerContext) => {
+      if (name === "agent.turn.before") {
+        genui.handleTurnBefore(event as PluginHookEvents["agent.turn.before"], context);
+        return;
+      }
       if (name === "agent.turn.after") {
         await genui.handleTurnAfter(event as PluginHookEvents["agent.turn.after"], context);
         return;

@@ -242,8 +242,8 @@ test("P1-1: handleTurnAfter enforces turnId isolation, wholeTurns refetch, dedup
         return {
           current: () => liveSnapshot,
           refresh: async () => ({ agent: liveSnapshot }),
-          send: async (text) => {
-            sent.push({ id, text });
+          send: async (text, opts) => {
+            sent.push({ id, text, opts });
           },
           timeline: {
             refetch: async (opts) => {
@@ -357,6 +357,68 @@ test("P1-1: handleTurnAfter enforces turnId isolation, wholeTurns refetch, dedup
     { paseo },
   );
   assert.equal(sent.length, 1, "must abort repair when a newer turn arrived before send");
+  assert.deepEqual(sent[0].opts, { activeTurnBehavior: "queue" });
+
+  // 7. Timeline entries lacking turnId altogether must be skipped (never fall back to whole page).
+  onRefetch = null;
+  tailEntries = [
+    { item: { type: "user_message", text: "Old turn" } },
+    { item: { type: "assistant_message", text: '```ui\nCard("Broken", [UnknownThing()])\n```' } },
+  ];
+  await handle.handleTurnAfter(
+    { agent: { id: "ag-1", parentAgentId: null, metadata: {} }, turnId: "t-missing-ids", outcome: { kind: "completed" } },
+    { paseo },
+  );
+  assert.equal(sent.length, 1);
+
+  // 8. Untagged REPAIR_MARKER user_message + tagged assistant reply still halts repair loops.
+  tailEntries = [
+    { item: { type: "user_message", text: `${REPAIR_MARKER} fix it` } },
+    { turnId: "t-untagged-repair", item: { type: "assistant_message", text: '```ui\nCard("Still bad", [UnknownThing()])\n```' } },
+  ];
+  await handle.handleTurnAfter(
+    { agent: { id: "ag-1", parentAgentId: null, metadata: {} }, turnId: "t-untagged-repair", outcome: { kind: "completed" } },
+    { paseo },
+  );
+  assert.equal(sent.length, 1);
+
+  // 9. Second refetch updates agent.current() to running (while timeline still shows old turn): must abort.
+  let refetchStep = 0;
+  liveSnapshot = { cwd: workDir, status: "idle", activeTurn: null, metadata: {} };
+  tailEntries = [
+    { turnId: "t-refetch-race", item: { type: "user_message", text: "Render" } },
+    { turnId: "t-refetch-race", item: { type: "assistant_message", text: '```ui\nCard("Bad", [UnknownThing()])\n```' } },
+  ];
+  onRefetch = async () => {
+    refetchStep += 1;
+    if (refetchStep === 2) {
+      liveSnapshot = { cwd: workDir, status: "running", activeTurn: { id: "t-user-next" }, metadata: {} };
+    }
+  };
+  await handle.handleTurnAfter(
+    { agent: { id: "ag-1", parentAgentId: null, metadata: {} }, turnId: "t-refetch-race", outcome: { kind: "completed" } },
+    { paseo },
+  );
+  assert.equal(sent.length, 1, "must re-check agent.current() AFTER second refetch");
+
+  // 10. handleTurnBefore advancing epoch during check aborts repair even if snapshot still looks idle.
+  liveSnapshot = { cwd: workDir, status: "idle", activeTurn: null, metadata: {} };
+  tailEntries = [
+    { turnId: "t-epoch-race", item: { type: "user_message", text: "Render" } },
+    { turnId: "t-epoch-race", item: { type: "assistant_message", text: '```ui\nCard("Bad", [UnknownThing()])\n```' } },
+  ];
+  let epochTriggered = false;
+  onRefetch = async () => {
+    if (!epochTriggered) {
+      epochTriggered = true;
+      handle.handleTurnBefore({ agent: { id: "ag-1" }, turnId: "t-epoch-next" }, { paseo });
+    }
+  };
+  await handle.handleTurnAfter(
+    { agent: { id: "ag-1", parentAgentId: null, metadata: {} }, turnId: "t-epoch-race", outcome: { kind: "completed" } },
+    { paseo },
+  );
+  assert.equal(sent.length, 1, "handleTurnBefore must invalidate in-flight repair check");
 });
 
 test("P2-2: applyAgentCreate tags opt-out metadata, injects non-DSH/non-AGY providers, and applySessionOpen respects skip", async (t) => {
@@ -541,6 +603,54 @@ test("P1-2: loaders cache isolates by blockKey, enforces 16 MiB LRU budget, and 
   rt.render("mem-big", { type: Probe, props: { scope: { agentId: "ag-mem" }, program: prog, blockKey: "blk-huge" } });
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(loadersMod.getLoadedCacheStatsForTests().count, 2, "oversized single entry must not evict cache");
+
+  // Same-key out-of-order cancellation (streaming 1 Load -> 2 Loads on same blockKey) must NEVER poison cache.
+  loadersMod.clearLoadedCacheForTests();
+  const progOne = compile('Card("S", [Logs(Load("a.txt"))])').program;
+  const progTwo = compile('Card("S", [Logs(Load("a.txt")), Logs(Load("b.txt"))])').program;
+  const keyA = dataKey(collectLoads(progOne)[0]);
+  const deferredByPath = new Map();
+  let aCalls = 0;
+  rpcImpl = ({ path: p }) => {
+    if (p === "a.txt") aCalls += 1;
+    return new Promise((resolve) => {
+      const list = deferredByPath.get(p) ?? [];
+      list.push(resolve);
+      deferredByPath.set(p, list);
+    });
+  };
+  rt.render("stream-same-key", { type: Probe, props: { scope: { agentId: "ag-s" }, program: progOne, blockKey: "blk-s" } });
+  assert.equal(aCalls, 1);
+  // Effect cleans up (canceling first in-flight A) and re-runs with A + B.
+  rt.render("stream-same-key", { type: Probe, props: { scope: { agentId: "ag-s" }, program: progTwo, blockKey: "blk-s" } });
+  assert.equal(aCalls, 2);
+  // Second A resolves first with v2, then stale cancelled first A resolves later with v1.
+  deferredByPath.get("a.txt")[1]({ ok: true, value: "v2-fresh" });
+  deferredByPath.get("b.txt")[0]({ ok: true, value: "b-data" });
+  await new Promise((r) => setTimeout(r, 10));
+  deferredByPath.get("a.txt")[0]({ ok: true, value: "v1-stale" });
+  await new Promise((r) => setTimeout(r, 10));
+  rt.render("stream-same-key", { type: Probe, props: { scope: { agentId: "ag-s" }, program: progTwo, blockKey: "blk-s" } });
+  assert.equal(observed.get(keyA)?.value, "v2-fresh");
+  // Remounting a fresh component with the same blockKey must read v2-fresh from shared cache (NOT v1-stale!).
+  rt.render("stream-remount", { type: Probe, props: { scope: { agentId: "ag-s" }, program: progOne, blockKey: "blk-s" } });
+  assert.equal(observed.get(keyA)?.value, "v2-fresh");
+
+  // Concurrent subscribers for the same cache key share ONE in-flight RPC.
+  loadersMod.clearLoadedCacheForTests();
+  let sharedCalls = 0;
+  let releaseShared = null;
+  rpcImpl = () => {
+    sharedCalls += 1;
+    return new Promise((resolve) => {
+      releaseShared = () => resolve({ ok: true, value: "shared-ok" });
+    });
+  };
+  rt.render("shared-1", { type: Probe, props: { scope: { agentId: "ag-sh" }, program: progOne, blockKey: "blk-sh" } });
+  rt.render("shared-2", { type: Probe, props: { scope: { agentId: "ag-sh" }, program: progOne, blockKey: "blk-sh" } });
+  assert.equal(sharedCalls, 1, "concurrent same-key subscribers must share a single in-flight RPC");
+  releaseShared?.();
+  await new Promise((r) => setTimeout(r, 10));
 
   loadersMod.clearLoadedCacheForTests();
   delete require.cache[loadersPath];
@@ -970,4 +1080,165 @@ test("Single entry point: contributeGenUiClient does not register duplicate sett
   assert.deepEqual(registered.screens, ["genui-gallery"]);
   assert.deepEqual(registered.panels, ["genui-gallery"]);
   assert.ok(registered.commands.includes("genui-open-settings"));
+});
+
+test("P1-1: GenUiSettingsContent never loops on fresh useSettings objects and handles early revision & failed saves", async () => {
+  const rt = createMiniReactRuntime();
+  const originalLoad = Module._load;
+  const settingsPath = require.resolve("../client/genui/settings.tsx");
+  delete require.cache[settingsPath];
+
+  let renderCount = 0;
+  let hostValues = {
+    autoInstructions: true,
+    autoRepair: true,
+    webLookups: true,
+    extraFolders: "",
+    sidebarItem: false,
+  };
+  let hostRevision = "rev-1";
+  let saveError = null;
+  const saveCalls = [];
+  let saveImpl = async (nextValues, rev) => {
+    saveCalls.push({ nextValues, rev });
+    return true;
+  };
+
+  const capturedSwitches = new Map();
+  Module._load = function load(id, parent, isMain) {
+    if (id === "react") {
+      return {
+        default: rt.react,
+        ...rt.react,
+      };
+    }
+    if (id === "react/jsx-runtime") {
+      return {
+        jsx: (type, props, key) => ({ type, props: props ?? {}, key }),
+        jsxs: (type, props, key) => ({ type, props: props ?? {}, key }),
+        Fragment: "Fragment",
+      };
+    }
+    if (id === "react-native") {
+      return { Text: "Text", View: "View" };
+    }
+    if (id === "@getpaseo/plugin/client") {
+      return {
+        // Mirror Paseo host's useSettings(): returns a brand-new wrapper object on EVERY render!
+        useSettings: () => {
+          renderCount += 1;
+          if (renderCount > 25) {
+            throw new Error(`Maximum update depth exceeded (renders=${renderCount})`);
+          }
+          return {
+            status: "ready",
+            values: { ...hostValues },
+            revision: hostRevision,
+            saving: false,
+            saveError,
+            save: (nextValues, rev) => saveImpl(nextValues, rev),
+            reset: async () => true,
+            reload: async () => {},
+          };
+        },
+      };
+    }
+    if (id === "@getpaseo/plugin/client/ui") {
+      return {
+        SettingsSection: ({ children }) => ({ type: "SettingsSection", props: { children } }),
+        SettingsCard: ({ children }) => ({ type: "SettingsCard", props: { children } }),
+        SettingsInput: () => ({ type: "SettingsInput", props: {} }),
+        SettingsAction: () => ({ type: "SettingsAction", props: {} }),
+        SettingsSwitch: (props) => {
+          capturedSwitches.set(props.label, props);
+          return { type: "SettingsSwitch", props };
+        },
+      };
+    }
+    if (id === "../use-locale") {
+      return { useCurrentLocale: () => "zh-CN" };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let GenUiSettingsContent;
+  let getGenUiSettingsCopy;
+  try {
+    ({ GenUiSettingsContent, getGenUiSettingsCopy } = require(settingsPath));
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  const copy = getGenUiSettingsCopy("zh-CN");
+  const theme = {
+    colors: {
+      foregroundMuted: "#999",
+      statusDanger: "#f44",
+    },
+  };
+
+  // 1. Idle mount with fresh useSettings() object every render must settle in <= 2 renders (no loop).
+  renderCount = 0;
+  rt.render("settings-idle", { type: GenUiSettingsContent, props: { theme } });
+  assert.ok(renderCount <= 2, `expected <= 2 idle renders, got ${renderCount}`);
+
+  // 2. Early revision arrival BEFORE save() resolves + queued second toggle still flushes cleanly.
+  let resolveFirstSave = null;
+  saveImpl = (nextValues, rev) => {
+    saveCalls.push({ nextValues, rev });
+    if (saveCalls.length === 1) {
+      return new Promise((resolve) => {
+        resolveFirstSave = resolve;
+      });
+    }
+    hostValues = { ...nextValues };
+    hostRevision = `rev-${saveCalls.length + 1}`;
+    return Promise.resolve(true);
+  };
+
+  capturedSwitches.get(copy.autoInstructionsLabel).onValueChange(false);
+  rt.render("settings-idle", { type: GenUiSettingsContent, props: { theme } });
+  assert.equal(saveCalls.length, 1);
+  assert.equal(saveCalls[0].nextValues.autoInstructions, false);
+  assert.equal(saveCalls[0].rev, "rev-1");
+
+  // Second toggle arrives while first save is in flight; host revision ALSO arrives before first Promise resolves!
+  capturedSwitches.get(copy.autoRepairLabel).onValueChange(false);
+  hostValues = { ...hostValues, autoInstructions: false };
+  hostRevision = "rev-2";
+  rt.render("settings-idle", { type: GenUiSettingsContent, props: { theme } });
+  assert.equal(saveCalls.length, 1, "still serialized behind first in-flight save");
+
+  // First save resolves; finally must flush the queued second toggle against rev-2!
+  resolveFirstSave(true);
+  await new Promise((r) => setTimeout(r, 15));
+  rt.render("settings-idle", { type: GenUiSettingsContent, props: { theme } });
+  assert.equal(saveCalls.length, 2, "queued second toggle must flush after early revision + first save settle");
+  assert.equal(saveCalls[1].rev, "rev-2");
+  assert.equal(saveCalls[1].nextValues.autoInstructions, false);
+  assert.equal(saveCalls[1].nextValues.autoRepair, false);
+
+  // 3. Failed first save must NOT drop a subsequent edit queued while the first save was in flight.
+  saveCalls.length = 0;
+  let resolveFailSave = null;
+  saveImpl = (nextValues, rev) => {
+    saveCalls.push({ nextValues, rev });
+    if (saveCalls.length === 1) {
+      return new Promise((resolve) => {
+        resolveFailSave = resolve;
+      });
+    }
+    hostValues = { ...nextValues };
+    hostRevision = "rev-after-retry";
+    return Promise.resolve(true);
+  };
+  capturedSwitches.get(copy.webLookupsLabel).onValueChange(false);
+  capturedSwitches.get(copy.autoRepairLabel).onValueChange(true);
+  resolveFailSave(false);
+  await new Promise((r) => setTimeout(r, 15));
+  rt.render("settings-idle", { type: GenUiSettingsContent, props: { theme } });
+  assert.equal(saveCalls.length, 2, "queued edit must still run after an earlier save returns false");
+  assert.equal(saveCalls[1].nextValues.autoRepair, true);
+
+  delete require.cache[settingsPath];
 });

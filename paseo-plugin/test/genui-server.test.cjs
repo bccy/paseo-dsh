@@ -182,6 +182,7 @@ test("handlePermissionBefore auto-allows only render_ui and handleTurnAfter perf
 
   const allowed = [];
   const sent = [];
+  let currentTurnId = "t-1";
   let timelineItems = [
     { type: "user_message", text: "Show a card" },
     { type: "assistant_message", text: "Here:\n\n```ui\nCard(\"Broken\", [UnknownWidget()])\n```" },
@@ -194,10 +195,10 @@ test("handlePermissionBefore auto-allows only render_ui and handleTurnAfter perf
           current: () => ({ cwd: os.tmpdir() }),
           refresh: async () => ({ agent: { cwd: os.tmpdir() } }),
           respondToPermission: async (req) => allowed.push({ id, ...req }),
-          send: async (text) => sent.push({ id, text }),
+          send: async (text, opts) => sent.push({ id, text, opts }),
           timeline: {
             refetch: async () => ({
-              entries: timelineItems.map((item) => ({ item })),
+              entries: timelineItems.map((item) => ({ turnId: currentTurnId, item })),
             }),
             append: async () => {},
           },
@@ -218,15 +219,17 @@ test("handlePermissionBefore auto-allows only render_ui and handleTurnAfter perf
     { id: "ag-1", requestId: "perm-1", response: { behavior: "allow" } },
   ]);
 
-  // First failure triggers one repair request
+  // First failure triggers one repair request with queue behavior
   await handle.handleTurnAfter(
     { agent: { id: "ag-1", parentAgentId: null }, turnId: "t-1", outcome: { kind: "completed" } },
     { paseo },
   );
   assert.equal(sent.length, 1);
   assert.ok(sent[0].text.startsWith(REPAIR_MARKER));
+  assert.deepEqual(sent[0].opts, { activeTurnBehavior: "queue" });
 
   // Second turn whose last user message already starts with REPAIR_MARKER must not loop
+  currentTurnId = "t-2";
   timelineItems = [
     { type: "user_message", text: `${REPAIR_MARKER} fix please` },
     { type: "assistant_message", text: "```ui\nCard(\"Still broken\", [UnknownWidget()])\n```" },
