@@ -286,6 +286,7 @@ export interface ConsoleText {
     usage: string;
     antigravity: string;
     plugins: string;
+    genui: string;
     settings: string;
   };
   /** Concise install guidance shown on Settings when neither DSH nor Antigravity CLI is detected. */
@@ -1793,6 +1794,7 @@ const TEXT: Record<Locale, UiText> = {
         usage: "Usage",
         antigravity: "Accounts",
         plugins: "Plugins",
+        genui: "GenUI",
         settings: "Settings",
       },
       setup: {
@@ -2637,6 +2639,7 @@ const TEXT: Record<Locale, UiText> = {
         usage: "用量",
         antigravity: "账号",
         plugins: "插件",
+        genui: "GenUI",
         settings: "设置",
       },
       setup: {

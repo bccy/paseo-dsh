@@ -108,6 +108,7 @@ test("contributeGenUiServer never registers agent.open.before, agent.create.befo
       "genui.project_environments",
       "genui.project_environment",
       "genui.append_demo",
+      "genui.instructions",
     ];
     for (const name of expectedRpcs) {
       assert.equal(fake.handlers.has(name), true, `missing RPC handler: ${name}`);

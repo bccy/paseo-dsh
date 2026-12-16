@@ -21,10 +21,13 @@ import type {
   PluginHandlerContext,
   PluginHookContext,
   PluginHookEvents,
+  PluginHookRequests,
   PluginServerContext,
   PluginSessionOpenRequest,
   PluginSettings,
 } from "@getpaseo/plugin/server";
+import { isAntigravityProvider } from "../../shared/antigravity/contracts";
+import { PROVIDER_ID } from "../../shared/provider";
 import { checkSpec, renderReplyMarkdown, repairRequest, REPAIR_MARKER } from "../../shared/genui/fallback";
 import { buildFullInstructions, GENUI_MARKER } from "../../shared/genui/instructions";
 import { parsePullRequestTarget } from "../../shared/genui/core/project";
@@ -36,6 +39,7 @@ import {
   galleryGetRpc,
   galleryImageRpc,
   galleryListRpc,
+  genuiInstructionsRpc,
   loadAudioRpc,
   loadDataRpc,
   loadImageRpc,
@@ -101,8 +105,12 @@ const RENDER_UI_PERMISSION_RE = /^(mcp__paseo__|paseo\.)render_ui$/;
 
 /** Put this in an agent's system prompt to keep the GenUI instructions out of it. */
 export const GENUI_OFF_MARKER = "[paseo-plugin-genui:off]";
+/** Metadata key persisted on opted-out agents so session-open and turn-after hooks honor it. */
+export const GENUI_SKIP_METADATA_KEY = "dsh-paseo.genui.skip";
 /** paseo-bots opens every bot chat's system prompt with this line (shared/bot.ts promptSections). */
 export const PASEO_BOTS_PERSONA = /^You are .+, a personal bot running inside Paseo\./;
+
+const MAX_REPAIRED_TURNS = 500;
 
 export function isRenderUiPermissionName(name: string): boolean {
   return RENDER_UI_PERMISSION_RE.test(name);
@@ -188,6 +196,16 @@ export interface GenUiServerHandle {
    */
   readonly prepareDshSession: (input: DshGenUiSessionInput) => Promise<DshGenUiSessionPrepared>;
   /**
+   * Optional transformer invoked inside the existing `agent.create.before` hook:
+   * - Persists `dsh-paseo.genui.skip: true` on agents opted out via `GENUI_OFF_MARKER` or
+   *   `PASEO_BOTS_PERSONA` (so `applySessionOpen` and `handleTurnAfter` honor opt-out too).
+   * - Appends GenUI instructions to non-DSH, non-Antigravity providers (e.g. Codex, Claude)
+   *   when `autoInstructions` is enabled, without registering any new lifecycle hook.
+   */
+  readonly applyAgentCreate: (
+    request: PluginHookRequests["agent.create.before"],
+  ) => Promise<PluginHookRequests["agent.create.before"] | undefined>;
+  /**
    * Optional helper for an ALREADY-gated `agent.open.before` hook (such as Antigravity's
    * conditional hook): injects `BB_THREAD_STORAGE` / `PASEO_THREAD_STORAGE`,
    * `appendSystemPrompt` (when supported by `request.capabilities`), and `renderUiTool`
@@ -240,31 +258,117 @@ export function contributeGenUiServer(
     return found.ok ? found.image : null;
   };
 
+  const repairedTurns = new Map<string, "checking" | "sent">();
+
+  const rememberTurnState = (key: string, state: "checking" | "sent"): void => {
+    repairedTurns.delete(key);
+    repairedTurns.set(key, state);
+    if (repairedTurns.size > MAX_REPAIRED_TURNS) {
+      for (const [candidate, status] of repairedTurns.entries()) {
+        if (status !== "checking") {
+          repairedTurns.delete(candidate);
+          break;
+        }
+      }
+      if (repairedTurns.size > MAX_REPAIRED_TURNS) {
+        const oldest = repairedTurns.keys().next().value;
+        if (oldest !== undefined) repairedTurns.delete(oldest);
+      }
+    }
+  };
+
+  type TailEntry = {
+    readonly turnId?: string | null;
+    readonly item: { readonly type: string; readonly text?: string };
+  };
+
+  const selectTurnEntries = (entries: readonly TailEntry[], turnId: string): readonly TailEntry[] => {
+    const hasTurnIds = entries.some((entry) => typeof entry.turnId === "string" && entry.turnId.length > 0);
+    if (!hasTurnIds) return entries;
+    return entries.filter((entry) => entry.turnId === turnId);
+  };
+
   const handleTurnAfter: GenUiServerHandle["handleTurnAfter"] = async (event, context) => {
     options.onContext?.(context);
     if (!event?.outcome || event.outcome.kind !== "completed" || event.agent?.parentAgentId) return;
+    const turnId = typeof event.turnId === "string" ? event.turnId.trim() : "";
+    if (turnId === "") return;
+    if (event.agent?.metadata?.[GENUI_SKIP_METADATA_KEY] === true) return;
     if (typeof context?.paseo?.agents?.ref !== "function") return;
+
     const current = await readSettingsValues();
     if (!current.autoInstructions || !current.autoRepair) return;
+
     const agent = context.paseo.agents.ref(event.agent.id);
-    const page = await agent.timeline.refetch({ direction: "tail", limit: 40 });
-    if (page.error) return;
-    const items = page.entries.map((entry) => entry.item);
-    const lastUser = items.findLastIndex((item) => item.type === "user_message");
-    if (
-      lastUser >= 0 &&
-      items[lastUser]?.type === "user_message" &&
-      items[lastUser].text.startsWith(REPAIR_MARKER)
-    ) {
-      return;
+    const currentSnapshot = typeof agent.current === "function" ? agent.current() : undefined;
+    if (currentSnapshot?.metadata?.[GENUI_SKIP_METADATA_KEY] === true) return;
+
+    const turnKey = `${event.agent.id}:${turnId}`;
+    if (repairedTurns.has(turnKey)) return;
+    rememberTurnState(turnKey, "checking");
+
+    try {
+      const page = await agent.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+      if (page.error || !Array.isArray(page.entries) || page.entries.length === 0) return;
+
+      const entries = selectTurnEntries(page.entries as readonly TailEntry[], turnId);
+      if (entries.length === 0) return;
+
+      const items = entries.map((entry) => entry.item);
+      if (
+        items.some(
+          (item) =>
+            item.type === "user_message" &&
+            typeof item.text === "string" &&
+            item.text.startsWith(REPAIR_MARKER),
+        )
+      ) {
+        return;
+      }
+
+      const lastUser = items.findLastIndex((item) => item.type === "user_message");
+      const reply = items
+        .slice(lastUser + 1)
+        .flatMap((item) =>
+          item.type === "assistant_message" && typeof item.text === "string" ? [item.text] : [],
+        );
+      if (reply.length === 0) return;
+
+      const request = await repairRequest(reply, (req) =>
+        loadAgentFile(context.paseo, event.agent.id, req.path, req),
+      );
+      if (request === null) return;
+
+      // Re-verify right before sending so a new user turn started while loading files is never interrupted.
+      const liveSnapshot = typeof agent.current === "function" ? agent.current() : undefined;
+      if (liveSnapshot?.activeTurn || liveSnapshot?.status === "running") return;
+      const latestPage = await agent.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+      if (latestPage.error || !Array.isArray(latestPage.entries) || latestPage.entries.length === 0) return;
+      const latestEntries = latestPage.entries as readonly TailEntry[];
+      const latestTurnEntries = selectTurnEntries(latestEntries, turnId);
+      if (latestTurnEntries.length === 0) return;
+      const latestTailTurnId = [...latestEntries]
+        .reverse()
+        .find((entry) => typeof entry.turnId === "string" && entry.turnId.length > 0)?.turnId;
+      if (latestTailTurnId !== undefined && latestTailTurnId !== turnId) return;
+      if (
+        latestTurnEntries.some(
+          (entry) =>
+            entry.item.type === "user_message" &&
+            typeof entry.item.text === "string" &&
+            entry.item.text.startsWith(REPAIR_MARKER),
+        )
+      ) {
+        return;
+      }
+
+      await agent.send(request);
+      rememberTurnState(turnKey, "sent");
+    } finally {
+      if (repairedTurns.get(turnKey) === "checking") {
+        repairedTurns.delete(turnKey);
+      }
     }
-    const reply = items
-      .slice(lastUser + 1)
-      .flatMap((item) => (item.type === "assistant_message" ? [item.text] : []));
-    const request = await repairRequest(reply, (req) =>
-      loadAgentFile(context.paseo, event.agent.id, req.path, req),
-    );
-    if (request !== null) await agent.send(request);
   };
 
   const handlePermissionBefore: GenUiServerHandle["handlePermissionBefore"] = async (event, context) => {
@@ -292,6 +396,41 @@ export function contributeGenUiServer(
     return { systemPrompt, env, storageDir };
   };
 
+  const applyAgentCreate: GenUiServerHandle["applyAgentCreate"] = async (request) => {
+    const metadata = request.metadata ?? {};
+    const skip =
+      metadata[GENUI_SKIP_METADATA_KEY] === true ||
+      shouldSkipGenUiInstructions(request.config.systemPrompt);
+    if (skip) {
+      if (metadata[GENUI_SKIP_METADATA_KEY] === true) return undefined;
+      return {
+        ...request,
+        metadata: {
+          ...metadata,
+          [GENUI_SKIP_METADATA_KEY]: true,
+        },
+      };
+    }
+
+    // DSH uses `prepareDshSession` and Antigravity uses `applySessionOpen` so both keep
+    // dynamic settings reactivity and avoid double injection. Other providers (e.g. Codex,
+    // Claude) receive GenUI instructions at agent creation without adding any `open.before` hook.
+    if (request.config.provider === PROVIDER_ID || isAntigravityProvider(request.config.provider)) {
+      return undefined;
+    }
+
+    const current = await readSettingsValues();
+    const nextPrompt = appendGenUiInstructionsToPrompt(request.config.systemPrompt, current);
+    if (nextPrompt === request.config.systemPrompt) return undefined;
+    return {
+      ...request,
+      config: {
+        ...request.config,
+        systemPrompt: nextPrompt,
+      },
+    };
+  };
+
   const applySessionOpen: GenUiServerHandle["applySessionOpen"] = async (request) => {
     const current = await readSettingsValues();
     const requestEnv = request.env ?? {};
@@ -304,6 +443,7 @@ export function contributeGenUiServer(
         ? (request as { systemPrompt?: string }).systemPrompt
         : undefined;
     const optOutPrompt =
+      request.metadata?.[GENUI_SKIP_METADATA_KEY] === true ||
       shouldSkipGenUiInstructions(baseSystemPrompt) ||
       existingPrompt.some((part) => shouldSkipGenUiInstructions(part));
     const alreadyHasPrompt = existingPrompt.some((part) => part.includes(GENUI_MARKER));
@@ -491,15 +631,25 @@ export function contributeGenUiServer(
     return { appended: true, name };
   });
 
+  server.handle(genuiInstructionsRpc, async (_input, ctx) => {
+    options.onContext?.(ctx);
+    const current = await readSettingsValues();
+    return {
+      instructions: buildFullInstructions(current.webLookups, parseFolders(current.extraFolders)),
+    };
+  });
+
   return {
     settings,
     getSettings: readSettingsValues,
     handleTurnAfter,
     handlePermissionBefore,
     prepareDshSession,
+    applyAgentCreate,
     applySessionOpen,
     dispose: () => {
       unsubscribeSettings();
+      repairedTurns.clear();
       for (const cleanup of hookCleanups) cleanup();
     },
   };

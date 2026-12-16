@@ -235,6 +235,12 @@ export const appendDemoRpc = defineRpc({
   output: z.object({ appended: z.boolean(), name: z.string() }),
 });
 
+export const genuiInstructionsRpc = defineRpc({
+  name: "genui.instructions",
+  input: z.object({}),
+  output: z.object({ instructions: z.string() }),
+});
+
 export const genuiBlockDataSchema = z.object({
   language: z.enum(["ui", "app"]),
   code: z.string(),

@@ -526,6 +526,7 @@ export function SegmentedControl<T extends string>({
     ? tint(colors.accent!, 0.42)
     : tint(colors.foreground, inlineCompact ? 0.1 : 0.14);
   const compactSegment = inlineCompact || (fullWidth && (size === "sm" || options.length >= 4));
+  const denseSegment = fullWidth && options.length >= 5;
 
   return (
     <View
@@ -562,14 +563,16 @@ export function SegmentedControl<T extends string>({
               ...(fullWidth ? { flex: 1, minWidth: 0 } : { flexShrink: 0 }),
               paddingHorizontal: inlineCompact
                 ? space.sm
-                : compactSegment
-                  ? space.xs + 2
-                  : space.md,
+                : denseSegment
+                  ? space.xs
+                  : compactSegment
+                    ? space.xs + 2
+                    : space.md,
               height,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "center",
-              gap: compactSegment ? 4 : space.xs + 1,
+              gap: denseSegment ? 3 : compactSegment ? 4 : space.xs + 1,
               borderRadius: size === "md" ? radius.md : radius.sm,
               backgroundColor: selected
                 ? activeBg
@@ -581,7 +584,7 @@ export function SegmentedControl<T extends string>({
               opacity: disabled ? 0.45 : 1,
             })}
           >
-            {renderIcon(option.icon, compactSegment ? 13 : 14, iconInk)}
+            {renderIcon(option.icon, denseSegment ? 12 : compactSegment ? 13 : 14, iconInk)}
             <Text
               numberOfLines={1}
               style={{

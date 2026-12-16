@@ -38,15 +38,17 @@ import { ConsoleUsageTab } from "./console-usage";
 import { DEEPSEEK_MARK_SVG } from "./deepseek-mark-svg";
 import { PluginsBoundary, PluginsFailedCard, formatBoundaryError, report } from "./dsh-plugins-guard";
 import { DshPluginsContent } from "./dsh-plugins-page";
+import { GENUI_GALLERY_SCREEN_ID } from "../shared/genui/settings";
+import { GenUiSettingsContent } from "./genui/settings";
 import type { Locale } from "./locale";
 import { useCurrentLocale, useLocaleText } from "./use-locale";
 
 /** Screen and sidebar contribution id for the unified Console. */
 export const CONSOLE_SCREEN_ID = "dsh-console";
 
-export type ConsoleTabId = "usage" | "antigravity" | "plugins" | "settings";
+export type ConsoleTabId = "usage" | "antigravity" | "plugins" | "genui" | "settings";
 
-const VALID_TABS = new Set<string>(["usage", "antigravity", "plugins", "settings"]);
+const VALID_TABS = new Set<string>(["usage", "antigravity", "plugins", "genui", "settings"]);
 
 /** Parse a route param or external tab hint into a valid `ConsoleTabId`. */
 export function parseConsoleTab(value: unknown): ConsoleTabId | undefined {
@@ -58,8 +60,8 @@ export function parseConsoleTab(value: unknown): ConsoleTabId | undefined {
  * Compute visible console tabs from detected host capabilities.
  *
  * When `capabilities` is still loading (`undefined`), defaults safely to the
- * DSH baseline (`usage`, `plugins`, `settings`) so the console never flashes
- * broken Antigravity UI before host detection resolves.
+ * DSH baseline (`usage`, `plugins`, `genui`, `settings`) so the console never
+ * flashes broken Antigravity UI before host detection resolves.
  */
 export function visibleConsoleTabs(capabilities?: CapabilitiesSnapshot): ConsoleTabId[] {
   const dshVisible = capabilities ? capabilities.dshVisible : true;
@@ -68,6 +70,7 @@ export function visibleConsoleTabs(capabilities?: CapabilitiesSnapshot): Console
   if (dshVisible || antigravityVisible) tabs.push("usage");
   if (antigravityVisible) tabs.push("antigravity");
   if (dshVisible) tabs.push("plugins");
+  tabs.push("genui");
   tabs.push("settings");
   return tabs;
 }
@@ -75,7 +78,8 @@ export function visibleConsoleTabs(capabilities?: CapabilitiesSnapshot): Console
 /** Default console tab for a given host capability snapshot. */
 export function defaultConsoleTab(capabilities?: CapabilitiesSnapshot): ConsoleTabId {
   const tabs = visibleConsoleTabs(capabilities);
-  return tabs[0] ?? "settings";
+  if (tabs.includes("usage")) return "usage";
+  return "settings";
 }
 
 interface PendingTabRequest {
@@ -187,6 +191,8 @@ export interface DshConsoleScreenProps
   readonly renderAntigravity?: (context: ConsoleTabRenderContext) => ReactNode;
   /** Drop-in slot for `DshPluginsContent`. */
   readonly renderPlugins?: (context: ConsoleTabRenderContext) => ReactNode;
+  /** Drop-in slot for GenUI settings tab. */
+  readonly renderGenUi?: (context: ConsoleTabRenderContext) => ReactNode;
   /** Dual-currency & pricing modal integration props forwarded to Settings tab. */
   readonly pricing?: PricingPreferencesSlot;
 }
@@ -249,12 +255,14 @@ function DshConsoleBody({
   host,
   layout,
   navigation,
+  openScreen,
   params,
   initialTab,
   subscribeTabRequests = true,
   renderUsage,
   renderAntigravity,
   renderPlugins,
+  renderGenUi,
   environment,
   renderEnvironment,
   pricing,
@@ -449,6 +457,7 @@ function DshConsoleBody({
     { value: "usage", label: copy.tabs.usage, icon: "Activity" },
     { value: "antigravity", label: copy.tabs.antigravity, icon: "Sparkles" },
     { value: "plugins", label: copy.tabs.plugins, icon: "Puzzle" },
+    { value: "genui", label: copy.tabs.genui, icon: "LayoutGrid" },
     { value: "settings", label: copy.tabs.settings, icon: "Wrench" },
   ];
   const tabOptions = allTabOptions.filter((option) => visibleTabs.includes(option.value));
@@ -600,6 +609,19 @@ function DshConsoleBody({
                 host={host}
                 layout={layout}
                 embedded
+              />
+            )
+          ) : effectiveTab === "genui" ? (
+            renderGenUi ? (
+              renderGenUi(tabContext)
+            ) : (
+              <GenUiSettingsContent
+                theme={theme}
+                onOpenGallery={
+                  openScreen
+                    ? () => openScreen({ screenId: GENUI_GALLERY_SCREEN_ID })
+                    : undefined
+                }
               />
             )
           ) : (

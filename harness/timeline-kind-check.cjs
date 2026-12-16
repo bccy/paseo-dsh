@@ -112,6 +112,7 @@ function readKinds(source) {
         }
         if (name === './queue-pill') return { registerQueuePills: () => noop };
         if (name === './settings') return { GenUiSettingsScreen: () => null };
+        if (name === '../console-screen') return { CONSOLE_SCREEN_ID: 'dsh-console', requestConsoleTab: noop };
         return createRequire(file)(name);
       };
       return evaluate(fs.readFileSync(file, 'utf8'), file, requireGenUi);

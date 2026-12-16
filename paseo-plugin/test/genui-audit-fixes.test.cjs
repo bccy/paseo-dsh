@@ -1,0 +1,906 @@
+"use strict";
+
+require("./register-typescript.cjs");
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const Module = require("node:module");
+const os = require("node:os");
+const path = require("node:path");
+
+const {
+  GENUI_OFF_MARKER,
+  GENUI_SKIP_METADATA_KEY,
+  contributeGenUiServer,
+} = require("../server/genui/index.ts");
+const { GENUI_MARKER } = require("../shared/genui/instructions.ts");
+const { REPAIR_MARKER } = require("../shared/genui/fallback.ts");
+const { isRenderUiToolName } = require("../client/tool-call-data.ts");
+const { collectLoads, compile, dataKey } = require("../shared/genui/core/index.ts");
+
+function createFakeServer(initialSettings) {
+  const hooks = [];
+  const handlers = new Map();
+  let currentSettings = {
+    autoInstructions: true,
+    autoRepair: true,
+    webLookups: true,
+    extraFolders: "",
+    sidebarItem: true,
+    ...initialSettings,
+  };
+  const listeners = new Set();
+
+  const server = {
+    registerSettings() {
+      return {
+        read: async () => ({ status: "ready", revision: "1", values: currentSettings }),
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      };
+    },
+    addHook(name, handler) {
+      const entry = { name, handler };
+      hooks.push(entry);
+      return () => {
+        const idx = hooks.indexOf(entry);
+        if (idx >= 0) hooks.splice(idx, 1);
+      };
+    },
+    handle(contract, handler) {
+      handlers.set(contract.name, handler);
+    },
+  };
+
+  return {
+    server,
+    hooks,
+    handlers,
+    setSettings(next) {
+      currentSettings = { ...currentSettings, ...next };
+      for (const listener of listeners) {
+        listener({ status: "ready", revision: "2", values: currentSettings });
+      }
+    },
+  };
+}
+
+function createMiniReactRuntime() {
+  const fibers = new Map();
+  let currentId = null;
+  let hookIdx = 0;
+  let pendingEffects = [];
+  let dirty = false;
+
+  function getFiber(id) {
+    let f = fibers.get(id);
+    if (!f) {
+      f = { states: [], refs: [], memos: [], effects: [], cleanups: [] };
+      fibers.set(id, f);
+    }
+    return f;
+  }
+
+  const sameDeps = (a, b) =>
+    Array.isArray(a) &&
+    Array.isArray(b) &&
+    a.length === b.length &&
+    a.every((v, i) => Object.is(v, b[i]));
+
+  const react = {
+    Fragment: "Fragment",
+    createContext(defaultValue) {
+      return { _currentValue: defaultValue, Provider: ({ children }) => children };
+    },
+    useContext(ctx) {
+      return ctx._currentValue;
+    },
+    createElement(type, props, ...children) {
+      const merged = props ? { ...props } : {};
+      if (children.length === 1) merged.children = children[0];
+      else if (children.length > 1) merged.children = children;
+      return { type, props: merged };
+    },
+    useState(init) {
+      const f = getFiber(currentId);
+      const i = hookIdx++;
+      if (!(i in f.states)) {
+        f.states[i] = typeof init === "function" ? init() : init;
+      }
+      const id = currentId;
+      return [
+        f.states[i],
+        (next) => {
+          const fiber = getFiber(id);
+          const value = typeof next === "function" ? next(fiber.states[i]) : next;
+          if (!Object.is(fiber.states[i], value)) {
+            fiber.states[i] = value;
+            dirty = true;
+          }
+        },
+      ];
+    },
+    useRef(init) {
+      const f = getFiber(currentId);
+      const i = hookIdx++;
+      if (!(i in f.refs)) f.refs[i] = { current: init };
+      return f.refs[i];
+    },
+    useCallback(fn) {
+      hookIdx++;
+      return fn;
+    },
+    useMemo(factory, deps) {
+      const f = getFiber(currentId);
+      const i = hookIdx++;
+      if (f.memos[i] && sameDeps(f.memos[i].deps, deps)) {
+        return f.memos[i].value;
+      }
+      const value = factory();
+      f.memos[i] = { deps, value };
+      return value;
+    },
+    useEffect(effect, deps) {
+      const f = getFiber(currentId);
+      const i = hookIdx++;
+      const prev = f.effects[i];
+      if (prev && sameDeps(prev.deps, deps)) return;
+      f.effects[i] = { deps };
+      pendingEffects.push({ id: currentId, i, effect });
+    },
+  };
+
+  function expand(node, pathKey) {
+    if (node === null || node === undefined || typeof node !== "object") return node;
+    if (Array.isArray(node)) {
+      return node.map((child, idx) => expand(child, `${pathKey}[${idx}]`));
+    }
+    const { type, props } = node;
+    if (typeof type === "function") {
+      const prevId = currentId;
+      const prevIdx = hookIdx;
+      currentId = `${pathKey}/${type.name || "Fn"}`;
+      hookIdx = 0;
+      let out;
+      try {
+        out = type(props ?? {});
+      } finally {
+        currentId = prevId;
+        hookIdx = prevIdx;
+      }
+      return expand(out, currentId);
+    }
+    const nextProps = props ? { ...props } : {};
+    if ("children" in nextProps) {
+      nextProps.children = expand(nextProps.children, `${pathKey}/${String(type)}`);
+    }
+    return { type, props: nextProps };
+  }
+
+  function flushEffects() {
+    const batch = pendingEffects;
+    pendingEffects = [];
+    for (const { id, i, effect } of batch) {
+      const f = getFiber(id);
+      if (typeof f.cleanups[i] === "function") f.cleanups[i]();
+      const cleanup = effect();
+      f.cleanups[i] = typeof cleanup === "function" ? cleanup : undefined;
+    }
+  }
+
+  function render(rootKey, element) {
+    let tree;
+    let guard = 0;
+    do {
+      dirty = false;
+      tree = expand(element, rootKey);
+      flushEffects();
+      guard += 1;
+    } while (dirty && guard < 10);
+    return tree;
+  }
+
+  return { react, render };
+}
+
+function textOf(node) {
+  if (node === null || node === undefined || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  if (typeof node === "object" && node.props && "children" in node.props) return textOf(node.props.children);
+  return "";
+}
+
+function hasNodeType(node, typeName) {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) return node.some((child) => hasNodeType(child, typeName));
+  if (node.type === typeName) return true;
+  if (node.props && "children" in node.props) return hasNodeType(node.props.children, typeName);
+  return false;
+}
+
+test("P1-1: handleTurnAfter enforces turnId isolation, wholeTurns refetch, dedup, opt-out, and pre-send recheck", async (t) => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-genui-turn-"));
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(workDir, "data.json"), JSON.stringify({ ok: true }));
+
+  const fake = createFakeServer();
+  const handle = contributeGenUiServer(fake.server);
+  t.after(() => handle.dispose());
+
+  const refetchCalls = [];
+  const sent = [];
+  let tailEntries = [];
+  let liveSnapshot = { cwd: workDir, status: "idle", activeTurn: null, metadata: {} };
+  let onRefetch = null;
+
+  const paseo = {
+    agents: {
+      ref(id) {
+        return {
+          current: () => liveSnapshot,
+          refresh: async () => ({ agent: liveSnapshot }),
+          send: async (text) => {
+            sent.push({ id, text });
+          },
+          timeline: {
+            refetch: async (opts) => {
+              refetchCalls.push(opts);
+              if (typeof onRefetch === "function") await onRefetch(opts);
+              return { entries: tailEntries };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  // 1. Missing/null turnId is ignored without refetching.
+  await handle.handleTurnAfter(
+    { agent: { id: "ag-1", parentAgentId: null, metadata: {} }, turnId: null, outcome: { kind: "completed" } },
+    { paseo },
+  );
+  assert.equal(refetchCalls.length, 0);
+
+  // 2. Agent opted out via metadata skips auto-repair completely.
+  await handle.handleTurnAfter(
+    {
+      agent: { id: "ag-1", parentAgentId: null, metadata: { [GENUI_SKIP_METADATA_KEY]: true } },
+      turnId: "t-optout",
+      outcome: { kind: "completed" },
+    },
+    { paseo },
+  );
+  assert.equal(refetchCalls.length, 0);
+
+  // 3. Stale turnId does not repair a newer turn returned by tail refetch.
+  tailEntries = [
+    { turnId: "t-2", item: { type: "user_message", text: "New prompt" } },
+    { turnId: "t-2", item: { type: "assistant_message", text: '```ui\nCard("Bad", [Nope()])\n```' } },
+  ];
+  await handle.handleTurnAfter(
+    { agent: { id: "ag-1", parentAgentId: null, metadata: {} }, turnId: "t-1", outcome: { kind: "completed" } },
+    { paseo },
+  );
+  assert.equal(sent.length, 0);
+  assert.deepEqual(refetchCalls[0], { direction: "tail", limit: 1, wholeTurns: true });
+
+  // 4. Repair turn with >40 intermediate items still starts with REPAIR_MARKER in wholeTurns and does not loop.
+  tailEntries = [
+    { turnId: "t-repair", item: { type: "user_message", text: `${REPAIR_MARKER} fix` } },
+    ...Array.from({ length: 45 }, (_, idx) => ({
+      turnId: "t-repair",
+      item: { type: "tool_call", text: `step ${idx}` },
+    })),
+    { turnId: "t-repair", item: { type: "assistant_message", text: '```ui\nCard("Still bad", [Nope()])\n```' } },
+  ];
+  await handle.handleTurnAfter(
+    { agent: { id: "ag-1", parentAgentId: null, metadata: {} }, turnId: "t-repair", outcome: { kind: "completed" } },
+    { paseo },
+  );
+  assert.equal(sent.length, 0);
+
+  // 5. Concurrent duplicate turn.after for the same (agentId, turnId) sends only once.
+  tailEntries = [
+    { turnId: "t-dup", item: { type: "user_message", text: "Draw it" } },
+    { turnId: "t-dup", item: { type: "assistant_message", text: '```ui\nCard("Broken", [UnknownThing()])\n```' } },
+  ];
+  let releaseFirst = null;
+  let firstStarted = false;
+  onRefetch = async () => {
+    if (!firstStarted) {
+      firstStarted = true;
+      await new Promise((resolve) => {
+        releaseFirst = resolve;
+      });
+    }
+  };
+  const p1 = handle.handleTurnAfter(
+    { agent: { id: "ag-1", parentAgentId: null, metadata: {} }, turnId: "t-dup", outcome: { kind: "completed" } },
+    { paseo },
+  );
+  const p2 = handle.handleTurnAfter(
+    { agent: { id: "ag-1", parentAgentId: null, metadata: {} }, turnId: "t-dup", outcome: { kind: "completed" } },
+    { paseo },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  releaseFirst?.();
+  await Promise.all([p1, p2]);
+  assert.equal(sent.length, 1);
+
+  // Repeat after completion must also be deduplicated.
+  onRefetch = null;
+  await handle.handleTurnAfter(
+    { agent: { id: "ag-1", parentAgentId: null, metadata: {} }, turnId: "t-dup", outcome: { kind: "completed" } },
+    { paseo },
+  );
+  assert.equal(sent.length, 1);
+
+  // 6. If a newer turn starts while repair check is in flight, pre-send recheck aborts delivery.
+  let callIndex = 0;
+  tailEntries = [
+    { turnId: "t-race", item: { type: "user_message", text: "Draw chart" } },
+    { turnId: "t-race", item: { type: "assistant_message", text: '```ui\nCard("Broken", [UnknownThing()])\n```' } },
+  ];
+  onRefetch = async () => {
+    callIndex += 1;
+    if (callIndex === 2) {
+      tailEntries = [
+        { turnId: "t-newer", item: { type: "user_message", text: "User interrupted" } },
+      ];
+    }
+  };
+  await handle.handleTurnAfter(
+    { agent: { id: "ag-1", parentAgentId: null, metadata: {} }, turnId: "t-race", outcome: { kind: "completed" } },
+    { paseo },
+  );
+  assert.equal(sent.length, 1, "must abort repair when a newer turn arrived before send");
+});
+
+test("P2-2: applyAgentCreate tags opt-out metadata, injects non-DSH/non-AGY providers, and applySessionOpen respects skip", async (t) => {
+  const fake = createFakeServer();
+  const handle = contributeGenUiServer(fake.server);
+  t.after(() => handle.dispose());
+
+  // 1. Paseo Bots persona on Antigravity tags skip metadata without modifying prompt.
+  const botReq = {
+    workspaceId: "ws-1",
+    config: {
+      provider: "antigravity",
+      cwd: "/tmp",
+      systemPrompt: "You are 小管家, a personal bot running inside Paseo.\nBe helpful.",
+    },
+    metadata: {},
+  };
+  const botRes = await handle.applyAgentCreate(botReq);
+  assert.equal(botRes?.metadata?.[GENUI_SKIP_METADATA_KEY], true);
+  assert.equal(botRes?.config.systemPrompt, botReq.config.systemPrompt);
+
+  // 2. applySessionOpen honors persisted skip metadata even when systemPrompt is omitted.
+  const opened = await handle.applySessionOpen({
+    agentId: "ag-bot",
+    workspaceId: "ws-1",
+    provider: "antigravity",
+    cwd: "/tmp",
+    reason: "create",
+    purpose: "interactive",
+    title: null,
+    background: false,
+    labels: {},
+    metadata: { [GENUI_SKIP_METADATA_KEY]: true },
+    capabilities: { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: false },
+    appendSystemPrompt: [],
+    tools: [],
+    env: {},
+    mcpServers: {},
+  });
+  assert.deepEqual(opened.appendSystemPrompt, []);
+  assert.deepEqual(opened.tools, []);
+
+  // 3. Codex receives GenUI instructions at create time; DSH & Antigravity stay untouched here.
+  const codexReq = {
+    workspaceId: "ws-1",
+    config: { provider: "codex", cwd: "/tmp", systemPrompt: "Base Codex prompt." },
+    metadata: {},
+  };
+  const codexRes = await handle.applyAgentCreate(codexReq);
+  assert.ok(codexRes?.config.systemPrompt?.includes(GENUI_MARKER));
+  assert.ok(codexRes?.config.systemPrompt?.startsWith("Base Codex prompt.\n\n"));
+
+  // Explicit opt-out marker on Codex skips injection and sets skip metadata.
+  const optOutCodex = await handle.applyAgentCreate({
+    workspaceId: "ws-1",
+    config: { provider: "codex", cwd: "/tmp", systemPrompt: `${GENUI_OFF_MARKER}\nPlain only.` },
+    metadata: {},
+  });
+  assert.equal(optOutCodex?.metadata?.[GENUI_SKIP_METADATA_KEY], true);
+  assert.equal(optOutCodex?.config.systemPrompt?.includes(GENUI_MARKER), false);
+
+  // DSH and Antigravity are not double-injected in applyAgentCreate.
+  assert.equal(
+    await handle.applyAgentCreate({
+      workspaceId: "ws-1",
+      config: { provider: "deepseek-harness-native", cwd: "/tmp", systemPrompt: "DSH base" },
+      metadata: {},
+    }),
+    undefined,
+  );
+  assert.equal(
+    await handle.applyAgentCreate({
+      workspaceId: "ws-1",
+      config: { provider: "antigravity", cwd: "/tmp", systemPrompt: "AGY base" },
+      metadata: {},
+    }),
+    undefined,
+  );
+
+  // 4. genui.instructions RPC reflects live webLookups and extraFolders settings.
+  fake.setSettings({ webLookups: false, extraFolders: "/data/reports" });
+  const rpcInstr = await fake.handlers.get("genui.instructions")({}, { paseo: {} });
+  assert.ok(rpcInstr.instructions.includes(GENUI_MARKER));
+  assert.ok(rpcInstr.instructions.includes("/data/reports"));
+  assert.equal(rpcInstr.instructions.includes("Map(places, route?)"), true); // reference still lists component
+  assert.equal(rpcInstr.instructions.includes("ImageSearch(query"), true);
+});
+
+test("P1-2: loaders cache isolates by blockKey, enforces 16 MiB LRU budget, and ignores stale async responses", async () => {
+  const rt = createMiniReactRuntime();
+  const originalLoad = Module._load;
+  const loadersPath = require.resolve("../client/genui/loaders.ts");
+  delete require.cache[loadersPath];
+
+  const pendingCalls = [];
+  let rpcImpl = async ({ path: filePath }) => ({ ok: true, value: `default:${filePath}` });
+  const stableRpc = (input) => rpcImpl(input);
+
+  Module._load = function load(id, parent, isMain) {
+    if (id === "react") return rt.react;
+    if (id === "@getpaseo/plugin/client") {
+      return {
+        useRpc: () => stableRpc,
+      };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let loadersMod;
+  try {
+    loadersMod = require(loadersPath);
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  loadersMod.clearLoadedCacheForTests();
+  const prog = compile('Card("Data", [Logs(Load("report.txt"))])').program;
+  assert.ok(prog);
+  const reqKey = dataKey(collectLoads(prog)[0]);
+
+  let observed = null;
+  function Probe({ scope, program, blockKey }) {
+    observed = loadersMod.useLoadedData(scope, program, blockKey);
+    return null;
+  }
+
+  // Block 1 loads v1 of report.txt
+  let callCount = 0;
+  rpcImpl = async () => {
+    callCount += 1;
+    return { ok: true, value: callCount === 1 ? "v1-content" : "v2-content" };
+  };
+  rt.render("b1", { type: Probe, props: { scope: { agentId: "ag-1" }, program: prog, blockKey: "block-1" } });
+  await new Promise((r) => setTimeout(r, 10));
+  rt.render("b1", { type: Probe, props: { scope: { agentId: "ag-1" }, program: prog, blockKey: "block-1" } });
+  assert.equal(callCount, 1);
+  assert.equal(observed.get(reqKey)?.value, "v1-content");
+
+  // Re-mounting another block with the SAME blockKey hits cache without re-fetching.
+  rt.render("b1-copy", { type: Probe, props: { scope: { agentId: "ag-1" }, program: prog, blockKey: "block-1" } });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(callCount, 1);
+  assert.equal(observed.get(reqKey)?.value, "v1-content");
+
+  // Block 2 (later message) reads the same overwritten path and gets fresh v2-content!
+  rt.render("b2", { type: Probe, props: { scope: { agentId: "ag-1" }, program: prog, blockKey: "block-2" } });
+  await new Promise((r) => setTimeout(r, 10));
+  rt.render("b2", { type: Probe, props: { scope: { agentId: "ag-1" }, program: prog, blockKey: "block-2" } });
+  assert.equal(callCount, 2);
+  assert.equal(observed.get(reqKey)?.value, "v2-content");
+
+  // Out-of-order response from old blockKey must not overwrite new blockKey state.
+  rpcImpl = () =>
+    new Promise((resolve) => {
+      pendingCalls.push(resolve);
+    });
+  rt.render("switch", { type: Probe, props: { scope: { agentId: "ag-1" }, program: prog, blockKey: "block-old" } });
+  rt.render("switch", { type: Probe, props: { scope: { agentId: "ag-1" }, program: prog, blockKey: "block-new" } });
+  assert.equal(pendingCalls.length, 2);
+  // Resolve new first, then stale old response arrives later.
+  pendingCalls[1]({ ok: true, value: "fresh-new" });
+  await new Promise((r) => setTimeout(r, 10));
+  pendingCalls[0]({ ok: true, value: "stale-old" });
+  await new Promise((r) => setTimeout(r, 10));
+  rt.render("switch", { type: Probe, props: { scope: { agentId: "ag-1" }, program: prog, blockKey: "block-new" } });
+  assert.equal(observed.get(reqKey)?.value, "fresh-new");
+
+  // Byte budget (16 MiB): three 6 MiB strings evict oldest so total stays <= 16 MiB, and >16 MiB item is skipped.
+  loadersMod.clearLoadedCacheForTests();
+  const sixMiBChars = "x".repeat(3 * 1024 * 1024); // 6 MiB in UTF-16 bytes
+  rpcImpl = async () => ({ ok: true, value: sixMiBChars });
+  for (let i = 1; i <= 3; i += 1) {
+    rt.render(`mem-${i}`, { type: Probe, props: { scope: { agentId: "ag-mem" }, program: prog, blockKey: `blk-${i}` } });
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const stats = loadersMod.getLoadedCacheStatsForTests();
+  assert.ok(stats.bytes <= loadersMod.MAX_LOADED_BYTES, `expected <= 16MiB, got ${stats.bytes}`);
+  assert.equal(stats.count, 2, "oldest 6 MiB entry must be evicted when 3rd 6 MiB entry is cached");
+
+  const oversized = "z".repeat(9 * 1024 * 1024); // 18 MiB > 16 MiB budget
+  rpcImpl = async () => ({ ok: true, value: oversized });
+  rt.render("mem-big", { type: Probe, props: { scope: { agentId: "ag-mem" }, program: prog, blockKey: "blk-huge" } });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(loadersMod.getLoadedCacheStatsForTests().count, 2, "oversized single entry must not evict cache");
+
+  loadersMod.clearLoadedCacheForTests();
+  delete require.cache[loadersPath];
+});
+
+test("P2-4: reply-queue shared lock prevents double send and snapshot removal preserves concurrent mutations", async () => {
+  const originalLoad = Module._load;
+  const replyQueuePath = require.resolve("../client/genui/reply-queue.ts");
+  delete require.cache[replyQueuePath];
+  const memStorage = new Map();
+  Module._load = function load(id, parent, isMain) {
+    if (id === "./web") {
+      return {
+        readStorage: (k) => memStorage.get(k) ?? null,
+        writeStorage: (k, v) => memStorage.set(k, v),
+      };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+  let clearQueue;
+  let isQueueSending;
+  let queueOf;
+  let removeQueuedSnapshot;
+  let resetReplyQueuesForTests;
+  let runExclusiveQueueSend;
+  let setQueued;
+  try {
+    ({
+      clearQueue,
+      isQueueSending,
+      queueOf,
+      removeQueuedSnapshot,
+      resetReplyQueuesForTests,
+      runExclusiveQueueSend,
+      setQueued,
+    } = require(replyQueuePath));
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  resetReplyQueuesForTests();
+  setQueued("ag-q", "k1", "First");
+  setQueued("ag-q", "k2", "Second");
+
+  let releaseSend = null;
+  let sendCount = 0;
+
+  const firstRun = runExclusiveQueueSend("ag-q", async () => {
+    const snapshot = queueOf("ag-q");
+    sendCount += 1;
+    await new Promise((resolve) => {
+      releaseSend = resolve;
+    });
+    removeQueuedSnapshot("ag-q", snapshot);
+    return "sent";
+  });
+
+  assert.equal(isQueueSending("ag-q"), true);
+
+  // Concurrent second entry point (e.g. QueuePopover + LiveUi) is blocked by shared lock.
+  const blocked = await runExclusiveQueueSend("ag-q", async () => {
+    sendCount += 1;
+    return "duplicate";
+  });
+  assert.equal(blocked.ran, false);
+  assert.equal(sendCount, 1);
+
+  // While first send is in flight:
+  // 1) User adds k3
+  setQueued("ag-q", "k3", "Added during send");
+  // 2) User deletes k2 and re-adds k2 with the exact same text (new seq!)
+  setQueued("ag-q", "k2", null);
+  setQueued("ag-q", "k2", "Second");
+
+  releaseSend?.();
+  const res = await firstRun;
+  assert.equal(res.ran, true);
+  assert.equal(isQueueSending("ag-q"), false);
+
+  // Only k1 from the original snapshot was removed; re-added k2 and newly added k3 survive!
+  assert.deepEqual(
+    queueOf("ag-q").map(({ id, text }) => ({ id, text })),
+    [
+      { id: "k3", text: "Added during send" },
+      { id: "k2", text: "Second" },
+    ],
+  );
+
+  // Failed send keeps queue intact and releases lock.
+  await assert.rejects(
+    runExclusiveQueueSend("ag-q", async () => {
+      throw new Error("network down");
+    }),
+    /network down/,
+  );
+  assert.equal(isQueueSending("ag-q"), false);
+  assert.equal(queueOf("ag-q").length, 2);
+
+  clearQueue("ag-q");
+  resetReplyQueuesForTests();
+  delete require.cache[replyQueuePath];
+});
+
+test("P3-1: truncated unclosed ui/app blocks with phase='complete' stop shimmering and render static fallback", () => {
+  const rt = createMiniReactRuntime();
+  const originalLoad = Module._load;
+  const liveUiPath = require.resolve("../client/genui/live-ui.tsx");
+  delete require.cache[liveUiPath];
+
+  Module._load = function load(id, parent, isMain) {
+    if (id === "react") return rt.react;
+    if (id === "react/jsx-runtime") {
+      return {
+        jsx: (type, props, key) => ({ type, props: props ?? {}, key }),
+        jsxs: (type, props, key) => ({ type, props: props ?? {}, key }),
+        Fragment: "Fragment",
+      };
+    }
+    if (id === "react-native") {
+      return {
+        Animated: {},
+        Easing: {},
+        PixelRatio: { roundToNearestPixel: (n) => n },
+        Platform: { OS: "web" },
+        Pressable: "Pressable",
+        StyleSheet: { hairlineWidth: 1, create: (s) => s },
+        Text: "Text",
+        View: "View",
+      };
+    }
+    if (id === "@getpaseo/plugin/client") {
+      return {
+        openExternalUrl: async () => {},
+        useAgent: () => null,
+        usePaseo: () => ({}),
+        useRpc: () => async () => ({ ok: false, error: "stub" }),
+      };
+    }
+    if (id === "@getpaseo/plugin/client/ui") {
+      return {
+        Icon: "Icon",
+        Markdown: "Markdown",
+        copyText: async () => {},
+        useToast: () => ({ show() {}, error() {} }),
+      };
+    }
+    if (id === "../app-active") {
+      return { useAppActive: () => true };
+    }
+    if (id === "../text-shimmer") {
+      return { TextShimmer: ({ children }) => ({ type: "TextShimmer", props: { children: typeof children === "function" ? children("#fff") : children } }) };
+    }
+    if (id === "./render") {
+      return { RenderNodes: () => ({ type: "RenderNodes", props: {} }) };
+    }
+    if (id === "./loaders") {
+      return {
+        useLoadedData: () => new Map(),
+        useImageLoader: () => async () => ({ ok: false, error: "stub" }),
+        useTextLoader: () => async () => ({ ok: false, error: "stub" }),
+        useAudioLoader: () => async () => ({ ok: false, error: "stub" }),
+      };
+    }
+    if (id === "./reply-queue") {
+      return {
+        queueOf: () => [],
+        removeQueuedSnapshot: () => {},
+        runExclusiveQueueSend: async (_a, fn) => ({ ran: true, value: await fn() }),
+        setQueued: () => {},
+        useReplyQueue: () => [],
+      };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let AppBlockView;
+  let SpecBlockView;
+  try {
+    ({ AppBlockView, SpecBlockView } = require(liveUiPath));
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  const theme = {
+    colors: {
+      surface0: "#101011",
+      surface1: "#1c1c1f",
+      surface2: "#26262a",
+      border: "#2e2e33",
+      foreground: "#fafafa",
+      foregroundMuted: "#a1a1aa",
+      accent: "#8ba4ff",
+      statusWarning: "#d8b47b",
+      statusDanger: "#d8847b",
+    },
+  };
+
+  // 1. Streaming open app block shows TextShimmer; complete truncated app block does NOT.
+  const streamingApp = rt.render("app-stream", {
+    type: AppBlockView,
+    props: { html: "<div>hi", complete: false, phase: "streaming", theme },
+  });
+  assert.equal(hasNodeType(streamingApp, "TextShimmer"), true);
+
+  const truncatedApp = rt.render("app-trunc", {
+    type: AppBlockView,
+    props: { html: "<div>hi", complete: false, phase: "complete", theme },
+  });
+  assert.equal(hasNodeType(truncatedApp, "TextShimmer"), false);
+  assert.ok(textOf(truncatedApp).includes("Incomplete HTML app block"));
+
+  // 2. Truncated unparseable ui block stops shimmering and shows static fallback.
+  const truncatedEmptyUi = rt.render("ui-trunc-empty", {
+    type: SpecBlockView,
+    props: {
+      code: "Card(",
+      complete: false,
+      phase: "complete",
+      stateKey: "k-trunc-1",
+      scope: "gallery",
+      send: async () => {},
+      openFile: null,
+      playAudio: async () => {},
+      theme,
+      compact: true,
+      platform: "ios",
+    },
+  });
+  assert.equal(hasNodeType(truncatedEmptyUi, "TextShimmer"), false);
+  assert.ok(textOf(truncatedEmptyUi).includes("Incomplete GenUI block"));
+
+  // 3. Truncated partially renderable ui block renders static preview without shimmer.
+  const truncatedPartialUi = rt.render("ui-trunc-partial", {
+    type: SpecBlockView,
+    props: {
+      code: 'Text("Still readable")\nCard("Cut off", [',
+      complete: false,
+      phase: "complete",
+      stateKey: "k-trunc-2",
+      scope: "gallery",
+      send: async () => {},
+      openFile: null,
+      playAudio: async () => {},
+      theme,
+      compact: true,
+      platform: "ios",
+    },
+  });
+  assert.equal(hasNodeType(truncatedPartialUi, "TextShimmer"), false);
+  assert.equal(hasNodeType(truncatedPartialUi, "RenderNodes"), true);
+  assert.ok(textOf(truncatedPartialUi).includes("partial preview"));
+
+  delete require.cache[liveUiPath];
+});
+
+test("P3-2 & Console Settings: narrowed isRenderUiToolName, bilingual GenUI copy, and Console genui tab", () => {
+  for (const okName of [
+    "render_ui",
+    "RENDER_UI",
+    "mcp__paseo__render_ui",
+    "mcp__dsh-paseo__render_ui",
+    "mcp__genui__render_ui",
+    "paseo.render_ui",
+    "paseo:render_ui",
+    "paseo/render_ui",
+    "dsh-paseo.render_ui",
+    "genui.render_ui",
+  ]) {
+    assert.equal(isRenderUiToolName(okName), true, `should match ${okName}`);
+  }
+  for (const rejected of [
+    "mcp__other__render_ui",
+    "custom.render_ui",
+    "thirdparty/render_ui",
+    "other:render_ui",
+    "render_ui_v2",
+  ]) {
+    assert.equal(isRenderUiToolName(rejected), false, `should reject ${rejected}`);
+  }
+
+  const originalLoad = Module._load;
+  const settingsPath = require.resolve("../client/genui/settings.tsx");
+  const consolePath = require.resolve("../client/console-screen.tsx");
+  delete require.cache[settingsPath];
+  delete require.cache[consolePath];
+  const names = new Proxy({}, { get: (_, key) => key });
+  const stubs = {
+    "react-native": {
+      Platform: { OS: "web" },
+      StyleSheet: { hairlineWidth: 1, create: (s) => s },
+      Text: "Text",
+      View: "View",
+      ScrollView: "ScrollView",
+      Pressable: "Pressable",
+      TextInput: "TextInput",
+      Modal: "Modal",
+      ActivityIndicator: "ActivityIndicator",
+      useWindowDimensions: () => ({ width: 800 }),
+    },
+    "@getpaseo/plugin/client": {
+      useSettings: () => ({ status: "loading", saving: false, saveError: null }),
+    },
+    "@getpaseo/plugin/client/ui": names,
+    "./console-ui": names,
+    "./console-heatmap": names,
+    "./console-settings": names,
+    "./console-usage": names,
+    "./console-pricing": names,
+    "./dsh-plugins-guard": { PluginsBoundary: "Boundary", PluginsFailedCard: "Card", formatBoundaryError: String, report() {} },
+    "./dsh-plugins-page": names,
+    "../use-locale": { useCurrentLocale: () => "zh-CN", useLocaleText: () => ({ console: { tabs: {} } }) },
+    "./use-locale": { useCurrentLocale: () => "zh-CN", useLocaleText: () => ({ console: { tabs: {} } }) },
+  };
+  Module._load = function load(id, ...args) {
+    return Object.hasOwn(stubs, id) ? stubs[id] : originalLoad.call(this, id, ...args);
+  };
+  let getGenUiSettingsCopy;
+  let parseConsoleTab;
+  let visibleConsoleTabs;
+  let defaultConsoleTab;
+  try {
+    ({ getGenUiSettingsCopy } = require(settingsPath));
+    ({ parseConsoleTab, visibleConsoleTabs, defaultConsoleTab } = require(consolePath));
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[settingsPath];
+    delete require.cache[consolePath];
+  }
+
+  const zh = getGenUiSettingsCopy("zh-CN");
+  const en = getGenUiSettingsCopy("en");
+  assert.ok(zh.agentSection.includes("Agent"));
+  assert.ok(zh.autoInstructionsHint.includes("Codex"));
+  assert.ok(en.autoInstructionsHint.includes("Codex"));
+  assert.notEqual(zh.webLookupsLabel, en.webLookupsLabel);
+
+  assert.equal(parseConsoleTab("genui"), "genui");
+  assert.deepEqual(visibleConsoleTabs(undefined), ["usage", "plugins", "genui", "settings"]);
+  assert.deepEqual(
+    visibleConsoleTabs({
+      dshInstalled: false,
+      hasDshSessions: false,
+      agyInstalled: false,
+      hasAntigravityData: false,
+      hasAntigravityAccounts: false,
+      dshVisible: false,
+      antigravityVisible: false,
+    }),
+    ["genui", "settings"],
+  );
+  assert.equal(
+    defaultConsoleTab({
+      dshInstalled: false,
+      hasDshSessions: false,
+      agyInstalled: false,
+      hasAntigravityData: false,
+      hasAntigravityAccounts: false,
+      dshVisible: false,
+      antigravityVisible: false,
+    }),
+    "settings",
+  );
+});

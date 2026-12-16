@@ -45,17 +45,73 @@ interface Loaders {
   audio(path: string): Promise<LoadedMedia>;
 }
 
-const LOADED_CACHE = new Map<string, LoadedData>();
+interface CachedLoadedEntry {
+  readonly data: LoadedData;
+  readonly bytes: number;
+}
+
+const LOADED_CACHE = new Map<string, CachedLoadedEntry>();
 const MAX_LOADED = 200;
+export const MAX_LOADED_BYTES = 16 * 1024 * 1024;
+let loadedBytes = 0;
+
+function normalizeBlockScope(blockKey?: string | null): string {
+  return typeof blockKey === "string" && blockKey.length > 0 ? blockKey : "default";
+}
+
+export function loadedCacheKey(
+  scopeKey: string,
+  blockKey: string | null | undefined,
+  requestKey: string,
+): string {
+  return `${scopeKey}|${normalizeBlockScope(blockKey)}|${requestKey}`;
+}
+
+function estimateLoadedBytes(loaded: LoadedData): number {
+  if (!loaded.ok) return 0;
+  if (typeof loaded.value === "string") return loaded.value.length * 2;
+  try {
+    return JSON.stringify(loaded.value).length * 2;
+  } catch {
+    return 4096;
+  }
+}
+
+function readCachedLoaded(key: string): LoadedData | undefined {
+  const hit = LOADED_CACHE.get(key);
+  if (hit === undefined) return undefined;
+  LOADED_CACHE.delete(key);
+  LOADED_CACHE.set(key, hit);
+  return hit.data;
+}
 
 function rememberLoaded(key: string, loaded: LoadedData): void {
   if (!loaded.ok) return;
-  LOADED_CACHE.delete(key);
-  LOADED_CACHE.set(key, loaded);
-  if (LOADED_CACHE.size > MAX_LOADED) {
-    const first = LOADED_CACHE.keys().next().value;
-    if (first !== undefined) LOADED_CACHE.delete(first);
+  const existing = LOADED_CACHE.get(key);
+  if (existing !== undefined) {
+    LOADED_CACHE.delete(key);
+    loadedBytes = Math.max(0, loadedBytes - existing.bytes);
   }
+  const bytes = estimateLoadedBytes(loaded);
+  if (bytes > MAX_LOADED_BYTES) return;
+  LOADED_CACHE.set(key, { data: loaded, bytes });
+  loadedBytes += bytes;
+  while (LOADED_CACHE.size > MAX_LOADED || loadedBytes > MAX_LOADED_BYTES) {
+    const oldest = LOADED_CACHE.entries().next().value;
+    if (oldest === undefined) break;
+    const [oldestKey, oldestEntry] = oldest;
+    LOADED_CACHE.delete(oldestKey);
+    loadedBytes = Math.max(0, loadedBytes - oldestEntry.bytes);
+  }
+}
+
+export function clearLoadedCacheForTests(): void {
+  LOADED_CACHE.clear();
+  loadedBytes = 0;
+}
+
+export function getLoadedCacheStatsForTests(): { readonly count: number; readonly bytes: number } {
+  return { count: LOADED_CACHE.size, bytes: loadedBytes };
 }
 
 export function useLoaders(scope: FileScope): Loaders {
@@ -88,46 +144,100 @@ export function useLoaders(scope: FileScope): Loaders {
   }, [agentId, galleryAudio, galleryData, galleryImage, loadAudio, loadData, loadImage, webImage]);
 }
 
-export function useLoadedData(scope: FileScope, program: Program | null): ReadonlyMap<string, LoadedData> {
+function readSeedFromCache(
+  scopeKey: string,
+  blockScope: string,
+  requests: readonly DataRequest[],
+): Map<string, LoadedData> {
+  const found = new Map<string, LoadedData>();
+  for (const request of requests) {
+    const reqKey = dataKey(request);
+    const hit = readCachedLoaded(loadedCacheKey(scopeKey, blockScope, reqKey));
+    if (hit !== undefined) found.set(reqKey, hit);
+  }
+  return found;
+}
+
+export function useLoadedData(
+  scope: FileScope,
+  program: Program | null,
+  blockKey?: string | null,
+): ReadonlyMap<string, LoadedData> {
   const loaders = useLoaders(scope);
   const scopeKey = scope === "gallery" ? "gallery" : scope.agentId;
+  const blockScope = normalizeBlockScope(blockKey);
+  const scopeBlockId = `${scopeKey}|${blockScope}`;
   const requestsKey = useMemo(
     () => (program === null ? "[]" : JSON.stringify(collectLoads(program))),
     [program],
   );
-  const [data, setData] = useState<ReadonlyMap<string, LoadedData>>(() => {
-    const found = new Map<string, LoadedData>();
-    for (const request of JSON.parse(requestsKey) as DataRequest[]) {
-      const hit = LOADED_CACHE.get(`${scopeKey}|${dataKey(request)}`);
-      if (hit !== undefined) found.set(dataKey(request), hit);
-    }
-    return found;
-  });
+  const [dataState, setDataState] = useState<{
+    readonly scopeBlockId: string;
+    readonly map: ReadonlyMap<string, LoadedData>;
+  }>(() => ({
+    scopeBlockId,
+    map: readSeedFromCache(scopeKey, blockScope, JSON.parse(requestsKey) as DataRequest[]),
+  }));
+  const latestStateRef = useRef(dataState);
+  latestStateRef.current = dataState;
 
   useEffect(() => {
     const requests = JSON.parse(requestsKey) as DataRequest[];
-    const missing = requests.filter((request) => !data.has(dataKey(request)));
+    const scopeChanged = latestStateRef.current.scopeBlockId !== scopeBlockId;
+    const base = scopeChanged
+      ? readSeedFromCache(scopeKey, blockScope, requests)
+      : new Map(latestStateRef.current.map);
+
+    if (!scopeChanged) {
+      for (const request of requests) {
+        const reqKey = dataKey(request);
+        if (!base.has(reqKey)) {
+          const hit = readCachedLoaded(loadedCacheKey(scopeKey, blockScope, reqKey));
+          if (hit !== undefined) base.set(reqKey, hit);
+        }
+      }
+    }
+
+    if (scopeChanged || base.size !== latestStateRef.current.map.size) {
+      const next = { scopeBlockId, map: base };
+      latestStateRef.current = next;
+      setDataState(next);
+    }
+
+    const missing = requests.filter((request) => !base.has(dataKey(request)));
     if (missing.length === 0) return;
+
     let live = true;
     for (const request of missing) {
       const key = dataKey(request);
+      const cacheKey = loadedCacheKey(scopeKey, blockScope, key);
       loaders.data(request.path, request.raw).then(
         (loaded) => {
-          rememberLoaded(`${scopeKey}|${key}`, loaded);
-          if (live) setData((previous) => new Map(previous).set(key, loaded));
+          rememberLoaded(cacheKey, loaded);
+          if (!live) return;
+          setDataState((previous) => {
+            const nextMap = previous.scopeBlockId === scopeBlockId ? new Map(previous.map) : new Map<string, LoadedData>();
+            nextMap.set(key, loaded);
+            return { scopeBlockId, map: nextMap };
+          });
         },
         (cause: unknown) => {
           const error = cause instanceof Error ? cause.message : String(cause);
-          if (live) setData((previous) => new Map(previous).set(key, { ok: false, error }));
+          if (!live) return;
+          setDataState((previous) => {
+            const nextMap = previous.scopeBlockId === scopeBlockId ? new Map(previous.map) : new Map<string, LoadedData>();
+            nextMap.set(key, { ok: false, error });
+            return { scopeBlockId, map: nextMap };
+          });
         },
       );
     }
     return () => {
       live = false;
     };
-  }, [loaders, requestsKey, scopeKey]);
+  }, [loaders, requestsKey, scopeKey, blockScope, scopeBlockId]);
 
-  return data;
+  return dataState.scopeBlockId === scopeBlockId ? dataState.map : readSeedFromCache(scopeKey, blockScope, JSON.parse(requestsKey) as DataRequest[]);
 }
 
 export function useImageLoader(scope: FileScope): (src: string) => Promise<ImageUrl> {
@@ -179,19 +289,23 @@ export function useAudioLoader(scope: FileScope): (src: string) => Promise<Image
   );
 }
 
-export function useTextLoader(scope: FileScope): (path: string) => Promise<TextFile> {
+export function useTextLoader(
+  scope: FileScope,
+  blockKey?: string | null,
+): (path: string) => Promise<TextFile> {
   const loaders = useLoaders(scope);
   const scopeKey = scope === "gallery" ? "gallery" : scope.agentId;
+  const blockScope = normalizeBlockScope(blockKey);
   return useCallback(
     async (path: string): Promise<TextFile> => {
-      const key = `${scopeKey}|${dataKey({ path, raw: true })}`;
+      const key = loadedCacheKey(scopeKey, blockScope, dataKey({ path, raw: true }));
       const toText = (loaded: LoadedData): TextFile =>
         !loaded.ok
           ? loaded
           : typeof loaded.value === "string"
             ? { ok: true, text: loaded.value }
             : { ok: false, error: `${path} is not a text file` };
-      const cached = LOADED_CACHE.get(key);
+      const cached = readCachedLoaded(key);
       if (cached !== undefined) return toText(cached);
       try {
         const loaded = await loaders.data(path, true);
@@ -201,7 +315,7 @@ export function useTextLoader(scope: FileScope): (path: string) => Promise<TextF
         return { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
       }
     },
-    [loaders, scopeKey],
+    [loaders, scopeKey, blockScope],
   );
 }
 

@@ -297,9 +297,10 @@ export function loadAgentAudio(
 }
 
 let cachedPluginRoot: string | null = null;
+let pluginRootResolved = false;
 
 function resolvePluginRoot(): string {
-  if (cachedPluginRoot !== null) return cachedPluginRoot;
+  if (pluginRootResolved) return cachedPluginRoot ?? process.cwd();
 
   const hasGallery = (dir: string): boolean => {
     try {
@@ -315,6 +316,7 @@ function resolvePluginRoot(): string {
       for (let depth = 0; depth < 4; depth += 1) {
         if (hasGallery(current)) {
           cachedPluginRoot = current;
+          pluginRootResolved = true;
           return current;
         }
         const parent = path.dirname(current);
@@ -328,6 +330,7 @@ function resolvePluginRoot(): string {
 
   if (hasGallery(process.cwd())) {
     cachedPluginRoot = process.cwd();
+    pluginRootResolved = true;
     return cachedPluginRoot;
   }
 
@@ -338,6 +341,7 @@ function resolvePluginRoot(): string {
     for (const entry of Object.values(cfg.plugins ?? {})) {
       if (typeof entry?.path === "string" && hasGallery(entry.path)) {
         cachedPluginRoot = entry.path;
+        pluginRootResolved = true;
         return entry.path;
       }
     }
@@ -353,6 +357,7 @@ function resolvePluginRoot(): string {
         const checkout = path.join(idPath, revDir, "checkout");
         if (hasGallery(checkout)) {
           cachedPluginRoot = checkout;
+          pluginRootResolved = true;
           return checkout;
         }
         const nm = path.join(idPath, revDir, "node_modules");
@@ -361,6 +366,7 @@ function resolvePluginRoot(): string {
             const pkgPath = path.join(nm, pkg);
             if (hasGallery(pkgPath)) {
               cachedPluginRoot = pkgPath;
+              pluginRootResolved = true;
               return pkgPath;
             }
           }
@@ -371,6 +377,8 @@ function resolvePluginRoot(): string {
     // Ignore scan failure
   }
 
+  pluginRootResolved = true;
+  cachedPluginRoot = null;
   return process.cwd();
 }
 

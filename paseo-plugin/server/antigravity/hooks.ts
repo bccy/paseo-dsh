@@ -1,4 +1,9 @@
-import type { PluginHandlerContext, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import type {
+  PluginHandlerContext,
+  PluginHookRequests,
+  PluginServerContext,
+  PluginSessionOpenRequest,
+} from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
 import {
   ACCOUNT_METADATA_KEY,
@@ -820,6 +825,10 @@ export interface HookObservers {
   registerOpenBefore: boolean;
   /** Optional callback invoked with the plugin handler context (e.g. to capture PaseoApi). */
   onContext?: (ctx: PluginHandlerContext) => void;
+  /** Optional agent-create transformer merged inside the existing `agent.create.before` hook. */
+  applyAgentCreate?: (
+    request: PluginHookRequests["agent.create.before"],
+  ) => Promise<PluginHookRequests["agent.create.before"] | undefined>;
   /** Optional session-open transformer merged inside the gated Antigravity `agent.open.before` hook. */
   applySessionOpen?: (request: PluginSessionOpenRequest) => Promise<PluginSessionOpenRequest>;
 }
@@ -904,20 +913,27 @@ export function registerHooks(
   const removers: Array<() => void> = [];
 
   // New Antigravity agents get the default account (or Auto smart routing / best fallback / preemptive low-quota switch).
+  // Also hosts the merged GenUI `applyAgentCreate` step (opt-out metadata tagging + non-DSH/non-AGY prompt injection)
+  // so zero additional lifecycle hooks are registered.
   removers.push(
     server.addHook("agent.create.before", async ({ request }, ctx) => {
       observers?.onContext?.(ctx);
-      if (!isAntigravityProvider(request.config.provider)) return undefined;
+      const transformed = observers?.applyAgentCreate ? await observers.applyAgentCreate(request) : undefined;
+      const effective = transformed ?? request;
+      const mutated = transformed !== undefined;
+      if (!isAntigravityProvider(effective.config.provider)) {
+        return mutated ? effective : undefined;
+      }
       await service.init();
-      const model = request.config.model?.trim() || null;
-      const requestMetadata = request.metadata ?? {};
+      const model = effective.config.model?.trim() || null;
+      const requestMetadata = effective.metadata ?? {};
       const baseMetadata = {
         ...requestMetadata,
         ...(model ? { [CREATED_MODEL_METADATA_KEY]: model } : {}),
       };
       const selected = requestMetadata[ACCOUNT_METADATA_KEY];
       const explicit = typeof selected === "string" && selected.length > 0 ? selected : null;
-      const workspaceId = request.workspaceId ?? null;
+      const workspaceId = effective.workspaceId ?? null;
       const hasStaleDefaultSource = requestMetadata[CREATED_DEFAULT_SOURCE_METADATA_KEY] != null;
       // Older Paseo hosts omit workspaceId from agent.create.before, so a per-workspace default cannot
       // be resolved yet. Mark the creation and let the immediately following agent.open.before (which
@@ -931,18 +947,18 @@ export function registerHooks(
         const metadata = hasStaleDefaultSource
           ? { ...baseMetadata, [CREATED_DEFAULT_SOURCE_METADATA_KEY]: null }
           : baseMetadata;
-        return model || hasStaleDefaultSource ? { ...request, metadata } : undefined;
+        return mutated || model || hasStaleDefaultSource ? { ...effective, metadata } : undefined;
       }
       if (deferWorkspaceDefault) {
         return {
-          ...request,
+          ...effective,
           metadata: { ...baseMetadata, [CREATED_DEFAULT_SOURCE_METADATA_KEY]: "global" },
         };
       }
       const workspaceDefault = serviceWorkspaceDefault(service, workspaceId);
       const resolved = await resolveInitialAccount(service, fallback, true, model, explicit, workspaceDefault);
       return {
-        ...request,
+        ...effective,
         metadata: {
           ...baseMetadata,
           [ACCOUNT_METADATA_KEY]: resolved.accountId,

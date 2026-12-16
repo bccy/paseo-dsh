@@ -3,7 +3,9 @@
  *
  * Registers:
  * - `genui-block` & `genui-text` timeline renderers (both valid `^[a-z][a-z0-9-]*$`
- *   kinds matching historic `paseo-plugin-genui` / `render_ui` items for 100% replay compatibility).
+ *   kinds matching the payload schema of `paseo-plugin-genui`; standard ```` ```ui ```` /
+ *   ```` ```app ```` Markdown fences replay seamlessly, while historic persisted `render_ui`
+ *   plugin items remain bound to their original `pluginId` by the Paseo host).
  * - Reply-queue composer pills.
  * - Optional Gallery screen, sidebar entry, workspace panel, settings screen,
  *   slash commands (`/genui`, `/genui-demo`, `/genui-gallery`), and Command Center entries.
@@ -21,8 +23,10 @@ import { buildFullInstructions } from "../../shared/genui/instructions";
 import {
   appendDemoRpc,
   genuiBlockDataSchema,
+  genuiInstructionsRpc,
   genuiTextDataSchema,
 } from "../../shared/genui/rpc";
+import { CONSOLE_SCREEN_ID, requestConsoleTab } from "../console-screen";
 import {
   GENUI_BLOCK_KIND,
   GENUI_TEXT_KIND,
@@ -33,7 +37,11 @@ import {
   type AssistantGenUiSegment,
   type SplitAssistantGenUiOptions,
 } from "../../shared/genui/segment";
-import { GENUI_SETTINGS_ID } from "../../shared/genui/settings";
+import {
+  GENUI_GALLERY_PANEL_ID,
+  GENUI_GALLERY_SCREEN_ID,
+  GENUI_SETTINGS_ID,
+} from "../../shared/genui/settings";
 import {
   GalleryScreen,
   GallerySidebarItem,
@@ -44,8 +52,7 @@ import { registerQueuePills } from "./queue-pill";
 import { GenUiSettingsScreen } from "./settings";
 import type { WorkspaceLayout } from "./web";
 
-export const GENUI_GALLERY_SCREEN_ID = "genui-gallery";
-export const GENUI_GALLERY_PANEL_ID = "genui-gallery";
+export { GENUI_GALLERY_PANEL_ID, GENUI_GALLERY_SCREEN_ID };
 
 export interface ContributeGenUiClientOptions {
   /**
@@ -146,10 +153,17 @@ export function contributeGenUiClient(
         description: "Enable Generative UI inline components for this agent",
         argumentHint: "[prompt]",
         context: "agent",
-        async onSubmit({ args, paseo, agent }) {
+        async onSubmit({ args, paseo, rpc, agent }) {
+          let instructions: string;
+          try {
+            const response = await rpc(genuiInstructionsRpc, {});
+            instructions = response.instructions;
+          } catch {
+            instructions = buildFullInstructions(true);
+          }
           const prompt = args.trim()
-            ? `${buildFullInstructions(true)}\n\n${args.trim()}`
-            : `${buildFullInstructions(true)}\n\nAcknowledge briefly and use \`\`\`ui blocks in your replies from now on.`;
+            ? `${instructions}\n\n${args.trim()}`
+            : `${instructions}\n\nAcknowledge briefly and use \`\`\`ui blocks in your replies from now on.`;
           await paseo.agents.ref(agent.id).send(prompt);
         },
       }),
@@ -167,7 +181,7 @@ export function contributeGenUiClient(
       }),
       client.addSlashCommand({
         name: "genui-gallery",
-        description: "Open the Gen-UI Gallery (86 components, 170+ examples)",
+        description: "Open the Gen-UI Component Gallery & Playground",
         argumentHint: "",
         context: "workspace",
         onSubmit({ openScreen }) {
@@ -210,7 +224,12 @@ export function contributeGenUiClient(
         icon: "Settings",
         keywords: ["genui", "settings", "web lookups"],
         context: "global",
-        onSelect({ openSettings }) {
+        onSelect({ openScreen, openSettings }) {
+          if (typeof openScreen === "function") {
+            requestConsoleTab("genui");
+            openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui" } });
+            return;
+          }
           openSettings(GENUI_SETTINGS_ID);
         },
       }),

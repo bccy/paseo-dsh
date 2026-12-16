@@ -270,6 +270,7 @@ export default function contribute(server: PluginServerContext) {
   const antigravity = registerAntigravityServer(server, {
     onContext: capture,
     notifications,
+    applyAgentCreate: genui.applyAgentCreate,
     applySessionOpen: genui.applySessionOpen,
   });
 

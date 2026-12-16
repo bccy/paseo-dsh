@@ -15,6 +15,7 @@ const COMPONENT_COUNT = Object.keys(COMPONENTS).length;
 import { componentsIn, GALLERY_GROUPS, searchComponents } from "../../shared/genui/logic/gallery-search";
 import { galleryGetRpc, galleryListRpc } from "../../shared/genui/rpc";
 import { genuiSettings } from "../../shared/genui/settings";
+import { useCurrentLocale } from "../use-locale";
 import { SpecBlockView } from "./live-ui";
 import type { UiRuntime } from "./runtime";
 
@@ -93,8 +94,11 @@ function GalleryBody({
   playAudio: UiRuntime["playAudio"];
   initialComponent: string | null;
 }) {
+  const locale = useCurrentLocale();
+  const isZh = locale === "zh-CN";
   const listGallery = useRpc(galleryListRpc);
   const [files, setFiles] = useState<string[]>([]);
+  const [filesLoaded, setFilesLoaded] = useState(false);
   const [activeGroup, setActiveGroup] = useState<ComponentGroup>("Layout");
   const [selectedComponent, setSelectedComponent] = useState<ComponentName | null>(
     initialComponent && isComponent(initialComponent) ? initialComponent : null,
@@ -105,9 +109,16 @@ function GalleryBody({
 
   useEffect(() => {
     let live = true;
-    void listGallery({}).then((res) => {
-      if (live) setFiles(res.names);
-    });
+    void listGallery({})
+      .then((res) => {
+        if (live) {
+          setFiles(res.names);
+          setFilesLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (live) setFilesLoaded(true);
+      });
     return () => {
       live = false;
     };
@@ -316,6 +327,43 @@ function GalleryBody({
               })}
             </View>
           </View>
+
+          {filesLoaded && files.length === 0 ? (
+            <View
+              style={{
+                borderRadius: 10,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                padding: 12,
+                gap: 8,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                {isZh ? "未安装离线示例包（组件目录与在线 Playground 仍可用）" : "No bundled gallery examples installed"}
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
+                {isZh
+                  ? "下方仍可搜索和查阅全部内置组件签名；如需实时预览与调试 ```ui 语法，请直接切换到 Playground。"
+                  : "All component signatures remain searchable below. Switch to Playground to test and preview live ```ui specs."}
+              </Text>
+              <View style={{ flexDirection: "row" }}>
+                <Pressable
+                  onPress={() => setMode("playground")}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                    borderRadius: 8,
+                    backgroundColor: theme.colors.accent,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
+                    {isZh ? "打开 Playground" : "Open Playground"}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
 
           <View style={{ gap: 20 }}>
             {visibleComponents.map((comp) => (

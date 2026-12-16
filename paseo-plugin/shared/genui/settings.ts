@@ -2,6 +2,8 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const GENUI_SETTINGS_ID = "genui-preferences";
+export const GENUI_GALLERY_SCREEN_ID = "genui-gallery";
+export const GENUI_GALLERY_PANEL_ID = "genui-gallery";
 
 export const genuiSettings = defineSettings({
   id: GENUI_SETTINGS_ID,

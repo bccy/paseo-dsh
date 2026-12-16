@@ -30,7 +30,13 @@ import type { GenUiBlockData, GenUiTextData } from "../../shared/genui/rpc";
 import type { GenUiLanguage, GenUiMessagePhase } from "../../shared/genui/segment";
 import { useAudioLoader, useImageLoader, useLoadedData, useTextLoader, type FileScope } from "./loaders";
 import { RenderNodes } from "./render";
-import { clearQueue, queueOf, setQueued as setQueuedFor, useReplyQueue } from "./reply-queue";
+import {
+  queueOf,
+  removeQueuedSnapshot,
+  runExclusiveQueueSend,
+  setQueued as setQueuedFor,
+  useReplyQueue,
+} from "./reply-queue";
 import { UiRuntimeContext, type UiRuntime } from "./runtime";
 import {
   GENUI_CARD_RADIUS,
@@ -520,10 +526,13 @@ export function LiveUi({
           return;
         }
         case "send":
-          await answerThenDeliver(answer, action.text, storeAnswer, () =>
-            send(composeReply(queueOf(queueAgent).map((item) => item.text), action.text)),
-          );
-          clearQueue(queueAgent);
+          await runExclusiveQueueSend(queueAgent, async () => {
+            const snapshot = queueOf(queueAgent);
+            await answerThenDeliver(answer, action.text, storeAnswer, async () => {
+              await send(composeReply(snapshot.map((item) => item.text), action.text));
+              removeQueuedSnapshot(queueAgent, snapshot);
+            });
+          });
           return;
         case "openUrl":
           await openExternalUrl(action.url);
@@ -752,7 +761,39 @@ export function AppBlockView({
   }, [complete, html, theme, webSupported]);
 
   if (!complete) {
-    return <GenUiBuildingRow language="app" theme={theme} />;
+    if (phase !== "complete") {
+      return <GenUiBuildingRow language="app" theme={theme} />;
+    }
+    return (
+      <View style={genUiBlockWrapperStyle()}>
+        <View
+          style={{
+            borderRadius: GENUI_CARD_RADIUS,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: theme.colors.border,
+            backgroundColor: genUiCardSurfaceColor(theme.colors, 0),
+            padding: 10,
+            gap: 6,
+          }}
+        >
+          <Text style={{ color: theme.colors.statusWarning, fontSize: 12.5, fontWeight: "600" }}>
+            Incomplete HTML app block (unclosed fence)
+          </Text>
+          <Text
+            selectable
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontFamily: "monospace",
+              fontSize: GENUI_CODE_FONT_SIZE,
+              lineHeight: GENUI_CODE_LINE_HEIGHT,
+            }}
+          >
+            {html}
+          </Text>
+        </View>
+        <SourceFooter source={html} diagnostics={[]} fileCount={0} theme={theme} />
+      </View>
+    );
   }
 
   const animateReveal = shouldAnimateGenUiFadeIn({
@@ -815,8 +856,12 @@ interface CompiledSpec {
  * valid renderable program across partial-line gaps so the card grows smoothly
  * without ever flickering back to `GenUiBuildingRow`.
  */
-function useThrottledStreamingCompile(code: string, complete: boolean): CompiledSpec | null {
-  const streamingActive = shouldStreamCompileGenUi(complete, code);
+function useThrottledStreamingCompile(
+  code: string,
+  complete: boolean,
+  phase: GenUiMessagePhase,
+): CompiledSpec | null {
+  const streamingActive = phase !== "complete" && shouldStreamCompileGenUi(complete, code);
   const appActive = useAppActive(streamingActive);
   const [streamCompiled, setStreamCompiled] = useState<CompiledSpec | null>(null);
   const lastCompileAtRef = useRef<number>(0);
@@ -862,7 +907,19 @@ function useThrottledStreamingCompile(code: string, complete: boolean): Compiled
     return clearPending;
   }, [code, streamingActive, appActive]);
 
-  return complete ? null : streamCompiled;
+  const truncatedPreview = useMemo<CompiledSpec | null>(() => {
+    if (complete || phase !== "complete") return null;
+    if (!shouldStreamCompileGenUi(false, code)) return null;
+    const result = compileStreaming(code);
+    if (result.program !== null && hasRenderableGenUiContent(result.program)) {
+      return { program: result.program, diagnostics: result.diagnostics };
+    }
+    return null;
+  }, [code, complete, phase]);
+
+  if (complete) return null;
+  if (phase === "complete") return truncatedPreview ?? streamCompiled;
+  return streamCompiled;
 }
 
 export function SpecBlockView({
@@ -895,29 +952,52 @@ export function SpecBlockView({
   const wasIncompleteRef = useRef(!complete);
   if (!complete) wasIncompleteRef.current = true;
 
+  const truncated = !complete && phase === "complete";
   // Authoritative full compile once the fence closes; throttled (~200ms)
   // progressive `compileStreaming` while open so cards unfold smoothly.
   const finalCompiled = useMemo(
     () => (shouldCompileGenUiBlock(complete) ? compile(code) : null),
     [complete, code],
   );
-  const streamingCompiled = useThrottledStreamingCompile(code, complete);
+  const streamingCompiled = useThrottledStreamingCompile(code, complete, phase);
   const activeCompiled = complete ? finalCompiled : streamingCompiled;
 
-  const data = useLoadedData(scope, activeCompiled?.program ?? null);
+  const data = useLoadedData(scope, activeCompiled?.program ?? null, stateKey);
   const loadImage = useImageLoader(scope);
-  const readText = useTextLoader(scope);
+  const readText = useTextLoader(scope, stateKey);
   const loadAudio = useAudioLoader(scope);
 
   if (activeCompiled === null) {
-    return <GenUiBuildingRow language="ui" theme={theme} />;
+    if (!truncated) {
+      return <GenUiBuildingRow language="ui" theme={theme} />;
+    }
+    return (
+      <View
+        style={{
+          ...genUiBlockWrapperStyle(),
+          borderRadius: GENUI_CARD_RADIUS,
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: theme.colors.border,
+          backgroundColor: genUiCardSurfaceColor(theme.colors, 0),
+          padding: 10,
+          gap: 6,
+        }}
+      >
+        <Text style={{ color: theme.colors.statusWarning, fontSize: 12.5, fontWeight: "600" }}>
+          Incomplete GenUI block (unclosed fence)
+        </Text>
+        <SourceFooter source={code} diagnostics={[]} fileCount={0} theme={theme} />
+      </View>
+    );
   }
 
-  const animateReveal = shouldAnimateGenUiReveal({
-    wasIncomplete: wasIncompleteRef.current,
-    complete,
-    phase,
-  });
+  const animateReveal =
+    !truncated &&
+    shouldAnimateGenUiReveal({
+      wasIncomplete: wasIncompleteRef.current,
+      complete,
+      phase,
+    });
 
   if (activeCompiled.program === null) {
     return (
@@ -955,28 +1035,43 @@ export function SpecBlockView({
   }
 
   const agentId = scope === "gallery" ? null : scope.agentId;
+  const liveContent = (
+    <LiveUi
+      program={activeCompiled.program}
+      compileDiagnostics={activeCompiled.diagnostics}
+      source={code}
+      stateKey={stateKey}
+      data={data}
+      send={send}
+      openFile={openFile}
+      loadImage={loadImage}
+      readText={readText}
+      loadAudio={loadAudio}
+      playAudio={playAudio}
+      agentId={agentId}
+      blockKey={scope === "gallery" ? null : stateKey}
+      theme={theme}
+      compact={compact}
+      platform={platform}
+      footerLabel={footerLabel}
+      showFooter={complete || truncated}
+    />
+  );
+
+  if (truncated) {
+    return (
+      <View style={{ gap: 4, minWidth: 0, maxWidth: "100%" }}>
+        <Text style={{ color: theme.colors.statusWarning, fontSize: 11.5 }}>
+          Incomplete GenUI block — showing partial preview
+        </Text>
+        {liveContent}
+      </View>
+    );
+  }
+
   return (
     <GenUiSmoothReveal live={animateReveal} complete={complete}>
-      <LiveUi
-        program={activeCompiled.program}
-        compileDiagnostics={activeCompiled.diagnostics}
-        source={code}
-        stateKey={stateKey}
-        data={data}
-        send={send}
-        openFile={openFile}
-        loadImage={loadImage}
-        readText={readText}
-        loadAudio={loadAudio}
-        playAudio={playAudio}
-        agentId={agentId}
-        blockKey={scope === "gallery" ? null : stateKey}
-        theme={theme}
-        compact={compact}
-        platform={platform}
-        footerLabel={footerLabel}
-        showFooter={complete}
-      />
+      {liveContent}
     </GenUiSmoothReveal>
   );
 }

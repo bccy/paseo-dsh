@@ -6,7 +6,17 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { composeReply } from "../../shared/genui/logic/reply";
-import { clearQueue, knownQueueAgents, queueOf, setQueued, subscribeQueues, useReplyQueue } from "./reply-queue";
+import {
+  clearQueue,
+  knownQueueAgents,
+  queueOf,
+  removeQueuedSnapshot,
+  runExclusiveQueueSend,
+  setQueued,
+  subscribeQueues,
+  useQueueSending,
+  useReplyQueue,
+} from "./reply-queue";
 
 export function registerQueuePills(client: PluginClientContext): () => void {
   const pills = new Map<string, PluginButtonRegistration>();
@@ -75,6 +85,7 @@ function QueuePopover({
 }: PluginButtonContentProps & { send(text: string): Promise<void> }) {
   const agentId = context.context === "agent" ? context.agentId : null;
   const queue = useReplyQueue(agentId);
+  const sending = useQueueSending(agentId);
   if (agentId === null) return null;
 
   return (
@@ -90,15 +101,28 @@ function QueuePopover({
       <View style={{ flexDirection: "row", gap: 8, paddingTop: 4 }}>
         <Pressable
           accessibilityRole="button"
+          disabled={sending}
           onPress={() => {
-            const text = composeReply(queueOf(agentId).map((item) => item.text), null);
-            if (text === "") return;
-            void send(text).then(() => clearQueue(agentId));
-            close();
+            void runExclusiveQueueSend(agentId, async () => {
+              const snapshot = queueOf(agentId);
+              const text = composeReply(snapshot.map((item) => item.text), null);
+              if (text === "") return;
+              await send(text);
+              removeQueuedSnapshot(agentId, snapshot);
+              close();
+            }).catch(() => undefined);
           }}
-          style={{ paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8, backgroundColor: theme.colors.accent }}
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 6,
+            borderRadius: 8,
+            backgroundColor: theme.colors.accent,
+            opacity: sending ? 0.55 : 1,
+          }}
         >
-          <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>Send now</Text>
+          <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
+            {sending ? "Sending…" : "Send now"}
+          </Text>
         </Pressable>
         <Pressable
           accessibilityRole="button"

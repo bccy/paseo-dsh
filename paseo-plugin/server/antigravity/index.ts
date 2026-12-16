@@ -1,4 +1,9 @@
-import type { PluginHandlerContext, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import type {
+  PluginHandlerContext,
+  PluginHookRequests,
+  PluginServerContext,
+  PluginSessionOpenRequest,
+} from "@getpaseo/plugin/server";
 import {
   accountRemovalPreviewRpc,
   agentSpeedBriefsRpc,
@@ -83,6 +88,10 @@ export interface RegisterAntigravityServerOptions {
   registerOpenBefore?: boolean;
   /** Optional override for Antigravity presence detection (defaults to `detectAntigravityPresence`). */
   detectPresence?: () => Promise<AntigravityPresence>;
+  /** Optional agent-create transformer merged inside the existing `agent.create.before` hook. */
+  applyAgentCreate?: (
+    request: PluginHookRequests["agent.create.before"],
+  ) => Promise<PluginHookRequests["agent.create.before"] | undefined>;
   /** Optional session-open transformer merged inside Antigravity's already-gated `agent.open.before` hook. */
   applySessionOpen?: (request: PluginSessionOpenRequest) => Promise<PluginSessionOpenRequest>;
 }
@@ -207,6 +216,7 @@ export function registerAntigravityServer(
       ...registerHooks(server, service, pending, fallback, {
         registerOpenBefore,
         onContext,
+        applyAgentCreate: opts.applyAgentCreate,
         applySessionOpen: opts.applySessionOpen,
         onTurnStart: (at) => service.syncUsageIdentity(at),
         onConversationAccount: (conversationId, accountId, at = Date.now()) => {

@@ -318,7 +318,7 @@ test("visibleConsoleTabs and defaultConsoleTab adapt cleanly to all 4 capability
   const { visibleConsoleTabs, defaultConsoleTab } = loadConsoleScreenHelpers();
 
   // Loading baseline (capabilities undefined): safe DSH default without flashing Antigravity UI
-  assert.deepEqual(visibleConsoleTabs(undefined), ["usage", "plugins", "settings"]);
+  assert.deepEqual(visibleConsoleTabs(undefined), ["usage", "plugins", "genui", "settings"]);
   assert.equal(defaultConsoleTab(undefined), "usage");
 
   // Both
@@ -329,7 +329,7 @@ test("visibleConsoleTabs and defaultConsoleTab adapt cleanly to all 4 capability
     hasAntigravityData: false,
     hasAntigravityAccounts: false,
   });
-  assert.deepEqual(visibleConsoleTabs(both), ["usage", "antigravity", "plugins", "settings"]);
+  assert.deepEqual(visibleConsoleTabs(both), ["usage", "antigravity", "plugins", "genui", "settings"]);
   assert.equal(defaultConsoleTab(both), "usage");
 
   // DSH-only
@@ -340,7 +340,7 @@ test("visibleConsoleTabs and defaultConsoleTab adapt cleanly to all 4 capability
     hasAntigravityData: false,
     hasAntigravityAccounts: false,
   });
-  assert.deepEqual(visibleConsoleTabs(dshOnly), ["usage", "plugins", "settings"]);
+  assert.deepEqual(visibleConsoleTabs(dshOnly), ["usage", "plugins", "genui", "settings"]);
   assert.equal(defaultConsoleTab(dshOnly), "usage");
 
   // Antigravity-only
@@ -351,7 +351,7 @@ test("visibleConsoleTabs and defaultConsoleTab adapt cleanly to all 4 capability
     hasAntigravityData: false,
     hasAntigravityAccounts: false,
   });
-  assert.deepEqual(visibleConsoleTabs(agyOnly), ["usage", "antigravity", "settings"]);
+  assert.deepEqual(visibleConsoleTabs(agyOnly), ["usage", "antigravity", "genui", "settings"]);
   assert.equal(defaultConsoleTab(agyOnly), "usage");
 
   // Neither
@@ -362,7 +362,7 @@ test("visibleConsoleTabs and defaultConsoleTab adapt cleanly to all 4 capability
     hasAntigravityData: false,
     hasAntigravityAccounts: false,
   });
-  assert.deepEqual(visibleConsoleTabs(neither), ["settings"]);
+  assert.deepEqual(visibleConsoleTabs(neither), ["genui", "settings"]);
   assert.equal(defaultConsoleTab(neither), "settings");
 });
 

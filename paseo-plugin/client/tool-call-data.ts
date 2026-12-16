@@ -4592,16 +4592,20 @@ export function toolCallData(
   };
 }
 
+const RENDER_UI_TOOL_RE =
+  /^(?:(?:mcp__(?:paseo|dsh-paseo|genui)__|(?:paseo|dsh-paseo|genui)[.:/]))?render_ui$/;
+
 /**
  * Whether a tool name refers to Paseo / GenUI's `render_ui` tool in bare or
- * namespaced/MCP wire form (`render_ui`, `mcp__paseo__render_ui`,
- * `mcp__genui__render_ui`, `paseo.render_ui`, `paseo:render_ui`, `paseo/render_ui`).
+ * Paseo/GenUI-namespaced wire form (`render_ui`, `mcp__paseo__render_ui`,
+ * `mcp__dsh-paseo__render_ui`, `mcp__genui__render_ui`, `paseo.render_ui`,
+ * `paseo:render_ui`, `paseo/render_ui`, `dsh-paseo.render_ui`, `genui.render_ui`).
+ * Unrelated third-party MCP tools such as `mcp__other__render_ui` are not matched.
  */
 export function isRenderUiToolName(name: string): boolean {
   const trimmed = name.trim().toLowerCase();
   if (trimmed === "") return false;
-  if (trimmed === "render_ui") return true;
-  return /(?:^|__|[.:/])render_ui$/.test(trimmed);
+  return RENDER_UI_TOOL_RE.test(trimmed);
 }
 
 /**

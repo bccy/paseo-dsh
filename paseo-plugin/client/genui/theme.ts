@@ -463,4 +463,3 @@ export function latchGenUiFadeInWrapper(
 ): boolean {
   return alreadyWrapped || (animate && nativeSupported);
 }
-
