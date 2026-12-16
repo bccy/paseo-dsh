@@ -58,6 +58,24 @@ export function safeMemo<P extends object>(
   return component;
 }
 
+/**
+ * Wrap a host-registered component (`addTimelineRenderer`, `addScreen`, etc.)
+ * with `React.memo` while exposing a plain function wrapper (`typeof === "function"`),
+ * because Paseo's host validator rejects React.memo exotic objects (`typeof === "object"`).
+ */
+export function memoHostComponent<P extends object>(
+  component: (props: P) => ReactElement | null,
+): (props: P) => ReactElement | null {
+  if (typeof memo !== "function" || typeof createElement !== "function") {
+    return component;
+  }
+  const Memoized = memo(component);
+  function HostMemoWrapper(props: P): ReactElement | null {
+    return createElement(Memoized, props);
+  }
+  return HostMemoWrapper;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Shared timeline style store                                                */
 /* -------------------------------------------------------------------------- */

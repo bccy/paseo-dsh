@@ -47,7 +47,7 @@ import {
 import { useAppActive } from "../app-active";
 import { Badge } from "../console-ui";
 import { AnimatedBodyParagraph } from "../row-entrance";
-import { resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "../timeline-style-store";
+import { memoHostComponent, resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "../timeline-style-store";
 import {
   BODY_INDENT,
   ROW_FONT_SIZE,
@@ -930,8 +930,8 @@ export function createSubagentViews(
     );
   }
 
-  const MemoSubagentCardRow = safeMemo(SubagentCardRow);
-  const MemoSubagentCheckRow = safeMemo(SubagentCheckRow);
+  const MemoSubagentCardRow = memoHostComponent(SubagentCardRow);
+  const MemoSubagentCheckRow = memoHostComponent(SubagentCheckRow);
 
   // ---- Popover: DSH-style frameless composer popover -------------------------------------------
 

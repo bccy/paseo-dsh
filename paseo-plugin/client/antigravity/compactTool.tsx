@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { CompactToolCard } from "../../shared/antigravity/contracts";
 import { AnimatedBodyParagraph, SCROLL_BOX_TEST_ID } from "../row-entrance";
-import { resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "../timeline-style-store";
+import { memoHostComponent, resolveTimelineRowSpacing, useTimelineStyle } from "../timeline-style-store";
 import {
   BODY_INDENT,
   ROW_FONT_SIZE,
@@ -164,5 +164,5 @@ function CompactToolRow({ item, theme }: PluginTimelineItemProps<CompactToolCard
   );
 }
 
-const MemoCompactToolRow = safeMemo(CompactToolRow);
+const MemoCompactToolRow = memoHostComponent(CompactToolRow);
 export { MemoCompactToolRow as CompactToolRow };

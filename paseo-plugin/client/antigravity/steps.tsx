@@ -26,7 +26,7 @@ import {
 import { AnimatedBodyParagraph, SCROLL_BOX_TEST_ID } from "../row-entrance";
 import { createSeenCloseGate } from "../seen-close-gate";
 import { StatusRingMark } from "../status-ring";
-import { resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "../timeline-style-store";
+import { memoHostComponent, resolveTimelineRowSpacing, useTimelineStyle } from "../timeline-style-store";
 import {
   BODY_INDENT,
   ROW_FONT_SIZE,
@@ -309,7 +309,7 @@ export function createStepsViews(store: StepsStore) {
     );
   }
 
-  const MemoStepsTimelineRow = safeMemo(StepsTimelineRow);
+  const MemoStepsTimelineRow = memoHostComponent(StepsTimelineRow);
 
   function makePopover(
     agentId: string,

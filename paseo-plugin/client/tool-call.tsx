@@ -62,7 +62,7 @@ import { RowStatusIcon, resolveRowIconStatus } from "./row-status-icon";
 import { SubagentCard, SubagentStatusChips } from "./subagent-card";
 import { TeamBlockView } from "./team-card";
 import { TextShimmer } from "./text-shimmer";
-import { safeMemo, useTimelineStyleAndWindow } from "./timeline-style-store";
+import { memoHostComponent, useTimelineStyleAndWindow } from "./timeline-style-store";
 import { useAppActive } from "./app-active";
 import { getCachedMcpToolLabel, useMcpToolLabelTranslation } from "./mcp-label-translate";
 import {
@@ -2075,5 +2075,5 @@ function InlineToolCall({
   );
 }
 
-const MemoInlineToolCall = safeMemo(InlineToolCall);
+const MemoInlineToolCall = memoHostComponent(InlineToolCall);
 export { MemoInlineToolCall as InlineToolCall };

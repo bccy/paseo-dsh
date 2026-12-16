@@ -543,16 +543,24 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
     paseo: { agents: { ref: () => ({ setMetadata: async () => {} }) } },
   });
 
-  // 1. All target timeline rows are wrapped in React.memo.
+  // 1. Host-registered timeline rows stay plain functions (`typeof === "function"`)
+  // so Paseo's host validator accepts them, while delegating to an inner React.memo;
+  // internal sub-components remain directly memo-wrapped.
   for (const [name, comp] of [
     ["InlineToolCall", InlineToolCall],
-    ["SubagentCard", SubagentCard],
-    ["SubagentStatusChips", SubagentStatusChips],
     ["CompactToolRow", CompactToolRow],
     ["StepsTimelineRow", StepsTimelineRow],
     ["SubagentCardRow", SubagentCardRow],
     ["SubagentCheckRow", SubagentCheckRow],
     ["FallbackNote", FallbackNote],
+  ]) {
+    assert.equal(typeof comp, "function", `${name} must be a function component for Paseo host validation`);
+    const wrappedEl = comp({});
+    assert.equal(wrappedEl?.type?.$$typeof, rt.REACT_MEMO, `${name} must delegate to a React.memo inner component`);
+  }
+  for (const [name, comp] of [
+    ["SubagentCard", SubagentCard],
+    ["SubagentStatusChips", SubagentStatusChips],
   ]) {
     assert.equal(comp?.$$typeof, rt.REACT_MEMO, `${name} must be wrapped with React.memo`);
   }

@@ -21,17 +21,36 @@ function readKinds(source) {
     addTimelineTransformer() { return noop; },
     addTimelineRenderer(spec) {
       assert.match(spec.kind, /^[a-z][a-z0-9-]*$/, `invalid timeline kind: ${spec.kind}`);
+      assert.equal(typeof spec.Component, 'function', `timeline renderer ${spec.kind} Component must be a function (not React.memo object)`);
       kinds.push(spec.kind);
       return noop;
     },
     // The screen and sidebar registrations are not timeline kinds; they only
     // need to be accepted so the entry body runs to the renderer registrations.
-    addScreen() { return noop; },
-    addSettingsScreen() { return noop; },
-    addSidebarHeaderItem() { return noop; },
-    addSidebarFooterItem() { return noop; },
-    addWorkspaceRowBadgeItem() { return noop; },
-    addWorkspacePanel() { return noop; },
+    addScreen(spec) {
+      assert.equal(typeof spec.Component, 'function', `screen ${spec.id} Component must be a function`);
+      return noop;
+    },
+    addSettingsScreen(spec) {
+      assert.equal(typeof spec.Component, 'function', `settings screen ${spec.id} Component must be a function`);
+      return noop;
+    },
+    addSidebarHeaderItem(spec) {
+      assert.equal(typeof spec.Component, 'function', `sidebar header item ${spec.id} Component must be a function`);
+      return noop;
+    },
+    addSidebarFooterItem(spec) {
+      assert.equal(typeof spec.Component, 'function', `sidebar footer item ${spec.id} Component must be a function`);
+      return noop;
+    },
+    addWorkspaceRowBadgeItem(spec) {
+      assert.equal(typeof spec.Component, 'function', `workspace badge ${spec.id} Component must be a function`);
+      return noop;
+    },
+    addWorkspacePanel(spec) {
+      assert.equal(typeof spec.Component, 'function', `workspace panel ${spec.id} Component must be a function`);
+      return noop;
+    },
     addCommandCenterItem() { return noop; },
     addComposerItem() { return noop; },
     addComposerPill() { return { update: noop, remove: noop }; },
@@ -161,7 +180,14 @@ function readKinds(source) {
     if (id === './client/newest') return { yieldRowPulse: noop };
     if (id === './client/app-active') return { isAppActiveNow: () => true, subscribeAppActive: () => noop };
     if (id === './client/row-entrance') return { retainRowEntranceObservers: () => noop, disposeRowEntranceObservers: noop };
-    if (/^\.\/client\/(assistant-stream|inline-thinking|rewind-notice|tool-call)$/.test(id)) return {};
+    if (/^\.\/client\/(assistant-stream|inline-thinking|rewind-notice|tool-call)$/.test(id)) {
+      return {
+        StreamingAssistantMessage: () => null,
+        InlineThinking: () => null,
+        RewindNotice: () => null,
+        InlineToolCall: () => null,
+      };
+    }
     return fromBuild(id);
   };
   const cleanup = evaluate(source, path.join(build, 'index.client.js'), requireClient).default(client);

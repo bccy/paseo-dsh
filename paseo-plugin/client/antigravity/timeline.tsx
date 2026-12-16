@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { FallbackEvent } from "../../shared/antigravity/contracts";
 import { AnimatedBodyParagraph } from "../row-entrance";
-import { resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "../timeline-style-store";
+import { memoHostComponent, resolveTimelineRowSpacing, useTimelineStyle } from "../timeline-style-store";
 import {
   BODY_INDENT,
   ROW_FONT_SIZE,
@@ -139,5 +139,5 @@ function FallbackNote({ item, theme }: PluginTimelineItemProps<FallbackEvent>) {
   );
 }
 
-const MemoFallbackNote = safeMemo(FallbackNote);
+const MemoFallbackNote = memoHostComponent(FallbackNote);
 export { MemoFallbackNote as FallbackNote };
