@@ -4,6 +4,8 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { acceptanceVerdict, checkLabel, readAcceptance, verdictLine, type Check } from "../../../shared/genui/core/acceptance";
 import { readCompare } from "../../../shared/genui/core/compare";
+import type { EnvironmentKind } from "../../../shared/genui/core/environments";
+import { formatElapsed } from "../../../shared/genui/core/pipeline";
 import {
   changeTotals,
   checkCounts,
@@ -20,10 +22,19 @@ import {
   type EnvironmentsResult,
   type PullRequestInfo,
   type PullRequestResult,
+  type PullRequestState,
+  type ReviewState,
   type ThreadInfo,
   type ThreadsResult,
 } from "../../../shared/genui/core/project";
-import { chainSummary, mismatchText, readProvenance, type Provenance as ProvenanceData } from "../../../shared/genui/core/provenance";
+import {
+  chainSummary,
+  mismatchText,
+  readProvenance,
+  type Mismatch as ProvenanceMismatch,
+  type Provenance as ProvenanceData,
+  type Stage as ProvenanceStage,
+} from "../../../shared/genui/core/provenance";
 import { analyse, countsText as werCountsText, formatWer, readTracks, type Counts as TranscriptCounts } from "../../../shared/genui/core/transcript";
 import { optionalText, type Props } from "../../../shared/genui/logic/values";
 import { useProjectRpc } from "../loaders";
@@ -47,18 +58,18 @@ function localizedScopeLabel(scope: ChangesScope): string {
   }
 }
 
-const PR_STATE_ZH: Readonly<Record<string, string>> = {
+const PR_STATE_ZH: Readonly<Record<PullRequestState, string>> = {
   open: "打开中",
   draft: "草稿",
   merged: "已合并",
   closed: "已关闭",
 };
 
-const PR_REVIEW_ZH: Readonly<Record<string, string>> = {
+const PR_REVIEW_ZH: Readonly<Record<ReviewState, string>> = {
   approved: "已批准",
   changes_requested: "需修改",
-  commented: "已评论",
-  pending: "待评审",
+  review_requested: "已请求评审",
+  review_required: "需要评审",
   none: "无评审",
 };
 
@@ -93,11 +104,13 @@ function localizedThreadStatus(thread: Pick<ThreadInfo, "status" | "needsInput" 
   }
 }
 
-const ENV_KIND_ZH: Readonly<Record<string, string>> = {
+const ENV_KIND_ZH: Readonly<Record<EnvironmentKind, string>> = {
   checkout: "主检出",
   worktree: "工作树",
-  local: "本地",
-  remote: "远程",
+  "managed-worktree": "托管工作树",
+  personal: "个人工作区",
+  folder: "本地目录",
+  other: "其他环境",
 };
 
 function localizedWerCounts(counts: TranscriptCounts): string {
@@ -131,11 +144,20 @@ function localizedChainSummary(provenance: ProvenanceData): string {
   const parts = [`共 ${stages.length} 个阶段`];
   if (receipts < counted.length) parts.push(`${receipts} 个含回执`);
   if (totalMs !== null) {
-    const sec = Math.round(totalMs / 1000);
-    const dur = sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60}秒` : `${sec}秒`;
-    parts.push(`${dur}${timed < counted.length ? `（已计时 ${timed}/${counted.length}）` : ""}`);
+    parts.push(`${formatElapsed(totalMs)}${timed < counted.length ? `（已计时 ${timed}/${counted.length}）` : ""}`);
   }
   return parts.join(" · ");
+}
+
+function localizedMismatchText(stages: readonly ProvenanceStage[], mismatch: ProvenanceMismatch): string {
+  const stage = stages[mismatch.stage];
+  const stageName = stage ? stage.name : `阶段 ${mismatch.stage + 1}`;
+  if (mismatch.check.kind === "expected") {
+    return `期望 ${mismatch.label} 为 ${mismatch.check.expected} · 阶段「${stageName}」实际为 ${mismatch.actual}`;
+  }
+  const from = stages[mismatch.check.stage];
+  const fromName = from ? from.name : `阶段 ${mismatch.check.stage + 1}`;
+  return `${mismatch.label} 发生变化：阶段「${fromName}」为 ${mismatch.check.previous} · 阶段「${stageName}」为 ${mismatch.actual}`;
 }
 
 export function Changes({ props }: { props: Props }) {
@@ -822,7 +844,7 @@ export function Provenance({ props }: { props: Props }) {
           }}
         >
           <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
-            {mismatchText(provenance.stages, m)}
+            {isZh ? localizedMismatchText(provenance.stages, m) : mismatchText(provenance.stages, m)}
           </Text>
         </View>
       ))}

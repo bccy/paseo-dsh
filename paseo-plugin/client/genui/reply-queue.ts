@@ -143,9 +143,11 @@ export function subscribeQueues(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
+const NOOP_SUBSCRIBE = () => () => {};
+
 export function useReplyQueue(agentId: string | null): readonly QueuedReply[] {
   return useSyncExternalStore(
-    subscribeQueues,
+    agentId === null ? NOOP_SUBSCRIBE : subscribeQueues,
     () => (agentId === null ? EMPTY : queueOf(agentId)),
     () => EMPTY,
   );
@@ -153,7 +155,7 @@ export function useReplyQueue(agentId: string | null): readonly QueuedReply[] {
 
 export function useQueueSending(agentId: string | null): boolean {
   return useSyncExternalStore(
-    subscribeQueues,
+    agentId === null ? NOOP_SUBSCRIBE : subscribeQueues,
     () => (agentId === null ? false : isQueueSending(agentId)),
     () => false,
   );

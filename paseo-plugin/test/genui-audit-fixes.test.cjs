@@ -2428,12 +2428,21 @@ test("P1-3 deep semantic check: Acceptance preserves needs/failed/by semantics a
   assert.ok(findingsTxt.includes("低") && findingsTxt.includes("尚待复审确认"), findingsTxt);
   assert.ok(!findingsTxt.includes("LOW") && !findingsTxt.includes("Fixed by its owner"), findingsTxt);
 
-  // 2. Dependencies: localized group header (no "other updates").
+  // 2. Dependencies: localized group header including prerelease (no "other updates" / "prerelease").
   const depsTxt = renderText(Dependencies, {
-    props: { report: [{ name: "a", current: "1.0.0", latest: "2.0.0" }, { name: "b", current: "foo", latest: "bar" }] },
+    props: {
+      report: [
+        { name: "a", current: "1.0.0", latest: "2.0.0" },
+        { name: "b", current: "1.0.0-rc.1", latest: "1.0.0-rc.2" },
+        { name: "c", current: "foo", latest: "bar" },
+      ],
+    },
   });
-  assert.ok(depsTxt.includes("大版本更新（1）") && depsTxt.includes("其他更新（1）"), depsTxt);
-  assert.ok(!depsTxt.includes("updates ("), depsTxt);
+  assert.ok(
+    depsTxt.includes("大版本更新（1）") && depsTxt.includes("预发布更新（1）") && depsTxt.includes("其他更新（1）"),
+    depsTxt,
+  );
+  assert.ok(!depsTxt.includes("updates (") && !depsTxt.includes("prerelease"), depsTxt);
 
   // 3. Pipeline & Tests localized counts.
   const pipeTxt = renderText(Pipeline, { props: { run: [{ name: "构建", status: "success" }] } });
@@ -2496,17 +2505,41 @@ test("P1-3 deep semantic check: Acceptance preserves needs/failed/by semantics a
   );
   assert.ok(threadsTxt.includes("空闲") && threadsTxt.includes("运行中") && !threadsTxt.includes("Idle") && !threadsTxt.includes("Running"), threadsTxt);
 
+  const prTxt2 = renderText(
+    PullRequest,
+    { props: {} },
+    [
+      {
+        ok: true,
+        branch: "feat/y",
+        pullRequest: {
+          number: 43,
+          title: "审查",
+          url: "https://example.com/pr/43",
+          state: "draft",
+          headRef: "feat/y",
+          baseRef: "main",
+          checks: { state: "pending", passed: 1, failed: 0, pending: 2 },
+          review: { state: "review_required" },
+        },
+      },
+    ],
+  );
+  assert.ok(prTxt2.includes("草稿") && prTxt2.includes("评审：需要评审") && !prTxt2.includes("review_required"), prTxt2);
+
   const envTxt = renderText(
     Environments,
     undefined,
     [
       {
         ok: true,
-        environments: [{ id: "e1", name: "main", branch: "main", kind: "worktree", path: "/repo", threadCounts: { live: 1 } }],
+        environments: [
+          { id: "e1", name: "main", branch: "main", kind: "managed-worktree", path: "/repo", threadCounts: { live: 1 } },
+        ],
       },
     ],
   );
-  assert.ok(envTxt.includes("工作树") && envTxt.includes("1 个活跃会话") && !envTxt.includes("1 active"), envTxt);
+  assert.ok(envTxt.includes("托管工作树") && envTxt.includes("1 个活跃会话") && !envTxt.includes("managed-worktree") && !envTxt.includes("1 active"), envTxt);
 
   const trTxt = renderText(Transcript, {
     props: { tracks: [{ name: "参考", text: "hello world" }, { name: "识别", text: "hello world" }] },
@@ -2514,9 +2547,19 @@ test("P1-3 deep semantic check: Acceptance preserves needs/failed/by semantics a
   assert.ok(trTxt.includes("参考轨") && trTxt.includes("无错误") && !trTxt.includes("Reference") && !trTxt.includes("no errors"), trTxt);
 
   const provTxt = renderText(Provenance, {
-    props: { stages: [{ name: "构建", status: "passed", facts: { branch: "main" } }] },
+    props: {
+      stages: [{ name: "构建", status: "passed", duration: "300ms", facts: { branch: "main" } }],
+      expected: { branch: "dev" },
+    },
   });
-  assert.ok(provTxt.includes("共 1 个阶段") && provTxt.includes("已完成") && !provTxt.includes("1 stage"), provTxt);
+  assert.ok(
+    provTxt.includes("共 1 个阶段") &&
+      provTxt.includes("已完成") &&
+      provTxt.includes("<1s") &&
+      provTxt.includes("期望 branch 为 dev") &&
+      !provTxt.includes("expected branch"),
+    provTxt,
+  );
 
   // 5. Acceptance semantic fidelity (Codex 3 edge cases + verified by + claimed by).
   const accTxt = renderText(Acceptance, {

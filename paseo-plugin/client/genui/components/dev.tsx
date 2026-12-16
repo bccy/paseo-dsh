@@ -11,7 +11,7 @@ import {
   rangeLabel,
   readCoverage,
 } from "../../../shared/genui/core/coverage";
-import { groupOutdated, readDependencies } from "../../../shared/genui/core/dependencies";
+import { groupOutdated, readDependencies, type OutdatedGroupKey } from "../../../shared/genui/core/dependencies";
 import {
   findingLocation,
   fixAllMessage,
@@ -795,10 +795,11 @@ export function Coverage({ props }: { props: Props }) {
   );
 }
 
-const OUTDATED_GROUP_ZH: Readonly<Record<string, string>> = {
+const OUTDATED_GROUP_ZH: Readonly<Record<OutdatedGroupKey, string>> = {
   major: "大版本更新",
   minor: "小版本更新",
   patch: "补丁更新",
+  prerelease: "预发布更新",
   missing: "缺失依赖",
   other: "其他更新",
 };
