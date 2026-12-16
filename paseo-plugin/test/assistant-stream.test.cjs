@@ -965,7 +965,7 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       assert.equal(typeof innerOnLayout, "function");
       innerOnLayout({ nativeEvent: { layout: { height: 40 } } });
       innerOnLayout({ nativeEvent: { layout: { height: 120 } } });
-      // Frame 1 at t=5000: steps both prose and height on the same 30Hz beat.
+      // Frame 1 at t=5000: initializes prose (30Hz) and starts linear height acceleration (60Hz).
       let [[id1, cb1]] = [...activeRafs.entries()];
       activeRafs.delete(id1);
       cb1(fakeNow);
@@ -976,10 +976,11 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       });
       const h1 = t1?.props?.style?.height;
       const c1 = t1?.props?.children?.props?.children?.props?.effectiveCursor;
-      assert.ok(h1 > 40 && h1 < 120, `expected smooth height chase on frame 1, got ${h1}`);
+      assert.ok(h1 >= 40 && h1 < 120, `expected valid initial height on frame 1, got ${h1}`);
       assert.ok(c1 > 0, `expected prose cursor > 0 on frame 1, got ${c1}`);
 
-      // Frame 2 at t=5016.67 (+16.67ms odd 60Hz VSync): BOTH height AND prose MUST stay frozen!
+      // Frame 2 at t=5016.67 (+16.67ms odd 60Hz VSync): linear height advances at 60Hz
+      // while prose cursor stays frozen at 30Hz (zero CoreText re-layout on odd frames)!
       fakeNow = 5000 + 1000 / 60;
       let [[id2, cb2]] = [...activeRafs.entries()];
       activeRafs.delete(id2);
@@ -991,10 +992,10 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       });
       const h2 = t2?.props?.style?.height;
       const c2 = t2?.props?.children?.props?.children?.props?.effectiveCursor;
-      assert.equal(h2, h1, `expected height to hold on odd 60Hz VSync (30Hz lockstep: h1=${h1}, h2=${h2})`);
-      assert.equal(c2, c1, `expected prose cursor to hold on odd 60Hz VSync (c1=${c1}, c2=${c2})`);
+      assert.ok(h2 > h1 && h2 < 120, `expected 60Hz linear height chase on odd VSync (h1=${h1}, h2=${h2})`);
+      assert.equal(c2, c1, `expected prose cursor to hold on odd 60Hz VSync (30Hz prose: c1=${c1}, c2=${c2})`);
 
-      // Frame 3 at t=5033.33 (+33.33ms): BOTH height AND prose advance together in lockstep!
+      // Frame 3 at t=5033.33 (+33.33ms): BOTH 60Hz height AND 30Hz prose advance!
       fakeNow = 5000 + 1000 / 30;
       let [[id3, cb3]] = [...activeRafs.entries()];
       activeRafs.delete(id3);
@@ -1006,7 +1007,7 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       });
       const h3 = t3?.props?.style?.height;
       const c3 = t3?.props?.children?.props?.children?.props?.effectiveCursor;
-      assert.ok(h3 - h2 >= NATIVE_SCROLL_MIN_STEP_PT, `expected 30Hz lockstep height delta >= 0.6pt (h2=${h2}, h3=${h3})`);
+      assert.ok(h3 - h2 >= NATIVE_SCROLL_MIN_STEP_PT, `expected 60Hz linear height step >= 0.6pt on even VSync (h2=${h2}, h3=${h3})`);
       assert.ok(c3 > c2, `expected prose cursor to advance at exact 30Hz (c2=${c2}, c3=${c3})`);
 
       // Native visible-bottom safety floor (P1-02 + zero-sawtooth smooth pull):
@@ -1849,12 +1850,12 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
         `3j: first 6 frames after complete must stay gentle at 30Hz (no immediate surge), got +${cnsFirstSixMaxStep.toFixed(2)}pt`,
       );
       assert.ok(
-        cnsAllMaxStep <= 48,
-        `3j: 12-short-paragraph complete glide (45pt -> 460pt in ~460ms at 30Hz) must stay <= 48pt/30Hz frame (<= 24pt/60Hz equiv), got +${cnsAllMaxStep.toFixed(2)}pt`,
+        cnsAllMaxStep <= 28,
+        `3j: 12-short-paragraph complete glide (45pt -> 460pt in ~460ms at 60Hz) must stay <= 28pt/60Hz frame, got +${cnsAllMaxStep.toFixed(2)}pt`,
       );
       assert.ok(
-        cnsSkippedVsyncs >= Math.floor(cnsCommittedFrames * 0.8),
-        `3j: 30Hz lockstep must skip ~50% of 60Hz VSync commits (committed=${cnsCommittedFrames}, skipped=${cnsSkippedVsyncs})`,
+        cnsCommittedFrames >= 10,
+        `3j: 60Hz linear glide must commit smoothly across frames (committed=${cnsCommittedFrames}, skipped=${cnsSkippedVsyncs})`,
       );
       assert.equal(cnsMaxShrink, 0, "3j: zero downward shrink throughout complete glide");
       assert.equal(activeRafs.size, 0, "3j: complete finishes cleanly with 0 active rAFs");

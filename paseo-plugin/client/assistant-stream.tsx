@@ -29,6 +29,7 @@ import {
   INK_BLOOM_DURATION_MS,
   INK_BLOOM_MIN_ALPHA,
   INK_CALM_FRAME_INTERVAL_MS,
+  INK_FAST_FRAME_INTERVAL_MS,
   INK_FRAME_INTERVAL_MS,
   INK_WAVE_MIN_WIDTH,
   INK_WAVE_WIDTH,
@@ -1033,6 +1034,7 @@ interface StreamLoopState {
   rafId: number | null;
   delayTimer: ReturnType<typeof setTimeout> | null;
   lastFrame: number | null;
+  lastInkStepMs: number | null;
   lastRenderedHeight: number;
   loopActive: boolean;
   seenRich: Set<number>;
@@ -1065,6 +1067,7 @@ function stopStreamState(st: StreamLoopState) {
     st.rafId = null;
   }
   st.lastFrame = null;
+  st.lastInkStepMs = null;
 }
 
 function resetSublineState(st: StreamLoopState) {
@@ -1240,6 +1243,7 @@ function useStreamingProseElement({
         rafId: null,
         delayTimer: null,
         lastFrame: null,
+        lastInkStepMs: null,
         lastRenderedHeight: 0,
         loopActive: false,
         seenRich: new Set<number>(),
@@ -1637,17 +1641,20 @@ function useStreamingProseElement({
     // (which runs without a new render) never leaves the restarted rAF dead on frame 1.
     s.loopActive = true;
 
-    // Single lockstep VSync budget driving BOTH ink-bloom prose and linear height
-    // glide on the exact same 30.000Hz beat (`1000/30` ms; steps down to 20.000Hz
-    // during calm slow tails). Locking prose + height to 30Hz eliminates 60Hz/30Hz
-    // beat interference, halves React/Yoga/ScrollView commits, and keeps normal
-    // per-frame height increments safely above iOS's 0.5pt scroll threshold.
-    let frameBudget: FrameBudgetState | null = null;
-    let lastFrameIntervalMs = 0;
+    // Single rAF loop with two independent phase-anchored budgets sharing the exact
+    // same VSync timestamp `rafTs`:
+    // - `heightBudget`: drives outer container linear height glide at 60.000Hz (`1000/60` ms)
+    //   while moving (odd ticks bail out of `ProseBlocksContent` in O(1) with zero CoreText work).
+    // - `proseBudget`: drives 9-level ink-bloom prose updates at 30.000Hz (`1000/30` ms;
+    //   steps down to 20.000Hz during calm slow tails) without perturbing height pacing.
+    let heightBudget: FrameBudgetState | null = null;
+    let proseBudget: FrameBudgetState | null = null;
+    let lastProseIntervalMs = 0;
     const tick = (rafTs?: number) => {
       s.rafId = null;
       if (!s.loopActive) {
         s.lastFrame = null;
+        s.lastInkStepMs = null;
         return;
       }
       const now =
@@ -1678,42 +1685,49 @@ function useStreamingProseElement({
         s.lastRenderedHeight = settleHeight > 0 ? roundToPhysicalPixel(settleHeight) : 0;
         s.heightVel = 0;
         s.lastFrame = null;
+        s.lastInkStepMs = null;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
 
       const peakAlphaSlopePerSec = (1.5 * Math.max(0, s.rate)) / Math.max(1, s.waveWidth);
-      const frameIntervalMs =
+      const proseIntervalMs =
         !heightMoving && peakAlphaSlopePerSec <= 1.45
           ? INK_CALM_FRAME_INTERVAL_MS
           : INK_FRAME_INTERVAL_MS;
 
-      if (frameBudget !== null && lastFrameIntervalMs !== 0 && lastFrameIntervalMs !== frameIntervalMs) {
-        frameBudget = { anchorMs: frameBudget.lastActualMs, lastActualMs: frameBudget.lastActualMs };
+      let heightFrame = null;
+      if (heightActive) {
+        const heightIntervalMs = heightMoving ? INK_FAST_FRAME_INTERVAL_MS : proseIntervalMs;
+        heightFrame = advanceFrameBudget(heightBudget, now, heightIntervalMs);
+      } else {
+        heightBudget = null;
+        s.lastFrame = null;
       }
-      const frame = advanceFrameBudget(frameBudget, now, frameIntervalMs);
-      if (frame === null) {
+
+      let proseFrame = null;
+      if (!textAlreadyDone) {
+        if (proseBudget !== null && lastProseIntervalMs !== 0 && lastProseIntervalMs !== proseIntervalMs) {
+          proseBudget = { anchorMs: proseBudget.lastActualMs, lastActualMs: proseBudget.lastActualMs };
+        }
+        proseFrame = advanceFrameBudget(proseBudget, now, proseIntervalMs);
+      } else {
+        proseBudget = null;
+        s.lastInkStepMs = null;
+        lastProseIntervalMs = 0;
+      }
+
+      if (heightFrame === null && proseFrame === null) {
         s.rafId = globalThis.requestAnimationFrame(tick);
         return;
       }
 
-      frameBudget = frame.state;
-      const spedUpCadence = lastFrameIntervalMs > frameIntervalMs;
-      lastFrameIntervalMs = frameIntervalMs;
-      const rawStepDt =
-        s.lastFrame === null
-          ? Math.min(34, frameIntervalMs)
-          : Math.min(80, Math.max(1, now - s.lastFrame));
-      // When stepping up from calm 20Hz (50ms) to 30Hz (33.3ms) at burst onset,
-      // cap the first step to the new cadence so acceleration never opens with a 1.5x lurch.
-      const stepDt = spedUpCadence ? Math.min(rawStepDt, frameIntervalMs) : rawStepDt;
-      s.lastFrame = now;
-
       // FastDOM Read-Before-Write on Web: sample clean previous-frame geometry at
-      // the top of rAF (ZERO forced synchronous reflow) on 30Hz ticks to keep
+      // the top of rAF (ZERO forced synchronous reflow) on 30Hz prose ticks to keep
       // `measuredHeight` & the emergency visible-bottom safety floor fresh.
       if (
         Platform?.OS === "web" &&
+        proseFrame !== null &&
         s.everStreamed &&
         !s.heightSettledAfterComplete &&
         s.measuredHeight > 0
@@ -1728,16 +1742,28 @@ function useStreamingProseElement({
       }
 
       let textDone = textAlreadyDone;
-      const shouldStepProse = !textAlreadyDone;
-      if (shouldStepProse) {
-        const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, stepDt, s.isComplete, s.waveWidth);
+      const shouldStepProse = proseFrame !== null;
+      if (proseFrame !== null) {
+        proseBudget = proseFrame.state;
+        const spedUpCadence = lastProseIntervalMs > proseIntervalMs;
+        lastProseIntervalMs = proseIntervalMs;
+        const rawInkDt =
+          s.lastInkStepMs === null
+            ? Math.min(34, proseIntervalMs)
+            : Math.min(80, Math.max(1, now - s.lastInkStepMs));
+        // When stepping up from calm 20Hz (50ms) to 30Hz (33.3ms) at burst onset,
+        // cap the first step to the new cadence so acceleration never opens with a 1.5x lurch.
+        const inkDt = spedUpCadence ? Math.min(rawInkDt, proseIntervalMs) : rawInkDt;
+        s.lastInkStepMs = now;
+
+        const step = stepRevealPacer(s.cursorFloat, s.rate, s.targetLen, inkDt, s.isComplete, s.waveWidth);
         let nextCursor = step.cursorUtf16;
         // Dynamically expand/contract the ink wave (~1.2 to ~5.5 lines) with live
         // reveal rate while keeping `settledFloor` strictly monotonic so already-solid
         // glyphs never dim back down when the wave widens.
         const nextWaveWidth =
           nextCursor < s.targetLen
-            ? stepDynamicWaveWidth(s.waveWidth, step.rateCps, stepDt)
+            ? stepDynamicWaveWidth(s.waveWidth, step.rateCps, inkDt)
             : s.waveWidth;
         s.waveWidth = nextWaveWidth;
 
@@ -1752,7 +1778,7 @@ function useStreamingProseElement({
           const b = blocksNow[bi];
           if (b !== undefined && b.displayStart < s.cursorFloat && b.ink === null) {
             const spanLen = Math.max(1, b.displayEnd - b.displayStart);
-            const richStep = (spanLen * Math.min(stepDt, 80)) / 320;
+            const richStep = (spanLen * Math.min(inkDt, 80)) / 320;
             nextCursor = Math.min(b.displayEnd, Math.max(nextCursor, s.cursorFloat + richStep));
           }
         }
@@ -1763,7 +1789,7 @@ function useStreamingProseElement({
           s.settledFloor,
           Math.min(s.targetLen, Math.floor(s.cursorFloat - s.waveWidth)),
         );
-        const advancedTails = stepTailWaves(s.tailWaves, baseSettled, s.cursorFloat, stepDt, s.waveWidth);
+        const advancedTails = stepTailWaves(s.tailWaves, baseSettled, s.cursorFloat, inkDt, s.waveWidth);
         s.tailWaves = advancedTails.tailWaves;
         s.settledFloor = advancedTails.settledFloor;
         textDone = s.cursorFloat >= s.targetLen + s.waveWidth - 0.05 && s.tailWaves.length === 0;
@@ -1773,23 +1799,24 @@ function useStreamingProseElement({
           s.tailWaves = [];
           s.rate = 0;
           if (s.isComplete) s.textSettledAfterComplete = true;
+          proseBudget = null;
+          s.lastInkStepMs = null;
+          lastProseIntervalMs = 0;
         }
       }
 
-      // Re-evaluate target height AFTER prose advancement so unlocking remaining
-      // height on completion begins gliding immediately on the same 30Hz beat.
-      const stepTargetHeight = resolveTargetHeight(s);
-      const shouldStepHeight =
-        s.everStreamed &&
-        !s.heightSettledAfterComplete &&
-        stepTargetHeight > 0 &&
-        (stepTargetHeight - s.displayHeight > SMOOTH_HEIGHT_EPSILON_PT ||
-          Math.abs(s.heightVel) > SMOOTH_HEIGHT_VEL_EPSILON);
-      let heightDone = !shouldStepHeight;
+      let heightDone = !heightActive;
       let heightVisiblyChanged = false;
-      if (shouldStepHeight) {
+      if (heightFrame !== null) {
+        heightBudget = heightFrame.state;
+        const hDt =
+          s.lastFrame === null
+            ? Math.min(34, INK_FAST_FRAME_INTERVAL_MS)
+            : Math.min(80, Math.max(1, now - s.lastFrame));
+        s.lastFrame = now;
+        const stepTargetHeight = resolveTargetHeight(s);
         const sublineWindowActive = isSublineWindowActive(s);
-        const hStep = stepLinearHeight(s.displayHeight, s.heightVel, stepTargetHeight, stepDt, {
+        const hStep = stepLinearHeight(s.displayHeight, s.heightVel, stepTargetHeight, hDt, {
           rateCps: s.rate,
           visibleFloorHeight: s.visibleBottomHeight,
           predictedFloorHeight:
@@ -1810,10 +1837,18 @@ function useStreamingProseElement({
           s.lastRenderedHeight = nextRenderedHeight;
           heightVisiblyChanged = true;
         }
-      } else if (s.everStreamed && !s.heightSettledAfterComplete) {
-        s.displayHeight = stepTargetHeight;
-        if (stepTargetHeight > 0) s.lastRenderedHeight = roundToPhysicalPixel(stepTargetHeight);
-        s.heightVel = 0;
+      } else if (!heightActive) {
+        // Re-evaluate target AFTER prose advancement: if cursor just reached `targetLen`
+        // on complete and unlocked remaining natural height, keep `heightDone = false`
+        // so the 60Hz linear glider chases smoothly instead of snapping!
+        const idleTarget = resolveTargetHeight(s);
+        if (idleTarget > s.displayHeight + SMOOTH_HEIGHT_EPSILON_PT) {
+          heightDone = false;
+        } else {
+          s.displayHeight = idleTarget;
+          if (idleTarget > 0) s.lastRenderedHeight = roundToPhysicalPixel(idleTarget);
+          s.heightVel = 0;
+        }
       }
 
       if (textDone && heightDone) {
@@ -1823,6 +1858,7 @@ function useStreamingProseElement({
           resetHeightTracking(s);
         }
         s.lastFrame = null;
+        s.lastInkStepMs = null;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
@@ -1833,6 +1869,7 @@ function useStreamingProseElement({
     };
 
     s.lastFrame = null;
+    s.lastInkStepMs = null;
     const waitMs = s.delayPending ? s.leadDelayMs : 0;
     if (waitMs > 0) {
       s.delayTimer = setTimeout(() => {
