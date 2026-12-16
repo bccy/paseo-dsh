@@ -3,15 +3,26 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { FallbackEvent } from "../../shared/antigravity/contracts";
+import { AnimatedBodyParagraph } from "../row-entrance";
+import { resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "../timeline-style-store";
+import {
+  BODY_INDENT,
+  ROW_FONT_SIZE,
+  ROW_GAP,
+  framelessRailStyle,
+  type TokenColors,
+} from "../tokens";
 import { percent, relative } from "./format";
 import { displayLabel } from "./labels";
 import { useAntigravityTranslation } from "./messages";
-import { font, radius, space, tabular, tint } from "./theme";
+import { font, space, tabular } from "./theme";
 
 /** One line in the agent's timeline: a retry, an account switch, or the end of the fallback chain. */
-export function FallbackNote({ item, theme }: PluginTimelineItemProps<FallbackEvent>) {
+function FallbackNote({ item, theme }: PluginTimelineItemProps<FallbackEvent>) {
   const { colors } = theme;
   const { t, locale } = useAntigravityTranslation();
+  const { style: timelineStyle, sync: styleSync } = useTimelineStyle();
+  const spacing = resolveTimelineRowSpacing(timelineStyle);
   const [expanded, setExpanded] = useState(false);
   const event = item.data;
   const from = displayLabel(event.from, t);
@@ -27,88 +38,106 @@ export function FallbackNote({ item, theme }: PluginTimelineItemProps<FallbackEv
             ? t("fallback.probeTimedOut")
             : t("fallback.exhausted");
   const icon = event.event === "switch" ? "ArrowLeftRight" : event.event === "retry" ? "RotateCcw" : "CircleAlert";
-  const tone = event.event === "exhausted" ? colors.statusWarning : colors.foregroundMuted;
+  const exhausted = event.event === "exhausted";
+  const tone = exhausted ? colors.statusWarning : colors.foregroundMuted;
+  const tokenColors = colors as unknown as TokenColors;
   const detail = event.message.trim();
   const showDetail = detail.length > 0 && (event.event !== "switch" || event.reason !== "quota");
   const decision = event.decision;
+  const hasDecision = Boolean(decision && decision.candidates.length > 0);
+  const railStyle = framelessRailStyle(tokenColors, exhausted ? colors.statusWarning : undefined);
+
   return (
     <View
       style={{
-        flexDirection: "row",
-        gap: space.sm,
-        alignItems: "flex-start",
-        paddingVertical: space.xs,
-        paddingHorizontal: space.sm,
-        borderRadius: 8,
-        backgroundColor: event.event === "exhausted" ? tint(colors.statusWarning, 0.08) : "transparent",
+        gap: ROW_GAP,
+        marginVertical: spacing.marginVertical,
+        paddingVertical: spacing.paddingVertical,
       }}
     >
-      <View style={{ paddingTop: 2 }}>
-        <Icon name={icon} size={14} color={tone} />
-      </View>
-      <View style={{ flex: 1, gap: 4 }}>
-        <Text style={{ ...font.small, color: colors.foreground }}>{text}</Text>
-        {showDetail ? (
-          <Text numberOfLines={2} selectable style={{ ...font.caption, color: colors.foregroundMuted }}>
-            {detail}
-          </Text>
-        ) : null}
-        {decision && decision.candidates.length > 0 ? (
-          <View style={{ gap: 4 }}>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setExpanded((prev) => !prev)}
-              style={{ flexDirection: "row", alignItems: "center", gap: 4, alignSelf: "flex-start" }}
-            >
-              <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={12} color={colors.foregroundMuted} />
-              <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
-                {expanded ? t("routing.hideDecision") : t("routing.showDecision")}
-              </Text>
-            </Pressable>
-            {expanded ? (
-              <View
-                style={{
-                  padding: space.sm,
-                  borderRadius: radius.sm,
-                  backgroundColor: colors.surface1,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  gap: 4,
-                }}
-              >
-                <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
-                  {t("routing.meta", {
-                    pool: t(`cooldownPool.${decision.pool}`),
-                    strategy: t(`routing.strategy.${decision.strategy}`),
-                  })}
-                </Text>
-                {decision.candidates.map((candidate) => (
-                  <View key={candidate.accountId} style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        ...font.caption,
-                        flex: 1,
-                        fontWeight: candidate.accountId === decision.chosenId ? "600" : "400",
-                        color: candidate.accountId === decision.chosenId ? colors.accent : colors.foreground,
-                      }}
-                    >
-                      {displayLabel(candidate.label, t)}
-                    </Text>
-                    <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
-                      {candidate.score !== null ? percent(candidate.score, locale) : "—"}
-                    </Text>
-                    <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
-                      {t(`routing.reason.${candidate.reason}`)}
-                      {candidate.checkedAt ? ` · ${relative(candidate.checkedAt, Date.now(), locale)}` : ""}
-                    </Text>
-                  </View>
-                ))}
-              </View>
-            ) : null}
+      {styleSync}
+      <Pressable
+        accessibilityRole={hasDecision ? "button" : undefined}
+        accessibilityState={hasDecision ? { expanded } : undefined}
+        disabled={!hasDecision}
+        onPress={hasDecision ? () => setExpanded((prev) => !prev) : undefined}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: spacing.gap,
+          minHeight: spacing.minHeight,
+        }}
+      >
+        <Icon name={icon} size={15} color={tone} />
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: ROW_FONT_SIZE,
+            lineHeight: spacing.lineHeight,
+            color: exhausted ? colors.statusWarning : colors.foregroundMuted,
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
+          {text}
+        </Text>
+        {hasDecision ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 3, flexShrink: 0 }}>
+            <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+              {expanded ? t("routing.hideDecision") : t("routing.showDecision")}
+            </Text>
+            <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={12} color={colors.foregroundMuted} />
           </View>
         ) : null}
-      </View>
+      </Pressable>
+      {showDetail ? (
+        <View style={{ marginLeft: BODY_INDENT }}>
+          <View style={{ ...railStyle, paddingVertical: 2 }}>
+            <Text numberOfLines={2} selectable style={{ ...font.caption, color: colors.foregroundMuted }}>
+              {detail}
+            </Text>
+          </View>
+        </View>
+      ) : null}
+      {hasDecision && expanded && decision ? (
+        <View style={{ marginLeft: BODY_INDENT }}>
+          <AnimatedBodyParagraph animate durationMs={260}>
+            <View style={{ ...railStyle, paddingVertical: 4 }}>
+              <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+                {t("routing.meta", {
+                  pool: t(`cooldownPool.${decision.pool}`),
+                  strategy: t(`routing.strategy.${decision.strategy}`),
+                })}
+              </Text>
+              {decision.candidates.map((candidate) => (
+                <View key={candidate.accountId} style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      ...font.caption,
+                      flex: 1,
+                      fontWeight: candidate.accountId === decision.chosenId ? "600" : "400",
+                      color: candidate.accountId === decision.chosenId ? colors.accent : colors.foregroundMuted,
+                    }}
+                  >
+                    {displayLabel(candidate.label, t)}
+                  </Text>
+                  <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+                    {candidate.score !== null ? percent(candidate.score, locale) : "—"}
+                  </Text>
+                  <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+                    {t(`routing.reason.${candidate.reason}`)}
+                    {candidate.checkedAt ? ` · ${relative(candidate.checkedAt, Date.now(), locale)}` : ""}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </AnimatedBodyParagraph>
+        </View>
+      ) : null}
     </View>
   );
 }
+
+const MemoFallbackNote = safeMemo(FallbackNote);
+export { MemoFallbackNote as FallbackNote };

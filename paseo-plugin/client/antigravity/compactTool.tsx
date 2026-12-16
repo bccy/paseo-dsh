@@ -1,10 +1,22 @@
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { CompactToolCard } from "../../shared/antigravity/contracts";
+import { AnimatedBodyParagraph, SCROLL_BOX_TEST_ID } from "../row-entrance";
+import { resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "../timeline-style-store";
+import {
+  BODY_INDENT,
+  ROW_FONT_SIZE,
+  ROW_GAP,
+  expandedScrollStyle,
+  framelessBlockStyle,
+  outputTextStyle,
+  separatorStyle,
+  type TokenColors,
+} from "../tokens";
 import { useAntigravityTranslation } from "./messages";
-import { font, mono, radius, space, tint } from "./theme";
+import { font } from "./theme";
 
 const COMPACT_ICON: Record<CompactToolCard["tool"], string> = {
   schedule: "Timer",
@@ -13,15 +25,18 @@ const COMPACT_ICON: Record<CompactToolCard["tool"], string> = {
 };
 
 /** One-line localized expandable summary row for Antigravity's `schedule`, `run_workflow`, and `send_message`. */
-export function CompactToolRow({ item, theme }: PluginTimelineItemProps<CompactToolCard>) {
+function CompactToolRow({ item, theme }: PluginTimelineItemProps<CompactToolCard>) {
   const { colors } = theme;
   const { t } = useAntigravityTranslation();
+  const { style: timelineStyle, sync: styleSync } = useTimelineStyle();
+  const spacing = resolveTimelineRowSpacing(timelineStyle);
   const [open, setOpen] = useState(false);
   const data = item.data;
   const hasBody = Boolean(data.detail || data.output);
   const failed = data.status === "failed";
   const running = data.status === "running";
   const iconColor = failed ? colors.statusDanger : running ? colors.accent : colors.foregroundMuted;
+  const tokenColors = colors as unknown as TokenColors;
 
   let localizedTitle: string;
   if (data.tool === "schedule") {
@@ -49,63 +64,105 @@ export function CompactToolRow({ item, theme }: PluginTimelineItemProps<CompactT
   }
 
   return (
-    <View style={{ gap: space.xs }}>
+    <View
+      style={{
+        gap: ROW_GAP,
+        marginVertical: spacing.marginVertical,
+        paddingVertical: spacing.paddingVertical,
+      }}
+    >
+      {styleSync}
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open, disabled: !hasBody }}
         disabled={!hasBody}
         onPress={() => setOpen((value) => !value)}
-        style={(pressState) => ({
+        style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: 9,
-          paddingVertical: space.xs,
-          paddingHorizontal: 7,
-          marginHorizontal: -6,
-          borderRadius: radius.md,
-          backgroundColor: hasBody && (pressState as { hovered?: boolean }).hovered ? tint(colors.foreground, 0.05) : "transparent",
-        })}
+          gap: spacing.gap,
+          minHeight: spacing.minHeight,
+        }}
       >
-        <Icon name={failed ? "CircleAlert" : COMPACT_ICON[data.tool]} size={13} color={iconColor} />
-        <Text numberOfLines={1} style={{ ...font.small, fontWeight: "500", color: failed ? colors.statusDanger : colors.foreground }}>
-          {localizedTitle}
-        </Text>
-        {data.subtitle ? (
-          <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, flex: 1 }}>
-            {data.subtitle}
+        <Icon name={failed ? "CircleAlert" : COMPACT_ICON[data.tool]} size={15} color={iconColor} />
+        <View style={{ flexDirection: "row", alignItems: "center", flex: 1, minWidth: 0 }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: ROW_FONT_SIZE,
+              lineHeight: spacing.lineHeight,
+              color: failed ? colors.statusDanger : colors.foregroundMuted,
+              flexShrink: 0,
+            }}
+          >
+            {localizedTitle}
           </Text>
-        ) : (
-          <View style={{ flex: 1 }} />
-        )}
+          {data.subtitle ? (
+            <>
+              <View style={separatorStyle(tokenColors)} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: ROW_FONT_SIZE,
+                  lineHeight: spacing.lineHeight,
+                  color: colors.foregroundMuted,
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                {data.subtitle}
+              </Text>
+            </>
+          ) : null}
+        </View>
         {running ? (
-          <Text style={{ ...font.caption, color: colors.accent }}>{t("subagents.state.running")}</Text>
+          <Text style={{ ...font.caption, color: colors.accent, flexShrink: 0 }}>
+            {t("subagents.state.running")}
+          </Text>
         ) : failed ? (
-          <Text style={{ ...font.caption, color: colors.statusDanger }}>{t("subagents.state.failed")}</Text>
+          <Text style={{ ...font.caption, color: colors.statusDanger, flexShrink: 0 }}>
+            {t("subagents.state.failed")}
+          </Text>
         ) : null}
-        {hasBody ? <Icon name={open ? "ChevronDown" : "ChevronRight"} size={13} color={colors.foregroundMuted} /> : null}
+        {hasBody ? (
+          <Icon name={open ? "ChevronDown" : "ChevronRight"} size={13} color={colors.foregroundMuted} />
+        ) : null}
       </Pressable>
       {open && hasBody ? (
-        <View
-          style={{
-            marginLeft: 18,
-            padding: space.sm + 2,
-            borderRadius: radius.md,
-            backgroundColor: tint(colors.foreground, 0.04),
-            gap: space.xs + 2,
-          }}
-        >
-          {data.detail ? (
-            <Text selectable style={{ ...font.caption, color: colors.foreground }}>
-              {data.detail}
-            </Text>
-          ) : null}
-          {data.output ? (
-            <Text selectable style={{ fontSize: 12, lineHeight: 17, fontFamily: mono, color: colors.foregroundMuted }}>
-              {data.output}
-            </Text>
-          ) : null}
+        <View style={{ marginLeft: BODY_INDENT }}>
+          <AnimatedBodyParagraph animate durationMs={260}>
+            <View style={framelessBlockStyle(tokenColors)}>
+              <ScrollView
+                style={expandedScrollStyle(spacing.expandedMaxHeight)}
+                contentContainerStyle={{ paddingVertical: 4, gap: 6 }}
+                nestedScrollEnabled
+                testID={SCROLL_BOX_TEST_ID}
+              >
+                {data.detail ? (
+                  <Text
+                    selectable
+                    style={{
+                      fontSize: ROW_FONT_SIZE,
+                      lineHeight: 20,
+                      color: colors.foregroundMuted,
+                    }}
+                  >
+                    {data.detail}
+                  </Text>
+                ) : null}
+                {data.output ? (
+                  <Text selectable style={outputTextStyle(tokenColors)}>
+                    {data.output}
+                  </Text>
+                ) : null}
+              </ScrollView>
+            </View>
+          </AnimatedBodyParagraph>
         </View>
       ) : null}
     </View>
   );
 }
+
+const MemoCompactToolRow = safeMemo(CompactToolRow);
+export { MemoCompactToolRow as CompactToolRow };

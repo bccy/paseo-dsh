@@ -85,7 +85,9 @@ const {
   contentLines,
   diffHunks,
   diffOps,
+  isRenderUiToolName,
   linkLabel,
+  shouldSilenceToolRow,
   toolCallData,
   toolIcon,
   toolLabel,
@@ -5082,6 +5084,46 @@ console.log("runtime component checks (expandedMaxHeight, Read/HighlightedLine a
     equal("regular bash row renders zero SubagentCard elements", findAll(bashWireTree, (el) => el.type === "SubagentCard").length, 0);
     equal("regular bash row renders zero SubagentStatusChips elements", findAll(bashWireTree, (el) => el.type === "SubagentStatusChips").length, 0);
     unmountPrefix("wire-bash-1");
+
+    // Completed error-free `render_ui` rows (bare and prefixed) are silently suppressed in the timeline;
+    // running, failed, and canceled calls stay visible for progress and troubleshooting.
+    for (const renderUiName of ["render_ui", "mcp__paseo__render_ui", "paseo.render_ui"]) {
+      const completedRenderUi = toolCallData(
+        {
+          callId: `call-ui-done-${renderUiName}`,
+          name: renderUiName,
+          status: "completed",
+          detail: { type: "unknown", input: { ui: "card" }, output: { ok: true } },
+        },
+        "complete",
+      );
+      check(`isRenderUiToolName matches ${renderUiName}`, isRenderUiToolName(renderUiName) === true);
+      check(`shouldSilenceToolRow is true for completed ${renderUiName}`, shouldSilenceToolRow(completedRenderUi) === true);
+      const silencedTree = renderInlineToolCall(completedRenderUi, { mountKey: `wire-ui-done-${renderUiName}` });
+      equal(`InlineToolCall renders null for completed ${renderUiName}`, silencedTree, null);
+      unmountPrefix(`wire-ui-done-${renderUiName}`);
+    }
+    for (const [status, extra] of [
+      ["running", {}],
+      ["failed", { error: { message: "render_ui schema error" } }],
+      ["canceled", {}],
+    ]) {
+      const visibleRenderUi = toolCallData(
+        {
+          callId: `call-ui-${status}`,
+          name: "mcp__paseo__render_ui",
+          status,
+          detail: { type: "unknown", input: { ui: "card" } },
+          ...extra,
+        },
+        status === "running" ? "streaming" : "complete",
+      );
+      check(`shouldSilenceToolRow is false for ${status} render_ui`, shouldSilenceToolRow(visibleRenderUi) === false);
+      const visibleTree = renderInlineToolCall(visibleRenderUi, { mountKey: `wire-ui-${status}` });
+      check(`InlineToolCall keeps ${status} render_ui visible`, visibleTree !== null);
+      unmountPrefix(`wire-ui-${status}`);
+    }
+    check("isRenderUiToolName rejects unrelated tool names", !isRenderUiToolName("not_render_ui") && !isRenderUiToolName("render_ui_v2"));
   }
 }
 
@@ -5505,7 +5547,7 @@ console.log("Phase 4: subagent expandable card & status chips (data layer + real
       ["Would archive 2", "1 running skipped"],
     );
 
-    // Running subagent card (collapsed): 28x28 Bot icon, StatusRingMark badge, no fabricated facts
+    // Running subagent card (collapsed): compact frameless 16x16 Bot icon, StatusRingMark badge, no fabricated facts
     setLocale("zh-CN");
     hookState.clear();
     const runningTree = expand({
@@ -5516,8 +5558,10 @@ console.log("Phase 4: subagent expandable card & status chips (data layer + real
         fallbackBody: "started subagent scout-1",
       },
     });
+    const cardRoot = findAllIn(runningTree, (el) => el.props?.testID === SUBAGENT_CARD_TEST_ID)[0];
+    check("SubagentCard root is frameless (no outer box borderRadius or surface1 fill)", flatStyle(cardRoot?.props.style).borderRadius === undefined && flatStyle(cardRoot?.props.style).backgroundColor === undefined);
     const iconBox = findAllIn(runningTree, (el) => el.props?.testID === SUBAGENT_CARD_ICON_TEST_ID)[0];
-    equal("SubagentCard icon tile is 28x28", [flatStyle(iconBox?.props.style).width, flatStyle(iconBox?.props.style).height], [28, 28]);
+    equal("SubagentCard icon slot is compact 16x16", [flatStyle(iconBox?.props.style).width, flatStyle(iconBox?.props.style).height], [16, 16]);
     equal("SubagentCard uses Bot icon for subagent", findAllIn(iconBox, (el) => el.type === "Icon")[0]?.props.name, "Bot");
     equal("running SubagentCard uses StatusRingMark in status badge", findAllIn(runningTree, (el) => el.type === "StatusRingMark").length, 1);
     equal("collapsed SubagentCard hides expanded body", findAllIn(runningTree, (el) => el.props?.testID === SUBAGENT_CARD_BODY_TEST_ID).length, 0);
@@ -5525,7 +5569,7 @@ console.log("Phase 4: subagent expandable card & status chips (data layer + real
     check("running SubagentCard renders role, preset/model, status, and expand label in zh-CN", runningText.includes("scout-1") && runningText.includes("explorer · fixture/alpha") && runningText.includes("运行中") && runningText.includes("展开"), runningText);
     check("running SubagentCard does not fabricate 0 steps or 0ms", !runningText.includes("0 步") && !runningText.includes("0ms"), runningText);
 
-    // Expand running card -> shows task + waiting message, NEVER "started subagent scout-1"
+    // Expand running card -> shows task + waiting message with 2px left rail, NEVER "started subagent scout-1"
     const runningToggle = findAllIn(runningTree, (el) => el.type === "Pressable" && el.props.accessibilityRole === "button")[0];
     runningToggle.props.onPress();
     const runningExpanded = expand({
@@ -5537,6 +5581,7 @@ console.log("Phase 4: subagent expandable card & status chips (data layer + real
       },
     });
     const runningBodyNode = findAllIn(runningExpanded, (el) => el.props?.testID === SUBAGENT_CARD_BODY_TEST_ID)[0];
+    equal("expanded SubagentCard uses unified 2px left rail", flatStyle(runningBodyNode?.props.style).borderLeftWidth, 2);
     const runningBodyText = textOf(runningBodyNode);
     check("expanded running card shows full task and running notice, never activation ack", runningBodyText.includes("Inspect server/ files.") && runningBodyText.includes("尚未产生最终报告") && !runningBodyText.includes("started subagent"), runningBodyText);
 
