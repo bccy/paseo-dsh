@@ -4,6 +4,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const {
+  GENUI_BADGE_DOT_SIZE,
+  GENUI_BADGE_RADIUS,
   GENUI_BLOCK_MARGIN_VERTICAL,
   GENUI_BODY_FONT_SIZE,
   GENUI_BODY_LINE_HEIGHT,
@@ -16,6 +18,7 @@ const {
   GENUI_STATUS_LINE_HEIGHT,
   GENUI_STATUS_ROW_HEIGHT,
   GENUI_STREAM_COMPILE_THROTTLE_MS,
+  genUiBadgeStyle,
   genUiBlockWrapperStyle,
   genUiBuildStatusLabel,
   genUiBuildStatusRowStyle,
@@ -34,6 +37,7 @@ const {
   shouldStackKeyValuePair,
   shouldStackKeyValueTextRows,
   shouldStreamCompileGenUi,
+  shouldTableDefaultToCards,
 } = require("../client/genui/theme.ts");
 const { compile, compileStreaming, evaluate, initialState } = require("../shared/genui/core/index.ts");
 
@@ -133,6 +137,45 @@ test("GenUI typography and noise-reduced card tokens align with dsh-assistant-st
     ]),
     true,
   );
+
+  // PR #43 picks: compact wide tables default to card view; badges use borderless soft tint (6px radius).
+  assert.equal(GENUI_BADGE_RADIUS, 6);
+  assert.equal(GENUI_BADGE_DOT_SIZE, 5.5);
+  assert.equal(shouldTableDefaultToCards(true, 3, 1), true);
+  assert.equal(shouldTableDefaultToCards(true, 5, 4), true);
+  assert.equal(shouldTableDefaultToCards(true, 2, 4), false);
+  assert.equal(shouldTableDefaultToCards(true, 3, 0), false);
+  assert.equal(shouldTableDefaultToCards(false, 4, 3), false);
+
+  for (const colors of [DARK_THEME, LIGHT_ZAYNE_THEME]) {
+    const neutral = genUiBadgeStyle(colors, "neutral", false);
+    assert.equal(neutral.color, colors.foregroundMuted);
+    assert.equal(neutral.borderWidth, 0);
+    assert.equal(neutral.borderRadius, 6);
+    assert.equal(neutral.dotSize, 5.5);
+    assert.equal(neutral.paddingHorizontal, 7);
+    assert.equal(neutral.paddingVertical, 2);
+    assert.match(neutral.backgroundColor, /^rgba\(.*,\s*0\.07\)$/);
+
+    const goodTable = genUiBadgeStyle(colors, "good", true);
+    assert.equal(goodTable.color, colors.statusSuccess);
+    assert.equal(goodTable.borderWidth, 0);
+    assert.equal(goodTable.borderRadius, 6);
+    assert.equal(goodTable.paddingHorizontal, 6);
+    assert.match(goodTable.backgroundColor, /^rgba\(.*,\s*0\.13\)$/);
+
+    const warn = genUiBadgeStyle(colors, "warn");
+    assert.equal(warn.color, colors.statusWarning);
+    assert.match(warn.backgroundColor, /^rgba\(.*,\s*0\.13\)$/);
+
+    const bad = genUiBadgeStyle(colors, "bad");
+    assert.equal(bad.color, colors.statusDanger);
+    assert.match(bad.backgroundColor, /^rgba\(.*,\s*0\.13\)$/);
+
+    const info = genUiBadgeStyle(colors, "info");
+    assert.equal(info.color, colors.accent);
+    assert.match(info.backgroundColor, /^rgba\(.*,\s*0\.13\)$/);
+  }
 });
 
 test("streaming build status row mirrors thinking/tool row metrics and localized copy", () => {

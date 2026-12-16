@@ -5559,7 +5559,14 @@ console.log("Phase 4: subagent expandable card & status chips (data layer + real
       },
     });
     const cardRoot = findAllIn(runningTree, (el) => el.props?.testID === SUBAGENT_CARD_TEST_ID)[0];
-    check("SubagentCard root is frameless (no outer box borderRadius or surface1 fill)", flatStyle(cardRoot?.props.style).borderRadius === undefined && flatStyle(cardRoot?.props.style).backgroundColor === undefined);
+    const cardRootStyle = flatStyle(cardRoot?.props.style);
+    check(
+      "SubagentCard root uses light-washed micro-card with 8px radius and 2px left status rail",
+      cardRootStyle.borderRadius === 8 &&
+        cardRootStyle.borderLeftWidth === 2 &&
+        typeof cardRootStyle.backgroundColor === "string" &&
+        cardRootStyle.backgroundColor.startsWith("rgba("),
+    );
     const iconBox = findAllIn(runningTree, (el) => el.props?.testID === SUBAGENT_CARD_ICON_TEST_ID)[0];
     equal("SubagentCard icon slot is compact 16x16", [flatStyle(iconBox?.props.style).width, flatStyle(iconBox?.props.style).height], [16, 16]);
     equal("SubagentCard uses Bot icon for subagent", findAllIn(iconBox, (el) => el.type === "Icon")[0]?.props.name, "Bot");
@@ -5569,7 +5576,7 @@ console.log("Phase 4: subagent expandable card & status chips (data layer + real
     check("running SubagentCard renders role, preset/model, status, and expand label in zh-CN", runningText.includes("scout-1") && runningText.includes("explorer · fixture/alpha") && runningText.includes("运行中") && runningText.includes("展开"), runningText);
     check("running SubagentCard does not fabricate 0 steps or 0ms", !runningText.includes("0 步") && !runningText.includes("0ms"), runningText);
 
-    // Expand running card -> shows task + waiting message with 2px left rail, NEVER "started subagent scout-1"
+    // Expand running card -> shows task + waiting message separated cleanly by a hairline top divider inside the micro-card
     const runningToggle = findAllIn(runningTree, (el) => el.type === "Pressable" && el.props.accessibilityRole === "button")[0];
     runningToggle.props.onPress();
     const runningExpanded = expand({
@@ -5581,7 +5588,10 @@ console.log("Phase 4: subagent expandable card & status chips (data layer + real
       },
     });
     const runningBodyNode = findAllIn(runningExpanded, (el) => el.props?.testID === SUBAGENT_CARD_BODY_TEST_ID)[0];
-    equal("expanded SubagentCard uses unified 2px left rail", flatStyle(runningBodyNode?.props.style).borderLeftWidth, 2);
+    check(
+      "expanded SubagentCard separates body with top hairline divider inside micro-card",
+      findAllIn(runningExpanded, (el) => Number(flatStyle(el?.props?.style).borderTopWidth) > 0).length >= 1,
+    );
     const runningBodyText = textOf(runningBodyNode);
     check("expanded running card shows full task and running notice, never activation ack", runningBodyText.includes("Inspect server/ files.") && runningBodyText.includes("尚未产生最终报告") && !runningBodyText.includes("started subagent"), runningBodyText);
 
