@@ -27,14 +27,19 @@ function readKinds(source) {
     // The screen and sidebar registrations are not timeline kinds; they only
     // need to be accepted so the entry body runs to the renderer registrations.
     addScreen() { return noop; },
+    addSettingsScreen() { return noop; },
     addSidebarHeaderItem() { return noop; },
     addSidebarFooterItem() { return noop; },
     addWorkspaceRowBadgeItem() { return noop; },
+    addWorkspacePanel() { return noop; },
     addCommandCenterItem() { return noop; },
     addComposerItem() { return noop; },
+    addComposerPill() { return { update: noop, remove: noop }; },
+    addSlashCommand() { return noop; },
     addChatFooterItem() { return noop; },
     addAttachmentSource() { return noop; },
     addAgentPanel() { return noop; },
+    playAudio() { return Promise.resolve(); },
     rpc() { return Promise.resolve({ status: 'ready', values: {} }); },
     i18n: { locale: 'en', t: (_m, key) => key },
     paseo: {},
@@ -65,6 +70,32 @@ function readKinds(source) {
         return createRequire(file)(name);
       };
       return evaluate(fs.readFileSync(file, 'utf8'), file, requireAg);
+    }
+    if (id === './client/genui') {
+      const file = path.join(build, 'client/genui/index.js');
+      const requireGenUi = (name) => {
+        if (name === 'react-native') return {};
+        if (name === './gallery') {
+          return {
+            GalleryScreen: () => null,
+            GallerySidebarItem: () => null,
+            GalleryWorkspacePanel: () => null,
+          };
+        }
+        if (name === './live-ui') {
+          return {
+            GenUiBuildingRow: () => null,
+            LiveUi: () => null,
+            SpecBlockView: () => null,
+            TimelineBlockItem: () => null,
+            TimelineTextItem: () => null,
+          };
+        }
+        if (name === './queue-pill') return { registerQueuePills: () => noop };
+        if (name === './settings') return { GenUiSettingsScreen: () => null };
+        return createRequire(file)(name);
+      };
+      return evaluate(fs.readFileSync(file, 'utf8'), file, requireGenUi);
     }
     if (id === './client/stream-stats') {
       const file = path.join(build, 'client/stream-stats.js');
@@ -150,6 +181,8 @@ assert.deepEqual(
     'antigravity-subagents-check',
     'antigravity-steps',
     'antigravity-compact-tool',
+    'genui-block',
+    'genui-text',
   ].sort(),
 );
 assert(entrySource.includes('dsh-thinking'), 'mutation must reach the actual renderer registration');

@@ -2,7 +2,7 @@ import { accessSync, constants, statSync } from "node:fs";
 import { open, readdir, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/server";
 import { buildCapabilitiesSnapshot, capabilitiesGetRpc } from "./shared/capabilities";
 import { goalControl, goalSnapshot, isTerminalGoalErrorCode, type GoalAnswer } from "./shared/goal";
 import { imagePreviewRpc } from "./shared/image-preview";
@@ -18,6 +18,7 @@ import { DiagnosticsService, registerDiagnosticsRpc } from "./server/diagnostics
 import { resolveDshCommand } from "./server/dsh-command.mjs";
 import { DshPlugins } from "./server/dsh-plugins";
 import { registerDshPluginsRpc } from "./server/dsh-plugins-rpc";
+import { contributeGenUiServer } from "./server/genui";
 import { createNotificationDispatcher } from "./server/notifications";
 import { createPillFeed } from "./server/pill-feed";
 import { PricingStore, registerPricingRpc } from "./server/pricing";
@@ -216,10 +217,31 @@ export default function contribute(server: PluginServerContext) {
   const capture = (context: PluginHandlerContext): void => {
     capturePaseo(context.paseo);
   };
-  const cleanups = CAPTURE_HOOKS.map((name) => server.addHook(name, async (_event: unknown, context: PluginHandlerContext) => capture(context)));
+  // Integrated Generative UI server contribution: keeps `registerLifecycleHooks: false`
+  // so zero new lifecycle hooks are added; turn-after repair & `render_ui` auto-allow
+  // dispatch from the audited observation hooks below.
+  const genui = contributeGenUiServer(server, { onContext: capture });
+  const cleanups = CAPTURE_HOOKS.map((name) =>
+    server.addHook(name, async (event: unknown, context: PluginHandlerContext) => {
+      if (name === "agent.turn.after") {
+        await genui.handleTurnAfter(event as PluginHookEvents["agent.turn.after"], context);
+        return;
+      }
+      if (name === "agent.permission.before") {
+        await genui.handlePermissionBefore(event as PluginHookEvents["agent.permission.before"], context);
+        return;
+      }
+      capture(context);
+    }),
+  );
 
   const notifications = createNotificationDispatcher(server.notifications);
-  server.registerProvider(createDshProvider({ goalNotifications: notifications }));
+  server.registerProvider(
+    createDshProvider({
+      goalNotifications: notifications,
+      prepareDshSession: genui.prepareDshSession,
+    }),
+  );
   server.registerSettings(timelineStyleSettings);
   server.registerSettings(languageSettings);
 
@@ -245,7 +267,11 @@ export default function contribute(server: PluginServerContext) {
   // fallback, subagents, orchestrator, usage source, and conditional
   // `agent.open.before` hook registration (gated inside `server/antigravity/hooks.ts`
   // by `shouldRegisterAntigravityOpenHookSync()` so pure-DSH hosts never register it).
-  const antigravity = registerAntigravityServer(server, { onContext: capture, notifications });
+  const antigravity = registerAntigravityServer(server, {
+    onContext: capture,
+    notifications,
+    applySessionOpen: genui.applySessionOpen,
+  });
 
   // Environment & Route Overview + on-demand full Doctor RPCs for Console Settings tab.
   const diagnostics = new DiagnosticsService();
@@ -539,6 +565,7 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     const stopped = [thinkingTranslator.dispose(), antigravity.dispose()];
+    genui.dispose();
     disposeUsageStats();
     disposePricing();
     disposeDiagnostics();

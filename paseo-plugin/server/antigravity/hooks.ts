@@ -1,4 +1,4 @@
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
 import {
   ACCOUNT_METADATA_KEY,
@@ -820,6 +820,8 @@ export interface HookObservers {
   registerOpenBefore: boolean;
   /** Optional callback invoked with the plugin handler context (e.g. to capture PaseoApi). */
   onContext?: (ctx: PluginHandlerContext) => void;
+  /** Optional session-open transformer merged inside the gated Antigravity `agent.open.before` hook. */
+  applySessionOpen?: (request: PluginSessionOpenRequest) => Promise<PluginSessionOpenRequest>;
 }
 
 /**
@@ -1113,11 +1115,12 @@ export function registerHooks(
         if (request.purpose === "interactive" && !reloading) {
           pending.recordOpen(request.agentId, beforeRedirect, accountId, staged?.writeId);
         }
-        return {
+        const nextRequest: PluginSessionOpenRequest = {
           ...request,
           ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
           env,
         };
+        return observers.applySessionOpen ? await observers.applySessionOpen(nextRequest) : nextRequest;
       }),
     );
   }

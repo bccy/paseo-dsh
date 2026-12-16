@@ -93,7 +93,19 @@ function loadConsoleScreenHelpers() {
         Pressable: () => null,
         TextInput: () => null,
         ActivityIndicator: () => null,
-        StyleSheet: { create: (styles) => styles },
+        Image: () => null,
+        Modal: () => null,
+        Animated: {
+          Value: function Value(v) { this._value = v; },
+          View: () => null,
+          timing: () => ({ start: () => {}, stop: () => {} }),
+        },
+        Easing: {
+          cubic: (t) => t,
+          out: (fn) => fn,
+          linear: (t) => t,
+        },
+        StyleSheet: { create: (styles) => styles, hairlineWidth: 1 },
         Platform: { OS: "ios", select: (obj) => obj.default ?? obj.ios },
         useWindowDimensions: () => ({ width: 1024, height: 768 }),
       };
@@ -675,7 +687,19 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
         Pressable: () => null,
         TextInput: () => null,
         ActivityIndicator: () => null,
-        StyleSheet: { create: (styles) => styles },
+        Image: () => null,
+        Modal: () => null,
+        Animated: {
+          Value: function Value(v) { this._value = v; },
+          View: () => null,
+          timing: () => ({ start: () => {}, stop: () => {} }),
+        },
+        Easing: {
+          cubic: (t) => t,
+          out: (fn) => fn,
+          linear: (t) => t,
+        },
+        StyleSheet: { create: (styles) => styles, hairlineWidth: 1 },
         Platform: { OS: "ios", select: (obj) => obj.default ?? obj.ios },
         useWindowDimensions: () => ({ width: 1024, height: 768 }),
       };
@@ -728,12 +752,14 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
       addSidebarHeaderItem: () => noop,
       addSidebarFooterItem: () => noop,
       addWorkspaceRowBadgeItem: () => noop,
+      addWorkspacePanel: () => noop,
       addCommandCenterItem: () => noop,
       addComposerItem: () => noop,
       addComposerPill: () => ({ update: noop, remove: noop }),
       addSlashCommand: () => noop,
       addAgentPanel: () => noop,
       addAgentStatusPill: () => noop,
+      playAudio: () => Promise.resolve(),
       rpc: () => Promise.resolve({ status: "ready", values: {} }),
       subscribe: () => ({ ready: Promise.resolve(), close: noop, unsubscribe: noop }),
       i18n: { locale: "en", t: (_m, key) => key },
@@ -831,11 +857,14 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
       undefined,
     );
 
-    // `dsh-assistant-stream` handles live streaming prose while passing complete
-    // replies and GenUI fences straight through to native / genui renderers.
+    // `dsh-assistant-stream` handles live streaming prose, co-renders GenUI fences
+    // seamlessly with `dsh-assistant-stream` prose + `genui-block` cards (both live
+    // and complete history), and passes pure-text complete replies straight through.
     const streamTx = transformers.get("dsh-assistant-stream");
     assert.ok(streamTx, "dsh-assistant-stream transformer registered");
     assert.ok(renderers.has("dsh-assistant-stream"), "dsh-assistant-stream renderer registered");
+    assert.ok(renderers.has("genui-block"), "genui-block renderer registered");
+    assert.ok(renderers.has("genui-text"), "genui-text renderer registered");
     const streamingOut = streamTx.transform({
       phase: "streaming",
       item: { type: "assistant_message", text: "Hello streaming" },
@@ -849,13 +878,46 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
       }),
       undefined,
     );
-    assert.equal(
-      streamTx.transform({
-        phase: "streaming",
-        item: { type: "assistant_message", text: "Summary\n\n```ui\nCard(\"Hi\", [])\n```" },
-      }),
-      undefined,
+    const genuiStreamingOut = streamTx.transform({
+      phase: "streaming",
+      item: {
+        type: "assistant_message",
+        messageId: "msg-genui-1",
+        text: "Summary\n\n```ui\nCard(\"Hi\", [])\n```\n\nTail",
+      },
+    });
+    assert.ok(genuiStreamingOut, "GenUI streaming reply returns segmented timeline items");
+    assert.deepEqual(
+      genuiStreamingOut.items.map((entry) => entry.kind),
+      ["dsh-assistant-stream", "genui-block", "dsh-assistant-stream"],
     );
+    assert.equal(genuiStreamingOut.items[0].data.messageId, "msg-genui-1:t0");
+    assert.equal(genuiStreamingOut.items[0].data.paddingBottom, 4);
+    assert.equal(genuiStreamingOut.items[0].data.paddingTop, undefined);
+    assert.equal(genuiStreamingOut.items[1].data.language, "ui");
+    assert.equal(genuiStreamingOut.items[1].data.complete, true);
+    assert.equal(genuiStreamingOut.items[2].data.messageId, "msg-genui-1:t2");
+    assert.equal(genuiStreamingOut.items[2].data.paddingTop, 4);
+    assert.equal(genuiStreamingOut.items[2].data.paddingBottom, undefined);
+
+    const genuiCompleteOut = streamTx.transform({
+      phase: "complete",
+      item: {
+        type: "assistant_message",
+        messageId: "msg-genui-1",
+        text: "Summary\n\n```ui\nCard(\"Hi\", [])\n```\n\nTail",
+      },
+    });
+    assert.ok(genuiCompleteOut, "GenUI complete reply preserves segmented timeline items");
+    assert.deepEqual(
+      genuiCompleteOut.items.map((entry) => entry.kind),
+      ["dsh-assistant-stream", "genui-block", "dsh-assistant-stream"],
+    );
+    assert.equal(genuiCompleteOut.items[0].data.messageId, "msg-genui-1:t0");
+    assert.equal(genuiCompleteOut.items[0].data.phase, "complete");
+    assert.equal(genuiCompleteOut.items[1].data.phase, "complete");
+    assert.equal(genuiCompleteOut.items[2].data.messageId, "msg-genui-1:t2");
+    assert.equal(genuiCompleteOut.items[2].data.phase, "complete");
   } finally {
     cleanup?.();
     Module._load = originalLoad;
@@ -1923,7 +1985,19 @@ function loadClientModulesWithMocks(loader) {
         Pressable: () => null,
         TextInput: () => null,
         ActivityIndicator: () => null,
-        StyleSheet: { create: (styles) => styles },
+        Image: () => null,
+        Modal: () => null,
+        Animated: {
+          Value: function Value(v) { this._value = v; },
+          View: () => null,
+          timing: () => ({ start: () => {}, stop: () => {} }),
+        },
+        Easing: {
+          cubic: (t) => t,
+          out: (fn) => fn,
+          linear: (t) => t,
+        },
+        StyleSheet: { create: (styles) => styles, hairlineWidth: 1 },
         Platform: { OS: "ios", select: (obj) => obj.default ?? obj.ios },
         useWindowDimensions: () => ({ width: 1024, height: 768 }),
       };

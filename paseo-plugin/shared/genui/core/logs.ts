@@ -162,14 +162,19 @@ export function stampLength(text: string): number {
   return STAMP.exec(text)?.[0].length ?? 0;
 }
 
+// Boundary checks applied to `text[match.index - 1]` instead of regex lookbehind
+// so this shared module stays 100% compatible with Hermes on iOS/Android.
+const PREV_TS_LINK_CHAR = /[\w./@-]/;
+const PREV_COLON_LINK_CHAR = /[\w.:/@-]/;
+
 const LINKS = new RegExp(
   [
     // Python `File "path", line 12`
     `File "([^"]+\\.(?:${CODE_EXTENSIONS}))", line (\\d+)()`,
     // TypeScript and MSBuild `path(12,5)`
-    `(?<![\\w./@-])((?:[A-Za-z]:)?[\\w./@+-]*[\\w@+-]\\.(?:${CODE_EXTENSIONS}))\\((\\d+),(\\d+)\\)`,
+    `((?:[A-Za-z]:)?[\\w./@+-]*[\\w@+-]\\.(?:${CODE_EXTENSIONS}))\\((\\d+),(\\d+)\\)`,
     // `path:12`, `path:12:5`, `file:///abs/path:12:5`
-    `(?<![\\w.:/@-])(?:file:\\/\\/)?((?:[A-Za-z]:)?[\\w./@+-]*[\\w@+-]\\.(?:${CODE_EXTENSIONS})):(\\d+)(?::(\\d+))?(?![\\w.])`,
+    `(?:file:\\/\\/)?((?:[A-Za-z]:)?[\\w./@+-]*[\\w@+-]\\.(?:${CODE_EXTENSIONS})):(\\d+)(?::(\\d+))?(?![\\w.])`,
   ].join("|"),
   "g",
 );
@@ -179,6 +184,11 @@ export function findLinks(text: string): LogLink[] {
   const links: LogLink[] = [];
   for (const match of text.matchAll(LINKS)) {
     const group = match[1] !== undefined ? 1 : match[4] !== undefined ? 4 : 7;
+    if (match.index > 0) {
+      const prev = text[match.index - 1];
+      if (group === 4 && PREV_TS_LINK_CHAR.test(prev)) continue;
+      if (group === 7 && PREV_COLON_LINK_CHAR.test(prev)) continue;
+    }
     const line = Number(match[group + 1]);
     if (!Number.isSafeInteger(line) || line < 1) continue;
     const column = match[group + 2] ? Number(match[group + 2]) : null;

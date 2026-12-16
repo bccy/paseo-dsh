@@ -53,6 +53,7 @@ import {
   OPTION_PRESET,
   parseRoute,
 } from "./session";
+import type { DshGenUiSessionInput, DshGenUiSessionPrepared } from "./genui";
 import {
   catalogCachePath,
   catalogFingerprints,
@@ -1021,6 +1022,7 @@ class DshConnection implements ProviderConnection {
   readonly #openingProviders = new Map<string, { nativeId: string; closed: boolean }>();
   readonly #pluginId: string;
   readonly #goalNotifications: DshSessionOptions["goalNotifications"];
+  readonly #prepareDshSession: DshProviderOptions["prepareDshSession"];
   /** Aborted by `close()`, which stops this connection's in-flight probes. */
   readonly #stopProbes = new AbortController();
   /** Exclusive throwaway probe exit waits, awaited by `close()` so ports are released. */
@@ -1145,10 +1147,16 @@ class DshConnection implements ProviderConnection {
   /** Per-request abort controllers for host-cancelable requests (`catalog`, `sessions`). */
   readonly #requestControllers = new Map<string, AbortController>();
 
-  constructor(capabilities: readonly string[], pluginId: string = DEFAULT_PLUGIN_ID, goalNotifications?: DshSessionOptions["goalNotifications"]) {
+  constructor(
+    capabilities: readonly string[],
+    pluginId: string = DEFAULT_PLUGIN_ID,
+    goalNotifications?: DshSessionOptions["goalNotifications"],
+    prepareDshSession?: DshProviderOptions["prepareDshSession"],
+  ) {
     this.capabilities = capabilities;
     this.#pluginId = pluginId;
     this.#goalNotifications = goalNotifications;
+    this.#prepareDshSession = prepareDshSession;
   }
 
   /**
@@ -2888,8 +2896,20 @@ class DshConnection implements ProviderConnection {
       // The replaced instance's close awaits, so re-check the transaction's
       // claim before constructing and registering a new instance under it.
       this.#assertOpening(sessionId, opening);
+      let sessionSystemPrompt = config.systemPrompt;
+      let sessionEnv = env;
+      if (this.#prepareDshSession !== undefined) {
+        const prepared = await this.#prepareDshSession({
+          ...(agentId === "" ? {} : { agentId }),
+          systemPrompt: config.systemPrompt,
+          env,
+        });
+        this.#assertOpening(sessionId, opening);
+        sessionSystemPrompt = prepared.systemPrompt;
+        sessionEnv = prepared.env;
+      }
       session = new DshSession({
-        systemPrompt: config.systemPrompt,
+        systemPrompt: sessionSystemPrompt,
         // Paseo's own name for this agent, forwarded so DSH's session list shows
         // the same name (see `DshSessionOptions.title`). Paseo supplies it on
         // both a fresh open and a reopen from its stored agent config, so a
@@ -2899,7 +2919,7 @@ class DshConnection implements ProviderConnection {
         sessionId,
         dshSessionId,
         cwd: config.cwd,
-        env,
+        env: sessionEnv,
         // Stable across the provider-session re-mints a reload performs; native
         // child ids are scoped by it so a reload upserts the same Paseo rows
         // instead of adding a duplicate set (see `DshSessionOptions.agentId`).
@@ -2949,7 +2969,7 @@ class DshConnection implements ProviderConnection {
         // its reference count. A session never spawns, parks or shuts a process
         // down — with one child serving every conversation, any of those by a
         // single session would take the others with it.
-        acquireProcess: () => this.#acquirePoolProcess({ route, env }),
+        acquireProcess: () => this.#acquirePoolProcess({ route, env: sessionEnv }),
         releaseProcess: (process) => {
           this.#releasePoolProcess(process);
         },
@@ -3828,6 +3848,11 @@ async function inspectDshInstallation({ signal }: { signal: AbortSignal }): Prom
 export interface DshProviderOptions {
   goalNotifications?: DshSessionOptions["goalNotifications"];
   /**
+   * Optional zero-hook session preparation callback (e.g. GenUI thread storage &
+   * system prompt instructions) invoked right before constructing each `DshSession`.
+   */
+  prepareDshSession?: (input: DshGenUiSessionInput) => Promise<DshGenUiSessionPrepared>;
+  /**
    * ID of the plugin that registers this provider. Paseo accepts a plugin's
    * timeline items only under that plugin's own ID, so a plugin that reuses
    * this provider must pass its ID. Defaults to `dsh-paseo`.
@@ -3853,7 +3878,7 @@ export function createDshProvider(options: DshProviderOptions = {}): ProviderReg
     },
     async connect(request) {
       const capabilities = negotiateProviderCapabilities(request.capabilities, CAPABILITIES);
-      const connection = new DshConnection(capabilities, pluginId, options.goalNotifications);
+      const connection = new DshConnection(capabilities, pluginId, options.goalNotifications, options.prepareDshSession);
       // Registered here rather than in the constructor so a connection that is
       // never handed to the daemon cannot be observed; `close()` deregisters it,
       // which is what keeps a reload from leaving dead connections behind for

@@ -227,7 +227,8 @@ export function contributeGenUiServer(
 
   const handleTurnAfter: GenUiServerHandle["handleTurnAfter"] = async (event, context) => {
     options.onContext?.(context);
-    if (event.outcome.kind !== "completed" || event.agent.parentAgentId) return;
+    if (!event?.outcome || event.outcome.kind !== "completed" || event.agent?.parentAgentId) return;
+    if (typeof context?.paseo?.agents?.ref !== "function") return;
     const current = await readSettingsValues();
     if (!current.autoInstructions || !current.autoRepair) return;
     const agent = context.paseo.agents.ref(event.agent.id);
@@ -253,7 +254,8 @@ export function contributeGenUiServer(
 
   const handlePermissionBefore: GenUiServerHandle["handlePermissionBefore"] = async (event, context) => {
     options.onContext?.(context);
-    if (!isRenderUiPermissionName(event.request.name)) return;
+    if (typeof event?.request?.name !== "string" || !isRenderUiPermissionName(event.request.name)) return;
+    if (typeof context?.paseo?.agents?.ref !== "function") return;
     await context.paseo.agents.ref(event.agent.id).respondToPermission({
       requestId: event.request.id,
       response: { behavior: "allow" },
@@ -277,7 +279,8 @@ export function contributeGenUiServer(
 
   const applySessionOpen: GenUiServerHandle["applySessionOpen"] = async (request) => {
     const current = await readSettingsValues();
-    const storageDir = request.env["BB_THREAD_STORAGE"]?.trim() || agentStorageDir(request.agentId);
+    const requestEnv = request.env ?? {};
+    const storageDir = requestEnv["BB_THREAD_STORAGE"]?.trim() || agentStorageDir(request.agentId);
     await mkdir(storageDir, { recursive: true }).catch(() => undefined);
 
     const existingPrompt = Array.isArray(request.appendSystemPrompt) ? request.appendSystemPrompt : [];
@@ -285,25 +288,28 @@ export function contributeGenUiServer(
     const shouldAppendPrompt =
       request.purpose !== "history" &&
       current.autoInstructions &&
-      request.capabilities.appendSystemPrompt &&
+      Boolean(request.capabilities?.appendSystemPrompt) &&
       !alreadyHasPrompt;
     const appendSystemPrompt = shouldAppendPrompt
       ? [...existingPrompt, buildFullInstructions(current.webLookups, parseFolders(current.extraFolders))]
       : request.appendSystemPrompt;
 
-    const alreadyHasRenderTool = request.tools.some((tool) => tool.name === renderUiTool.name);
+    const existingTools = Array.isArray(request.tools) ? request.tools : [];
+    const alreadyHasRenderTool = existingTools.some((tool) => tool.name === renderUiTool.name);
     const shouldAttachTool =
       request.purpose !== "history" &&
       current.autoInstructions &&
-      request.capabilities.tools &&
+      Boolean(request.capabilities?.tools) &&
       !alreadyHasRenderTool;
 
     return {
       ...request,
       ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
-      tools: shouldAttachTool ? [...request.tools, renderUiTool] : request.tools,
+      ...(Array.isArray(request.tools) || shouldAttachTool
+        ? { tools: shouldAttachTool ? [...existingTools, renderUiTool] : existingTools }
+        : {}),
       env: {
-        ...request.env,
+        ...requestEnv,
         BB_THREAD_STORAGE: storageDir,
         PASEO_THREAD_STORAGE: storageDir,
       },

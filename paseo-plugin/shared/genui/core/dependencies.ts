@@ -29,13 +29,23 @@ export function parseVersion(text: string): ParsedVersion | null {
   return { release: match[1].split(".").map(Number), pre: /^post\d*/.test(rest) ? "" : rest, post: /^post\d*/.test(rest) };
 }
 
+/** Splits pre-release identifiers on `.`, `-`, and digit/letter boundaries (Hermes-safe: no lookbehind). */
+function splitPreParts(value: string): string[] {
+  const parts: string[] = [];
+  for (const segment of value.split(/[.-]/)) {
+    const split = segment.replace(/(\d)(?=[a-z])|([a-z])(?=\d)/g, "$1$2\0").split("\0");
+    for (const token of split) parts.push(token);
+  }
+  return parts;
+}
+
 /** Compares pre-release identifiers the semver way: numbers numerically, below words; fewer fields first. */
 function comparePre(a: string, b: string): number {
   if (a === b) return 0;
   if (a === "") return 1;
   if (b === "") return -1;
-  const x = a.split(/[.-]|(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)/);
-  const y = b.split(/[.-]|(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)/);
+  const x = splitPreParts(a);
+  const y = splitPreParts(b);
   for (let index = 0; index < Math.max(x.length, y.length); index++) {
     if (x[index] === undefined) return -1;
     if (y[index] === undefined) return 1;

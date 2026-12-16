@@ -45,6 +45,11 @@ import {
   createLiveStreamTracker,
   shouldStreamAssistantMessage,
 } from "./client/assistant-stream-blocks";
+import {
+  contributeGenUiClient,
+  GENUI_BLOCK_KIND,
+  splitAssistantGenUiTimeline,
+} from "./client/genui";
 import { contributeGoalPill } from "./client/goal-pill";
 import { InlineThinking } from "./client/inline-thinking";
 import { yieldRowPulse } from "./client/newest";
@@ -313,13 +318,17 @@ function buildContributions(client: PluginClientContext): () => void {
     },
   });
 
-  // Live-streamed assistant ink bloom:
-  // - Passes GenUI (`ui` / `app` fences) through untouched to `paseo-plugin-genui`.
-  // - Keeps messages observed during `phase === "streaming"` mounted across the
-  //   transition to `phase === "complete"` so the final tail bloom finishes
-  //   gracefully with zero full-screen unmount/remount flash.
-  // - Passes historical/replayed messages and standalone images straight through
-  //   to Paseo's native `<AssistantMessage>`.
+  // Live-streamed assistant ink bloom + integrated GenUI segmented co-rendering:
+  // - Messages containing top-level ```ui / ```app fences (both live streaming
+  //   and complete history) split seamlessly into `dsh-assistant-stream` prose
+  //   segments (15px ink bloom, tightened edge padding against adjacent cards)
+  //   and `genui-block` cards (single shimmer row while unclosed, native fade-in
+  //   once closed).
+  // - Pure-text messages observed during `phase === "streaming"` stay mounted
+  //   across `streaming -> complete` so the final tail bloom finishes cleanly.
+  // - Pure-text historical/replayed messages and standalone images continue to
+  //   return `undefined` and pass straight through to Paseo's native renderer.
+  const GENUI_ADJACENT_PROSE_PADDING = 4;
   const liveAssistantStreams = createLiveStreamTracker();
   const unregisterAssistantStreamTransformer = client.addTimelineTransformer({
     id: "dsh-assistant-stream",
@@ -329,6 +338,34 @@ function buildContributions(client: PluginClientContext): () => void {
         typeof (item as { messageId?: unknown }).messageId === "string"
           ? (item as { messageId: string }).messageId
           : undefined;
+      const genuiSplit = splitAssistantGenUiTimeline(item.text, phase, { messageId });
+      if (genuiSplit !== undefined) {
+        if (phase === "streaming") {
+          liveAssistantStreams.remember(messageId, item.text);
+        }
+        const rawItems = genuiSplit.items;
+        const items = rawItems.map((entry, idx) => {
+          if (entry.type !== "plugin" || entry.kind !== "dsh-assistant-stream") return entry;
+          const prev = idx > 0 ? rawItems[idx - 1] : undefined;
+          const next = idx + 1 < rawItems.length ? rawItems[idx + 1] : undefined;
+          const adjacentAboveBlock = prev?.type === "plugin" && prev.kind === GENUI_BLOCK_KIND;
+          const adjacentBelowBlock = next?.type === "plugin" && next.kind === GENUI_BLOCK_KIND;
+          if (!adjacentAboveBlock && !adjacentBelowBlock) return entry;
+          const rawData =
+            entry.data !== null && typeof entry.data === "object"
+              ? (entry.data as Record<string, unknown>)
+              : {};
+          return {
+            ...entry,
+            data: {
+              ...rawData,
+              ...(adjacentAboveBlock ? { paddingTop: GENUI_ADJACENT_PROSE_PADDING } : {}),
+              ...(adjacentBelowBlock ? { paddingBottom: GENUI_ADJACENT_PROSE_PADDING } : {}),
+            },
+          };
+        });
+        return { items };
+      }
       if (phase === "streaming" && shouldStreamAssistantMessage(item.text, "streaming")) {
         liveAssistantStreams.remember(messageId, item.text);
       }
@@ -351,16 +388,29 @@ function buildContributions(client: PluginClientContext): () => void {
     },
   });
 
+  const assistantStreamDataSchema = z.object({
+    text: z.string(),
+    phase: z.enum(["streaming", "complete"]),
+    messageId: z.string().optional(),
+    paddingVertical: z.number().optional(),
+    paddingTop: z.number().optional(),
+    paddingBottom: z.number().optional(),
+  });
   const unregisterAssistantStreamRenderer = client.addTimelineRenderer({
     kind: "dsh-assistant-stream",
     version: 1,
-    schema: z.object({
-      text: z.string(),
-      phase: z.enum(["streaming", "complete"]),
-      messageId: z.string().optional(),
-    }),
-    Component: StreamingAssistantMessage,
+    schema: assistantStreamDataSchema,
+    Component: (props) => (
+      <StreamingAssistantMessage
+        {...props}
+        paddingVertical={props.item.data.paddingVertical}
+        paddingTop={props.item.data.paddingTop}
+        paddingBottom={props.item.data.paddingBottom}
+      />
+    ),
   });
+
+  const disposeGenUi = contributeGenUiClient(client);
 
   client.addTimelineTransformer({
     id: "dsh-inline-tool",
@@ -748,6 +798,7 @@ function buildContributions(client: PluginClientContext): () => void {
     unregisterReplyActivity,
     unregisterAssistantStreamTransformer,
     unregisterAssistantStreamRenderer,
+    disposeGenUi,
     () => liveAssistantStreams.clear(),
     unregisterThinkingTranslator,
     unregisterMcpLabelTranslator,

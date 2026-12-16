@@ -1,4 +1,4 @@
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
   accountRemovalPreviewRpc,
   agentSpeedBriefsRpc,
@@ -83,6 +83,8 @@ export interface RegisterAntigravityServerOptions {
   registerOpenBefore?: boolean;
   /** Optional override for Antigravity presence detection (defaults to `detectAntigravityPresence`). */
   detectPresence?: () => Promise<AntigravityPresence>;
+  /** Optional session-open transformer merged inside Antigravity's already-gated `agent.open.before` hook. */
+  applySessionOpen?: (request: PluginSessionOpenRequest) => Promise<PluginSessionOpenRequest>;
 }
 
 export interface AntigravityServerHandle {
@@ -205,6 +207,7 @@ export function registerAntigravityServer(
       ...registerHooks(server, service, pending, fallback, {
         registerOpenBefore,
         onContext,
+        applySessionOpen: opts.applySessionOpen,
         onTurnStart: (at) => service.syncUsageIdentity(at),
         onConversationAccount: (conversationId, accountId, at = Date.now()) => {
           // Attribute immediately with the best label we have, then re-attribute once the identity
