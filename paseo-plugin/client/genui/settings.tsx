@@ -12,9 +12,6 @@ export interface GenUiSettingsCopy {
   readonly autoInstructionsHint: string;
   readonly autoRepairLabel: string;
   readonly autoRepairHint: string;
-  readonly sidebarSection: string;
-  readonly sidebarItemLabel: string;
-  readonly sidebarItemHint: string;
   readonly networkSection: string;
   readonly webLookupsLabel: string;
   readonly webLookupsHint: string;
@@ -38,9 +35,6 @@ export function getGenUiSettingsCopy(locale: string): GenUiSettingsCopy {
       autoInstructionsHint: "新建会话时自动附加 ```ui 与 ```app 交互组件参考，使模型可直接输出富界面卡片（DSH 与 Antigravity 对新打开会话生效；Codex / Claude 等其他引擎对新建会话生效）。",
       autoRepairLabel: "卡片报错时自动要求 AI 重写",
       autoRepairHint: "当回复中的 ```ui 块出现编译错误时，自动向模型补发一次修复请求（会产生一轮额外回复并重新标为未读）。",
-      sidebarSection: "侧边栏入口",
-      sidebarItemLabel: "在侧边栏显示 Gen-UI 示例画廊",
-      sidebarItemHint: "关闭后可保持侧边栏清爽，仍可通过命令面板或本页下方入口打开画廊。",
       networkSection: "联网查询与地图/搜图",
       webLookupsLabel: "允许联网查询（Map / ImageSearch / 外链图）",
       webLookupsHint: "开启后允许 Map（OpenStreetMap 地图与地理编码）、ImageSearch（Wikimedia 搜图）与 https 图片通过本机 Paseo daemon 代理加载；关闭后自动从提示词撤掉地图示例。",
@@ -62,9 +56,6 @@ export function getGenUiSettingsCopy(locale: string): GenUiSettingsCopy {
     autoInstructionsHint: "Appends the ```ui and ```app component reference to agents' system prompts (applies to newly opened sessions on DSH / Antigravity, and newly created agents on Codex / Claude).",
     autoRepairLabel: "Ask agents to fix broken blocks",
     autoRepairHint: "When a reply has ```ui blocks that show as errors, send the agent one follow-up to rewrite them. The follow-up is a new turn, so the chat shows as unread again when it ends.",
-    sidebarSection: "Sidebar",
-    sidebarItemLabel: "Show Gen-UI Gallery in the sidebar",
-    sidebarItemHint: "The gallery stays available as a workspace panel and via the button below when the sidebar item is hidden.",
     networkSection: "Network and web lookups",
     webLookupsLabel: "Web lookups",
     webLookupsHint: "Lets ImageSearch (Wikimedia Commons), Map (Photon geocoding and OpenStreetMap tiles), and https Image links fetch through the Paseo daemon with private-IP protection and caching.",
@@ -208,26 +199,18 @@ export function GenUiSettingsContent({
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title={copy.sidebarSection}>
-        <SettingsCard>
-          <SettingsSwitch
-            label={copy.sidebarItemLabel}
-            hint={copy.sidebarItemHint}
-            value={values.sidebarItem}
-            onValueChange={(sidebarItem) => {
-              queuePatch({ sidebarItem });
-            }}
-          />
-          {onOpenGallery ? (
+      {onOpenGallery ? (
+        <SettingsSection title={copy.gallerySection}>
+          <SettingsCard>
             <SettingsAction
               label={copy.openGalleryLabel}
               hint={copy.openGalleryHint}
               actionLabel={copy.openGalleryAction}
               onPress={onOpenGallery}
             />
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
 
       <SettingsSection title={copy.filesSection}>
         <SettingsCard>

@@ -7,8 +7,9 @@
  *   ```` ```app ```` Markdown fences replay seamlessly, while historic persisted `render_ui`
  *   plugin items remain bound to their original `pluginId` by the Paseo host).
  * - Reply-queue composer pills.
- * - Optional Gallery screen, sidebar entry, workspace panel, settings screen,
- *   slash commands (`/genui`, `/genui-demo`, `/genui-gallery`), and Command Center entries.
+ * - Optional Gallery screen, workspace panel, slash commands (`/genui`, `/genui-demo`,
+ *   `/genui-gallery`), and Command Center entries (GenUI settings live exclusively inside
+ *   the DSH Console `GenUI` tab; no duplicate standalone settings screen or sidebar item).
  *
  * Also re-exports `splitAssistantGenUiSegments` & `splitAssistantGenUiTimeline` so
  * `index.client.tsx`'s unified `assistant_message` transformer routes prose segments
@@ -40,16 +41,14 @@ import {
 import {
   GENUI_GALLERY_PANEL_ID,
   GENUI_GALLERY_SCREEN_ID,
-  GENUI_SETTINGS_ID,
 } from "../../shared/genui/settings";
 import {
   GalleryScreen,
-  GallerySidebarItem,
   GalleryWorkspacePanel,
 } from "./gallery";
 import { GenUiBuildingRow, LiveUi, SpecBlockView, TimelineBlockItem, TimelineTextItem } from "./live-ui";
 import { registerQueuePills } from "./queue-pill";
-import { GenUiSettingsScreen } from "./settings";
+import { GenUiSettingsContent } from "./settings";
 import type { WorkspaceLayout } from "./web";
 
 export { GENUI_GALLERY_PANEL_ID, GENUI_GALLERY_SCREEN_ID };
@@ -130,23 +129,12 @@ export function contributeGenUiClient(
         title: "Gen-UI Gallery",
         Component: (props) => <GalleryScreen {...props} playAudio={playAudio} />,
       }),
-      client.addSidebarHeaderItem({
-        id: GENUI_GALLERY_SCREEN_ID,
-        title: "Gen-UI Gallery",
-        Component: GallerySidebarItem,
-      }),
       client.addWorkspacePanel({
         id: GENUI_GALLERY_PANEL_ID,
         title: "Gen-UI Gallery",
         icon: "LayoutGrid",
         locations: ["workspace", "explorer"],
         Component: (props) => <GalleryWorkspacePanel {...props} playAudio={playAudio} />,
-      }),
-      client.addSettingsScreen({
-        id: GENUI_SETTINGS_ID,
-        title: "Generative UI",
-        icon: "LayoutGrid",
-        Component: GenUiSettingsScreen,
       }),
       client.addSlashCommand({
         name: "genui",
@@ -224,13 +212,9 @@ export function contributeGenUiClient(
         icon: "Settings",
         keywords: ["genui", "settings", "web lookups"],
         context: "global",
-        onSelect({ openScreen, openSettings }) {
-          if (typeof openScreen === "function") {
-            requestConsoleTab("genui");
-            openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui" } });
-            return;
-          }
-          openSettings(GENUI_SETTINGS_ID);
+        onSelect({ openScreen }) {
+          requestConsoleTab("genui");
+          openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui" } });
         },
       }),
     );
@@ -247,7 +231,7 @@ export {
   GENUI_BLOCK_KIND,
   GENUI_TEXT_KIND,
   GenUiBuildingRow,
-  GenUiSettingsScreen,
+  GenUiSettingsContent,
   LiveUi,
   SpecBlockView,
   TimelineBlockItem,

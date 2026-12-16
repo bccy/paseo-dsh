@@ -904,3 +904,70 @@ test("P3-2 & Console Settings: narrowed isRenderUiToolName, bilingual GenUI copy
     "settings",
   );
 });
+
+test("Single entry point: contributeGenUiClient does not register duplicate settings screen or sidebar item", () => {
+  const originalLoad = Module._load;
+  const genuiIndexPath = require.resolve("../client/genui/index.tsx");
+  delete require.cache[genuiIndexPath];
+  const stubs = {
+    "react-native": { Platform: { OS: "web" }, StyleSheet: { hairlineWidth: 1, create: (s) => s } },
+    "./gallery": { GalleryScreen: () => null, GalleryWorkspacePanel: () => null },
+    "./live-ui": {
+      GenUiBuildingRow: () => null,
+      LiveUi: () => null,
+      SpecBlockView: () => null,
+      TimelineBlockItem: () => null,
+      TimelineTextItem: () => null,
+    },
+    "./queue-pill": { registerQueuePills: () => () => {} },
+    "./settings": { GenUiSettingsContent: () => null },
+    "../console-screen": { CONSOLE_SCREEN_ID: "dsh-console", requestConsoleTab: () => 1 },
+  };
+  Module._load = function load(id, ...args) {
+    return Object.hasOwn(stubs, id) ? stubs[id] : originalLoad.call(this, id, ...args);
+  };
+  let contributeGenUiClient;
+  try {
+    ({ contributeGenUiClient } = require(genuiIndexPath));
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[genuiIndexPath];
+  }
+
+  const registered = { settingsScreens: [], sidebarHeaderItems: [], screens: [], panels: [], commands: [] };
+  const noop = () => {};
+  const fakeClient = {
+    playAudio: async () => {},
+    addTimelineTransformer: () => noop,
+    addTimelineRenderer: () => noop,
+    addScreen: (spec) => {
+      registered.screens.push(spec.id);
+      return noop;
+    },
+    addSidebarHeaderItem: (spec) => {
+      registered.sidebarHeaderItems.push(spec.id);
+      return noop;
+    },
+    addWorkspacePanel: (spec) => {
+      registered.panels.push(spec.id);
+      return noop;
+    },
+    addSettingsScreen: (spec) => {
+      registered.settingsScreens.push(spec.id);
+      return noop;
+    },
+    addSlashCommand: () => noop,
+    addCommandCenterItem: (spec) => {
+      registered.commands.push(spec.id);
+      return noop;
+    },
+  };
+  const dispose = contributeGenUiClient(fakeClient);
+  dispose();
+
+  assert.deepEqual(registered.settingsScreens, [], "must not register a duplicate standalone settings screen");
+  assert.deepEqual(registered.sidebarHeaderItems, [], "must not register a duplicate gallery sidebar item");
+  assert.deepEqual(registered.screens, ["genui-gallery"]);
+  assert.deepEqual(registered.panels, ["genui-gallery"]);
+  assert.ok(registered.commands.includes("genui-open-settings"));
+});

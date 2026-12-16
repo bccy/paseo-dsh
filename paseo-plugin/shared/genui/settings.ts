@@ -14,7 +14,8 @@ export const genuiSettings = defineSettings({
     autoRepair: z.boolean().default(true),
     webLookups: z.boolean().default(true),
     extraFolders: z.string().default(""),
-    sidebarItem: z.boolean().default(true),
+    /** Legacy persisted key kept for backward compatibility; gallery sidebar entry is retired. */
+    sidebarItem: z.boolean().default(false),
   }),
 });
 
@@ -25,7 +26,7 @@ export const GENUI_SETTINGS_DEFAULTS: GenUiSettingsValues = {
   autoRepair: true,
   webLookups: true,
   extraFolders: "",
-  sidebarItem: true,
+  sidebarItem: false,
 };
 
 export function parseFolders(value: string): string[] {
