@@ -21,8 +21,11 @@ import {
   needsFix,
   readFindings,
   severityLabel,
+  sortFindings,
   statusCounts,
   statusSentence,
+  verdictHeadline,
+  type FindingStatus,
 } from "../../../shared/genui/core/findings";
 import { readLogs, type LogLevel } from "../../../shared/genui/core/logs";
 import { formatAmount, formatMs, formatPercent as formatPerfPercent } from "../../../shared/genui/core/perf-units";
@@ -38,9 +41,11 @@ import {
   sizeText,
   visibleRows as visibleJsonRows,
 } from "../../../shared/genui/logic/json-logic";
-import { finiteNumber, optionalText, text, type Props } from "../../../shared/genui/logic/values";
+import { finiteNumber, optionalText, text, type Props, type Tone } from "../../../shared/genui/logic/values";
+import { withAlpha } from "../../tokens";
 import { ErrorLine } from "../node-renderer";
 import { propsKey, toneColor, usePersistedState, useUiRuntime } from "../runtime";
+import { GENUI_CODE_FONT_SIZE, GENUI_CODE_LINE_HEIGHT, GENUI_INNER_RADIUS, genUiBadgeStyle } from "../theme";
 import { useItemFeedback } from "./feedback";
 
 export function Logs({ props }: { props: Props }) {
@@ -243,8 +248,45 @@ export function StackTrace({ props }: { props: Props }) {
   );
 }
 
+function findingStatusMeta(status: FindingStatus): { label: string; tone: Tone } {
+  switch (status) {
+    case "fixed":
+      return { label: "已修复", tone: "good" };
+    case "confirmed":
+      return { label: "已确认", tone: "good" };
+    case "deferred":
+      return { label: "已延期", tone: "info" };
+    case "rejected":
+      return { label: "已驳回", tone: "neutral" };
+    case "wontfix":
+      return { label: "不修复", tone: "neutral" };
+    default:
+      return { label: "待修复", tone: "warn" };
+  }
+}
+
+function FindingStatusBadge({ label, tone }: { label: string; tone: Tone }) {
+  const { theme } = useUiRuntime();
+  const { color, dotSize, ...boxStyle } = genUiBadgeStyle(theme.colors, tone, true);
+  return (
+    <View
+      style={{
+        alignSelf: "flex-start",
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        ...boxStyle,
+      }}
+    >
+      <View style={{ width: dotSize, height: dotSize, borderRadius: dotSize / 2, backgroundColor: color }} />
+      <Text style={{ color, fontSize: 11, fontWeight: "600" }}>{label}</Text>
+    </View>
+  );
+}
+
 export function Findings({ props }: { props: Props }) {
   const { theme, run, openFile } = useUiRuntime();
+  const toast = useToast();
   const parsed = useMemo(() => readFindings(props.items), [props.items]);
   const title = optionalText(props.title);
   const feedback = useItemFeedback(`findings:${propsKey(props.items)}`, {
@@ -253,93 +295,269 @@ export function Findings({ props }: { props: Props }) {
   });
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
   const { report } = parsed;
+  const sorted = sortFindings(report.findings);
+  const indexOfItem = new Map(report.findings.map((item, idx) => [item, idx]));
   // Only findings that still need a fix get fix buttons: a fixed, confirmed, rejected or won't-fix item is done.
-  const open = report.findings.filter(needsFix);
+  const open = sorted.filter(needsFix);
   const lifecycle = hasLifecycle(report.findings);
   const counts = statusCounts(report.findings);
+  const verdict = verdictHeadline(report);
+  const heading =
+    title ??
+    (report.review?.subject
+      ? `${report.review.subject} review`
+      : `${report.findings.length} finding${report.findings.length === 1 ? "" : "s"}`);
 
   return (
     <View style={{ gap: 8 }}>
-      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-        <View style={{ flex: 1, gap: 2 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-            {title ?? `${report.findings.length} finding${report.findings.length === 1 ? "" : "s"}`}
+      <View style={{ gap: 6 }}>
+        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+          <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600", flex: 1 }}>
+            {heading}
           </Text>
-          {counts.length ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{counts.map((c) => c.text).join(" · ")}</Text>
+          {open.length > 1 ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                const msg = fixAllMessage(open, report.scale, undefined, report.review?.subject ?? null);
+                if (msg) void run([{ kind: "action", type: "send", text: msg }]);
+              }}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                borderRadius: 6,
+                backgroundColor: theme.colors.accent,
+              }}
+            >
+              <Text style={{ color: theme.colors.accentForeground, fontSize: 11.5, fontWeight: "600" }}>
+                {open.length < report.findings.length ? `Fix all ${open.length} open` : "Fix all"}
+              </Text>
+            </Pressable>
           ) : null}
         </View>
-        {open.length > 1 ? (
-          <Pressable
-            onPress={() => {
-              const msg = fixAllMessage(open, report.scale);
-              if (msg) void run([{ kind: "action", type: "send", text: msg }]);
-            }}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 4,
-              borderRadius: 6,
-              backgroundColor: theme.colors.accent,
-            }}
-          >
-            <Text style={{ color: theme.colors.accentForeground, fontSize: 11.5, fontWeight: "600" }}>
-              Fix all
-            </Text>
-          </Pressable>
+        {verdict || counts.length > 0 ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
+            {verdict ? <FindingStatusBadge label={verdict.text} tone={verdict.tone} /> : null}
+            {!verdict
+              ? counts.map((entry) => {
+                  const meta = findingStatusMeta(entry.status);
+                  const badgeLabel =
+                    entry.status === "fixed" && !report.review
+                      ? `${entry.count} fixed`
+                      : entry.text;
+                  return <FindingStatusBadge key={entry.status} label={badgeLabel} tone={meta.tone} />;
+                })
+              : null}
+          </View>
         ) : null}
       </View>
-      {report.findings.map((item, idx) => {
+      {sorted.map((item, sortedIdx) => {
+        const idx = indexOfItem.get(item) ?? sortedIdx;
         const loc = findingLocation(item);
         const original = { title: item.title, detail: item.detail ?? "" };
         const shown = feedback.fields(idx, original);
-        const sevColor =
+        const actionable = needsFix(item);
+        const isFixed = item.status === "fixed" || item.status === "confirmed";
+        const sevTone: Tone =
           item.severity === "critical" || item.severity === "high"
-            ? theme.colors.statusDanger
+            ? "bad"
             : item.severity === "medium"
-              ? theme.colors.statusWarning
-              : theme.colors.accent;
+              ? "warn"
+              : item.severity === "low"
+                ? "info"
+                : "neutral";
+        const stripeColor = isFixed
+          ? theme.colors.statusSuccess
+          : actionable
+            ? toneColor(theme, sevTone)
+            : theme.colors.border;
+        const statusMeta = lifecycle || item.status !== null ? findingStatusMeta(item.status ?? "open") : null;
+        const codeFixText =
+          item.fix?.kind === "patch"
+            ? item.fix.patch
+            : item.fix?.kind === "code"
+              ? item.fix.code
+              : null;
+        const proposalFixText =
+          item.fix?.kind === "proposal"
+            ? item.fix.text
+            : item.fix?.kind === "edits" && item.fixNote
+              ? item.fixNote
+              : null;
+        const fixHeading = isFixed
+          ? "已修复"
+          : item.fix?.kind === "patch"
+            ? "修复补丁"
+            : "建议修复";
         return (
           <View
             key={idx}
             style={{
-              borderRadius: 8,
+              borderRadius: GENUI_INNER_RADIUS,
               borderWidth: StyleSheet.hairlineWidth,
               borderColor: theme.colors.border,
+              borderLeftWidth: 3,
+              borderLeftColor: stripeColor,
               backgroundColor: theme.colors.surface2,
               padding: 10,
               gap: 6,
             }}
           >
-            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600", flex: 1 }}>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+              <Text selectable style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600", flex: 1 }}>
                 {shown.title}
               </Text>
-              <Text style={{ color: sevColor, fontSize: 11, fontWeight: "700", textTransform: "uppercase" }}>
-                {severityLabel(item.severity, report.scale)}
-              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", gap: 4 }}>
+                {statusMeta ? <FindingStatusBadge label={statusMeta.label} tone={statusMeta.tone} /> : null}
+                <FindingStatusBadge
+                  label={severityLabel(item.severity, report.scale).toUpperCase()}
+                  tone={actionable ? sevTone : "neutral"}
+                />
+              </View>
             </View>
             {loc ? (
               <Pressable
+                accessibilityRole="button"
                 onPress={() => {
                   if (item.file && openFile) void openFile(item.file, item.line ?? undefined);
                 }}
+                style={{ alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 4 }}
               >
+                <Icon name="FileText" size={12} color={theme.colors.accent} />
                 <Text style={{ color: theme.colors.accent, fontFamily: "monospace", fontSize: 11.5 }}>
                   {loc}
                 </Text>
               </Pressable>
             ) : null}
             {shown.detail ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}><InlineMarkdown text={shown.detail} theme={theme} /></Text>
+              <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12.5, lineHeight: 18 }}>
+                <InlineMarkdown text={shown.detail} theme={theme} />
+              </Text>
+            ) : null}
+            {item.evidence ? (
+              <View
+                style={{
+                  borderRadius: 6,
+                  borderLeftWidth: 2,
+                  borderLeftColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  paddingHorizontal: 8,
+                  paddingVertical: 6,
+                }}
+              >
+                <Text
+                  selectable
+                  style={{
+                    color: theme.colors.foregroundMuted,
+                    fontFamily: "monospace",
+                    fontSize: GENUI_CODE_FONT_SIZE,
+                    lineHeight: GENUI_CODE_LINE_HEIGHT,
+                  }}
+                >
+                  {item.evidence}
+                </Text>
+              </View>
+            ) : null}
+            {codeFixText !== null ? (
+              <View
+                style={{
+                  borderRadius: 6,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: isFixed ? withAlpha(theme.colors.statusSuccess, 0.35) : theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  overflow: "hidden",
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                    borderBottomColor: theme.colors.border,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: isFixed ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {fixHeading}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    hitSlop={6}
+                    onPress={() => {
+                      void copyToClipboard(codeFixText).then(
+                        () => toast.show("Copied", { variant: "success" }),
+                        () => toast.error("Could not copy"),
+                      );
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                      复制
+                    </Text>
+                  </Pressable>
+                </View>
+                <ScrollView horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }}>
+                  <Text
+                    selectable
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      color: theme.colors.foreground,
+                      fontFamily: "monospace",
+                      fontSize: GENUI_CODE_FONT_SIZE,
+                      lineHeight: GENUI_CODE_LINE_HEIGHT,
+                    }}
+                  >
+                    {codeFixText}
+                  </Text>
+                </ScrollView>
+              </View>
+            ) : proposalFixText !== null ? (
+              <View
+                style={{
+                  borderRadius: 6,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: isFixed ? withAlpha(theme.colors.statusSuccess, 0.35) : theme.colors.border,
+                  backgroundColor: isFixed ? withAlpha(theme.colors.statusSuccess, 0.08) : theme.colors.surface1,
+                  paddingHorizontal: 8,
+                  paddingVertical: 6,
+                  gap: 2,
+                }}
+              >
+                <Text
+                  style={{
+                    color: isFixed ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
+                    fontSize: 11,
+                    fontWeight: "600",
+                  }}
+                >
+                  {fixHeading}
+                </Text>
+                <Text selectable style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 18 }}>
+                  <InlineMarkdown text={proposalFixText} theme={theme} />
+                </Text>
+              </View>
+            ) : null}
+            {item.note ? (
+              <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, lineHeight: 17 }}>
+                <InlineMarkdown text={item.note} theme={theme} />
+              </Text>
             ) : null}
             {lifecycle ? (
               <Text
                 style={{
                   fontSize: 11.5,
                   fontWeight: "500",
-                  color: needsFix(item)
+                  color: actionable
                     ? theme.colors.foreground
-                    : item.status === "confirmed"
+                    : isFixed
                       ? theme.colors.statusSuccess
                       : isResolved(item)
                         ? theme.colors.foregroundMuted
@@ -353,23 +571,26 @@ export function Findings({ props }: { props: Props }) {
               idx,
               `finding "${item.title}"`,
               original,
-              needsFix(item) ? <Pressable
-                onPress={() => {
-                  const msg = fixThisMessage(item);
-                  void run([{ kind: "action", type: "send", text: msg }]);
-                }}
-                style={{
-                  alignSelf: "flex-start",
-                  paddingHorizontal: 8,
-                  paddingVertical: 4,
-                  borderRadius: 6,
-                  backgroundColor: theme.colors.surface1,
-                }}
-              >
-                <Text style={{ color: theme.colors.foreground, fontSize: 11.5, fontWeight: "500" }}>
-                  Fix this
-                </Text>
-              </Pressable> : undefined,
+              actionable ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    const msg = fixThisMessage(item);
+                    void run([{ kind: "action", type: "send", text: msg }]);
+                  }}
+                  style={{
+                    alignSelf: "flex-start",
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                    borderRadius: 6,
+                    backgroundColor: theme.colors.surface1,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 11.5, fontWeight: "500" }}>
+                    Fix this
+                  </Text>
+                </Pressable>
+              ) : undefined,
             )}
           </View>
         );

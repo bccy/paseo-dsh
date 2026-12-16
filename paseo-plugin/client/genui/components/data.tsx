@@ -1,6 +1,6 @@
 import { Icon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { InlineMarkdown } from "../markdown";
-import React, { useMemo, useState } from "react";
+import React, { useContext, useMemo, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { calendarLayout, calendarStats, dayLabel, readDays } from "../../../shared/genui/logic/calendarMath";
 import { percentages, pieSlices } from "../../../shared/genui/logic/chartMath";
@@ -29,19 +29,29 @@ import {
   type Tone,
 } from "../../../shared/genui/logic/values";
 import { ErrorLine, RenderNode } from "../node-renderer";
-import { InTableContext, propsKey, toneColor, usePersistedState, useUiRuntime } from "../runtime";
+import { InTableContext, NodeKeyContext, propsKey, toneColor, usePersistedState, useUiRuntime } from "../runtime";
+import { GENUI_INNER_RADIUS, shouldTableDefaultToCards } from "../theme";
 import { hasOwnNumber } from "../../../shared/genui/logic/reply";
 import { COL_MIN, columnWeights, columnWidths } from "../../../shared/genui/logic/table-widths";
 import { useItemFeedback } from "./feedback";
 
 export function Table({ props }: { props: Props }) {
   const { theme, compact } = useUiRuntime();
+  const nodeKey = useContext(NodeKeyContext);
   const columns = list(props.columns).map((col) => {
     const rec = asRecord(col);
     return rec ? text(rec.label ?? rec.key) : text(col);
   });
   const rows = list(props.rows);
   const feedback = useItemFeedback(`table:${propsKey(props.rows)}`, { comments: props.comments === true, editable: false });
+  const defaultCards = shouldTableDefaultToCards(compact, columns.length, rows.length);
+  const tableScope = nodeKey !== "" ? nodeKey : propsKey(props.columns);
+  const [savedView, setSavedView] = usePersistedState<"cards" | "table" | null>(
+    `table-view:${tableScope}`,
+    null,
+    (v) => (v === "cards" || v === "table" ? v : null),
+  );
+  const viewMode: "cards" | "table" = defaultCards ? (savedView ?? "cards") : "table";
   const weights = columnWeights(columns, rows);
   // Give the table the visible width so cells wrap inside it; scroll only when the minimum widths don't fit.
   const [boxWidth, setBoxWidth] = useState(0);
@@ -51,111 +61,263 @@ export function Table({ props }: { props: Props }) {
   const overflow = tableWidth > boxWidth + 1;
   const cellStyle = (i: number) => (widths ? { width: widths[i], paddingHorizontal: 10, paddingVertical: 8 } : { flexGrow: weights[i], flexShrink: 1, flexBasis: 0, minWidth: COL_MIN, paddingHorizontal: 10, paddingVertical: 8 });
 
+  const renderCellContent = (cell: unknown, rIdx: number, cIdx: number, emphasis = false) =>
+    isNode(cell) ? (
+      <RenderNode node={cell} instanceKey={`${cell.key}:${rIdx}:${cIdx}`} />
+    ) : Array.isArray(cell) ? (
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+        {cell.map((part, partIdx) =>
+          isNode(part) ? (
+            <RenderNode key={partIdx} node={part} instanceKey={`${part.key}:${rIdx}:${cIdx}:${partIdx}`} />
+          ) : (
+            <Text
+              key={partIdx}
+              selectable
+              style={{
+                color: theme.colors.foreground,
+                fontSize: emphasis ? 13.5 : 12.5,
+                lineHeight: emphasis ? 19 : 18,
+                fontWeight: emphasis ? "600" : "400",
+              }}
+            >
+              <InlineMarkdown text={text(part)} theme={theme} />
+            </Text>
+          ),
+        )}
+      </View>
+    ) : (
+      <Text
+        selectable
+        style={{
+          color: theme.colors.foreground,
+          fontSize: emphasis ? 13.5 : 12.5,
+          lineHeight: emphasis ? 19 : 18,
+          fontWeight: emphasis ? "600" : "400",
+        }}
+      >
+        <InlineMarkdown text={text(cell)} theme={theme} />
+      </Text>
+    );
+
+  const normalizedRows = rows.map((row) => {
+    const rec = asRecord(row);
+    return Array.isArray(row)
+      ? row
+      : rec
+        ? columns.map((c) => rec[c] ?? null)
+        : [row];
+  });
+
+  const viewToggle = defaultCards ? (
+    <View style={{ flexDirection: "row", justifyContent: "flex-end", marginBottom: 6 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          borderRadius: 6,
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface2,
+          padding: 2,
+          gap: 2,
+        }}
+      >
+        {(
+          [
+            { key: "cards", label: "卡片" },
+            { key: "table", label: "表格" },
+          ] as const
+        ).map((opt) => {
+          const active = viewMode === opt.key;
+          return (
+            <Pressable
+              key={opt.key}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+              onPress={() => {
+                setSavedView(opt.key);
+                if (opt.key === "table") setScrollX(0);
+              }}
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 4,
+                backgroundColor: active ? theme.colors.surface1 : "transparent",
+              }}
+            >
+              <Text
+                style={{
+                  color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  fontSize: 11.5,
+                  fontWeight: active ? "600" : "500",
+                }}
+              >
+                {opt.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  ) : null;
+
   return (
     <InTableContext.Provider value={true}>
       <View style={{ width: "100%", minWidth: 0 }}>
-      <ScrollView
-        key={overflow ? "table-overflow" : "table-fit"}
-        horizontal
-        nestedScrollEnabled
-        style={{ width: "100%", minWidth: 0 }}
-        showsHorizontalScrollIndicator={overflow || !compact}
-        persistentScrollbar={Platform.OS === "android" && overflow}
-        onLayout={(e) => setBoxWidth(e.nativeEvent.layout.width)}
-        onScroll={(e) => setScrollX(e.nativeEvent.contentOffset.x)}
-        scrollEventThrottle={32}
-      >
-        <View
-          style={{
-            width: tableWidth || undefined,
-            borderRadius: 8,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: theme.colors.border,
-            overflow: "hidden",
-            minWidth: "100%",
-          }}
-        >
-          <View
-            style={{
-              flexDirection: "row",
-              backgroundColor: theme.colors.surface2,
-              borderBottomWidth: StyleSheet.hairlineWidth,
-              borderBottomColor: theme.colors.border,
-            }}
-          >
-            {columns.map((col, idx) => (
-              <View
-                key={`${col}:${idx}`}
-                style={cellStyle(idx)}
-              >
-                <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
-                  {col}
-                </Text>
-              </View>
-            ))}
+        {viewToggle}
+        {viewMode === "cards" ? (
+          <View style={{ gap: 6 }}>
+            {normalizedRows.map((cells, rIdx) => {
+              const firstCell = cells[0];
+              const first = isNode(firstCell) ? "" : text(firstCell);
+              const controls = feedback.controls(rIdx, `row ${rIdx + 1}${first ? ` (${first})` : ""}`, {});
+              const hasTitle =
+                columns.length > 0 &&
+                (isNode(firstCell) || Array.isArray(firstCell) || text(firstCell).trim() !== "");
+              const restIndices = columns.map((_, idx) => idx).slice(1);
+              return (
+                <View
+                  key={rIdx}
+                  style={{
+                    borderRadius: GENUI_INNER_RADIUS,
+                    borderWidth: StyleSheet.hairlineWidth,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    gap: 6,
+                  }}
+                >
+                  {hasTitle ? (
+                    <View
+                      style={
+                        restIndices.length > 0
+                          ? {
+                              paddingBottom: 6,
+                              borderBottomWidth: StyleSheet.hairlineWidth,
+                              borderBottomColor: theme.colors.border,
+                            }
+                          : undefined
+                      }
+                    >
+                      {renderCellContent(firstCell, rIdx, 0, true)}
+                    </View>
+                  ) : null}
+                  {restIndices.length > 0 ? (
+                    <View style={{ gap: 5 }}>
+                      {restIndices.map((cIdx) => (
+                        <View key={cIdx} style={{ gap: 2, minWidth: 0 }}>
+                          <Text
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontSize: 11,
+                              lineHeight: 15,
+                              fontWeight: "500",
+                            }}
+                          >
+                            {columns[cIdx]}
+                          </Text>
+                          <View style={{ minWidth: 0 }}>
+                            {renderCellContent(cells[cIdx], rIdx, cIdx, false)}
+                          </View>
+                        </View>
+                      ))}
+                    </View>
+                  ) : null}
+                  {controls ? (
+                    <View
+                      style={{
+                        paddingTop: 4,
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                        borderTopColor: theme.colors.border,
+                      }}
+                    >
+                      {controls}
+                    </View>
+                  ) : null}
+                </View>
+              );
+            })}
           </View>
-          {rows.map((row, rIdx) => {
-            const rec = asRecord(row);
-            const cells = Array.isArray(row)
-              ? row
-              : rec
-                ? columns.map((c) => rec[c] ?? null)
-                : [row];
-            const first = isNode(cells[0]) ? "" : text(cells[0]);
-            const controls = feedback.controls(rIdx, `row ${rIdx + 1}${first ? ` (${first})` : ""}`, {});
-            return (
+        ) : (
+          <View style={{ width: "100%", minWidth: 0 }}>
+            <ScrollView
+              key={overflow ? "table-overflow" : "table-fit"}
+              horizontal
+              nestedScrollEnabled
+              style={{ width: "100%", minWidth: 0 }}
+              showsHorizontalScrollIndicator={overflow || !compact}
+              persistentScrollbar={Platform.OS === "android" && overflow}
+              onLayout={(e) => setBoxWidth(e.nativeEvent.layout.width)}
+              onScroll={(e) => setScrollX(e.nativeEvent.contentOffset.x)}
+              scrollEventThrottle={32}
+            >
               <View
-                key={rIdx}
                 style={{
-                  borderTopWidth: rIdx === 0 ? 0 : StyleSheet.hairlineWidth,
-                  borderTopColor: theme.colors.border,
+                  width: tableWidth || undefined,
+                  borderRadius: GENUI_INNER_RADIUS,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: theme.colors.border,
+                  overflow: "hidden",
+                  minWidth: "100%",
                 }}
               >
-              <View style={{ flexDirection: "row", alignItems: "center" }}>
-                {columns.map((_, cIdx) => {
-                  const cell = cells[cIdx];
+                <View
+                  style={{
+                    flexDirection: "row",
+                    backgroundColor: theme.colors.surface2,
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                    borderBottomColor: theme.colors.border,
+                  }}
+                >
+                  {columns.map((col, idx) => (
+                    <View
+                      key={`${col}:${idx}`}
+                      style={cellStyle(idx)}
+                    >
+                      <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                        {col}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+                {normalizedRows.map((cells, rIdx) => {
+                  const first = isNode(cells[0]) ? "" : text(cells[0]);
+                  const controls = feedback.controls(rIdx, `row ${rIdx + 1}${first ? ` (${first})` : ""}`, {});
                   return (
                     <View
-                      key={cIdx}
-                      style={cellStyle(cIdx)}
+                      key={rIdx}
+                      style={{
+                        borderTopWidth: rIdx === 0 ? 0 : StyleSheet.hairlineWidth,
+                        borderTopColor: theme.colors.border,
+                      }}
                     >
-                      {isNode(cell) ? (
-                        <RenderNode node={cell} instanceKey={`${cell.key}:${rIdx}:${cIdx}`} />
-                      ) : Array.isArray(cell) ? (
-                        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
-                          {cell.map((part, partIdx) =>
-                            isNode(part) ? (
-                              <RenderNode key={partIdx} node={part} instanceKey={`${part.key}:${rIdx}:${cIdx}:${partIdx}`} />
-                            ) : (
-                              <Text key={partIdx} selectable style={{ color: theme.colors.foreground, fontSize: 12.5 }}>
-                                <InlineMarkdown text={text(part)} theme={theme} />
-                              </Text>
-                            ),
-                          )}
-                        </View>
-                      ) : (
-                        <Text selectable style={{ color: theme.colors.foreground, fontSize: 12.5 }}>
-                          <InlineMarkdown text={text(cell)} theme={theme} />
-                        </Text>
-                      )}
+                      <View style={{ flexDirection: "row", alignItems: "center" }}>
+                        {columns.map((_, cIdx) => (
+                          <View
+                            key={cIdx}
+                            style={cellStyle(cIdx)}
+                          >
+                            {renderCellContent(cells[cIdx], rIdx, cIdx, false)}
+                          </View>
+                        ))}
+                      </View>
+                      {controls ? <View style={{ paddingHorizontal: 10, paddingBottom: 8 }}>{controls}</View> : null}
                     </View>
                   );
                 })}
               </View>
-              {controls ? <View style={{ paddingHorizontal: 10, paddingBottom: 8 }}>{controls}</View> : null}
+            </ScrollView>
+            {/* Right-edge fade while more columns are hidden to the right. */}
+            {overflow && scrollX < tableWidth - boxWidth - 4 ? (
+              <View pointerEvents="none" style={{ position: "absolute", top: 0, right: 0, bottom: 0, width: 24, flexDirection: "row" }}>
+                {[0.15, 0.35, 0.55, 0.75, 0.9].map((a) => (
+                  <View key={a} style={{ flex: 1, backgroundColor: theme.colors.surface0, opacity: a }} />
+                ))}
               </View>
-            );
-          })}
-        </View>
-      </ScrollView>
-      {/* Right-edge fade while more columns are hidden to the right. */}
-      {overflow && scrollX < tableWidth - boxWidth - 4 ? (
-        <View pointerEvents="none" style={{ position: "absolute", top: 0, right: 0, bottom: 0, width: 24, flexDirection: "row" }}>
-          {[0.15, 0.35, 0.55, 0.75, 0.9].map((a) => (
-            <View key={a} style={{ flex: 1, backgroundColor: theme.colors.surface0, opacity: a }} />
-          ))}
-        </View>
-      ) : null}
+            ) : null}
+          </View>
+        )}
       </View>
     </InTableContext.Provider>
   );

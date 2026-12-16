@@ -18,6 +18,7 @@ import {
   type TokenColors,
 } from "../tokens";
 import type { GenUiLanguage, GenUiMessagePhase } from "../../shared/genui/segment";
+import type { Tone } from "../../shared/genui/logic/values";
 
 /** Prose baseline aligned 1:1 with `dsh-assistant-stream` (`15px / 21px`). */
 export const GENUI_BODY_FONT_SIZE = 15;
@@ -27,9 +28,11 @@ export const GENUI_BODY_LINE_HEIGHT = 21;
 export const GENUI_CODE_FONT_SIZE = 12;
 export const GENUI_CODE_LINE_HEIGHT = 19;
 
-/** Noise-reduced card radii: 10px outer frame, 8px nested surfaces. */
+/** Noise-reduced card radii: 10px outer frame, 8px nested surfaces, 6px badges. */
 export const GENUI_CARD_RADIUS = 10;
 export const GENUI_INNER_RADIUS = 8;
+export const GENUI_BADGE_RADIUS = 6;
+export const GENUI_BADGE_DOT_SIZE = 5.5;
 
 /** Unified vertical breathing room around rendered GenUI blocks. */
 export const GENUI_BLOCK_MARGIN_VERTICAL = 6;
@@ -222,6 +225,60 @@ export function shouldStackKeyValueTextRows(
 ): boolean {
   if (!compact) return false;
   return entries.some((entry) => shouldStackKeyValuePair(compact, entry.key, entry.valueText));
+}
+
+/**
+ * Decides whether a `Table` on a compact (mobile) viewport should default to
+ * stacked row cards instead of a horizontally scrolling wide table.
+ */
+export function shouldTableDefaultToCards(
+  compact: boolean,
+  columnCount: number,
+  rowCount: number,
+): boolean {
+  return compact && columnCount >= 3 && rowCount > 0;
+}
+
+/**
+ * Borderless soft-tinted style descriptor for GenUI `Badge` and compact status
+ * pills: uses a subtle translucent wash and 6px radius to read cleanly beside
+ * rounded buttons without heavy hairline outlines.
+ */
+export function genUiBadgeStyle(
+  colors: Pick<
+    TokenColors,
+    "foreground" | "foregroundMuted" | "accent" | "statusSuccess" | "statusWarning" | "statusDanger"
+  >,
+  tone: Tone,
+  inTable = false,
+): {
+  color: string;
+  backgroundColor: string;
+  borderWidth: 0;
+  borderRadius: number;
+  paddingHorizontal: number;
+  paddingVertical: number;
+  dotSize: number;
+} {
+  const color =
+    tone === "good"
+      ? colors.statusSuccess
+      : tone === "warn"
+        ? colors.statusWarning
+        : tone === "bad"
+          ? colors.statusDanger
+          : tone === "info"
+            ? colors.accent
+            : colors.foregroundMuted;
+  return {
+    color,
+    backgroundColor: tone === "neutral" ? withAlpha(colors.foreground, 0.07) : withAlpha(color, 0.13),
+    borderWidth: 0,
+    borderRadius: GENUI_BADGE_RADIUS,
+    paddingHorizontal: inTable ? 6 : 7,
+    paddingVertical: 2,
+    dotSize: GENUI_BADGE_DOT_SIZE,
+  };
 }
 
 /** Outer wrapper spacing for a rendered GenUI block inside the chat timeline. */

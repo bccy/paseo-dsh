@@ -11,7 +11,7 @@ import { finiteNumber, isNode, list, optionalText, text, tone, type Props } from
 import { InlineMarkdown, MarkdownText } from "../markdown";
 import { ErrorLine, RenderNode } from "../node-renderer";
 import { InTableContext, NodeKeyContext, propsKey, toneColor, toneMutedColor, usePersistedState, useUiRuntime, type ImageUrl } from "../runtime";
-import { shouldStackKeyValueTextRows } from "../theme";
+import { genUiBadgeStyle, shouldStackKeyValueTextRows } from "../theme";
 import { useItemFeedback } from "./feedback";
 
 export function Text({ props }: { props: Props }) {
@@ -215,7 +215,7 @@ export function Badge({ props }: { props: Props }) {
   const inTable = useContext(InTableContext);
   const label = text(props.text);
   const t = tone(props.tone);
-  const color = t === "neutral" ? theme.colors.foregroundMuted : toneColor(theme, t);
+  const { color, dotSize, ...badgeBoxStyle } = genUiBadgeStyle(theme.colors, t, inTable);
 
   return (
     <View
@@ -224,15 +224,10 @@ export function Badge({ props }: { props: Props }) {
         flexDirection: "row",
         alignItems: "center",
         gap: 5,
-        paddingHorizontal: inTable ? 6 : 8,
-        paddingVertical: 2,
-        borderRadius: 999,
-        backgroundColor: theme.colors.surface2,
-        borderWidth: StyleSheet.hairlineWidth,
-        borderColor: t === "neutral" ? theme.colors.border : color,
+        ...badgeBoxStyle,
       }}
     >
-      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color }} />
+      <View style={{ width: dotSize, height: dotSize, borderRadius: dotSize / 2, backgroundColor: color }} />
       <RNText style={{ color, fontSize: 11.5, fontWeight: "500" }}>{label}</RNText>
     </View>
   );

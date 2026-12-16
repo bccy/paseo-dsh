@@ -529,11 +529,11 @@ export function Decision({ props }: { props: Props }) {
                 gap: 6,
               }}
             >
-              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600", flex: 1, minWidth: 0 }}>
                   {opt.name}
                 </Text>
-                <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: isLeader ? "700" : "500" }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: isLeader ? "700" : "500", flexShrink: 0 }}>
                   {round(entry.total, 2)} / {model.scale}
                 </Text>
               </View>
