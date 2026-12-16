@@ -33,6 +33,7 @@ import {
   genUiBuildStatusRowStyle,
   genUiBuildStatusTextStyle,
   genUiCardSurfaceColor,
+  latchGenUiFadeInWrapper,
   shouldAnimateGenUiFadeIn,
   shouldCompileGenUiBlock,
 } from "./theme";
@@ -88,41 +89,88 @@ export function GenUiBuildingRow({
   );
 }
 
+interface FadeInAnimationHandle {
+  start?: (callback?: () => void) => void;
+  stop?: () => void;
+}
+
+function canUseNativeFadeIn(): boolean {
+  const animated = Animated as unknown as {
+    Value?: unknown;
+    timing?: unknown;
+    View?: unknown;
+  } | undefined;
+  return (
+    typeof animated?.Value === "function" &&
+    typeof animated?.timing === "function" &&
+    animated?.View !== undefined
+  );
+}
+
+function resolveFadeInEasing(): ((value: number) => number) | undefined {
+  const easing = Easing as unknown as {
+    out?: (fn: (value: number) => number) => (value: number) => number;
+    cubic?: (value: number) => number;
+  } | undefined;
+  if (typeof easing?.out === "function" && typeof easing?.cubic === "function") {
+    return easing.out(easing.cubic);
+  }
+  return undefined;
+}
+
 /**
  * Plays a single native-driver opacity fade-in (`0 -> 1`, ~280ms ease-out) when a
  * live streaming GenUI block transitions to its closed compiled view. Historic
  * complete blocks render statically without mounting an animation driver.
+ *
+ * Tree identity is latched via `wrapRef` so a `streaming -> complete` phase flip
+ * never swaps `<Animated.View>` back to a Fragment (which would unmount/remount
+ * `<LiveUi>` or iframes) and never stops the in-flight fade animation early.
+ * Falls back cleanly to plain `{children}` under minimal RN test stubs.
  */
-function GenUiFadeIn({
+export function GenUiFadeIn({
   animate,
   children,
 }: {
   animate: boolean;
   children: ReactNode;
 }) {
-  const opacityRef = useRef<Animated.Value | null>(null);
-  const playedRef = useRef(!animate);
+  const nativeSupported = canUseNativeFadeIn();
+  const wrapRef = useRef<boolean>(false);
+  wrapRef.current = latchGenUiFadeInWrapper(wrapRef.current, animate, nativeSupported);
 
-  if (animate && opacityRef.current === null) {
+  const opacityRef = useRef<Animated.Value | null>(null);
+  const playedRef = useRef(false);
+  const activeAnimRef = useRef<FadeInAnimationHandle | null>(null);
+
+  if (wrapRef.current && opacityRef.current === null) {
     opacityRef.current = new Animated.Value(0);
   }
 
   useEffect(() => {
-    if (!animate || playedRef.current || opacityRef.current === null) return;
+    if (!animate || !nativeSupported || playedRef.current || opacityRef.current === null) return;
     playedRef.current = true;
+    const easing = resolveFadeInEasing();
     const animation = Animated.timing(opacityRef.current, {
       toValue: 1,
       duration: GENUI_FADE_IN_DURATION_MS,
-      easing: Easing.out(Easing.cubic),
+      ...(easing ? { easing } : {}),
       useNativeDriver: true,
+    }) as FadeInAnimationHandle;
+    activeAnimRef.current = animation;
+    animation.start?.(() => {
+      if (activeAnimRef.current === animation) activeAnimRef.current = null;
     });
-    animation.start();
-    return () => {
-      animation.stop();
-    };
-  }, [animate]);
+  }, [animate, nativeSupported]);
 
-  if (!animate || opacityRef.current === null) {
+  useEffect(() => {
+    return () => {
+      activeAnimRef.current?.stop?.();
+      activeAnimRef.current = null;
+    };
+  }, []);
+
+  if (!wrapRef.current || opacityRef.current === null) {
     return <>{children}</>;
   }
 

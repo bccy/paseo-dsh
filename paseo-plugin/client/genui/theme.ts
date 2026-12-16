@@ -188,3 +188,18 @@ export function shouldAnimateGenUiFadeIn(state: {
   if (!state.complete) return false;
   return state.wasIncomplete || state.phase === "streaming";
 }
+
+/**
+ * Monotonic latch for `GenUiFadeIn`'s wrapper tree identity: once a mounted
+ * block enters `<Animated.View>` for a live fade-in, it MUST keep that wrapper
+ * across subsequent `phase: "streaming" -> "complete"` re-renders so React
+ * never unmounts/remounts `<LiveUi>` or sandboxed iframes mid-turn.
+ */
+export function latchGenUiFadeInWrapper(
+  alreadyWrapped: boolean,
+  animate: boolean,
+  nativeSupported: boolean,
+): boolean {
+  return alreadyWrapped || (animate && nativeSupported);
+}
+

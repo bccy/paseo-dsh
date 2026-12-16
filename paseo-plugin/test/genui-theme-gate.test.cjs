@@ -23,6 +23,7 @@ const {
   genUiCardSurfaceColor,
   genUiMarkdownBodyStyle,
   genUiMarkdownCodeStyle,
+  latchGenUiFadeInWrapper,
   shouldAnimateGenUiFadeIn,
   shouldCompileGenUiBlock,
 } = require("../client/genui/theme.ts");
@@ -183,4 +184,201 @@ test("client GenUI source guardrails: no per-chunk compileStreaming, native fade
       `${path.relative(genuiClientDir, file)} must not import deprecated @getpaseo/plugin/client/react-native`,
     );
   }
+});
+
+/**
+ * Minimal deterministic React hooks harness to drive `GenUiFadeIn` across
+ * mount -> re-render -> unmount without needing React Native runtime.
+ */
+function loadGenUiFadeInWithStubs(rnStub) {
+  const Module = require("node:module");
+  const hooks = [];
+  let hookIdx = 0;
+  const pendingEffects = [];
+  const cleanups = new Map();
+
+  const reactStub = {
+    Fragment: Symbol.for("react.fragment"),
+    useRef(initial) {
+      const idx = hookIdx++;
+      if (hooks.length <= idx) hooks.push({ current: initial });
+      return hooks[idx];
+    },
+    useEffect(fn, deps) {
+      const idx = hookIdx++;
+      const prev = hooks[idx];
+      const changed =
+        prev === undefined ||
+        deps === undefined ||
+        prev.deps === undefined ||
+        deps.length !== prev.deps.length ||
+        deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      hooks[idx] = { deps };
+      if (changed) pendingEffects.push({ idx, fn });
+    },
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+  };
+
+  const jsxRuntimeStub = {
+    Fragment: reactStub.Fragment,
+    jsx: (type, props) => ({ type, props }),
+    jsxs: (type, props) => ({ type, props }),
+  };
+
+  const origLoad = Module._load;
+  const liveUiPath = require.resolve("../client/genui/live-ui.tsx");
+  delete require.cache[liveUiPath];
+
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (request === "react") return reactStub;
+    if (request === "react/jsx-runtime" || request === "react/jsx-dev-runtime") return jsxRuntimeStub;
+    if (request === "react-native") return rnStub;
+    if (request === "@getpaseo/plugin/client" || request === "@getpaseo/plugin/client/ui") {
+      return new Proxy({}, { get: () => () => null });
+    }
+    if (request === "../app-active") return { useAppActive: () => true };
+    if (request === "../text-shimmer") return { TextShimmer: () => null };
+    if (
+      request === "./loaders" ||
+      request === "./render" ||
+      request === "./reply-queue" ||
+      request === "./runtime" ||
+      request === "./web"
+    ) {
+      return new Proxy({}, { get: () => () => null });
+    }
+    return origLoad.call(this, request, parent, isMain);
+  };
+
+  let GenUiFadeIn;
+  try {
+    ({ GenUiFadeIn } = require(liveUiPath));
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[liveUiPath];
+  }
+
+  function flushEffects() {
+    while (pendingEffects.length > 0) {
+      const { idx, fn } = pendingEffects.shift();
+      const prevCleanup = cleanups.get(idx);
+      if (typeof prevCleanup === "function") prevCleanup();
+      const nextCleanup = fn();
+      if (typeof nextCleanup === "function") cleanups.set(idx, nextCleanup);
+      else cleanups.delete(idx);
+    }
+  }
+
+  return {
+    Fragment: reactStub.Fragment,
+    render(props) {
+      hookIdx = 0;
+      const tree = GenUiFadeIn(props);
+      flushEffects();
+      return tree;
+    },
+    unmount() {
+      for (const cleanup of cleanups.values()) cleanup();
+      cleanups.clear();
+    },
+  };
+}
+
+test("GenUiFadeIn latches Animated.View wrapper and never aborts fade-in across streaming -> complete phase flip", () => {
+  assert.equal(latchGenUiFadeInWrapper(false, false, true), false);
+  assert.equal(latchGenUiFadeInWrapper(false, true, true), true);
+  assert.equal(latchGenUiFadeInWrapper(true, false, true), true);
+  assert.equal(latchGenUiFadeInWrapper(false, true, false), false);
+
+  const AnimatedView = Symbol("Animated.View");
+  const timingCalls = [];
+  let stopCount = 0;
+  let startCount = 0;
+
+  class FakeAnimatedValue {
+    constructor(v) {
+      this.value = v;
+    }
+  }
+
+  const harness = loadGenUiFadeInWithStubs({
+    Animated: {
+      Value: FakeAnimatedValue,
+      View: AnimatedView,
+      timing(val, cfg) {
+        timingCalls.push({ val, cfg });
+        return {
+          start() {
+            startCount += 1;
+          },
+          stop() {
+            stopCount += 1;
+          },
+        };
+      },
+    },
+    Easing: {
+      cubic: (t) => t * t * t,
+      out: (fn) => (t) => 1 - fn(1 - t),
+    },
+    Pressable: "Pressable",
+    StyleSheet: { hairlineWidth: 0.5 },
+    Text: "Text",
+    View: "View",
+  });
+
+  const child = { kind: "live-ui-child" };
+  // 1. Single-chunk closed fence arrives during streaming: animate=true
+  const firstTree = harness.render({ animate: true, children: child });
+  assert.equal(firstTree.type, AnimatedView, "must mount Animated.View on live fade-in");
+  assert.equal(timingCalls.length, 1);
+  assert.equal(timingCalls[0].cfg.duration, GENUI_FADE_IN_DURATION_MS);
+  assert.equal(timingCalls[0].cfg.useNativeDriver, true);
+  assert.equal(startCount, 1);
+  assert.equal(stopCount, 0);
+
+  // 2. Turn settles a few ms later: phase flips streaming -> complete so animate becomes false.
+  // Wrapper MUST stay AnimatedView (no subtree unmount/remount) and fade-in MUST NOT be stopped.
+  const secondTree = harness.render({ animate: false, children: child });
+  assert.equal(secondTree.type, AnimatedView, "must keep Animated.View wrapper across phase flip");
+  assert.equal(timingCalls.length, 1, "must not restart animation");
+  assert.equal(stopCount, 0, "must not abort in-flight fade-in on phase flip");
+
+  // 3. Real unmount cleans up the in-flight animation
+  harness.unmount();
+  assert.equal(stopCount, 1, "must stop in-flight animation on unmount");
+
+  // 4. Historic block (animate=false on initial mount) stays unwrapped with zero animation
+  const historicTimingCalls = [];
+  const historicHarness = loadGenUiFadeInWithStubs({
+    Animated: {
+      Value: FakeAnimatedValue,
+      View: AnimatedView,
+      timing(val, cfg) {
+        historicTimingCalls.push({ val, cfg });
+        return { start() {}, stop() {} };
+      },
+    },
+    Easing: { cubic: (t) => t, out: (fn) => fn },
+    StyleSheet: { hairlineWidth: 0.5 },
+  });
+  const historicTree = historicHarness.render({ animate: false, children: child });
+  assert.equal(historicTree.type, historicHarness.Fragment, "historic block renders plain Fragment");
+  assert.equal(historicTimingCalls.length, 0);
+  historicHarness.unmount();
+});
+
+test("GenUiFadeIn degrades safely to plain children under minimal RN test stubs without Animated.timing/Easing", () => {
+  const minimalStub = loadGenUiFadeInWithStubs({
+    Animated: { Value: function FakeVal() {} },
+    Easing: {},
+    StyleSheet: { hairlineWidth: 0.5 },
+  });
+  const child = { kind: "stub-child" };
+  const tree = minimalStub.render({ animate: true, children: child });
+  assert.equal(tree.type, minimalStub.Fragment);
+  assert.equal(tree.props.children, child);
+  minimalStub.unmount();
 });
