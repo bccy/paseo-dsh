@@ -159,6 +159,8 @@ export interface ConsoleTabRenderContext {
   readonly compact: boolean;
   readonly width: number;
   readonly locale: Locale;
+  readonly params?: PluginScreenParams;
+  readonly subscribeTabRequests: boolean;
   readonly activeTab: ConsoleTabId;
   readonly setActiveTab: (tab: ConsoleTabId) => void;
 }
@@ -470,6 +472,8 @@ function DshConsoleBody({
     compact,
     width: contentWidth,
     locale,
+    params,
+    subscribeTabRequests,
     activeTab: effectiveTab,
     setActiveTab,
   };

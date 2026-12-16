@@ -14,6 +14,7 @@ import {
   type FrameBudgetState,
 } from "../stream-reveal";
 import { TextShimmer } from "../text-shimmer";
+import { useCurrentLocale } from "../use-locale";
 import {
   collectLoads,
   compile,
@@ -444,6 +445,7 @@ export function LiveUi({
   platform,
   footerLabel,
   showFooter = true,
+  ephemeral = false,
 }: {
   program: Program;
   compileDiagnostics: readonly Diagnostic[];
@@ -464,10 +466,15 @@ export function LiveUi({
   platform: "ios" | "android" | "web";
   footerLabel?: string;
   showFooter?: boolean;
+  ephemeral?: boolean;
 }) {
+  const locale = useCurrentLocale();
+  const isZh = locale === "zh-CN";
   const toast = useToast();
   const initial = useMemo(() => initialState(program, data), [program, data]);
-  const [changed, setChanged] = useState(() => readStoredValues(stateKey));
+  const [changed, setChanged] = useState<Record<string, Value>>(() =>
+    ephemeral ? {} : readStoredValues(stateKey),
+  );
   const state = useMemo(
     () =>
       Object.fromEntries(
@@ -480,19 +487,21 @@ export function LiveUi({
   );
 
   useEffect(() => {
-    if (Object.keys(changed).length === 0) return;
+    if (ephemeral || Object.keys(changed).length === 0) return;
     writeStorage(stateKey, JSON.stringify(changed));
-  }, [stateKey, changed]);
+  }, [ephemeral, stateKey, changed]);
 
   const answerKey = `${stateKey}:answer`;
-  const [answer, setAnswer] = useState<string | null>(() => readStorage(answerKey) || null);
+  const [answer, setAnswer] = useState<string | null>(() =>
+    ephemeral ? null : readStorage(answerKey) || null,
+  );
 
   const storeAnswer = useCallback(
     (next: string | null) => {
       setAnswer(next);
-      writeStorage(answerKey, next ?? "");
+      if (!ephemeral) writeStorage(answerKey, next ?? "");
     },
-    [answerKey],
+    [answerKey, ephemeral],
   );
 
   const setValue = useCallback(
@@ -539,11 +548,11 @@ export function LiveUi({
           return;
         case "copy":
           await copyText(action.text);
-          toast.show("Copied", { variant: "success" });
+          toast.show(isZh ? "已复制" : "Copied", { variant: "success" });
           return;
       }
     },
-    [answer, storeAnswer, queueAgent, queuePrefix, send, setQueued, setValue, toast],
+    [answer, storeAnswer, queueAgent, queuePrefix, send, setQueued, setValue, toast, isZh],
   );
 
   const runtime = useMemo<UiRuntime>(
@@ -639,6 +648,8 @@ function SourceFooter({
   theme: PluginTheme;
   label?: string;
 }) {
+  const locale = useCurrentLocale();
+  const isZh = locale === "zh-CN";
   const [open, setOpen] = useState(false);
   const toast = useToast();
 
@@ -655,7 +666,9 @@ function SourceFooter({
         <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
           {diagnostics.length > 0 ? (
             <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
-              {diagnostics.length} warning{diagnostics.length === 1 ? "" : "s"}
+              {isZh
+                ? `${diagnostics.length} 条警告`
+                : `${diagnostics.length} warning${diagnostics.length === 1 ? "" : "s"}`}
             </Text>
           ) : null}
           <Pressable
@@ -664,8 +677,12 @@ function SourceFooter({
           >
             <Icon name="Code" size={11} color={theme.colors.foregroundMuted} />
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {open ? "Hide source" : "Source"}
-              {fileCount > 0 ? ` (${fileCount} file${fileCount === 1 ? "" : "s"})` : ""}
+              {open ? (isZh ? "收起源码" : "Hide source") : (isZh ? "源码" : "Source")}
+              {fileCount > 0
+                ? isZh
+                  ? `（${fileCount} 个文件）`
+                  : ` (${fileCount} file${fileCount === 1 ? "" : "s"})`
+                : ""}
             </Text>
           </Pressable>
         </View>
@@ -682,12 +699,14 @@ function SourceFooter({
           }}
         >
           <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Spec source</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {isZh ? "组件源码" : "Spec source"}
+            </Text>
             <Pressable
               onPress={() => {
                 void copyText(source).then(
-                  () => toast.show("Source copied", { variant: "success" }),
-                  () => toast.error("Could not copy"),
+                  () => toast.show(isZh ? "已复制源码" : "Source copied", { variant: "success" }),
+                  () => toast.error(isZh ? "复制失败" : "Could not copy"),
                 );
               }}
             >
@@ -741,6 +760,8 @@ export function AppBlockView({
   phase?: GenUiMessagePhase;
   theme: PluginTheme;
 }) {
+  const locale = useCurrentLocale();
+  const isZh = locale === "zh-CN";
   const containerRef = useRef<View | null>(null);
   const wasIncompleteRef = useRef(!complete);
   if (!complete) wasIncompleteRef.current = true;
@@ -777,7 +798,7 @@ export function AppBlockView({
           }}
         >
           <Text style={{ color: theme.colors.statusWarning, fontSize: 12.5, fontWeight: "600" }}>
-            Incomplete HTML app block (unclosed fence)
+            {isZh ? "HTML 应用代码块未闭合，无法运行" : "Incomplete HTML app block (unclosed fence)"}
           </Text>
           <Text
             selectable
@@ -820,7 +841,7 @@ export function AppBlockView({
           ) : (
             <View style={{ gap: 6 }}>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                Interactive HTML app (open on desktop or web to run):
+                {isZh ? "交互式 HTML 应用（请在桌面端或网页端打开运行）：" : "Interactive HTML app (open on desktop or web to run):"}
               </Text>
               <Text
                 selectable
@@ -935,6 +956,7 @@ export function SpecBlockView({
   compact,
   platform,
   footerLabel,
+  ephemeral = false,
 }: {
   code: string;
   complete: boolean;
@@ -948,7 +970,10 @@ export function SpecBlockView({
   compact: boolean;
   platform: "ios" | "android" | "web";
   footerLabel?: string;
+  ephemeral?: boolean;
 }) {
+  const locale = useCurrentLocale();
+  const isZh = locale === "zh-CN";
   const wasIncompleteRef = useRef(!complete);
   if (!complete) wasIncompleteRef.current = true;
 
@@ -984,7 +1009,7 @@ export function SpecBlockView({
         }}
       >
         <Text style={{ color: theme.colors.statusWarning, fontSize: 12.5, fontWeight: "600" }}>
-          Incomplete GenUI block (unclosed fence)
+          {isZh ? "GenUI 代码块未闭合，无法完整渲染" : "Incomplete GenUI block (unclosed fence)"}
         </Text>
         <SourceFooter source={code} diagnostics={[]} fileCount={0} theme={theme} />
       </View>
@@ -1013,7 +1038,7 @@ export function SpecBlockView({
           }}
         >
           <Text style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "600" }}>
-            This UI couldn&apos;t be rendered
+            {isZh ? "该界面卡片无法渲染" : "This UI couldn't be rendered"}
           </Text>
           {activeCompiled.diagnostics.map((d, idx) => (
             <Text
@@ -1055,6 +1080,7 @@ export function SpecBlockView({
       platform={platform}
       footerLabel={footerLabel}
       showFooter={complete || truncated}
+      ephemeral={ephemeral}
     />
   );
 
@@ -1062,7 +1088,7 @@ export function SpecBlockView({
     return (
       <View style={{ gap: 4, minWidth: 0, maxWidth: "100%" }}>
         <Text style={{ color: theme.colors.statusWarning, fontSize: 11.5 }}>
-          Incomplete GenUI block — showing partial preview
+          {isZh ? "GenUI 代码块未闭合，当前仅显示部分预览" : "Incomplete GenUI block — showing partial preview"}
         </Text>
         {liveContent}
       </View>

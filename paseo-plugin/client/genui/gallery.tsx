@@ -12,23 +12,21 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import {
-  COMPONENTS,
-  componentSignature,
-  type ComponentGroup,
-  type ComponentName,
-} from "../../shared/genui/core/catalog";
+import { COMPONENTS, type ComponentGroup, type ComponentName } from "../../shared/genui/core/catalog";
 import { componentsIn, GALLERY_GROUPS } from "../../shared/genui/logic/gallery-search";
 import { galleryGetRpc, galleryListRpc } from "../../shared/genui/rpc";
 import { SegmentedControl } from "../console-ui";
 import { useCurrentLocale } from "../use-locale";
 import {
   buildComponentStarterSpec,
+  componentDisplayMeta,
   consumePendingGenUiSection,
   filterGalleryComponents,
   galleryGroupLabel,
   getGenUiConsoleCopy,
   getPlaygroundTemplates,
+  parseGenUiSection,
+  pureComponentSignature,
   subscribeGenUiSection,
   type GenUiSectionId,
 } from "./console-tab-copy";
@@ -53,13 +51,22 @@ export interface GenUiConsoleTabProps {
   readonly platform: "ios" | "android" | "web";
   readonly playAudio: UiRuntime["playAudio"];
   readonly initialSection?: GenUiSectionId;
+  readonly paramsSection?: unknown;
+  readonly subscribeSectionRequests?: boolean;
   readonly initialComponent?: string | null;
+}
+
+interface SavedDraft {
+  readonly templateId: string;
+  readonly baseCode: string;
+  readonly code: string;
 }
 
 /**
  * Integrated GenUI tab rendered inside the DSH Console's shared scroll view.
- * Unifies preferences (`GenUiSettingsContent`), the full localized component
- * catalog/gallery, and the interactive ```ui Playground into a single surface.
+ * Unifies preferences (`GenUiSettingsContent`), the full localized 88-component
+ * catalog/gallery with on-demand inline previews, and an isolated interactive
+ * ```ui Playground into a single surface.
  */
 export function GenUiConsoleTab({
   theme,
@@ -67,6 +74,8 @@ export function GenUiConsoleTab({
   platform,
   playAudio,
   initialSection = "settings",
+  paramsSection,
+  subscribeSectionRequests = true,
   initialComponent = null,
 }: GenUiConsoleTabProps) {
   const locale = useCurrentLocale();
@@ -75,35 +84,55 @@ export function GenUiConsoleTab({
   const toast = useToast();
   const listGallery = useRpc(galleryListRpc);
 
+  const paramSection = parseGenUiSection(paramsSection);
+  const lastParamSectionRef = useRef<GenUiSectionId | undefined>(paramSection);
   const lastSeqRef = useRef(0);
+
   const [section, setSection] = useState<GenUiSectionId>(() => {
-    const pending = consumePendingGenUiSection();
-    if (pending) {
-      lastSeqRef.current = pending.seq;
-      return pending.section;
+    if (paramSection !== undefined) return paramSection;
+    if (subscribeSectionRequests) {
+      const pending = consumePendingGenUiSection();
+      if (pending) {
+        lastSeqRef.current = pending.seq;
+        return pending.section;
+      }
     }
     return initialComponent && isComponent(initialComponent) ? "gallery" : initialSection;
   });
 
   useEffect(() => {
+    if (paramSection !== undefined && paramSection !== lastParamSectionRef.current) {
+      lastParamSectionRef.current = paramSection;
+      setSection(paramSection);
+    } else if (paramSection === undefined) {
+      lastParamSectionRef.current = undefined;
+    }
+  }, [paramSection]);
+
+  useEffect(() => {
+    if (!subscribeSectionRequests) return;
     return subscribeGenUiSection((req) => {
       if (req.seq <= lastSeqRef.current) return;
       lastSeqRef.current = req.seq;
       consumePendingGenUiSection();
       setSection(req.section);
     });
-  }, []);
+  }, [subscribeSectionRequests]);
 
   const [files, setFiles] = useState<string[]>([]);
   const [filesLoaded, setFilesLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [reloadNonce, setReloadNonce] = useState(0);
-  const galleryRequestedRef = useRef(false);
+  const [galleryFetchTick, setGalleryFetchTick] = useState<number>(0);
 
-  // Lazy-load offline gallery file index only when the user visits the Gallery sub-section.
+  // Trigger the initial lazy fetch once when Gallery is first opened; never refetch on sub-view switches.
   useEffect(() => {
-    if (section !== "gallery" && !galleryRequestedRef.current) return;
-    galleryRequestedRef.current = true;
+    if (section === "gallery" && galleryFetchTick === 0) {
+      setGalleryFetchTick(1);
+    }
+  }, [section, galleryFetchTick]);
+
+  useEffect(() => {
+    if (galleryFetchTick === 0) return;
     let live = true;
     setLoadError(null);
     void listGallery({})
@@ -122,7 +151,7 @@ export function GenUiConsoleTab({
     return () => {
       live = false;
     };
-  }, [section, listGallery, reloadNonce]);
+  }, [galleryFetchTick, listGallery]);
 
   const [activeGroup, setActiveGroup] = useState<ComponentGroup>("Layout");
   const [selectedComponent, setSelectedComponent] = useState<ComponentName | null>(
@@ -131,15 +160,30 @@ export function GenUiConsoleTab({
   const [query, setQuery] = useState("");
 
   const [activeTemplateId, setActiveTemplateId] = useState<string>(() => templates[0]?.id ?? "calculator");
+  const [activeBaseCode, setActiveBaseCode] = useState<string>(() => templates[0]?.code ?? "");
   const [playgroundCode, setPlaygroundCode] = useState<string>(() => templates[0]?.code ?? "");
   const [playgroundDirty, setPlaygroundDirty] = useState(false);
+  const [resetNonce, setResetNonce] = useState(0);
+  const [savedDraft, setSavedDraft] = useState<SavedDraft | null>(null);
 
-  // Keep pristine default template synced if locale changes before the user edits it.
+  // Keep pristine built-in/component starter synced if locale changes before the user edits it.
   useEffect(() => {
     if (playgroundDirty) return;
+    if (activeTemplateId.startsWith("component:")) {
+      const compName = activeTemplateId.slice("component:".length);
+      if (isComponent(compName)) {
+        const nextSpec = buildComponentStarterSpec(compName, locale);
+        setActiveBaseCode(nextSpec);
+        setPlaygroundCode(nextSpec);
+        return;
+      }
+    }
     const match = templates.find((t) => t.id === activeTemplateId) ?? templates[0];
-    if (match) setPlaygroundCode(match.code);
-  }, [templates, activeTemplateId, playgroundDirty]);
+    if (match) {
+      setActiveBaseCode(match.code);
+      setPlaygroundCode(match.code);
+    }
+  }, [templates, activeTemplateId, playgroundDirty, locale]);
 
   const byComponent = useMemo(() => {
     const map = new Map<ComponentName, string[]>();
@@ -169,15 +213,47 @@ export function GenUiConsoleTab({
     [copy, toast],
   );
 
+  const switchPlaygroundTarget = useCallback(
+    (nextId: string, nextCode: string) => {
+      if (playgroundDirty && playgroundCode.trim() !== "" && playgroundCode !== nextCode) {
+        setSavedDraft({
+          templateId: activeTemplateId,
+          baseCode: activeBaseCode,
+          code: playgroundCode,
+        });
+      }
+      setActiveTemplateId(nextId);
+      setActiveBaseCode(nextCode);
+      setPlaygroundCode(nextCode);
+      setPlaygroundDirty(false);
+      setResetNonce((n) => n + 1);
+    },
+    [activeBaseCode, activeTemplateId, playgroundCode, playgroundDirty],
+  );
+
   const openComponentInPlayground = useCallback(
     (name: ComponentName) => {
-      setActiveTemplateId(`component:${name}`);
-      setPlaygroundCode(buildComponentStarterSpec(name, locale));
-      setPlaygroundDirty(true);
+      switchPlaygroundTarget(`component:${name}`, buildComponentStarterSpec(name, locale));
       setSection("playground");
     },
-    [locale],
+    [locale, switchPlaygroundTarget],
   );
+
+  const handleResetPlayground = useCallback(() => {
+    setPlaygroundCode(activeBaseCode);
+    setPlaygroundDirty(false);
+    setResetNonce((n) => n + 1);
+  }, [activeBaseCode]);
+
+  const handleRestoreDraft = useCallback(() => {
+    if (!savedDraft) return;
+    setActiveTemplateId(savedDraft.templateId);
+    setActiveBaseCode(savedDraft.baseCode);
+    setPlaygroundCode(savedDraft.code);
+    setPlaygroundDirty(true);
+    setSavedDraft(null);
+    setResetNonce((n) => n + 1);
+  }, [savedDraft]);
 
   const sectionOptions = useMemo(
     () => [
@@ -187,6 +263,8 @@ export function GenUiConsoleTab({
     ],
     [copy.tabGallery, copy.tabPlayground, copy.tabSettings],
   );
+
+  const playgroundSessionKey = `${activeTemplateId}:${resetNonce}`;
 
   return (
     <View style={{ gap: compact ? 14 : 18 }}>
@@ -253,9 +331,18 @@ export function GenUiConsoleTab({
           </Text>
 
           <View style={{ gap: 6 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontWeight: "600" }}>
-              {copy.templatesLabel}
-            </Text>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontWeight: "600" }}>
+                {copy.templatesLabel}
+              </Text>
+              {savedDraft ? (
+                <Pressable onPress={handleRestoreDraft}>
+                  <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                    {copy.restoreDraft}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
             <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false}>
               <View style={{ flexDirection: "row", gap: 6 }}>
                 {templates.map((tpl) => {
@@ -263,11 +350,7 @@ export function GenUiConsoleTab({
                   return (
                     <Pressable
                       key={tpl.id}
-                      onPress={() => {
-                        setActiveTemplateId(tpl.id);
-                        setPlaygroundCode(tpl.code);
-                        setPlaygroundDirty(false);
-                      }}
+                      onPress={() => switchPlaygroundTarget(tpl.id, tpl.code)}
                       style={{
                         paddingHorizontal: 10,
                         paddingVertical: 6,
@@ -338,13 +421,7 @@ export function GenUiConsoleTab({
                   </Text>
                 </Pressable>
                 <Pressable
-                  onPress={() => {
-                    const base = templates.find((t) => t.id === activeTemplateId) ?? templates[0];
-                    if (!base) return;
-                    setActiveTemplateId(base.id);
-                    setPlaygroundCode(base.code);
-                    setPlaygroundDirty(false);
-                  }}
+                  onPress={handleResetPlayground}
                   style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
                 >
                   <Icon name="RotateCcw" size={12} color={theme.colors.foregroundMuted} />
@@ -378,9 +455,11 @@ export function GenUiConsoleTab({
               {copy.livePreviewLabel}
             </Text>
             <SpecBlockView
+              key={playgroundSessionKey}
               code={playgroundCode}
               complete={true}
-              stateKey="paseo.genui.playground"
+              stateKey={`paseo.genui.playground:${playgroundSessionKey}`}
+              ephemeral={true}
               scope="gallery"
               send={sendPreview}
               openFile={null}
@@ -458,6 +537,7 @@ export function GenUiConsoleTab({
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                   {componentsIn(activeGroup).map((comp) => {
                     const active = selectedComponent === comp;
+                    const chipText = locale === "zh-CN" ? componentDisplayMeta(comp, locale).title : comp;
                     return (
                       <Pressable
                         key={comp}
@@ -475,10 +555,9 @@ export function GenUiConsoleTab({
                           style={{
                             color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
                             fontSize: 11.5,
-                            fontFamily: "monospace",
                           }}
                         >
-                          {comp}
+                          {chipText}
                         </Text>
                       </Pressable>
                     );
@@ -505,7 +584,7 @@ export function GenUiConsoleTab({
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>{loadError}</Text>
               <View style={{ flexDirection: "row", gap: 8 }}>
                 <Pressable
-                  onPress={() => setReloadNonce((n) => n + 1)}
+                  onPress={() => setGalleryFetchTick((n) => n + 1)}
                   style={{
                     paddingHorizontal: 12,
                     paddingVertical: 6,
@@ -597,6 +676,7 @@ export function GenUiConsoleTab({
                   name={comp}
                   locale={locale}
                   files={byComponent.get(comp) ?? []}
+                  focused={selectedComponent === comp}
                   theme={theme}
                   compact={compact}
                   platform={platform}
@@ -617,6 +697,7 @@ function GalleryComponentSection({
   name,
   locale,
   files,
+  focused,
   theme,
   compact,
   platform,
@@ -627,6 +708,7 @@ function GalleryComponentSection({
   name: ComponentName;
   locale: string;
   files: readonly string[];
+  focused: boolean;
   theme: PluginTheme;
   compact: boolean;
   platform: "ios" | "android" | "web";
@@ -635,9 +717,20 @@ function GalleryComponentSection({
   onTryInPlayground(name: ComponentName): void;
 }) {
   const copy = useMemo(() => getGenUiConsoleCopy(locale), [locale]);
+  const meta = useMemo(() => componentDisplayMeta(name, locale), [name, locale]);
   const [expandedAll, setExpandedAll] = useState(false);
+  const [inlinePreviewOpen, setInlinePreviewOpen] = useState(focused);
   const shownFiles = expandedAll ? files : files.slice(0, 1);
   const groupText = galleryGroupLabel(COMPONENTS[name].group, locale);
+
+  useEffect(() => {
+    if (focused) setInlinePreviewOpen(true);
+  }, [focused]);
+
+  const builtinDemo = useMemo(
+    () => (files.length === 0 && inlinePreviewOpen ? buildComponentStarterSpec(name, locale) : null),
+    [files.length, inlinePreviewOpen, name, locale],
+  );
 
   return (
     <View
@@ -652,7 +745,9 @@ function GalleryComponentSection({
     >
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0, flexWrap: "wrap" }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 14.5, fontWeight: "700" }}>{name}</Text>
+          <Text style={{ color: theme.colors.foreground, fontSize: 14.5, fontWeight: "700" }}>
+            {meta.title}
+          </Text>
           <View
             style={{
               paddingHorizontal: 6,
@@ -664,11 +759,42 @@ function GalleryComponentSection({
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{groupText}</Text>
           </View>
         </View>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           {files.length > 1 ? (
             <Pressable onPress={() => setExpandedAll((e) => !e)}>
               <Text style={{ color: theme.colors.accent, fontSize: 12 }}>
                 {expandedAll ? copy.showPrimaryExample : copy.showAllExamples(files.length)}
+              </Text>
+            </Pressable>
+          ) : null}
+          {files.length === 0 ? (
+            <Pressable
+              onPress={() => setInlinePreviewOpen((open) => !open)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: 6,
+                backgroundColor: inlinePreviewOpen ? theme.colors.accent : theme.colors.surface2,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: inlinePreviewOpen ? theme.colors.accent : theme.colors.border,
+              }}
+            >
+              <Icon
+                name="Eye"
+                size={11}
+                color={inlinePreviewOpen ? theme.colors.accentForeground : theme.colors.foregroundMuted}
+              />
+              <Text
+                style={{
+                  color: inlinePreviewOpen ? theme.colors.accentForeground : theme.colors.foreground,
+                  fontSize: 11.5,
+                  fontWeight: "600",
+                }}
+              >
+                {inlinePreviewOpen ? copy.collapsePreview : copy.expandPreview}
               </Text>
             </Pressable>
           ) : null}
@@ -694,6 +820,12 @@ function GalleryComponentSection({
         </View>
       </View>
 
+      {meta.summary ? (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5, lineHeight: 17 }}>
+          {meta.summary}
+        </Text>
+      ) : null}
+
       <Text
         selectable
         style={{
@@ -703,8 +835,24 @@ function GalleryComponentSection({
           fontFamily: "monospace",
         }}
       >
-        {componentSignature(name)}
+        {pureComponentSignature(name)}
       </Text>
+
+      {builtinDemo !== null ? (
+        <SpecBlockView
+          code={builtinDemo}
+          complete={true}
+          stateKey={`paseo.genui.gallery.builtin:${name}:${locale}`}
+          ephemeral={true}
+          scope="gallery"
+          send={send}
+          openFile={null}
+          playAudio={playAudio}
+          theme={theme}
+          compact={compact}
+          platform={platform}
+        />
+      ) : null}
 
       {shownFiles.map((file) => (
         <GalleryExampleCard
@@ -742,16 +890,59 @@ function GalleryExampleCard({
   const copy = useMemo(() => getGenUiConsoleCopy(locale), [locale]);
   const getSpec = useRpc(galleryGetRpc);
   const [source, setSource] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
     let live = true;
-    void getSpec({ name: file }).then((res) => {
-      if (live) setSource(res.source);
-    });
+    setError(null);
+    setSource(null);
+    void getSpec({ name: file })
+      .then((res) => {
+        if (live) setSource(res.source);
+      })
+      .catch((cause: unknown) => {
+        if (live) setError(cause instanceof Error ? cause.message : String(cause));
+      });
     return () => {
       live = false;
     };
-  }, [file, getSpec]);
+  }, [file, getSpec, retryTick]);
+
+  if (error !== null) {
+    return (
+      <View
+        style={{
+          padding: 10,
+          borderRadius: 8,
+          backgroundColor: theme.colors.surface2,
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: theme.colors.statusDanger,
+          gap: 6,
+        }}
+      >
+        <Text style={{ color: theme.colors.statusDanger, fontSize: 12, fontWeight: "600" }}>
+          {copy.exampleLoadFailed(file)}
+        </Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{error}</Text>
+        <View style={{ flexDirection: "row" }}>
+          <Pressable
+            onPress={() => setRetryTick((n) => n + 1)}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: 6,
+              backgroundColor: theme.colors.accent,
+            }}
+          >
+            <Text style={{ color: theme.colors.accentForeground, fontSize: 11.5, fontWeight: "600" }}>
+              {copy.retry}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+    );
+  }
 
   if (source === null) {
     return (
@@ -776,6 +967,7 @@ function GalleryExampleCard({
       code={source}
       complete={true}
       stateKey={`paseo.genui.gallery:${file}`}
+      ephemeral={true}
       scope="gallery"
       send={send}
       openFile={null}

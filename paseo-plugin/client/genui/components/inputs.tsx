@@ -1,5 +1,6 @@
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { InlineMarkdown } from "../markdown";
+import { useCurrentLocale } from "../../use-locale";
 import React, { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { formMessage } from "../../../shared/genui/core/form";
@@ -917,9 +918,11 @@ export function ButtonGroup({ buttons }: { buttons: readonly GroupedButton[] }) 
 }
 
 export function Form({ props }: { props: Props }) {
+  const locale = useCurrentLocale();
+  const isZh = locale === "zh-CN";
   const { theme, run, answer, dismiss } = useUiRuntime();
   const children = nodes(props.children);
-  const submitLabel = optionalText(props.submit) ?? "Submit";
+  const submitLabel = optionalText(props.submit) ?? (isZh ? "提交" : "Submit");
   const formNode: UiNode = { kind: "node", type: "Form", key: "form", props };
 
   return (
@@ -935,9 +938,13 @@ export function Form({ props }: { props: Props }) {
           }}
         >
           {answer === DISMISSED_ANSWER ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Dismissed</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              {isZh ? "已忽略" : "Dismissed"}
+            </Text>
           ) : (
-            <Text style={{ color: theme.colors.statusSuccess, fontSize: 12 }}>Submitted</Text>
+            <Text style={{ color: theme.colors.statusSuccess, fontSize: 12 }}>
+              {isZh ? "已提交" : "Submitted"}
+            </Text>
           )}
         </View>
       ) : (
@@ -963,7 +970,9 @@ export function Form({ props }: { props: Props }) {
             </Text>
           </Pressable>
           <Pressable accessibilityRole="button" onPress={dismiss}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>Dismiss</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
+              {isZh ? "忽略" : "Dismiss"}
+            </Text>
           </Pressable>
         </View>
       )}

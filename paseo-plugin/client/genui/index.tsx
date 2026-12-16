@@ -165,7 +165,7 @@ export function contributeGenUiClient(
         onSubmit({ openScreen }) {
           requestGenUiSection("gallery");
           requestConsoleTab("genui");
-          openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui" } });
+          openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui", section: "gallery" } });
         },
       }),
       client.addCommandCenterItem({
@@ -177,7 +177,7 @@ export function contributeGenUiClient(
         onSelect({ openScreen }) {
           requestGenUiSection("gallery");
           requestConsoleTab("genui");
-          openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui" } });
+          openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui", section: "gallery" } });
         },
       }),
       client.addCommandCenterItem({
@@ -199,7 +199,7 @@ export function contributeGenUiClient(
         onSelect({ openScreen }) {
           requestGenUiSection("settings");
           requestConsoleTab("genui");
-          openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui" } });
+          openScreen({ screenId: CONSOLE_SCREEN_ID, params: { tab: "genui", section: "settings" } });
         },
       }),
     );

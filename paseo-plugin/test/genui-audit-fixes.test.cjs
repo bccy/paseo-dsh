@@ -16,7 +16,7 @@ const {
 const { GENUI_MARKER } = require("../shared/genui/instructions.ts");
 const { REPAIR_MARKER } = require("../shared/genui/fallback.ts");
 const { isRenderUiToolName } = require("../client/tool-call-data.ts");
-const { collectLoads, compile, dataKey } = require("../shared/genui/core/index.ts");
+const { collectLoads, compile, dataKey, evaluate, initialState } = require("../shared/genui/core/index.ts");
 
 function createFakeServer(initialSettings) {
   const hooks = [];
@@ -800,6 +800,9 @@ test("P3-1: truncated unclosed ui/app blocks with phase='complete' stop shimmeri
     if (id === "../app-active") {
       return { useAppActive: () => true };
     }
+    if (id === "../use-locale") {
+      return { useCurrentLocale: () => "en" };
+    }
     if (id === "../text-shimmer") {
       return { TextShimmer: ({ children }) => ({ type: "TextShimmer", props: { children: typeof children === "function" ? children("#fff") : children } }) };
     }
@@ -1108,8 +1111,8 @@ test("Single entry point: contributeGenUiClient registers zero standalone screen
   registered.slash.get("genui-gallery").onSubmit({ openScreen: (input) => opened.push(input) });
   registered.commands.get("genui-open-settings").onSelect({ openScreen: (input) => opened.push(input) });
   assert.deepEqual(opened, [
-    { screenId: "dsh-console", params: { tab: "genui" } },
-    { screenId: "dsh-console", params: { tab: "genui" } },
+    { screenId: "dsh-console", params: { tab: "genui", section: "gallery" } },
+    { screenId: "dsh-console", params: { tab: "genui", section: "settings" } },
   ]);
   assert.deepEqual(requestedConsoleTabs, ["genui", "genui"]);
   assert.deepEqual(requestedSections, ["gallery", "settings"]);
@@ -1117,15 +1120,30 @@ test("Single entry point: contributeGenUiClient registers zero standalone screen
   dispose();
 });
 
-test("Integrated GenUI console copy, bilingual group search, and every Playground/component starter compiles cleanly", () => {
+function treeContainsComponent(value, targetType) {
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((item) => treeContainsComponent(item, targetType));
+  if (value.kind === "node" && value.type === targetType) return true;
+  if (value.props && typeof value.props === "object") {
+    for (const propVal of Object.values(value.props)) {
+      if (treeContainsComponent(propVal, targetType)) return true;
+    }
+  }
+  return false;
+}
+
+test("P1-1 & P1-3: all 88 zh-CN/en component demos compile, evaluate, and render the target node + ranked Chinese search", () => {
   const { COMPONENTS } = require("../shared/genui/core/catalog.ts");
   const { GALLERY_GROUPS } = require("../shared/genui/logic/gallery-search.ts");
   const {
+    COMPONENT_META_ZH,
     buildComponentStarterSpec,
+    componentDisplayMeta,
     filterGalleryComponents,
     galleryGroupLabel,
     getGenUiConsoleCopy,
     getPlaygroundTemplates,
+    pureComponentSignature,
     requestGenUiSection,
     consumePendingGenUiSection,
     resetGenUiSectionRequestsForTests,
@@ -1147,12 +1165,18 @@ test("Integrated GenUI console copy, bilingual group search, and every Playgroun
     assert.notEqual(galleryGroupLabel(group, "zh-CN"), galleryGroupLabel(group, "en"));
   }
 
-  // Bilingual search matches Chinese group labels and English names.
-  assert.ok(filterGalleryComponents("图表", "zh-CN").includes("Chart"));
-  assert.ok(filterGalleryComponents("布局", "zh-CN").includes("Card"));
-  assert.ok(filterGalleryComponents("Decision", "zh-CN").includes("Decision"));
+  // Ranked Chinese search hits exact Chinese keywords accurately.
+  assert.equal(filterGalleryComponents("决策", "zh-CN")[0], "Decision");
+  assert.ok(filterGalleryComponents("表格", "zh-CN").includes("Table"));
+  assert.ok(filterGalleryComponents("表格", "zh-CN").includes("EditableTable"));
+  assert.equal(filterGalleryComponents("按钮", "zh-CN")[0], "Button");
+  assert.equal(filterGalleryComponents("卡片", "zh-CN")[0], "Card");
+  assert.equal(filterGalleryComponents("滑块", "zh-CN")[0], "Slider");
+  assert.equal(filterGalleryComponents("地图", "zh-CN")[0], "Map");
+  assert.equal(filterGalleryComponents("表单", "zh-CN")[0], "Form");
+  assert.equal(filterGalleryComponents("图表", "zh-CN")[0], "Chart");
 
-  // Every built-in Playground template in zh-CN and en compiles with zero errors.
+  // Every built-in Playground template in zh-CN and en compiles & evaluates cleanly.
   for (const locale of ["zh-CN", "en"]) {
     for (const tpl of getPlaygroundTemplates(locale)) {
       const res = compile(tpl.code);
@@ -1160,18 +1184,270 @@ test("Integrated GenUI console copy, bilingual group search, and every Playgroun
         res.program !== null && res.diagnostics.every((d) => d.severity !== "error"),
         `Playground template ${locale}/${tpl.id} failed to compile: ${JSON.stringify(res.diagnostics)}`,
       );
+      const ev = evaluate(res.program, initialState(res.program));
+      assert.equal(
+        ev.diagnostics.filter((d) => d.severity === "error").length,
+        0,
+        `Playground template ${locale}/${tpl.id} failed to evaluate: ${JSON.stringify(ev.diagnostics)}`,
+      );
+      assert.ok(ev.roots.length > 0);
     }
   }
 
-  // Every catalog component starter spec compiles cleanly.
-  for (const name of Object.keys(COMPONENTS)) {
-    const zhSpec = buildComponentStarterSpec(name, "zh-CN");
-    const res = compile(zhSpec);
-    assert.ok(
-      res.program !== null && res.diagnostics.every((d) => d.severity !== "error"),
-      `Starter spec for ${name} failed to compile: ${JSON.stringify(res.diagnostics)}`,
-    );
+  // All 88 components have Chinese meta, pure signature (no raw English summary), and runnable zh-CN/en demos rendering the target node!
+  const allNames = Object.keys(COMPONENTS);
+  assert.equal(allNames.length, 88);
+  for (const name of allNames) {
+    assert.ok(COMPONENT_META_ZH[name]?.label?.length > 0, `missing zh label for ${name}`);
+    assert.ok(COMPONENT_META_ZH[name]?.summary?.length > 0, `missing zh summary for ${name}`);
+    const display = componentDisplayMeta(name, "zh-CN");
+    assert.ok(display.title.includes(name) && display.title.includes(COMPONENT_META_ZH[name].label));
+    const sig = pureComponentSignature(name);
+    assert.equal(sig.includes(": "), false, `pureComponentSignature(${name}) must not append raw English summary: ${sig}`);
+
+    for (const locale of ["zh-CN", "en"]) {
+      const spec = buildComponentStarterSpec(name, locale);
+      const compiled = compile(spec);
+      assert.ok(
+        compiled.program !== null && compiled.diagnostics.every((d) => d.severity !== "error"),
+        `${locale} demo for ${name} failed to compile: ${JSON.stringify(compiled.diagnostics)}`,
+      );
+      const evaluated = evaluate(compiled.program, initialState(compiled.program));
+      assert.equal(
+        evaluated.diagnostics.filter((d) => d.severity === "error").length,
+        0,
+        `${locale} demo for ${name} failed to evaluate: ${JSON.stringify(evaluated.diagnostics)}`,
+      );
+      assert.equal(
+        treeContainsComponent(evaluated.roots, name),
+        true,
+        `${locale} demo for ${name} evaluated without rendering target <${name}> node`,
+      );
+    }
   }
+});
+
+test("P1-2 & P2: GenUiConsoleTab isolates Playground state/reset, preserves drafts, fetches gallery once, and respects subscribeSectionRequests", async () => {
+  const rt = createMiniReactRuntime();
+  const originalLoad = Module._load;
+  const galleryPath = require.resolve("../client/genui/gallery.tsx");
+  const copyPath = require.resolve("../client/genui/console-tab-copy.ts");
+  delete require.cache[galleryPath];
+
+  let listGalleryCalls = 0;
+  const capturedSpecBlocks = [];
+  let capturedSegmentedOnChange = null;
+  const capturedPressables = [];
+  let capturedTextInput = null;
+  const stableListRpc = async () => {
+    listGalleryCalls += 1;
+    return { names: [] };
+  };
+
+  Module._load = function load(id, parent, isMain) {
+    if (id === "react") {
+      return { default: rt.react, ...rt.react };
+    }
+    if (id === "react/jsx-runtime") {
+      return {
+        jsx: (type, props, key) => ({ type, props: props ?? {}, key }),
+        jsxs: (type, props, key) => ({ type, props: props ?? {}, key }),
+        Fragment: "Fragment",
+      };
+    }
+    if (id === "react-native") {
+      return {
+        Pressable: (props) => {
+          capturedPressables.push(props);
+          return { type: "Pressable", props };
+        },
+        StyleSheet: { hairlineWidth: 1, create: (s) => s },
+        Text: "Text",
+        View: "View",
+      };
+    }
+    if (id === "@getpaseo/plugin/client") {
+      return { useRpc: () => stableListRpc };
+    }
+    if (id === "@getpaseo/plugin/client/ui") {
+      return {
+        Icon: "Icon",
+        ScrollView: "ScrollView",
+        SettingsSection: ({ children }) => ({ type: "SettingsSection", props: { children } }),
+        SettingsCard: ({ children }) => ({ type: "SettingsCard", props: { children } }),
+        SettingsAction: () => ({ type: "SettingsAction", props: {} }),
+        TextInput: (props) => {
+          capturedTextInput = props;
+          return { type: "TextInput", props };
+        },
+        copyText: async () => {},
+        useToast: () => ({ show() {}, error() {} }),
+      };
+    }
+    if (id === "../console-ui") {
+      return {
+        SegmentedControl: (props) => {
+          capturedSegmentedOnChange = props.onChange;
+          return { type: "SegmentedControl", props };
+        },
+      };
+    }
+    if (id === "../use-locale") {
+      return { useCurrentLocale: () => "zh-CN" };
+    }
+    if (id === "./settings") {
+      return { GenUiSettingsContent: () => ({ type: "GenUiSettingsContent", props: {} }) };
+    }
+    if (id === "./live-ui") {
+      return {
+        SpecBlockView: (props) => {
+          capturedSpecBlocks.push(props);
+          return { type: "SpecBlockView", props };
+        },
+      };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let GenUiConsoleTab;
+  let copyMod;
+  try {
+    ({ GenUiConsoleTab } = require(galleryPath));
+    copyMod = require(copyPath);
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  const theme = {
+    colors: {
+      surface0: "#101011",
+      surface1: "#1c1c1f",
+      surface2: "#26262a",
+      border: "#2e2e33",
+      foreground: "#fafafa",
+      foregroundMuted: "#a1a1aa",
+      accent: "#8ba4ff",
+      accentForeground: "#101011",
+      statusDanger: "#d8847b",
+    },
+  };
+
+  // 1. Secondary settings-screen instance (subscribeSectionRequests=false) must NOT steal a queued gallery request.
+  copyMod.resetGenUiSectionRequestsForTests();
+  copyMod.requestGenUiSection("gallery");
+  rt.render("secondary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: false },
+  });
+  assert.equal(listGalleryCalls, 0, "settings copy stayed on settings and did not steal pending gallery request");
+
+  // Primary console instance receives the pending gallery request and fetches listGallery ONCE.
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(listGalleryCalls, 1);
+
+  // Switching gallery -> playground -> gallery -> settings -> gallery must NOT trigger extra listGallery RPCs!
+  capturedSegmentedOnChange("playground");
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  capturedSegmentedOnChange("gallery");
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  capturedSegmentedOnChange("settings");
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  capturedSegmentedOnChange("gallery");
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(listGalleryCalls, 1, "sub-view switches must never re-fetch listGallery");
+
+  // 2. Launching Grid from Gallery into Playground, editing it, then clicking Reset restores Grid (NOT Calculator) with a fresh ephemeral stateKey!
+  capturedPressables.length = 0;
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  const tryButtons = capturedPressables.filter((p) => textOf(p.children).includes("试玩"));
+  assert.ok(tryButtons.length >= 4, "Layout group exposes Try buttons including Grid");
+  // Layout order: Card(0), Row(1), Stack(2), Grid(3)
+  tryButtons[3].onPress();
+  capturedSpecBlocks.length = 0;
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  const gridBlock = capturedSpecBlocks.at(-1);
+  assert.ok(gridBlock.code.includes("Grid("), "Playground loaded runnable Grid demo");
+  assert.equal(gridBlock.ephemeral, true, "Playground SpecBlockView must be ephemeral");
+  const keyBeforeEdit = gridBlock.stateKey;
+
+  // Editing source keeps stateKey stable (no remount per keystroke).
+  capturedTextInput.onChangeText('Card("Custom", [Text("Edited")])');
+  capturedSpecBlocks.length = 0;
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  assert.equal(capturedSpecBlocks.at(-1).stateKey, keyBeforeEdit, "typing must not remount SpecBlockView");
+
+  // Clicking Reset restores Grid starter AND bumps stateKey so all ephemeral form/answer state resets cleanly.
+  capturedPressables.length = 0;
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  const resetBtn = capturedPressables.find((p) => textOf(p.children).includes("重置"));
+  assert.ok(resetBtn);
+  resetBtn.onPress();
+  capturedSpecBlocks.length = 0;
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  const afterReset = capturedSpecBlocks.at(-1);
+  assert.ok(afterReset.code.includes("Grid("), "Reset must restore Grid starter, not Calculator");
+  assert.notEqual(afterReset.stateKey, keyBeforeEdit, "Reset must issue a fresh stateKey");
+
+  // Switching template after manual edit saves draft and allows restoring it.
+  capturedTextInput.onChangeText('Card("My Draft", [Text("Keep me")])');
+  capturedPressables.length = 0;
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  const formTemplateBtn = capturedPressables.find((p) => textOf(p.children) === "多字段表单");
+  assert.ok(formTemplateBtn);
+  formTemplateBtn.onPress();
+  capturedPressables.length = 0;
+  capturedSpecBlocks.length = 0;
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  assert.ok(capturedSpecBlocks.at(-1).code.includes("Form("));
+  const restoreBtn = capturedPressables.find((p) => textOf(p.children).includes("恢复上次草稿"));
+  assert.ok(restoreBtn, "switching template after manual edit must offer Restore previous draft");
+  restoreBtn.onPress();
+  capturedSpecBlocks.length = 0;
+  rt.render("primary", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, subscribeSectionRequests: true },
+  });
+  assert.ok(capturedSpecBlocks.at(-1).code.includes("My Draft"));
+
+  delete require.cache[galleryPath];
 });
 
 test("P1-1: GenUiSettingsContent never loops on fresh useSettings objects, disables during save, and never stalls on same-revision saves", async () => {

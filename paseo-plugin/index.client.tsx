@@ -752,12 +752,20 @@ function buildContributions(client: PluginClientContext): () => void {
     );
   };
   const genuiPlayAudio = createGenUiPlayAudio(client);
-  const renderGenUi = ({ theme, layout, compact }: ConsoleTabRenderContext) => (
+  const renderGenUi = ({
+    theme,
+    layout,
+    compact,
+    params,
+    subscribeTabRequests,
+  }: ConsoleTabRenderContext) => (
     <GenUiConsoleTab
       theme={theme}
       compact={compact}
       platform={layout.platform}
       playAudio={genuiPlayAudio}
+      paramsSection={params?.section}
+      subscribeSectionRequests={subscribeTabRequests}
     />
   );
   const ConsoleScreen = (props: PluginScreenProps) => {

@@ -1,7 +1,26 @@
-import { COMPONENTS, type ComponentGroup, type ComponentName } from "../../shared/genui/core/catalog";
+import {
+  COMPONENTS,
+  type CatalogComponentSpec,
+  type ComponentGroup,
+  type ComponentName,
+} from "../../shared/genui/core/catalog";
 import { GALLERY_ORDER, searchComponents } from "../../shared/genui/logic/gallery-search";
+import {
+  COMPONENT_DEMOS_EN,
+  COMPONENT_DEMOS_ZH,
+  COMPONENT_META_ZH,
+  pureComponentSignature,
+  type ComponentLocalizedMeta,
+} from "./catalog-demos";
+
+export { COMPONENT_DEMOS_EN, COMPONENT_DEMOS_ZH, COMPONENT_META_ZH, pureComponentSignature, type ComponentLocalizedMeta };
 
 export type GenUiSectionId = "settings" | "gallery" | "playground";
+
+export function parseGenUiSection(value: unknown): GenUiSectionId | undefined {
+  if (value === "settings" || value === "gallery" || value === "playground") return value;
+  return undefined;
+}
 
 interface PendingGenUiSection {
   readonly section: GenUiSectionId;
@@ -77,6 +96,24 @@ export function galleryGroupLabel(group: ComponentGroup, locale: string): string
   return locale === "zh-CN" ? GROUP_LABELS_ZH[group] : GROUP_LABELS_EN[group];
 }
 
+export function componentDisplayMeta(
+  name: ComponentName,
+  locale: string,
+): { readonly title: string; readonly summary: string | null } {
+  if (locale === "zh-CN") {
+    const meta = COMPONENT_META_ZH[name];
+    return {
+      title: `${meta.label} · ${name}`,
+      summary: meta.summary,
+    };
+  }
+  const spec: CatalogComponentSpec = COMPONENTS[name];
+  return {
+    title: name,
+    summary: spec.summary ?? null,
+  };
+}
+
 export interface PlaygroundTemplate {
   readonly id: string;
   readonly label: string;
@@ -121,22 +158,12 @@ Card("互动报价计算器", [
   {
     id: "decision",
     label: "方案决策卡",
-    code: `Decision([
-  {name: "本机单插件融合", scores: [5, 5, 4], pros: ["单一入口零割裂", "共享帧率与主题门控"], cons: ["需按上游变化同步"]},
-  {name: "多插件分别安装", scores: [3, 2, 5], pros: ["上游独立升级"], cons: ["入口分散、样式割裂"]}
-], ["体验一体感", "省电与性能", "上游跟进成本"])`,
+    code: COMPONENT_DEMOS_ZH.Decision,
   },
   {
     id: "form",
     label: "多字段表单",
-    code: `$channels = ["站内通知"]
-$note = ""
-Card("发布前确认", [
-  Form([
-    Checklist($channels, ["站内通知", "移动推送", "邮件摘要"], label: "需要开启的通知渠道"),
-    TextArea($note, label: "补充说明", placeholder: "输入本次发布注意事项…")
-  ], submit: "提交配置")
-])`,
+    code: COMPONENT_DEMOS_ZH.Form,
   },
 ];
 
@@ -178,22 +205,12 @@ Card("Interactive Pricing Calculator", [
   {
     id: "decision",
     label: "Decision",
-    code: `Decision([
-  {name: "Unified Plugin", scores: [5, 5, 4], pros: ["Single entry & shared theme", "Unified animation budget"], cons: ["Track upstream PRs"]},
-  {name: "Separate Plugins", scores: [3, 2, 5], pros: ["Independent updates"], cons: ["Fragmented UI & entries"]}
-], ["Cohesion", "Battery & FPS", "Upstream sync"])`,
+    code: COMPONENT_DEMOS_EN.Decision,
   },
   {
     id: "form",
     label: "Form",
-    code: `$channels = ["Push"]
-$note = ""
-Card("Release checklist", [
-  Form([
-    Checklist($channels, ["Push", "Email", "Digest"], label: "Notification channels"),
-    TextArea($note, label: "Notes", placeholder: "Anything else to include…")
-  ], submit: "Send answers")
-])`,
+    code: COMPONENT_DEMOS_EN.Form,
   },
 ];
 
@@ -201,163 +218,17 @@ export function getPlaygroundTemplates(locale: string): readonly PlaygroundTempl
   return locale === "zh-CN" ? PLAYGROUND_TEMPLATES_ZH : PLAYGROUND_TEMPLATES_EN;
 }
 
-const COMPONENT_STARTER_ZH: Partial<Record<ComponentName, string>> = {
-  Card: `Card("示例卡片", [
-  Text("这里可以放置正文、指标、表格或交互控件。"),
-  Badge("已就绪", tone: "good")
-])`,
-  Row: `Card("横向自适应排布", [
-  Row([
-    Metric("CPU 占用", "18%", tone: "good"),
-    Metric("内存", "412 MB", tone: "info")
-  ])
-])`,
-  Stack: `Card("纵向堆叠", [
-  Stack([
-    Badge("步骤一", tone: "info"),
-    Text("按垂直方向整齐排列子元素。")
-  ])
-])`,
-  Tabs: `Card("多标签切换", [
-  Tabs(["概览", "详情"], [
-    Text("这是「概览」标签内容。"),
-    KeyValue([["版本", "0.21.5"], ["状态", "运行中"]])
-  ])
-])`,
-  Details: `Card("可折叠区块", [
-  Details("展开查看详细说明", [
-    Text("适合收纳次要日志或补充说明，默认不占用主视图空间。")
-  ], open: true)
-])`,
-  Callout: `Callout("可以在「偏好设置」里随时关闭联网查询，从而隐藏地图与外链搜图能力。", tone: "info", title: "提示")`,
-  Metric: `Row([
-  Metric("通过率", "100%", note: "230 / 230 单测", tone: "good"),
-  Metric("严重问题", "0", note: "P0 / P1 清零", tone: "good")
-])`,
-  Badge: `Card("状态徽标", [
-  Row([
-    Badge("正常", tone: "good"),
-    Badge("提示", tone: "info"),
-    Badge("告警", tone: "warn"),
-    Badge("异常", tone: "bad")
-  ])
-])`,
-  KeyValue: `Card("键值对摘要", [
-  KeyValue([
-    ["当前插件", "dsh-paseo"],
-    ["运行模式", "一体化融合控制台"],
-    ["目标平台", "iOS / Web / Desktop"]
-  ])
-])`,
-  Table: `Table(
-  ["组件", "分类", "状态"],
-  [
-    ["Table", "数据与图表", Badge("支持横滑与卡片切换", tone: "good")],
-    ["Decision", "计划与管理", Badge("支持权重调优", tone: "info")]
-  ]
-)`,
-  Chart: `Card("周活跃趋势", [
-  Chart("bar", ["周一", "周二", "周三", "周四", "周五"], {"完成任务": [5, 8, 6, 11, 9]}, unit: "项")
-])`,
-  Progress: `Card("任务进度", [
-  Progress(85, label: "回归测试覆盖度", tone: "good")
-])`,
-  Steps: `Card("发布流程", [
-  Steps([
-    {title: "静态类型与契约检查", detail: "tsc --noEmit + 生命周期钩子审计", status: "done"},
-    {title: "Hermes 字节码验证", detail: "确认移动端真机兼容", status: "done"},
-    {title: "推送至远端分支", detail: "等待手动确认授权", status: "current"}
-  ])
-])`,
-  Timeline: `Card("变更时间线", [
-  Timeline([
-    {time: "05:40", title: "完成 GenUI 融合", detail: "单插件统一承载", tone: "good"},
-    {time: "06:00", title: "三轮复审通过", detail: "P0=0 / P1=0", tone: "good"}
-  ])
-])`,
-  Diagram: `Card("请求流向", [
-  Diagram("flowchart LR\\n  A[DSH 控制台] --> B[GenUI Tab]\\n  B --> C[偏好设置]\\n  B --> D[组件画廊]\\n  B --> E[在线调试]")
-])`,
-  Gauge: `Card("健康度仪表", [
-  Gauge(94, label: "稳定性评分", tone: "good")
-])`,
-  SegmentedBar: `Card("耗时占比", [
-  SegmentedBar([
-    {label: "网络", value: 45, tone: "info"},
-    {label: "编译", value: 30, tone: "good"},
-    {label: "渲染", value: 25, tone: "warn"}
-  ], unit: "%")
-])`,
-  Slider: `$n = 30
-Card("滑块控制", [
-  Slider($n, 10, 60, step: 5, label: "帧率上限（Hz）"),
-  Metric("当前设置", fmt($n) + " Hz")
-])`,
-  Toggle: `$enabled = true
-Card("开关控件", [
-  Toggle($enabled, "启用紧凑模式"),
-  Text($enabled ? "当前：紧凑模式已开启" : "当前：标准留白模式")
-])`,
-  Choice: `$mode = "均衡"
-Card("单项选择", [
-  Choice($mode, ["省电", "均衡", "流畅"], label: "动画档位"),
-  Text("已选择档位：" + $mode)
-])`,
-  Form: PLAYGROUND_TEMPLATES_ZH[3]!.code,
-  Decision: PLAYGROUND_TEMPLATES_ZH[2]!.code,
-  Plan: `Plan([
-  {title: "统一控制台入口", detail: "移除重复的侧边栏与独立设置页", risk: "low", estimate: "15m"},
-  {title: "汉化画廊与调试台", detail: "完整中文化分类、检索与示例模板", risk: "low", estimate: "30m"}
-])`,
-  Findings: `Findings([
-  {severity: "low", title: "示例审查项", file: "client/genui/gallery.tsx", line: 1, detail: "支持展示定位、原因与建议修复。", status: "fixed"}
-], title: "代码审查结果")`,
-  Acceptance: `Acceptance([
-  {name: "单入口收敛", status: "passed"},
-  {name: "中文化画廊与调试台", status: "passed"},
-  {name: "P0 / P1 问题清零", status: "passed"}
-])`,
-  Estimate: `Estimate([
-  {title: "排版设计", low: 0.5, likely: 1, high: 1.5},
-  {title: "联调与验收", low: 0.5, likely: 1, high: 2}
-], "h")`,
-  Status: `Status([
-  {name: "时间流优化", status: "done", progress: 100, note: "真机验证通过"},
-  {name: "控制台融合", status: "on-track", progress: 95, note: "等待最终复核"}
-])`,
-};
-
 /**
- * Generates a runnable starter ```ui spec for any catalog component so users can
- * immediately preview/experiment in the integrated Playground even without bundled
- * offline gallery files.
+ * Returns a runnable, target-rendering starter ```ui spec for any of the 88
+ * catalog components in `zh-CN` or `en`.
  */
 export function buildComponentStarterSpec(name: ComponentName, locale: string): string {
-  const customZh = locale === "zh-CN" ? COMPONENT_STARTER_ZH[name] : undefined;
-  if (customZh) return customZh;
-  const spec = COMPONENTS[name];
-  const groupLabel = galleryGroupLabel(spec.group, locale);
-  if (locale === "zh-CN") {
-    return `Card("${name} 组件调试模板", [
-  KeyValue([
-    ["组件名", "${name}"],
-    ["所属分类", "${groupLabel}"]
-  ]),
-  Text("可参考上方语法签名直接在此处编写 \`${name}(...)\` 并实时预览效果。")
-])`;
-  }
-  return `Card("${name} Starter", [
-  KeyValue([
-    ["Component", "${name}"],
-    ["Group", "${groupLabel}"]
-  ]),
-  Text("Edit this spec using the signature above to try \`${name}(...)\` live.")
-])`;
+  return locale === "zh-CN" ? COMPONENT_DEMOS_ZH[name] : COMPONENT_DEMOS_EN[name];
 }
 
 /**
- * Bilingual search across component names, English/Chinese group names,
- * summaries, and any available offline example file names.
+ * Ranked bilingual search across English component names, localized Chinese
+ * labels/aliases/summaries, Chinese/English group labels, and offline examples.
  */
 export function filterGalleryComponents(
   query: string,
@@ -366,19 +237,50 @@ export function filterGalleryComponents(
 ): ComponentName[] {
   const needle = query.trim().toLowerCase();
   if (needle === "") return [];
-  const baseMatches = searchComponents(query, byComponent).map((m) => m.name);
-  const seen = new Set<ComponentName>(baseMatches);
-  if (locale === "zh-CN") {
-    for (const name of GALLERY_ORDER) {
-      if (seen.has(name)) continue;
-      const zhGroup = GROUP_LABELS_ZH[COMPONENTS[name].group].toLowerCase();
-      if (zhGroup.includes(needle)) {
-        seen.add(name);
-        baseMatches.push(name);
-      }
+
+  const ranked = new Map<ComponentName, number>();
+  const record = (name: ComponentName, rank: number) => {
+    const prev = ranked.get(name);
+    if (prev === undefined || rank < prev) ranked.set(name, rank);
+  };
+
+  for (const name of GALLERY_ORDER) {
+    const lowerName = name.toLowerCase();
+    const zhMeta = COMPONENT_META_ZH[name];
+    const zhLabel = zhMeta.label.toLowerCase();
+    const zhSummary = zhMeta.summary.toLowerCase();
+    const zhKeywords = (zhMeta.keywords ?? []).map((kw) => kw.toLowerCase());
+    const zhGroup = GROUP_LABELS_ZH[COMPONENTS[name].group].toLowerCase();
+
+    if (lowerName === needle || zhLabel === needle || zhKeywords.some((kw) => kw === needle)) {
+      record(name, 0);
+    } else if (
+      lowerName.startsWith(needle) ||
+      zhLabel.startsWith(needle) ||
+      zhKeywords.some((kw) => kw.startsWith(needle))
+    ) {
+      record(name, 1);
+    } else if (
+      lowerName.includes(needle) ||
+      zhLabel.includes(needle) ||
+      zhKeywords.some((kw) => kw.includes(needle))
+    ) {
+      record(name, 2);
+    } else if (zhSummary.includes(needle)) {
+      record(name, 3);
+    } else if (locale === "zh-CN" && zhGroup.includes(needle)) {
+      record(name, 4);
     }
   }
-  return baseMatches;
+
+  for (const match of searchComponents(query, byComponent)) {
+    const baseRank = match.kind === "prefix" ? 1 : match.kind === "name" ? 2 : match.kind === "group" ? 4 : 5;
+    record(match.name, baseRank);
+  }
+
+  return [...ranked.entries()]
+    .sort((a, b) => a[1] - b[1] || GALLERY_ORDER.indexOf(a[0]) - GALLERY_ORDER.indexOf(b[0]))
+    .map(([name]) => name);
 }
 
 export interface GenUiConsoleCopy {
@@ -398,16 +300,20 @@ export interface GenUiConsoleCopy {
   readonly noSearchResults: string;
   readonly clearSearch: string;
   readonly allInGroupHint: string;
+  readonly expandPreview: string;
+  readonly collapsePreview: string;
   readonly tryInPlayground: string;
   readonly showPrimaryExample: string;
   readonly showAllExamples: (count: number) => string;
   readonly loadingExample: (file: string) => string;
+  readonly exampleLoadFailed: (file: string) => string;
   readonly loadErrorTitle: string;
   readonly retry: string;
   readonly openPlayground: string;
   readonly noOfflineExamplesNote: string;
   readonly playgroundHint: string;
   readonly templatesLabel: string;
+  readonly restoreDraft: string;
   readonly sourceHeader: string;
   readonly copySource: string;
   readonly copiedToast: string;
@@ -424,33 +330,37 @@ export function getGenUiConsoleCopy(locale: string): GenUiConsoleCopy {
       subtitle: (componentCount, exampleCount) =>
         exampleCount > 0
           ? `${componentCount} 个内置组件 · ${exampleCount} 个离线示例 · 统一管理设置与调试`
-          : `${componentCount} 个内置组件 · 10 个分类 · 统一管理设置、画廊与在线调试`,
+          : `${componentCount} 个内置组件 · 全部自带可运行示例 · 统一管理设置与调试`,
       tabSettings: "偏好设置",
       tabGallery: "组件画廊",
       tabPlayground: "在线调试",
       quickLinksTitle: "内置画廊与调试",
       quickGalleryLabel: "浏览 GenUI 组件画廊",
       quickGalleryHint: (componentCount) =>
-        `按分类检索全部 ${componentCount} 个内置组件签名，支持一键载入调试台预览。`,
+        `支持中英文检索全部 ${componentCount} 个内置组件，支持就地展开预览或一键载入调试台。`,
       quickGalleryAction: "进入画廊",
       quickPlaygroundLabel: "打开在线 ```ui 调试台",
       quickPlaygroundHint: "内置交互计算器、表格、决策卡与表单模板，所改即所得。",
       quickPlaygroundAction: "开始调试",
       searchPlaceholder: (componentCount) =>
-        `搜索 ${componentCount} 个组件（支持中英文，如 图表、决策、Table、Form）…`,
+        `搜索 ${componentCount} 个组件（支持中英文，如 决策、表格、按钮、图表、Form）…`,
       noSearchResults: "未找到匹配的组件，试试其他关键词或清空搜索。",
       clearSearch: "清空搜索",
-      allInGroupHint: "点击组件芯片可聚焦单个组件，再次点击取消筛选",
+      allInGroupHint: "点击组件芯片可聚焦单个组件并自动展开预览，再次点击取消筛选",
+      expandPreview: "预览",
+      collapsePreview: "收起",
       tryInPlayground: "试玩",
       showPrimaryExample: "仅看主示例",
       showAllExamples: (count) => `展开全部 ${count} 个示例`,
       loadingExample: (file) => `正在加载示例 ${file}…`,
+      exampleLoadFailed: (file) => `示例 ${file} 加载失败`,
       loadErrorTitle: "离线示例列表加载失败",
       retry: "重试",
       openPlayground: "去在线调试",
-      noOfflineExamplesNote: "当前精简版未内置离线示例文件；下方可查阅全部组件签名，点右侧「试玩」即可在调试台实时预览。",
+      noOfflineExamplesNote: "当前未安装额外离线示例包，已为全部 88 个组件内置可运行实时预览——点「预览」就地查看，点「试玩」进入调试台。",
       playgroundHint: "直接编辑下方 ```ui 代码或切换快捷模板，实时预览卡片交互效果：",
       templatesLabel: "快捷模板",
+      restoreDraft: "恢复上次草稿",
       sourceHeader: "```ui 源码",
       copySource: "复制",
       copiedToast: "已复制源码",
@@ -466,14 +376,14 @@ export function getGenUiConsoleCopy(locale: string): GenUiConsoleCopy {
     subtitle: (componentCount, exampleCount) =>
       exampleCount > 0
         ? `${componentCount} components · ${exampleCount} examples · unified settings & playground`
-        : `${componentCount} components in 10 groups · unified settings, catalog & playground`,
+        : `${componentCount} components · built-in live demos · unified settings & playground`,
     tabSettings: "Settings",
     tabGallery: "Gallery",
     tabPlayground: "Playground",
     quickLinksTitle: "Gallery & Playground",
     quickGalleryLabel: "Browse Component Gallery",
     quickGalleryHint: (componentCount) =>
-      `Search all ${componentCount} built-in component signatures and launch any starter in Playground.`,
+      `Search all ${componentCount} built-in components with inline live previews and Playground starters.`,
     quickGalleryAction: "Browse",
     quickPlaygroundLabel: "Open Live ```ui Playground",
     quickPlaygroundHint: "Edit specs interactively with starter templates and instant live preview.",
@@ -482,17 +392,21 @@ export function getGenUiConsoleCopy(locale: string): GenUiConsoleCopy {
       `Search ${componentCount} components (e.g. Chart, Diagram, Table, Decision)…`,
     noSearchResults: "No components match your search. Try another keyword or clear the filter.",
     clearSearch: "Clear search",
-    allInGroupHint: "Tap a component chip to focus it, or tap again to show the full group",
+    allInGroupHint: "Tap a component chip to focus it and expand its live preview; tap again to reset",
+    expandPreview: "Preview",
+    collapsePreview: "Hide",
     tryInPlayground: "Try live",
     showPrimaryExample: "Primary example",
     showAllExamples: (count) => `Show all ${count} examples`,
     loadingExample: (file) => `Loading ${file}…`,
+    exampleLoadFailed: (file) => `Could not load ${file}`,
     loadErrorTitle: "Could not load gallery examples",
     retry: "Retry",
     openPlayground: "Open Playground",
-    noOfflineExamplesNote: "No bundled offline examples installed. Browse all component signatures below or tap \"Try live\" to open a starter in Playground.",
+    noOfflineExamplesNote: "No external gallery pack installed. Built-in runnable demos are ready for all 88 components — tap Preview inline or Try live in Playground.",
     playgroundHint: "Edit the ```ui spec below or pick a starter template to preview live:",
     templatesLabel: "Templates",
+    restoreDraft: "Restore previous draft",
     sourceHeader: "```ui source",
     copySource: "Copy",
     copiedToast: "Source copied",
