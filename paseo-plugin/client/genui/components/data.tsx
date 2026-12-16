@@ -30,7 +30,7 @@ import {
 } from "../../../shared/genui/logic/values";
 import { ErrorLine, RenderNode } from "../node-renderer";
 import { InTableContext, NodeKeyContext, propsKey, toneColor, usePersistedState, useUiRuntime } from "../runtime";
-import { GENUI_INNER_RADIUS, shouldTableDefaultToCards } from "../theme";
+import { GENUI_INNER_RADIUS, GENUI_TABLE_DEFAULT_VIEW, canTableToggleToCards } from "../theme";
 import { hasOwnNumber } from "../../../shared/genui/logic/reply";
 import { COL_MIN, columnWeights, columnWidths } from "../../../shared/genui/logic/table-widths";
 import { useItemFeedback } from "./feedback";
@@ -44,14 +44,14 @@ export function Table({ props }: { props: Props }) {
   });
   const rows = list(props.rows);
   const feedback = useItemFeedback(`table:${propsKey(props.rows)}`, { comments: props.comments === true, editable: false });
-  const defaultCards = shouldTableDefaultToCards(compact, columns.length, rows.length);
+  const canToggleCards = canTableToggleToCards(compact, columns.length, rows.length);
   const tableScope = nodeKey !== "" ? nodeKey : propsKey(props.columns);
   const [savedView, setSavedView] = usePersistedState<"cards" | "table" | null>(
     `table-view:${tableScope}`,
     null,
     (v) => (v === "cards" || v === "table" ? v : null),
   );
-  const viewMode: "cards" | "table" = defaultCards ? (savedView ?? "cards") : "table";
+  const viewMode: "cards" | "table" = canToggleCards ? (savedView ?? GENUI_TABLE_DEFAULT_VIEW) : "table";
   const weights = columnWeights(columns, rows);
   // Give the table the visible width so cells wrap inside it; scroll only when the minimum widths don't fit.
   const [boxWidth, setBoxWidth] = useState(0);
@@ -108,7 +108,7 @@ export function Table({ props }: { props: Props }) {
         : [row];
   });
 
-  const viewToggle = defaultCards ? (
+  const viewToggle = canToggleCards ? (
     <View style={{ flexDirection: "row", justifyContent: "flex-end", marginBottom: 6 }}>
       <View
         style={{
@@ -124,8 +124,8 @@ export function Table({ props }: { props: Props }) {
       >
         {(
           [
-            { key: "cards", label: "卡片" },
             { key: "table", label: "表格" },
+            { key: "cards", label: "卡片" },
           ] as const
         ).map((opt) => {
           const active = viewMode === opt.key;

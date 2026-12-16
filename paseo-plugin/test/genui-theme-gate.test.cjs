@@ -18,6 +18,8 @@ const {
   GENUI_STATUS_LINE_HEIGHT,
   GENUI_STATUS_ROW_HEIGHT,
   GENUI_STREAM_COMPILE_THROTTLE_MS,
+  GENUI_TABLE_DEFAULT_VIEW,
+  canTableToggleToCards,
   genUiBadgeStyle,
   genUiBlockWrapperStyle,
   genUiBuildStatusLabel,
@@ -138,14 +140,16 @@ test("GenUI typography and noise-reduced card tokens align with dsh-assistant-st
     true,
   );
 
-  // PR #43 picks: compact wide tables default to card view; badges use borderless soft tint (6px radius).
+  // Compact wide tables default to "table" view and expose an inline 表格 | 卡片 toggle; badges use borderless soft tint.
+  assert.equal(GENUI_TABLE_DEFAULT_VIEW, "table");
   assert.equal(GENUI_BADGE_RADIUS, 6);
   assert.equal(GENUI_BADGE_DOT_SIZE, 5.5);
+  assert.equal(canTableToggleToCards(true, 3, 1), true);
   assert.equal(shouldTableDefaultToCards(true, 3, 1), true);
-  assert.equal(shouldTableDefaultToCards(true, 5, 4), true);
-  assert.equal(shouldTableDefaultToCards(true, 2, 4), false);
-  assert.equal(shouldTableDefaultToCards(true, 3, 0), false);
-  assert.equal(shouldTableDefaultToCards(false, 4, 3), false);
+  assert.equal(canTableToggleToCards(true, 5, 4), true);
+  assert.equal(canTableToggleToCards(true, 2, 4), false);
+  assert.equal(canTableToggleToCards(true, 3, 0), false);
+  assert.equal(canTableToggleToCards(false, 4, 3), false);
 
   for (const colors of [DARK_THEME, LIGHT_ZAYNE_THEME]) {
     const neutral = genUiBadgeStyle(colors, "neutral", false);

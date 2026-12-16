@@ -231,13 +231,23 @@ export function shouldStackKeyValueTextRows(
  * Decides whether a `Table` on a compact (mobile) viewport should default to
  * stacked row cards instead of a horizontally scrolling wide table.
  */
-export function shouldTableDefaultToCards(
+/** Default presentation for `Table` on all viewports; compact wide tables offer a toggle to cards. */
+export const GENUI_TABLE_DEFAULT_VIEW = "table" as const;
+
+/**
+ * Returns `true` when a compact (mobile) `Table` has enough columns (`>= 3`)
+ * and rows to offer an inline `表格 | 卡片` view switcher (defaulting to `"table"`).
+ */
+export function canTableToggleToCards(
   compact: boolean,
   columnCount: number,
   rowCount: number,
 ): boolean {
   return compact && columnCount >= 3 && rowCount > 0;
 }
+
+/** Backwards-compatible alias for `canTableToggleToCards`. */
+export const shouldTableDefaultToCards = canTableToggleToCards;
 
 /**
  * Borderless soft-tinted style descriptor for GenUI `Badge` and compact status
