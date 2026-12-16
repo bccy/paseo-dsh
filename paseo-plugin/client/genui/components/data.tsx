@@ -36,7 +36,8 @@ import { COL_MIN, columnWeights, columnWidths } from "../../../shared/genui/logi
 import { useItemFeedback } from "./feedback";
 
 export function Table({ props }: { props: Props }) {
-  const { theme, compact } = useUiRuntime();
+  const { theme, compact, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const nodeKey = useContext(NodeKeyContext);
   const columns = list(props.columns).map((col) => {
     const rec = asRecord(col);
@@ -124,8 +125,8 @@ export function Table({ props }: { props: Props }) {
       >
         {(
           [
-            { key: "table", label: "表格" },
-            { key: "cards", label: "卡片" },
+            { key: "table", label: isZh ? "表格" : "Table" },
+            { key: "cards", label: isZh ? "卡片" : "Cards" },
           ] as const
         ).map((opt) => {
           const active = viewMode === opt.key;
@@ -1001,7 +1002,8 @@ export function Tree({ props }: { props: Props }) {
 const PROSE_LANGUAGES = new Set(["markdown", "md", "text", "txt"]);
 
 export function Code({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const toast = useToast();
   const code = text(props.code);
   const language = optionalText(props.language);
@@ -1047,8 +1049,8 @@ export function Code({ props }: { props: Props }) {
         <Pressable
           onPress={() => {
             void copyText(code).then(
-              () => toast.show("Copied", { variant: "success" }),
-              () => toast.error("Could not copy"),
+              () => toast.show(isZh ? "已复制" : "Copied", { variant: "success" }),
+              () => toast.error(isZh ? "复制失败" : "Could not copy"),
             );
           }}
         >

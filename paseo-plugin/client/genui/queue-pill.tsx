@@ -26,7 +26,7 @@ export function registerQueuePills(client: PluginClientContext): () => void {
 
   const sync = () => {
     for (const agentId of knownQueueAgents()) {
-      if (agentId === "local") continue;
+      if (agentId === "local" || agentId.startsWith("local:")) continue;
       const count = queueOf(agentId).length;
       const pill = pills.get(agentId);
       if (count === 0) {

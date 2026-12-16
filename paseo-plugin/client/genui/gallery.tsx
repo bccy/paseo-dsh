@@ -89,7 +89,13 @@ export function GenUiConsoleTab({
   const lastSeqRef = useRef(0);
 
   const [section, setSection] = useState<GenUiSectionId>(() => {
-    if (paramSection !== undefined) return paramSection;
+    if (paramSection !== undefined) {
+      if (subscribeSectionRequests) {
+        const pending = consumePendingGenUiSection();
+        if (pending) lastSeqRef.current = pending.seq;
+      }
+      return paramSection;
+    }
     if (subscribeSectionRequests) {
       const pending = consumePendingGenUiSection();
       if (pending) {
@@ -247,13 +253,17 @@ export function GenUiConsoleTab({
 
   const handleRestoreDraft = useCallback(() => {
     if (!savedDraft) return;
+    const previousDraft =
+      playgroundDirty && playgroundCode.trim() !== "" && playgroundCode !== savedDraft.code
+        ? { templateId: activeTemplateId, baseCode: activeBaseCode, code: playgroundCode }
+        : null;
     setActiveTemplateId(savedDraft.templateId);
     setActiveBaseCode(savedDraft.baseCode);
     setPlaygroundCode(savedDraft.code);
     setPlaygroundDirty(true);
-    setSavedDraft(null);
+    setSavedDraft(previousDraft);
     setResetNonce((n) => n + 1);
-  }, [savedDraft]);
+  }, [activeBaseCode, activeTemplateId, playgroundCode, playgroundDirty, savedDraft]);
 
   const sectionOptions = useMemo(
     () => [

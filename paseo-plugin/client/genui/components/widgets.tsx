@@ -54,10 +54,30 @@ import { InlineMarkdown, MarkdownText } from "../markdown";
 import { ErrorLine } from "../node-renderer";
 import { propsKey, usePersistedState, useUiRuntime } from "../runtime";
 
+const ROADMAP_STATUS_ZH: Readonly<Record<string, string>> = {
+  planned: "计划中",
+  active: "进行中",
+  "in-progress": "进行中",
+  done: "已完成",
+  blocked: "已阻塞",
+  "at-risk": "有风险",
+  milestone: "里程碑",
+};
+
+const HEALTH_LABEL_ZH: Readonly<Record<string, string>> = {
+  "on-track": "正常推进",
+  "at-risk": "有风险",
+  "off-track": "已偏离",
+  blocked: "已阻塞",
+  done: "已完成",
+  paused: "已暂停",
+};
+
 export function Timer({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const totalSeconds = finiteNumber(props.seconds);
-  const label = optionalText(props.label) ?? (totalSeconds !== null ? "Timer" : "Stopwatch");
+  const label = optionalText(props.label) ?? (totalSeconds !== null ? (isZh ? "计时器" : "Timer") : (isZh ? "秒表" : "Stopwatch"));
   const [clock, setClock] = useState<Clock>(STOPPED);
   const [now, setNow] = useState(() => Date.now());
 
@@ -110,7 +130,7 @@ export function Timer({ props }: { props: Props }) {
           }}
         >
           <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
-            {running ? "Pause" : "Start"}
+            {running ? (isZh ? "暂停" : "Pause") : (isZh ? "开始" : "Start")}
           </Text>
         </Pressable>
         <Pressable
@@ -122,7 +142,7 @@ export function Timer({ props }: { props: Props }) {
             backgroundColor: theme.colors.surface1,
           }}
         >
-          <Text style={{ color: theme.colors.foreground, fontSize: 12.5 }}>Reset</Text>
+          <Text style={{ color: theme.colors.foreground, fontSize: 12.5 }}>{isZh ? "重置" : "Reset"}</Text>
         </Pressable>
       </View>
     </View>
@@ -130,7 +150,8 @@ export function Timer({ props }: { props: Props }) {
 }
 
 export function Quiz({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const { questions } = parseQuestions(props.questions);
   const [picks, setPicks] = usePersistedState<(number | null)[]>(
     `quiz:${propsKey(props.questions)}`,
@@ -204,7 +225,7 @@ export function Quiz({ props }: { props: Props }) {
       })}
       {answered > 0 ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          Score: {score} / {questions.length}
+          {isZh ? `得分：${score} / ${questions.length}` : `Score: ${score} / ${questions.length}`}
         </Text>
       ) : null}
     </View>
@@ -212,7 +233,8 @@ export function Quiz({ props }: { props: Props }) {
 }
 
 export function Flashcards({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const cards = parseCards(props.cards);
   const [index, setIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
@@ -236,7 +258,9 @@ export function Flashcards({ props }: { props: Props }) {
         }}
       >
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-          {flipped ? "Back" : "Front"} · Card {index + 1} of {cards.length} (tap to flip)
+          {isZh
+            ? `${flipped ? "背面" : "正面"} · 第 ${index + 1} / ${cards.length} 张（点击翻转）`
+            : `${flipped ? "Back" : "Front"} · Card ${index + 1} of ${cards.length} (tap to flip)`}
         </Text>
         <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600", textAlign: "center" }}>
           {flipped ? card.back : card.front}
@@ -250,7 +274,7 @@ export function Flashcards({ props }: { props: Props }) {
           }}
           style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: theme.colors.surface2 }}
         >
-          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>Previous</Text>
+          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{isZh ? "上一张" : "Previous"}</Text>
         </Pressable>
         <Pressable
           onPress={() => {
@@ -259,7 +283,7 @@ export function Flashcards({ props }: { props: Props }) {
           }}
           style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: theme.colors.surface2 }}
         >
-          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>Next</Text>
+          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{isZh ? "下一张" : "Next"}</Text>
         </Pressable>
       </View>
     </View>
@@ -267,7 +291,8 @@ export function Flashcards({ props }: { props: Props }) {
 }
 
 export function Walkthrough({ props }: { props: Props }) {
-  const { theme, compact } = useUiRuntime();
+  const { theme, compact, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const { steps } = parseSteps(props.steps);
   const [stepIdx, setStepIdx] = useState(0);
   if (steps.length === 0) return <ErrorLine message="Walkthrough has no steps" />;
@@ -286,7 +311,7 @@ export function Walkthrough({ props }: { props: Props }) {
     >
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
         <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
-          {current.title || `Step ${stepIdx + 1}`}
+          {current.title || (isZh ? `步骤 ${stepIdx + 1}` : `Step ${stepIdx + 1}`)}
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
           {stepIdx + 1} / {steps.length}
@@ -320,7 +345,7 @@ export function Walkthrough({ props }: { props: Props }) {
             opacity: stepIdx === 0 ? 0.4 : 1,
           }}
         >
-          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>Back</Text>
+          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{isZh ? "上一步" : "Back"}</Text>
         </Pressable>
         <Pressable
           disabled={stepIdx >= steps.length - 1}
@@ -333,7 +358,9 @@ export function Walkthrough({ props }: { props: Props }) {
             opacity: stepIdx >= steps.length - 1 ? 0.4 : 1,
           }}
         >
-          <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>Next</Text>
+          <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
+            {isZh ? "下一步" : "Next"}
+          </Text>
         </Pressable>
       </View>
     </View>
@@ -341,9 +368,10 @@ export function Walkthrough({ props }: { props: Props }) {
 }
 
 export function Plan({ props }: { props: Props }) {
-  const { theme, run, answer } = useUiRuntime();
+  const { theme, run, answer, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const { steps, error } = readPlan(props.steps);
-  const submitLabel = optionalText(props.submit) ?? "Approve plan";
+  const submitLabel = optionalText(props.submit) ?? (isZh ? "确认计划" : "Approve plan");
   const [checked, setChecked] = usePersistedState<boolean[]>(
     `plan:${propsKey(props.steps)}`,
     initialChecks(steps),
@@ -418,10 +446,12 @@ export function Plan({ props }: { props: Props }) {
       })}
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          {total.total ? `Estimated total: ${formatQuantity(total.total)}` : `${checked.filter(Boolean).length} steps selected`}
+          {total.total
+            ? (isZh ? `预计总耗时：${formatQuantity(total.total)}` : `Estimated total: ${formatQuantity(total.total)}`)
+            : (isZh ? `已选 ${checked.filter(Boolean).length} 步` : `${checked.filter(Boolean).length} steps selected`)}
         </Text>
         {answer ? (
-          <Text style={{ color: theme.colors.statusSuccess, fontSize: 12 }}>Approved</Text>
+          <Text style={{ color: theme.colors.statusSuccess, fontSize: 12 }}>{isZh ? "已确认" : "Approved"}</Text>
         ) : (
           <Pressable
             onPress={() => {
@@ -446,7 +476,8 @@ export function Plan({ props }: { props: Props }) {
 }
 
 export function Decision({ props }: { props: Props }) {
-  const { theme, run } = useUiRuntime();
+  const { theme, run, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const feedback = useItemFeedback(`decision:${propsKey(props.options)}`, { comments: props.comments === true, editable: false });
   const parsed = readDecision(props.options, props.criteria);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
@@ -465,7 +496,7 @@ export function Decision({ props }: { props: Props }) {
     <View style={{ gap: 10 }}>
       <View style={{ gap: 6 }}>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontWeight: "600" }}>
-          Criteria weights
+          {isZh ? "维度权重" : "Criteria weights"}
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           {model.criteria.map((c, cIdx) => {
@@ -567,7 +598,7 @@ export function Decision({ props }: { props: Props }) {
                     fontWeight: "600",
                   }}
                 >
-                  Go with {opt.name}
+                  {isZh ? `选择「${opt.name}」` : `Go with ${opt.name}`}
                 </Text>
               </Pressable>
               {feedback.controls(entry.index, `option "${opt.name}"`, {})}
@@ -580,7 +611,8 @@ export function Decision({ props }: { props: Props }) {
 }
 
 export function Estimate({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const { tasks, error } = readEstimate(props.tasks);
   if (error) return <ErrorLine message={error} />;
   const unit = estimateUnit(props.unit);
@@ -591,7 +623,7 @@ export function Estimate({ props }: { props: Props }) {
     <View style={{ gap: 10 }}>
       <View style={{ flexDirection: "row", gap: 8 }}>
         <View style={{ flex: 1, padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>P50 (Expected)</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{isZh ? "P50（预期）" : "P50 (Expected)"}</Text>
           <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "700" }}>
             {formatWithUnit(totals.p50, unit)}
           </Text>
@@ -603,7 +635,7 @@ export function Estimate({ props }: { props: Props }) {
           </Text>
         </View>
         <View style={{ flex: 1, padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>P90 (Safe)</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{isZh ? "P90（稳妥）" : "P90 (Safe)"}</Text>
           <Text style={{ color: theme.colors.statusWarning, fontSize: 16, fontWeight: "700" }}>
             {formatWithUnit(totals.p90, unit)}
           </Text>
@@ -722,7 +754,8 @@ export function Board({ props }: { props: Props }) {
 }
 
 export function Roadmap({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const today = useMemo(() => localDay(new Date()), []);
   const parsed = readRoadmap(props.items, today);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
@@ -764,7 +797,7 @@ export function Roadmap({ props }: { props: Props }) {
                     {item.title}
                   </Text>
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-                    {formatRange(item.start, item.end, today)} · {ROADMAP_STATUS_LABEL[item.status]}
+                    {formatRange(item.start, item.end, today)} · {isZh ? (ROADMAP_STATUS_ZH[item.status] ?? ROADMAP_STATUS_LABEL[item.status]) : ROADMAP_STATUS_LABEL[item.status]}
                   </Text>
                 </View>
                 <View style={{ height: 8, borderRadius: 4, backgroundColor: theme.colors.surface1 }}>
@@ -788,7 +821,8 @@ export function Roadmap({ props }: { props: Props }) {
 }
 
 export function Status({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const today = useMemo(() => localDay(new Date()), []);
   const parsed = readStatus(props.items, today);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
@@ -828,7 +862,9 @@ export function Status({ props }: { props: Props }) {
                 {item.name}
               </Text>
               <Text style={{ color, fontSize: 11.5, fontWeight: "600" }}>
-                {item.status ? HEALTH_LABEL[item.status] : item.given ?? "Unknown"}
+                {item.status
+                  ? (isZh ? (HEALTH_LABEL_ZH[item.status] ?? HEALTH_LABEL[item.status]) : HEALTH_LABEL[item.status])
+                  : item.given ?? (isZh ? "未知" : "Unknown")}
                 {item.progress !== null ? ` (${Math.round(item.progress)}%)` : ""}
               </Text>
             </View>
@@ -836,7 +872,7 @@ export function Status({ props }: { props: Props }) {
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
                 {[
                   item.owner,
-                  item.due !== null ? `Due ${formatDay(item.due, today)}` : null,
+                  item.due !== null ? (isZh ? `截止 ${formatDay(item.due, today)}` : `Due ${formatDay(item.due, today)}`) : null,
                   item.note,
                 ]
                   .filter(Boolean)

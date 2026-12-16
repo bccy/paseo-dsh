@@ -31,6 +31,8 @@ export interface UiRuntime {
   /** The text of this block's queue entry `id`, or null. */
   queued(id: string): string | null;
   superseded: boolean;
+  ephemeral?: boolean;
+  locale?: string;
   agentId: string | null;
   blockKey: string | null;
   theme: PluginTheme;
@@ -85,9 +87,10 @@ export function usePersistedState<T>(
   initial: T,
   accept: (stored: unknown) => T | null,
 ): [T, (next: T | ((previous: T) => T)) => void] {
-  const { blockKey } = useUiRuntime();
+  const { blockKey, ephemeral = false } = useUiRuntime();
   const key = blockKey === null ? `genui:mem:${id}` : `${blockKey}:local:${id}`;
   const [value, setValue] = useState<T>(() => {
+    if (ephemeral) return initial;
     const raw = readStorage(key);
     if (raw === null) return initial;
     try {
@@ -102,11 +105,11 @@ export function usePersistedState<T>(
     (next: T | ((previous: T) => T)) => {
       setValue((previous) => {
         const resolved = typeof next === "function" ? (next as (prev: T) => T)(previous) : next;
-        writeStorage(key, JSON.stringify(resolved));
+        if (!ephemeral) writeStorage(key, JSON.stringify(resolved));
         return resolved;
       });
     },
-    [key],
+    [ephemeral, key],
   );
 
   return [value, update];

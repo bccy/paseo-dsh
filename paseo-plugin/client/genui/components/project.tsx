@@ -32,7 +32,8 @@ import { Diff } from "./data";
 const CHANGES_ROWS = 50;
 
 export function Changes({ props }: { props: Props }) {
-  const { theme, agentId, blockKey } = useUiRuntime();
+  const { theme, agentId, blockKey, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const projectRpc = useProjectRpc();
   const rawTarget = optionalText(props.target);
   const pathsKey = JSON.stringify(props.paths ?? null);
@@ -69,7 +70,9 @@ export function Changes({ props }: { props: Props }) {
   if (state === null) {
     return (
       <View style={{ padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Reading changes…</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {isZh ? "正在读取变更…" : "Reading changes…"}
+        </Text>
       </View>
     );
   }
@@ -104,7 +107,7 @@ export function Changes({ props }: { props: Props }) {
           {scopeLabel(state.scope)}
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: "monospace" }}>
-          {totals.files} files ·{" "}
+          {isZh ? `${totals.files} 个文件 · ` : `${totals.files} files · `}
           <Text style={{ color: theme.colors.statusSuccess }}>+{totals.additions}</Text>{" "}
           <Text style={{ color: theme.colors.statusDanger }}>−{totals.deletions}</Text>
         </Text>
@@ -156,7 +159,7 @@ export function Changes({ props }: { props: Props }) {
           }}
         >
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-            Show {hiddenFiles} more file{hiddenFiles === 1 ? "" : "s"}
+            {isZh ? `展开其余 ${hiddenFiles} 个文件` : `Show ${hiddenFiles} more file${hiddenFiles === 1 ? "" : "s"}`}
           </Text>
         </Pressable>
       ) : null}
@@ -165,7 +168,8 @@ export function Changes({ props }: { props: Props }) {
 }
 
 export function Commits({ props }: { props: Props }) {
-  const { theme, agentId, blockKey } = useUiRuntime();
+  const { theme, agentId, blockKey, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const projectRpc = useProjectRpc();
   const limitParsed = parseCommitLimit(props.limit);
   const [state, setState] = useState<CommitsResult | null>(null);
@@ -187,7 +191,9 @@ export function Commits({ props }: { props: Props }) {
   if (state === null) {
     return (
       <View style={{ padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Reading commits…</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {isZh ? "正在读取提交记录…" : "Reading commits…"}
+        </Text>
       </View>
     );
   }
@@ -219,7 +225,7 @@ export function Commits({ props }: { props: Props }) {
           {state.branch ?? "HEAD"} vs {state.base}
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          {commits.length} commit{commits.length === 1 ? "" : "s"}
+          {isZh ? `共 ${commits.length} 条提交` : `${commits.length} commit${commits.length === 1 ? "" : "s"}`}
         </Text>
       </View>
       {commits.map((c, idx) => (
@@ -250,7 +256,8 @@ export function Commits({ props }: { props: Props }) {
 }
 
 export function PullRequest({ props }: { props: Props }) {
-  const { theme, agentId } = useUiRuntime();
+  const { theme, agentId, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const projectRpc = useProjectRpc();
   const rawTarget = optionalText(props.target);
   const parsedTarget = parsePullRequestTarget(rawTarget);
@@ -272,7 +279,9 @@ export function PullRequest({ props }: { props: Props }) {
   if (state === null) {
     return (
       <View style={{ padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Reading pull request…</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {isZh ? "正在读取 Pull Request…" : "Reading pull request…"}
+        </Text>
       </View>
     );
   }
@@ -281,7 +290,9 @@ export function PullRequest({ props }: { props: Props }) {
     return (
       <View style={{ padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          No open pull request for {state.branch ?? "this branch"}
+          {isZh
+            ? `分支 ${state.branch ?? "当前分支"} 暂无打开的 Pull Request`
+            : `No open pull request for ${state.branch ?? "this branch"}`}
         </Text>
       </View>
     );
@@ -317,7 +328,8 @@ export function PullRequest({ props }: { props: Props }) {
 }
 
 export function Threads({ props }: { props: Props }) {
-  const { theme, agentId } = useUiRuntime();
+  const { theme, agentId, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const projectRpc = useProjectRpc();
   const idsKey = JSON.stringify(props.ids ?? null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -344,7 +356,9 @@ export function Threads({ props }: { props: Props }) {
   if (state === null) {
     return (
       <View style={{ padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Reading threads…</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {isZh ? "正在读取子会话…" : "Reading threads…"}
+        </Text>
       </View>
     );
   }
@@ -388,7 +402,8 @@ export function Threads({ props }: { props: Props }) {
 }
 
 export function Environments() {
-  const { theme, agentId } = useUiRuntime();
+  const { theme, agentId, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const projectRpc = useProjectRpc();
   const [state, setState] = useState<EnvironmentsResult | null>(null);
 
@@ -405,7 +420,9 @@ export function Environments() {
   if (state === null) {
     return (
       <View style={{ padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Reading environments…</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {isZh ? "正在读取工作树环境…" : "Reading environments…"}
+        </Text>
       </View>
     );
   }
@@ -444,8 +461,41 @@ export function Environments() {
   );
 }
 
+const ACCEPTANCE_STATUS_ZH: Readonly<Record<string, string>> = {
+  passed: "已通过",
+  failed: "未通过",
+  blocked: "已阻塞",
+  untested: "未测试",
+  claimed: "仅自称",
+  skipped: "已跳过",
+};
+
+function localizedAcceptanceVerdict(verdict: ReturnType<typeof acceptanceVerdict>): string {
+  if (verdict.headline === "No criteria") return "暂无验收标准";
+  if (verdict.headline === "Nothing required") return "无必选验收标准";
+  if (verdict.headline === "Not applicable") return "不适用";
+  if (verdict.headline === "Done") {
+    return `已完成：全部 ${verdict.required} 项验收标准已验证`;
+  }
+  const title = verdict.headline === "Not done" ? "未完成" : "未充分验证";
+  const extras: string[] = [];
+  if (verdict.counts.failed > 0) extras.push(`${verdict.counts.failed} 项未通过`);
+  if (verdict.counts.blocked > 0) extras.push(`${verdict.counts.blocked} 项已阻塞`);
+  if (verdict.counts.untested > 0) extras.push(`${verdict.counts.untested} 项未测试`);
+  if (verdict.counts.claimed > 0) extras.push(`${verdict.counts.claimed} 项仅自称`);
+  if (verdict.counts.skipped > 0) extras.push(`${verdict.counts.skipped} 项已跳过`);
+  return [`${title}：已验证 ${verdict.counts.passed} / ${verdict.required} 项`, ...extras].join(" · ");
+}
+
+function localizedCheckLabel(chk: { readonly status: string; readonly notApplicable?: boolean; readonly needs?: string | null }): string {
+  if (chk.notApplicable) return "不适用";
+  if (chk.needs) return "需确认";
+  return ACCEPTANCE_STATUS_ZH[chk.status] ?? chk.status;
+}
+
 export function Acceptance({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const parsed = useMemo(
     () => readAcceptance(props.criteria, props.columns),
     [props.criteria, props.columns],
@@ -466,7 +516,7 @@ export function Acceptance({ props }: { props: Props }) {
         }}
       >
         <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-          {verdictLine(verdict)}
+          {isZh ? localizedAcceptanceVerdict(verdict) : verdictLine(verdict)}
         </Text>
       </View>
       <View
@@ -504,7 +554,7 @@ export function Acceptance({ props }: { props: Props }) {
                 return (
                   <Text key={cIdx} style={{ color, fontSize: 11.5 }}>
                     {report.columns[cIdx] ? `${report.columns[cIdx]}: ` : ""}
-                    {checkLabel(chk)}
+                    {isZh ? localizedCheckLabel(chk) : checkLabel(chk)}
                   </Text>
                 );
               })}
@@ -548,7 +598,8 @@ export function Compare({ props }: { props: Props }) {
 }
 
 export function Transcript({ props }: { props: Props }) {
-  const { theme, loadAudio, playAudio } = useUiRuntime();
+  const { theme, loadAudio, playAudio, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const parsed = useMemo(() => readTracks(props.tracks), [props.tracks]);
   const audioPath = optionalText(props.audio);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
@@ -576,7 +627,7 @@ export function Transcript({ props }: { props: Props }) {
         >
           <Icon name="Play" size={12} color={theme.colors.accentForeground} />
           <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
-            Play recording
+            {isZh ? "播放录音" : "Play recording"}
           </Text>
         </Pressable>
       ) : null}

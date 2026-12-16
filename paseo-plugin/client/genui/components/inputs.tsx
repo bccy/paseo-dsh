@@ -440,13 +440,14 @@ export function Checklist({ props }: { props: Props }) {
 }
 
 export function ListEditor({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
   const [draft, setDraft] = useState("");
   if (!binding) return <ErrorLine message="ListEditor expects a $state binding" />;
   const items = Array.isArray(binding.value) ? binding.value : [];
   const label = optionalText(props.label);
-  const placeholder = optionalText(props.placeholder) ?? "Add item…";
+  const placeholder = optionalText(props.placeholder) ?? (isZh ? "添加条目…" : "Add item…");
 
   const add = () => {
     const next = addItem(items, draft);
@@ -512,7 +513,7 @@ export function ListEditor({ props }: { props: Props }) {
           }}
         >
           <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
-            Add
+            {isZh ? "添加" : "Add"}
           </Text>
         </Pressable>
       </View>
@@ -737,7 +738,8 @@ export function Swatches({ props }: { props: Props }) {
 }
 
 export function EditableTable({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
   if (!binding) return <ErrorLine message="EditableTable expects a $state binding" />;
   const rows = tableRows(binding.value);
@@ -844,7 +846,7 @@ export function EditableTable({ props }: { props: Props }) {
           backgroundColor: theme.colors.surface2,
         }}
       >
-        <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>+ Add row</Text>
+        <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{isZh ? "+ 添加行" : "+ Add row"}</Text>
       </Pressable>
     </View>
   );
@@ -918,9 +920,9 @@ export function ButtonGroup({ buttons }: { buttons: readonly GroupedButton[] }) 
 }
 
 export function Form({ props }: { props: Props }) {
-  const locale = useCurrentLocale();
-  const isZh = locale === "zh-CN";
-  const { theme, run, answer, dismiss } = useUiRuntime();
+  const fallbackLocale = useCurrentLocale();
+  const { theme, run, answer, dismiss, locale } = useUiRuntime();
+  const isZh = (locale ?? fallbackLocale) === "zh-CN";
   const children = nodes(props.children);
   const submitLabel = optionalText(props.submit) ?? (isZh ? "提交" : "Submit");
   const formNode: UiNode = { kind: "node", type: "Form", key: "form", props };

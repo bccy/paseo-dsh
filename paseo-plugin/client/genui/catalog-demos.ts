@@ -130,8 +130,35 @@ export const COMPONENT_META_ZH: Readonly<Record<ComponentName, ComponentLocalize
   Provenance: { label: "构建溯源链", summary: "从源码到部署环境核对分支、SHA 与版本一致性", keywords: ["溯源", "发布核对", "版本一致"] },
 };
 
-const TINY_SVG_DATA_URL =
-  "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='120'><rect width='240' height='120' rx='10' fill='%2326262a'/><circle cx='70' cy='60' r='26' fill='%238ba4ff'/><rect x='120' y='38' width='88' height='16' rx='4' fill='%236cb17b'/><rect x='120' y='66' width='64' height='14' rx='4' fill='%23d8b47b'/></svg>";
+const DEMO_BEFORE_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABaCAIAAACwpMoFAAAA7UlEQVR42u3ZoQ2AQBREQTwNoCgASwUkl1DBdYDB0wU90CIKj0UhLhj+TfIq2JHbzHlV4BoTVAHc9YOCBRiwAAuwAAuwAAswYNULfB3t7wIMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwbsLhRgwBYBLMACLMACLMCAAQN+dqakgsYpfx5gwIABAwYswIABAwYMGDBgwIABAxZgAQYMGDBgwA5/hz9gwAIswAIswAIswIBVH/Cy7XoJMGDAgAEDBgwYMGDAgAUYMGDAgAEDBuxscDYIsAALsAALsAADBgxYgAVYgAVYpcCKGuDg3a5+AsEsqCdqAAAAAElFTkSuQmCC";
+
+const DEMO_AFTER_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABaCAIAAACwpMoFAAAA6UlEQVR42u3csQmAMBCG0YwgDhAcIoW4nWNkFAuncBlLK5vUgnD34JvgXvnDlXZ1Ba44QQrgeakKFmDAAizAAizAAizAgJUXeDr2kAEGDBgwYMCAAQMGDBgwYMCAAQMGDBgwYMCAAQM2F5oLBViABViABViAAQMGrDzAfz0hqFvTEGDAgAEDBgwYMGDAgAELMGDAgAEDBgwYMGDAgAEDBmzwN/gDBizAAizAAizAAgxY+YDX89aHAQYMGDBgwIABAwYswAIMGDBgwIABA5Y1SYAFWIAFWIABC7AAC7AAC7AAA36BFTXAwXsAbIaTapVwEbkAAAAASUVORK5CYII=";
+
+export const BUILTIN_GALLERY_IMAGES: Readonly<Record<string, { readonly dataUrl: string; readonly width: number; readonly height: number }>> = {
+  "__builtin__/demo-before.png": { dataUrl: DEMO_BEFORE_PNG_DATA_URL, width: 160, height: 90 },
+  "__builtin__/demo-after.png": { dataUrl: DEMO_AFTER_PNG_DATA_URL, width: 160, height: 90 },
+};
+
+export const BUILTIN_GALLERY_FILES: Readonly<Record<string, string>> = {
+  "__builtin__/demo-snippet.ts": [
+    "// GenUI 内置示例源码片段",
+    "export interface StreamBudget {",
+    "  readonly fpsCap: number;",
+    "  readonly inkBloomHz: number;",
+    "}",
+    "",
+    "export const DEFAULT_BUDGET: StreamBudget = {",
+    "  fpsCap: 60,",
+    "  inkBloomHz: 30,",
+    "};",
+    "",
+    "export function frameIntervalMs(hz: number): number {",
+    "  return Math.max(8, Math.round(1000 / Math.max(1, hz)));",
+    "}",
+  ].join("\n"),
+};
 
 /** Runnable zh-CN demos that compile, evaluate, and render the exact target component for all 88 entries. */
 export const COMPONENT_DEMOS_ZH: Readonly<Record<ComponentName, string>> = {
@@ -213,7 +240,7 @@ export const COMPONENT_DEMOS_ZH: Readonly<Record<ComponentName, string>> = {
   ])
 ])`,
   Image: `Card("图片展示示例", [
-  Image("${TINY_SVG_DATA_URL}", alt: "内置矢量示意图")
+  Image("__builtin__/demo-after.png", alt: "内置矢量示意图")
 ])`,
   File: `Card("文件芯片示例", [
   File("paseo-plugin/client/genui/gallery.tsx", line: 1)
@@ -236,8 +263,8 @@ export const COMPONENT_DEMOS_ZH: Readonly<Record<ComponentName, string>> = {
 ])`,
   Gallery: `Card("多图画册示例", [
   Gallery([
-    {src: "${TINY_SVG_DATA_URL}", caption: "示例图 1"},
-    {src: "${TINY_SVG_DATA_URL}", caption: "示例图 2"}
+    {src: "__builtin__/demo-before.png", caption: "优化前布局示意"},
+    {src: "__builtin__/demo-after.png", caption: "优化后布局示意"}
   ], columns: 2)
 ])`,
   Map: `Card("交互地图示例", [
@@ -247,9 +274,9 @@ export const COMPONENT_DEMOS_ZH: Readonly<Record<ComponentName, string>> = {
   ], route: true)
 ])`,
   Hotspots: `Card("图片热点标注示例", [
-  Hotspots("${TINY_SVG_DATA_URL}", [
-    {x: 30, y: 50, title: "核心节点", text: "点击编号查看对应区域说明"},
-    {x: 70, y: 40, title: "状态条", text: "展示实时运行健康度"}
+  Hotspots("__builtin__/demo-after.png", [
+    {x: 27, y: 50, title: "核心节点", text: "点击编号查看对应区域说明"},
+    {x: 68, y: 36, title: "状态条", text: "展示实时运行健康度"}
   ])
 ])`,
   Table: `Table(
@@ -293,7 +320,7 @@ export const COMPONENT_DEMOS_ZH: Readonly<Record<ComponentName, string>> = {
   Code("const total = items.reduce((acc, n) => acc + n, 0);\\nconsole.log(total);", language: "typescript")
 ])`,
   Snippet: `Card("文件代码片段示例", [
-  Snippet("paseo-plugin/shared/genui/settings.ts", 1, 20)
+  Snippet("__builtin__/demo-snippet.ts", 1, 14)
 ])`,
   Diff: `Card("代码差异对比示例", [
   Diff("--- a/config.ts\\n+++ b/config.ts\\n@@ -1,3 +1,3 @@\\n-export const fps = 120;\\n+export const fps = 60;\\n export const smooth = true;")
@@ -474,7 +501,7 @@ Card("可编辑表格示例", [
   Findings: `Findings([
   {severity: "low", title: "示例审查发现", file: "client/genui/gallery.tsx", line: 1, detail: "支持展示代码位置、问题说明与修复建议。", fix: "保持按需懒加载与清晰错误态", status: "fixed"}
 ], title: "代码审查结果")`,
-  Coverage: `Coverage({total: {lines: {pct: 91.4}, branches: {pct: 84.2}, functions: {pct: 93.0}}})`,
+  Coverage: `Coverage({total: {lines: {covered: 914, total: 1000}, branches: {covered: 421, total: 500}, functions: {covered: 93, total: 100}}})`,
   Dependencies: `Dependencies([
   {name: "@getpaseo/plugin", current: "0.21.5", latest: "0.21.5"},
   {name: "zod", current: "4.6.7", latest: "4.6.7"}
@@ -532,8 +559,8 @@ Card("可编辑表格示例", [
 ])`,
   Compare: `Card("图像差异对比示例", [
   Compare([
-    {src: "${TINY_SVG_DATA_URL}", label: "优化前"},
-    {src: "${TINY_SVG_DATA_URL}", label: "优化后"}
+    {src: "__builtin__/demo-before.png", label: "优化前"},
+    {src: "__builtin__/demo-after.png", label: "优化后"}
   ])
 ])`,
   Transcript: `Transcript([
@@ -626,7 +653,7 @@ export const COMPONENT_DEMOS_EN: Readonly<Record<ComponentName, string>> = {
   ])
 ])`,
   Image: `Card("Image Preview", [
-  Image("${TINY_SVG_DATA_URL}", alt: "Embedded SVG sample")
+  Image("__builtin__/demo-after.png", alt: "Embedded SVG sample")
 ])`,
   File: `Card("Workspace File Chip", [
   File("paseo-plugin/client/genui/gallery.tsx", line: 1)
@@ -649,8 +676,8 @@ export const COMPONENT_DEMOS_EN: Readonly<Record<ComponentName, string>> = {
 ])`,
   Gallery: `Card("Image Gallery", [
   Gallery([
-    {src: "${TINY_SVG_DATA_URL}", caption: "Sample 1"},
-    {src: "${TINY_SVG_DATA_URL}", caption: "Sample 2"}
+    {src: "__builtin__/demo-before.png", caption: "Before layout"},
+    {src: "__builtin__/demo-after.png", caption: "After layout"}
   ], columns: 2)
 ])`,
   Map: `Card("Interactive Map", [
@@ -660,9 +687,9 @@ export const COMPONENT_DEMOS_EN: Readonly<Record<ComponentName, string>> = {
   ], route: true)
 ])`,
   Hotspots: `Card("Image Hotspots", [
-  Hotspots("${TINY_SVG_DATA_URL}", [
-    {x: 30, y: 50, title: "Core node", text: "Tap numbered pins for details"},
-    {x: 70, y: 40, title: "Status bar", text: "Displays live health"}
+  Hotspots("__builtin__/demo-after.png", [
+    {x: 27, y: 50, title: "Core node", text: "Tap numbered pins for details"},
+    {x: 68, y: 36, title: "Status bar", text: "Displays live health"}
   ])
 ])`,
   Table: `Table(
@@ -706,7 +733,7 @@ export const COMPONENT_DEMOS_EN: Readonly<Record<ComponentName, string>> = {
   Code("const total = items.reduce((acc, n) => acc + n, 0);\\nconsole.log(total);", language: "typescript")
 ])`,
   Snippet: `Card("File Snippet", [
-  Snippet("paseo-plugin/shared/genui/settings.ts", 1, 20)
+  Snippet("__builtin__/demo-snippet.ts", 1, 14)
 ])`,
   Diff: `Card("Unified Diff", [
   Diff("--- a/config.ts\\n+++ b/config.ts\\n@@ -1,3 +1,3 @@\\n-export const fps = 120;\\n+export const fps = 60;\\n export const smooth = true;")
@@ -887,7 +914,7 @@ Card("Editable Table", [
   Findings: `Findings([
   {severity: "low", title: "Sample review finding", file: "client/genui/gallery.tsx", line: 1, detail: "Shows file, line, explanation, and suggested fix.", fix: "Keep lazy gallery loading and explicit error states", status: "fixed"}
 ], title: "Review Findings")`,
-  Coverage: `Coverage({total: {lines: {pct: 91.4}, branches: {pct: 84.2}, functions: {pct: 93.0}}})`,
+  Coverage: `Coverage({total: {lines: {covered: 914, total: 1000}, branches: {covered: 421, total: 500}, functions: {covered: 93, total: 100}}})`,
   Dependencies: `Dependencies([
   {name: "@getpaseo/plugin", current: "0.21.5", latest: "0.21.5"},
   {name: "zod", current: "4.6.7", latest: "4.6.7"}
@@ -945,8 +972,8 @@ Card("Editable Table", [
 ])`,
   Compare: `Card("Visual Compare", [
   Compare([
-    {src: "${TINY_SVG_DATA_URL}", label: "Before"},
-    {src: "${TINY_SVG_DATA_URL}", label: "After"}
+    {src: "__builtin__/demo-before.png", label: "Before"},
+    {src: "__builtin__/demo-after.png", label: "After"}
   ])
 ])`,
   Transcript: `Transcript([

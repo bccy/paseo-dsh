@@ -31,6 +31,7 @@ import {
   type FoundImage,
   type Located,
 } from "../../shared/genui/rpc";
+import { BUILTIN_GALLERY_FILES, BUILTIN_GALLERY_IMAGES } from "./catalog-demos";
 import type { ImageUrl, TextFile } from "./runtime";
 
 export type FileScope = { readonly agentId: string } | "gallery";
@@ -192,12 +193,29 @@ export function useLoaders(scope: FileScope): Loaders {
   return useMemo(() => {
     const fileImage: Loaders["image"] =
       agentId === null
-        ? (path) => galleryImage({ path })
+        ? (path) => {
+            const builtin = BUILTIN_GALLERY_IMAGES[path];
+            if (builtin) {
+              return Promise.resolve({
+                ok: true as const,
+                dataUrl: builtin.dataUrl,
+                width: builtin.width,
+                height: builtin.height,
+              });
+            }
+            return galleryImage({ path });
+          }
         : (path) => loadImage({ agentId, path });
     return {
       data:
         agentId === null
-          ? (path, raw) => galleryData({ path, raw })
+          ? (path, raw) => {
+              const builtin = BUILTIN_GALLERY_FILES[path];
+              if (builtin !== undefined) {
+                return Promise.resolve({ ok: true as const, value: builtin });
+              }
+              return galleryData({ path, raw });
+            }
           : (path, raw) => loadData({ agentId, path, raw }),
       image: (src) => (/^https?:\/\//i.test(src) ? webImage({ url: src }) : fileImage(src)),
       audio:

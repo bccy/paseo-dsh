@@ -32,6 +32,7 @@ import type { GenUiLanguage, GenUiMessagePhase } from "../../shared/genui/segmen
 import { useAudioLoader, useImageLoader, useLoadedData, useTextLoader, type FileScope } from "./loaders";
 import { RenderNodes } from "./render";
 import {
+  clearQueue,
   queueOf,
   removeQueuedSnapshot,
   runExclusiveQueueSend,
@@ -513,10 +514,16 @@ export function LiveUi({
     [initial],
   );
 
-  // The gallery has no agent; its UIs share one local queue.
-  const queueAgent = agentId ?? "local";
+  // Ephemeral gallery/playground previews isolate their reply queue per instance and clean up on unmount.
+  const queueAgent = agentId ?? (ephemeral ? `local:${stateKey}` : "local");
   const queue = useReplyQueue(queueAgent);
   const queuePrefix = blockKey ?? stateKey;
+  useEffect(() => {
+    if (!ephemeral || agentId !== null) return;
+    return () => {
+      clearQueue(queueAgent);
+    };
+  }, [ephemeral, agentId, queueAgent]);
   const setQueued = useCallback(
     (id: string, text: string | null) => setQueuedFor(queueAgent, `${queuePrefix}:${id}`, text),
     [queueAgent, queuePrefix],
@@ -569,6 +576,8 @@ export function LiveUi({
       setQueued,
       queued: (id) => queue.find((item) => item.id === `${queuePrefix}:${id}`)?.text ?? null,
       superseded,
+      ephemeral,
+      locale,
       agentId,
       blockKey,
       theme,
@@ -595,6 +604,8 @@ export function LiveUi({
       queuePrefix,
       setQueued,
       superseded,
+      ephemeral,
+      locale,
       agentId,
       blockKey,
       theme,

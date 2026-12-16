@@ -1604,3 +1604,462 @@ test("P1-1: GenUiSettingsContent never loops on fresh useSettings objects, disab
 
   delete require.cache[settingsPath];
 });
+
+test("P1-1: Image, Gallery, Hotspots, Compare, Snippet, and Coverage demos resolve built-in gallery assets & parsers cleanly", async () => {
+  const {
+    BUILTIN_GALLERY_FILES,
+    BUILTIN_GALLERY_IMAGES,
+  } = require("../client/genui/catalog-demos.ts");
+  const { buildComponentStarterSpec } = require("../client/genui/console-tab-copy.ts");
+  const { readCoverage } = require("../shared/genui/core/coverage.ts");
+  const { imageRef } = require("../shared/genui/logic/references-model.ts");
+
+  // Built-in PNG assets are distinct valid PNG data URLs, and snippet file is non-empty.
+  const beforeImg = BUILTIN_GALLERY_IMAGES["__builtin__/demo-before.png"];
+  const afterImg = BUILTIN_GALLERY_IMAGES["__builtin__/demo-after.png"];
+  assert.ok(beforeImg?.dataUrl.startsWith("data:image/png;base64,"));
+  assert.ok(afterImg?.dataUrl.startsWith("data:image/png;base64,"));
+  assert.notEqual(beforeImg.dataUrl, afterImg.dataUrl);
+  assert.ok(BUILTIN_GALLERY_FILES["__builtin__/demo-snippet.ts"]?.includes("DEFAULT_BUDGET"));
+
+  function findNodes(roots, type, out = []) {
+    for (const node of roots) {
+      if (!node || typeof node !== "object") continue;
+      if (node.kind === "node" && node.type === type) out.push(node);
+      if (node.props && typeof node.props === "object") {
+        for (const val of Object.values(node.props)) {
+          if (Array.isArray(val)) findNodes(val, type, out);
+          else if (val && typeof val === "object" && val.kind === "node") findNodes([val], type, out);
+        }
+      }
+    }
+    return out;
+  }
+
+  for (const locale of ["zh-CN", "en"]) {
+    // Image / Gallery / Hotspots / Compare all use valid loadable built-in gallery paths (no raw data: rejected by imageRef).
+    for (const compName of ["Image", "Gallery", "Hotspots", "Compare"]) {
+      const spec = buildComponentStarterSpec(compName, locale);
+      const compiled = compile(spec);
+      assert.ok(compiled.program);
+      const evaluated = evaluate(compiled.program, initialState(compiled.program));
+      assert.equal(evaluated.diagnostics.filter((d) => d.severity === "error").length, 0);
+      const targets = findNodes(evaluated.roots, compName);
+      assert.ok(targets.length > 0, `expected ${compName} node in ${locale}`);
+      const p = targets[0].props;
+      if (compName === "Image") {
+        const ref = imageRef(String(p.src ?? ""));
+        assert.equal(ref.kind, "load");
+        assert.ok(BUILTIN_GALLERY_IMAGES[ref.src], `missing builtin image ${ref.src}`);
+      } else if (compName === "Hotspots") {
+        const ref = imageRef(String(p.image ?? ""));
+        assert.equal(ref.kind, "load");
+        assert.ok(BUILTIN_GALLERY_IMAGES[ref.src], `missing builtin image ${ref.src}`);
+      } else if (compName === "Gallery" || compName === "Compare") {
+        const srcs = (Array.isArray(p.images) ? p.images : []).map((it) =>
+          typeof it === "string" ? it : String(it?.src ?? ""),
+        );
+        assert.ok(srcs.length >= 2);
+        for (const src of srcs) {
+          const ref = imageRef(src);
+          assert.equal(ref.kind, "load");
+          assert.ok(BUILTIN_GALLERY_IMAGES[ref.src], `missing builtin image ${ref.src}`);
+        }
+        if (compName === "Compare") {
+          assert.notEqual(srcs[0], srcs[1], "Compare demo must compare two distinct images");
+        }
+      }
+    }
+
+    // Snippet loads built-in demo file into props.code cleanly.
+    const snippetCompiled = compile(buildComponentStarterSpec("Snippet", locale));
+    assert.ok(snippetCompiled.program);
+    const reqs = collectLoads(snippetCompiled.program);
+    assert.equal(reqs.length, 1);
+    assert.equal(reqs[0].path, "__builtin__/demo-snippet.ts");
+    const dataMap = new Map([
+      [dataKey(reqs[0]), { ok: true, value: BUILTIN_GALLERY_FILES[reqs[0].path] }],
+    ]);
+    const snippetEval = evaluate(snippetCompiled.program, initialState(snippetCompiled.program), dataMap);
+    assert.equal(snippetEval.diagnostics.filter((d) => d.severity === "error").length, 0);
+    const snippetNodes = findNodes(snippetEval.roots, "Snippet");
+    assert.ok(snippetNodes.length === 1);
+    assert.ok(String(snippetNodes[0].props.code ?? "").includes("DEFAULT_BUDGET"));
+
+    // Coverage passes readCoverage() parser cleanly with valid totals.
+    const covCompiled = compile(buildComponentStarterSpec("Coverage", locale));
+    assert.ok(covCompiled.program);
+    const covEval = evaluate(covCompiled.program, initialState(covCompiled.program));
+    const covNodes = findNodes(covEval.roots, "Coverage");
+    assert.equal(covNodes.length, 1);
+    const parsedCov = readCoverage(covNodes[0].props.report);
+    assert.equal(parsedCov.ok, true, `${locale} Coverage demo failed readCoverage: ${parsedCov.ok ? "" : parsedCov.error}`);
+    assert.equal(parsedCov.report.total.lines?.covered, 914);
+    assert.equal(parsedCov.report.total.lines?.total, 1000);
+  }
+
+  // useLoaders("gallery") resolves built-in assets locally without RPC; agent scope NEVER falls back to gallery builtins.
+  const rt = createMiniReactRuntime();
+  const originalLoad = Module._load;
+  const loadersPath = require.resolve("../client/genui/loaders.ts");
+  delete require.cache[loadersPath];
+  const rpcCalls = [];
+  Module._load = function load(id, parent, isMain) {
+    if (id === "react") return { default: rt.react, ...rt.react };
+    if (id === "@getpaseo/plugin/client") {
+      return {
+        useRpc: (contract) => async (payload) => {
+          rpcCalls.push({ name: contract?.name ?? "rpc", payload });
+          return { ok: false, error: "rpc-not-expected" };
+        },
+      };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+  let useLoaders;
+  try {
+    ({ useLoaders } = require(loadersPath));
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  let galleryLoaders = null;
+  let agentLoaders = null;
+  function Probe({ scope, onValue }) {
+    onValue(useLoaders(scope));
+    return null;
+  }
+  rt.render("gallery-loaders", { type: Probe, props: { scope: "gallery", onValue: (v) => (galleryLoaders = v) } });
+  rt.render("agent-loaders", { type: Probe, props: { scope: { agentId: "a1" }, onValue: (v) => (agentLoaders = v) } });
+
+  const imgRes = await galleryLoaders.image("__builtin__/demo-before.png");
+  assert.equal(imgRes.ok, true);
+  assert.ok(imgRes.dataUrl.startsWith("data:image/png;base64,"));
+  const fileRes = await galleryLoaders.data("__builtin__/demo-snippet.ts", true);
+  assert.equal(fileRes.ok, true);
+  assert.ok(String(fileRes.value).includes("DEFAULT_BUDGET"));
+  assert.equal(rpcCalls.length, 0, "gallery built-in assets must resolve without calling RPC");
+
+  const agentImgRes = await agentLoaders.image("__builtin__/demo-before.png");
+  assert.equal(agentImgRes.ok, false);
+  assert.equal(rpcCalls.length, 1, "agent scope must stay confined to loadImage RPC");
+
+  delete require.cache[loadersPath];
+});
+
+test("P1-2: usePersistedState isolates ephemeral previews from shared storage and registerQueuePills ignores local:* queues", () => {
+  const rt = createMiniReactRuntime();
+  const originalLoad = Module._load;
+  const runtimePath = require.resolve("../client/genui/runtime.ts");
+  const queuePillPath = require.resolve("../client/genui/queue-pill.tsx");
+  const replyQueuePath = require.resolve("../client/genui/reply-queue.ts");
+  delete require.cache[runtimePath];
+  delete require.cache[queuePillPath];
+  delete require.cache[replyQueuePath];
+
+  const storage = new Map();
+  let currentRuntime = null;
+  Module._load = function load(id, parent, isMain) {
+    if (id === "react") {
+      return {
+        default: rt.react,
+        ...rt.react,
+        createContext: (def) => ({ _default: def }),
+        useContext: () => currentRuntime,
+      };
+    }
+    if (id === "react/jsx-runtime") {
+      return { jsx: (t, p) => ({ type: t, props: p ?? {} }), jsxs: (t, p) => ({ type: t, props: p ?? {} }), Fragment: "Fragment" };
+    }
+    if (id === "react-native") {
+      return { Pressable: "Pressable", StyleSheet: { hairlineWidth: 1 }, Text: "Text", View: "View" };
+    }
+    if (id === "@getpaseo/plugin/client/ui") {
+      return { Icon: "Icon", useToast: () => ({ show() {}, error() {} }) };
+    }
+    if (id === "./web") {
+      return {
+        readStorage: (k) => (storage.has(k) ? storage.get(k) : null),
+        writeStorage: (k, v) => storage.set(k, v),
+      };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let usePersistedState;
+  let registerQueuePills;
+  let replyQueue;
+  try {
+    ({ usePersistedState } = require(runtimePath));
+    ({ registerQueuePills } = require(queuePillPath));
+    replyQueue = require(replyQueuePath);
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  let latest = null;
+  function TabsProbe() {
+    const [tab, setTab] = usePersistedState("tabs:demo", 0, (v) => (typeof v === "number" ? v : null));
+    latest = { tab, setTab };
+    return null;
+  }
+
+  // Pre-seed shared mem storage as if another non-ephemeral block wrote tab=2.
+  storage.set("genui:mem:tabs:demo", "2");
+
+  // 1. Ephemeral Gallery/Playground preview MUST ignore shared storage and never write back to it.
+  currentRuntime = { blockKey: null, ephemeral: true };
+  rt.render("ephemeral-a", { type: TabsProbe, props: {} });
+  assert.equal(latest.tab, 0, "ephemeral preview must start at initial value 0");
+  latest.setTab(1);
+  rt.render("ephemeral-a", { type: TabsProbe, props: {} });
+  assert.equal(latest.tab, 1);
+  assert.equal(storage.get("genui:mem:tabs:demo"), "2", "ephemeral state update must not mutate shared storage");
+
+  // Remounting under a new instance key (simulating template switch or Reset) starts cleanly at 0.
+  rt.render("ephemeral-b", { type: TabsProbe, props: {} });
+  assert.equal(latest.tab, 0, "remounted ephemeral preview must reset to initial value 0");
+
+  // 2. Non-ephemeral chat card still reads and persists normally.
+  currentRuntime = { blockKey: null, ephemeral: false };
+  rt.render("persistent-a", { type: TabsProbe, props: {} });
+  assert.equal(latest.tab, 2);
+  latest.setTab(3);
+  assert.equal(storage.get("genui:mem:tabs:demo"), "3");
+
+  // 3. registerQueuePills skips "local" and "local:*" isolated ephemeral queues.
+  const addedPills = [];
+  const dispose = registerQueuePills({
+    paseo: { agents: { ref: () => ({ workspaceId: "ws1", refresh: async () => {}, send: async () => {} }) } },
+    addComposerPill(cfg) {
+      addedPills.push(cfg);
+      return { update() {}, remove() {} };
+    },
+  });
+  replyQueue.setQueued("local", "x", "demo");
+  replyQueue.setQueued("local:paseo.genui.playground:calc:0", "y", "demo-2");
+  assert.equal(addedPills.length, 0, "local:* queues must never register host composer pills");
+  replyQueue.clearQueue("local");
+  replyQueue.clearQueue("local:paseo.genui.playground:calc:0");
+  dispose();
+
+  delete require.cache[runtimePath];
+  delete require.cache[queuePillPath];
+  delete require.cache[replyQueuePath];
+});
+
+test("P1-3: zh-CN runtime renders localized Chinese controls across interactive preview components", () => {
+  const originalLoad = Module._load;
+  const targets = [
+    "../client/genui/components/content.tsx",
+    "../client/genui/components/widgets.tsx",
+    "../client/genui/components/inputs.tsx",
+    "../client/genui/components/dev.tsx",
+    "../client/genui/components/project.tsx",
+    "../client/genui/components/feedback.tsx",
+  ].map((p) => require.resolve(p));
+  for (const p of targets) delete require.cache[p];
+
+  const theme = {
+    colors: {
+      surface0: "#101011",
+      surface1: "#1c1c1f",
+      surface2: "#26262a",
+      border: "#2e2e33",
+      foreground: "#fafafa",
+      foregroundMuted: "#a1a1aa",
+      accent: "#8ba4ff",
+      accentForeground: "#101011",
+      statusSuccess: "#6cb17b",
+      statusWarning: "#d8b47b",
+      statusDanger: "#d8847b",
+    },
+  };
+
+  const zhRuntime = {
+    setValue() {},
+    async run() {},
+    openFile: null,
+    loadImage: null,
+    readText: null,
+    loadAudio: null,
+    playAudio: null,
+    answer: null,
+    dismiss() {},
+    queue: [],
+    setQueued() {},
+    queued: () => null,
+    superseded: false,
+    ephemeral: true,
+    locale: "zh-CN",
+    agentId: null,
+    blockKey: null,
+    theme,
+    compact: true,
+    platform: "ios",
+  };
+
+  const fakeReact = {
+    createContext: (d) => ({ _default: d }),
+    useContext: () => "",
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: () => {},
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useRef: (v) => ({ current: v }),
+    createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children } }),
+    Fragment: "Fragment",
+  };
+
+  Module._load = function load(id, parent, isMain) {
+    if (id === "react") return { default: fakeReact, ...fakeReact };
+    if (id === "react/jsx-runtime") {
+      return { jsx: (t, p) => ({ type: t, props: p ?? {} }), jsxs: (t, p) => ({ type: t, props: p ?? {} }), Fragment: "Fragment" };
+    }
+    if (id === "react-native") {
+      return {
+        Image: "Image",
+        Platform: { OS: "ios" },
+        Pressable: "Pressable",
+        ScrollView: "ScrollView",
+        StyleSheet: { hairlineWidth: 1, create: (s) => s },
+        Text: "Text",
+        View: "View",
+      };
+    }
+    if (id === "@getpaseo/plugin/client/ui") {
+      return {
+        CheckBox: "CheckBox",
+        ExternalLink: "ExternalLink",
+        Icon: "Icon",
+        Modal: Object.assign("Modal", { Content: "ModalContent" }),
+        ScrollView: "ScrollView",
+        TextInput: "TextInput",
+        copyText: async () => {},
+        useToast: () => ({ show() {}, error() {} }),
+      };
+    }
+    if (id === "@getpaseo/plugin/client") {
+      return { useRpc: () => async () => ({ ok: false, message: "noop" }) };
+    }
+    if (id === "../../use-locale") {
+      return { useCurrentLocale: () => "zh-CN" };
+    }
+    if (id === "../../use-app-active") {
+      return { useAppActive: () => false };
+    }
+    if (id === "../runtime") {
+      return {
+        NodeKeyContext: { _default: "" },
+        CardDepthContext: { _default: 0 },
+        InTableContext: { _default: false },
+        useUiRuntime: () => zhRuntime,
+        usePersistedState: (_id, init) => [init, () => {}],
+        propsKey: (v) => String(JSON.stringify(v)?.length ?? 0),
+        toneColor: () => "#fafafa",
+        toneMutedColor: () => "#a1a1aa",
+      };
+    }
+    if (id === "../node-renderer") {
+      return { ErrorLine: ({ message }) => ({ type: "ErrorLine", props: { children: message } }), RenderNodes: () => null };
+    }
+    if (id === "../markdown") {
+      return {
+        InlineMarkdown: ({ text }) => ({ type: "InlineMarkdown", props: { children: text } }),
+        MarkdownText: ({ text }) => ({ type: "MarkdownText", props: { children: text } }),
+      };
+    }
+    if (id === "../lightbox") {
+      return { ImageLightbox: () => null };
+    }
+    if (id === "../project-rpc") {
+      return { useProjectRpc: () => ({}) };
+    }
+    if (id === "./data") {
+      return { Diff: () => null };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let Draft;
+  let Timer;
+  let Flashcards;
+  let Walkthrough;
+  let Plan;
+  let Decision;
+  let Estimate;
+  let ListEditor;
+  let Logs;
+  let Findings;
+  let Acceptance;
+  let Other;
+  try {
+    ({ Draft } = require(targets[0]));
+    ({ Timer, Flashcards, Walkthrough, Plan, Decision, Estimate } = require(targets[1]));
+    ({ ListEditor } = require(targets[2]));
+    ({ Logs, Findings } = require(targets[3]));
+    ({ Acceptance } = require(targets[4]));
+    ({ Other } = require(targets[5]));
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  function expandText(node, out = []) {
+    if (node == null || typeof node === "boolean") return out;
+    if (typeof node === "string" || typeof node === "number") {
+      out.push(String(node));
+      return out;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) expandText(item, out);
+      return out;
+    }
+    if (typeof node === "object") {
+      if (typeof node.type === "function") {
+        expandText(node.type(node.props ?? {}), out);
+        return out;
+      }
+      if (node.props?.placeholder) out.push(String(node.props.placeholder));
+      if (node.props?.children !== undefined) expandText(node.props.children, out);
+    }
+    return out;
+  }
+
+  const draftText = expandText(Draft({ props: { markdown: "你好" } })).join(" | ");
+  assert.ok(draftText.includes("草稿") && draftText.includes("编辑") && draftText.includes("源码") && draftText.includes("复制"), draftText);
+
+  const timerText = expandText(Timer({ props: { seconds: 60 } })).join(" | ");
+  assert.ok(timerText.includes("开始") && timerText.includes("重置") && !timerText.includes("Start") && !timerText.includes("Reset"), timerText);
+
+  const flashText = expandText(Flashcards({ props: { cards: [{ front: "问", back: "答" }] } })).join(" | ");
+  assert.ok(flashText.includes("正面") && flashText.includes("上一张") && flashText.includes("下一张") && !flashText.includes("tap to flip"), flashText);
+
+  const walkText = expandText(Walkthrough({ props: { steps: [{ title: "第一步", body: "说明" }, { title: "第二步", body: "完成" }] } })).join(" | ");
+  assert.ok(walkText.includes("上一步") && walkText.includes("下一步") && !walkText.includes("Back") && !walkText.includes("Next"), walkText);
+
+  const listEditorText = expandText(ListEditor({ props: { value: { kind: "binding", name: "$tags", value: ["A"] } } })).join(" | ");
+  assert.ok(listEditorText.includes("添加") && listEditorText.includes("添加条目…") && !listEditorText.includes("Add item"), listEditorText);
+
+  const decisionText = expandText(Decision({ props: { options: [{ name: "方案A", scores: [5] }], criteria: ["体验"] } })).join(" | ");
+  assert.ok(decisionText.includes("维度权重") && decisionText.includes("选择「方案A」") && !decisionText.includes("Criteria weights") && !decisionText.includes("Go with"), decisionText);
+
+  const planText = expandText(Plan({ props: { steps: [{ title: "实施", estimate: "2h" }] } })).join(" | ");
+  assert.ok(planText.includes("预计总耗时") && planText.includes("确认计划") && !planText.includes("Approve plan") && !planText.includes("Estimated total"), planText);
+
+  const estText = expandText(Estimate({ props: { tasks: [{ title: "开发", low: 1, likely: 2, high: 4 }], unit: "d" } })).join(" | ");
+  assert.ok(estText.includes("P50（预期）") && estText.includes("P90（稳妥）"), estText);
+
+  const logsText = expandText(Logs({ props: { output: "INFO ok\nERROR fail", exit: 0 } })).join(" | ");
+  assert.ok(logsText.includes("全部") && logsText.includes("错误") && logsText.includes("警告") && logsText.includes("信息") && logsText.includes("筛选日志…"), logsText);
+
+  const findingsText = expandText(Findings({ props: { items: [{ severity: "high", title: "漏洞1" }, { severity: "low", title: "漏洞2" }] } })).join(" | ");
+  assert.ok(findingsText.includes("全部修复") && findingsText.includes("修复此项") && !findingsText.includes("Fix all") && !findingsText.includes("Fix this"), findingsText);
+
+  const accText = expandText(Acceptance({ props: { criteria: [{ name: "检查1", status: "passed" }, { name: "检查2", status: "passed" }] } })).join(" | ");
+  assert.ok(accText.includes("已完成：全部 2 项验收标准已验证") && accText.includes("已通过") && !accText.includes("Done:"), accText);
+
+  const otherText = expandText(Other({ props: {} })).join(" | ");
+  assert.ok(otherText.includes("其他…") && !otherText.includes("Other…"), otherText);
+
+  for (const p of targets) delete require.cache[p];
+});

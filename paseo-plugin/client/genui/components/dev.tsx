@@ -48,8 +48,18 @@ import { propsKey, toneColor, usePersistedState, useUiRuntime } from "../runtime
 import { GENUI_CODE_FONT_SIZE, GENUI_CODE_LINE_HEIGHT, GENUI_INNER_RADIUS, genUiBadgeStyle } from "../theme";
 import { useItemFeedback } from "./feedback";
 
+const LOG_LEVEL_ZH: Readonly<Partial<Record<LogLevel | "all", string>>> = {
+  all: "全部",
+  error: "错误",
+  warn: "警告",
+  info: "信息",
+  debug: "调试",
+  fatal: "致命",
+};
+
 export function Logs({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const parsed = useMemo(() => readLogs(props.output), [props.output]);
   const command = optionalText(props.command);
   const exit = finiteNumber(props.exit);
@@ -100,7 +110,7 @@ export function Logs({ props }: { props: Props }) {
             </Text>
           ) : (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              {output.lines.length} lines
+              {isZh ? `共 ${output.lines.length} 行` : `${output.lines.length} lines`}
             </Text>
           )}
           {exit !== null ? (
@@ -111,7 +121,7 @@ export function Logs({ props }: { props: Props }) {
                 fontWeight: "600",
               }}
             >
-              exit {exit}
+              {isZh ? `退出码 ${exit}` : `exit ${exit}`}
             </Text>
           ) : null}
         </View>
@@ -133,7 +143,7 @@ export function Logs({ props }: { props: Props }) {
                   fontSize: 11,
                 }}
               >
-                {lvl}
+                {isZh ? (LOG_LEVEL_ZH[lvl] ?? lvl) : lvl}
               </Text>
             </Pressable>
           ))}
@@ -143,7 +153,7 @@ export function Logs({ props }: { props: Props }) {
         <TextInput
           value={query}
           onChangeText={setQuery}
-          placeholder="Filter logs…"
+          placeholder={isZh ? "筛选日志…" : "Filter logs…"}
           placeholderTextColor={theme.colors.foregroundMuted}
           style={{
             color: theme.colors.foreground,
@@ -248,20 +258,20 @@ export function StackTrace({ props }: { props: Props }) {
   );
 }
 
-function findingStatusMeta(status: FindingStatus): { label: string; tone: Tone } {
+function findingStatusMeta(status: FindingStatus, isZh: boolean): { label: string; tone: Tone } {
   switch (status) {
     case "fixed":
-      return { label: "已修复", tone: "good" };
+      return { label: isZh ? "已修复" : "Fixed", tone: "good" };
     case "confirmed":
-      return { label: "已确认", tone: "good" };
+      return { label: isZh ? "已确认" : "Confirmed", tone: "good" };
     case "deferred":
-      return { label: "已延期", tone: "info" };
+      return { label: isZh ? "已延期" : "Deferred", tone: "info" };
     case "rejected":
-      return { label: "已驳回", tone: "neutral" };
+      return { label: isZh ? "已驳回" : "Rejected", tone: "neutral" };
     case "wontfix":
-      return { label: "不修复", tone: "neutral" };
+      return { label: isZh ? "不修复" : "Won't fix", tone: "neutral" };
     default:
-      return { label: "待修复", tone: "warn" };
+      return { label: isZh ? "待修复" : "Open", tone: "warn" };
   }
 }
 
@@ -285,7 +295,8 @@ function FindingStatusBadge({ label, tone }: { label: string; tone: Tone }) {
 }
 
 export function Findings({ props }: { props: Props }) {
-  const { theme, run, openFile } = useUiRuntime();
+  const { theme, run, openFile, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const toast = useToast();
   const parsed = useMemo(() => readFindings(props.items), [props.items]);
   const title = optionalText(props.title);
@@ -330,7 +341,9 @@ export function Findings({ props }: { props: Props }) {
               }}
             >
               <Text style={{ color: theme.colors.accentForeground, fontSize: 11.5, fontWeight: "600" }}>
-                {open.length < report.findings.length ? `Fix all ${open.length} open` : "Fix all"}
+                {isZh
+                  ? (open.length < report.findings.length ? `修复全部 ${open.length} 项待处理` : "全部修复")
+                  : (open.length < report.findings.length ? `Fix all ${open.length} open` : "Fix all")}
               </Text>
             </Pressable>
           ) : null}
@@ -340,10 +353,10 @@ export function Findings({ props }: { props: Props }) {
             {verdict ? <FindingStatusBadge label={verdict.text} tone={verdict.tone} /> : null}
             {!verdict
               ? counts.map((entry) => {
-                  const meta = findingStatusMeta(entry.status);
+                  const meta = findingStatusMeta(entry.status, isZh);
                   const badgeLabel =
                     entry.status === "fixed" && !report.review
-                      ? `${entry.count} fixed`
+                      ? (isZh ? `已修复 ${entry.count} 项` : `${entry.count} fixed`)
                       : entry.text;
                   return <FindingStatusBadge key={entry.status} label={badgeLabel} tone={meta.tone} />;
                 })
@@ -371,7 +384,7 @@ export function Findings({ props }: { props: Props }) {
           : actionable
             ? toneColor(theme, sevTone)
             : theme.colors.border;
-        const statusMeta = lifecycle || item.status !== null ? findingStatusMeta(item.status ?? "open") : null;
+        const statusMeta = lifecycle || item.status !== null ? findingStatusMeta(item.status ?? "open", isZh) : null;
         const codeFixText =
           item.fix?.kind === "patch"
             ? item.fix.patch
@@ -385,10 +398,10 @@ export function Findings({ props }: { props: Props }) {
               ? item.fixNote
               : null;
         const fixHeading = isFixed
-          ? "已修复"
+          ? (isZh ? "已修复" : "Fixed")
           : item.fix?.kind === "patch"
-            ? "修复补丁"
-            : "建议修复";
+            ? (isZh ? "修复补丁" : "Patch")
+            : (isZh ? "建议修复" : "Suggested fix");
         return (
           <View
             key={idx}
@@ -493,13 +506,13 @@ export function Findings({ props }: { props: Props }) {
                     hitSlop={6}
                     onPress={() => {
                       void copyToClipboard(codeFixText).then(
-                        () => toast.show("Copied", { variant: "success" }),
-                        () => toast.error("Could not copy"),
+                        () => toast.show(isZh ? "已复制" : "Copied", { variant: "success" }),
+                        () => toast.error(isZh ? "复制失败" : "Could not copy"),
                       );
                     }}
                   >
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
-                      复制
+                      {isZh ? "复制" : "Copy"}
                     </Text>
                   </Pressable>
                 </View>
@@ -587,7 +600,7 @@ export function Findings({ props }: { props: Props }) {
                   }}
                 >
                   <Text style={{ color: theme.colors.foreground, fontSize: 11.5, fontWeight: "500" }}>
-                    Fix this
+                    {isZh ? "修复此项" : "Fix this"}
                   </Text>
                 </Pressable>
               ) : undefined,
@@ -599,8 +612,20 @@ export function Findings({ props }: { props: Props }) {
   );
 }
 
+const COVERAGE_UNIT_ZH: Readonly<Record<string, string>> = {
+  line: "行",
+  lines: "行",
+  statement: "语句",
+  statements: "语句",
+  branch: "分支",
+  branches: "分支",
+  function: "函数",
+  functions: "函数",
+};
+
 export function Coverage({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const parsed = useMemo(() => readCoverage(props.report), [props.report]);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
   const { report } = parsed;
@@ -612,7 +637,7 @@ export function Coverage({ props }: { props: Props }) {
       {totalPct !== null ? (
         <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
           <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-            Total {report.unit} coverage
+            {isZh ? `总${COVERAGE_UNIT_ZH[report.unit] ?? report.unit}覆盖率` : `Total ${report.unit} coverage`}
           </Text>
           <Text
             style={{
@@ -657,7 +682,7 @@ export function Coverage({ props }: { props: Props }) {
               </View>
               {file.uncovered && file.uncovered.length > 0 ? (
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: "monospace" }}>
-                  Uncovered lines: {file.uncovered.slice(0, 6).map(rangeLabel).join(", ")}
+                  {isZh ? "未覆盖行：" : "Uncovered lines: "}{file.uncovered.slice(0, 6).map(rangeLabel).join(", ")}
                 </Text>
               ) : null}
             </View>
@@ -669,7 +694,8 @@ export function Coverage({ props }: { props: Props }) {
 }
 
 export function Dependencies({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const parsed = useMemo(() => readDependencies(props.report), [props.report]);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
   const { report } = parsed;
@@ -680,7 +706,7 @@ export function Dependencies({ props }: { props: Props }) {
       {report.vulnerable.length > 0 ? (
         <View style={{ gap: 6 }}>
           <Text style={{ color: theme.colors.statusDanger, fontSize: 12.5, fontWeight: "600" }}>
-            Vulnerabilities ({report.vulnerable.length})
+            {isZh ? `安全漏洞（${report.vulnerable.length}）` : `Vulnerabilities (${report.vulnerable.length})`}
           </Text>
           {report.vulnerable.map((v, idx) => (
             <View
@@ -1145,7 +1171,8 @@ export function Tests({ props }: { props: Props }) {
 }
 
 export function Json({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const toast = useToast();
   const root = props.value ?? null;
   const label = optionalText(props.label);
@@ -1188,8 +1215,8 @@ export function Json({ props }: { props: Props }) {
         <Pressable
           onPress={() => {
             void copyToClipboard(formatJsonCopy(root)).then(
-              () => toast.show("Copied JSON", { variant: "success" }),
-              () => toast.error("Could not copy"),
+              () => toast.show(isZh ? "已复制 JSON" : "Copied JSON", { variant: "success" }),
+              () => toast.error(isZh ? "复制失败" : "Could not copy"),
             );
           }}
         >

@@ -109,7 +109,8 @@ function ItemFeedback({
   onDraftChange(next: Draft | null): void;
   onChange(note: ItemNote): void;
 }) {
-  const { theme, answer, superseded } = useUiRuntime();
+  const { theme, answer, superseded, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const open = !answer && !superseded;
   const edited = note.edits !== undefined && Object.keys(original).some((field) => (note.edits?.[field] ?? original[field]) !== original[field]);
 
@@ -118,7 +119,7 @@ function ItemFeedback({
       <Editor
         fields={{ comment: draft.text }}
         multiline
-        placeholder="Comment"
+        placeholder={isZh ? "添加批注" : "Comment"}
         onChange={(next) => onDraftChange({ mode: "comment", text: next.comment ?? "" })}
         onCancel={() => onDraftChange(null)}
         onSave={() => {
@@ -157,7 +158,7 @@ function ItemFeedback({
             <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{note.comment}</Text>
           </Pressable>
           {open ? (
-            <Pressable accessibilityRole="button" accessibilityLabel="Remove comment" onPress={() => onChange({ ...note, comment: undefined })}>
+            <Pressable accessibilityRole="button" accessibilityLabel={isZh ? "删除批注" : "Remove comment"} onPress={() => onChange({ ...note, comment: undefined })}>
               <Icon name="Trash2" size={12} color={theme.colors.foregroundMuted} />
             </Pressable>
           ) : null}
@@ -166,17 +167,17 @@ function ItemFeedback({
       {open ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
           {leading}
-          {comments && !note.comment ? <QuietAction icon="MessageSquare" label="Comment" onPress={startComment} /> : null}
+          {comments && !note.comment ? <QuietAction icon="MessageSquare" label={isZh ? "批注" : "Comment"} onPress={startComment} /> : null}
           {editable ? (
             <QuietAction
               icon="Edit"
-              label="Edit"
+              label={isZh ? "编辑" : "Edit"}
               onPress={() => {
                 onDraftChange({ mode: "edit", edits: { ...original, ...(note.edits ?? {}) } });
               }}
             />
           ) : null}
-          {editable && edited ? <QuietAction label="Undo edit" onPress={() => onChange({ ...note, edits: undefined })} /> : null}
+          {editable && edited ? <QuietAction label={isZh ? "撤销修改" : "Undo edit"} onPress={() => onChange({ ...note, edits: undefined })} /> : null}
         </View>
       ) : (
         leading
@@ -211,7 +212,8 @@ function Editor({
   onSave(): void;
   onCancel(): void;
 }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const many = Object.keys(fields).length > 1;
   return (
     <View style={{ gap: 6 }}>
@@ -238,8 +240,8 @@ function Editor({
         />
       ))}
       <View style={{ flexDirection: "row", gap: 8 }}>
-        <SmallButton label="Save" primary onPress={onSave} />
-        <SmallButton label="Cancel" onPress={onCancel} />
+        <SmallButton label={isZh ? "保存" : "Save"} primary onPress={onSave} />
+        <SmallButton label={isZh ? "取消" : "Cancel"} onPress={onCancel} />
       </View>
     </View>
   );
@@ -269,9 +271,10 @@ function SmallButton({ label, primary = false, onPress }: { label: string; prima
 
 /** "Other…": free-form feedback the agent did not offer a button for. */
 export function Other({ props }: { props: Props }) {
-  const { theme, run, setQueued, queued: queuedText, answer, superseded } = useUiRuntime();
-  const label = optionalText(props.label) ?? "Other…";
-  const placeholder = optionalText(props.placeholder) ?? "Tell the agent something else";
+  const { theme, run, setQueued, queued: queuedText, answer, superseded, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
+  const label = optionalText(props.label) ?? (isZh ? "其他…" : "Other…");
+  const placeholder = optionalText(props.placeholder) ?? (isZh ? "输入补充说明…" : "Tell the agent something else");
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const id = `other:${label}`;
@@ -288,13 +291,13 @@ export function Other({ props }: { props: Props }) {
         </View>
         <Text style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1 }}>{queued}</Text>
         <QuietAction
-          label="Edit"
+          label={isZh ? "编辑" : "Edit"}
           onPress={() => {
             setDraft(queued);
             setOpen(true);
           }}
         />
-        <QuietAction label="Remove" onPress={() => setQueued(id, null)} />
+        <QuietAction label={isZh ? "移除" : "Remove"} onPress={() => setQueued(id, null)} />
       </View>
     );
   }
@@ -343,7 +346,7 @@ export function Other({ props }: { props: Props }) {
       />
       <View style={{ flexDirection: "row", gap: 8 }}>
         <SmallButton
-          label="Send"
+          label={isZh ? "发送" : "Send"}
           primary
           onPress={() => {
             if (text === "") return;
@@ -353,13 +356,13 @@ export function Other({ props }: { props: Props }) {
           }}
         />
         <SmallButton
-          label="Add to reply"
+          label={isZh ? "加入回复" : "Add to reply"}
           onPress={() => {
             setQueued(id, text === "" ? null : text);
             setOpen(false);
           }}
         />
-        <SmallButton label="Cancel" onPress={() => setOpen(false)} />
+        <SmallButton label={isZh ? "取消" : "Cancel"} onPress={() => setOpen(false)} />
       </View>
     </View>
   );

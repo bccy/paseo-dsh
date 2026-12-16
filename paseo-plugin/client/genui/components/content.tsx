@@ -69,7 +69,8 @@ export function Draft({ props }: { props: Props }) {
 }
 
 function DraftBody({ scope, original, title }: { scope: string; original: string; title: string | null }) {
-  const { theme, compact, answer, superseded, queued, setQueued } = useUiRuntime();
+  const { theme, compact, answer, superseded, queued, setQueued, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const toast = useToast();
   const [mode, setMode] = useState<"view" | "source" | "edit">("view");
   const [saved, setSaved] = usePersistedState<SavedDraftEdit | null>(scope, null, acceptDraftEdit);
@@ -129,15 +130,15 @@ function DraftBody({ scope, original, title }: { scope: string; original: string
         }}
       >
         <RNText numberOfLines={1} style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-          {(title ?? "Draft") + (edited !== null && edited.trim() !== original.trim() ? " · edited" : "")}
+          {(title ?? (isZh ? "草稿" : "Draft")) + (edited !== null && edited.trim() !== original.trim() ? (isZh ? " · 已编辑" : " · edited") : "")}
         </RNText>
-        {open && edited !== null ? action("Undo edit", () => { edit(null); setMode("view"); }) : null}
-        {open ? action(mode === "edit" ? "Done" : "Edit", () => toggle("edit"), mode === "edit") : null}
-        {mode === "edit" ? null : action("Source", () => toggle("source"), mode === "source")}
-        {action("Copy", () => {
+        {open && edited !== null ? action(isZh ? "撤销修改" : "Undo edit", () => { edit(null); setMode("view"); }) : null}
+        {open ? action(mode === "edit" ? (isZh ? "完成" : "Done") : (isZh ? "编辑" : "Edit"), () => toggle("edit"), mode === "edit") : null}
+        {mode === "edit" ? null : action(isZh ? "源码" : "Source", () => toggle("source"), mode === "source")}
+        {action(isZh ? "复制" : "Copy", () => {
           void copyText(body).then(
-            () => toast.show("Copied", { variant: "success" }),
-            () => toast.error("Could not copy"),
+            () => toast.show(isZh ? "已复制" : "Copied", { variant: "success" }),
+            () => toast.error(isZh ? "复制失败" : "Could not copy"),
           );
         })}
       </View>
@@ -472,7 +473,8 @@ export function File({ props }: { props: Props }) {
 }
 
 export function Entity({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const [open, setOpen] = useState(false);
   const name = text(props.name);
   const kind = entityKind(props.kind);
@@ -516,7 +518,7 @@ export function Entity({ props }: { props: Props }) {
           {rawPairs.length > 4 ? (
             <Pressable onPress={() => setOpen(true)}>
               <RNText style={{ color: theme.colors.accent, fontSize: 12 }}>
-                View all {rawPairs.length} facts
+                {isZh ? `查看全部 ${rawPairs.length} 项详情` : `View all ${rawPairs.length} facts`}
               </RNText>
             </Pressable>
           ) : null}
