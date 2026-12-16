@@ -25,13 +25,19 @@ import {
   statusCounts,
   statusSentence,
   verdictHeadline,
+  type Finding,
   type FindingStatus,
+  type FindingsReport,
+  type Severity,
+  type SeverityScale,
+  type StatusCount,
+  type VerdictTone,
 } from "../../../shared/genui/core/findings";
 import { readLogs, type LogLevel } from "../../../shared/genui/core/logs";
 import { formatAmount, formatMs, formatPercent as formatPerfPercent } from "../../../shared/genui/core/perf-units";
-import { formatElapsed, jobCountsText, readPipeline } from "../../../shared/genui/core/pipeline";
+import { formatElapsed, jobCountsText, readPipeline, type PipelineStatus } from "../../../shared/genui/core/pipeline";
 import { readTrace, sourcePath } from "../../../shared/genui/core/stack-trace";
-import { countsText, formatDuration, readTestRun } from "../../../shared/genui/core/test-results";
+import { countsText, formatDuration, readTestRun, type TestStatus } from "../../../shared/genui/core/test-results";
 import { findNode, readTreemap, trail, visibleChildren } from "../../../shared/genui/core/treemap";
 import { readWaterfall } from "../../../shared/genui/core/waterfall";
 import {
@@ -294,6 +300,101 @@ function FindingStatusBadge({ label, tone }: { label: string; tone: Tone }) {
   );
 }
 
+const FINDING_SEVERITY_ZH: Readonly<Record<Severity, string>> = {
+  critical: "严重",
+  high: "高",
+  medium: "中",
+  low: "低",
+  info: "提示",
+};
+
+const FINDING_LINT_ZH: Readonly<Record<Severity, string>> = {
+  critical: "致命",
+  high: "错误",
+  medium: "警告",
+  low: "提示",
+  info: "信息",
+};
+
+function localizedSeverityLabel(severity: Severity, scale: SeverityScale): string {
+  if (scale === "priority") return severityLabel(severity, scale);
+  return scale === "lint" ? FINDING_LINT_ZH[severity] : FINDING_SEVERITY_ZH[severity];
+}
+
+function localizedStatusCountText(entry: StatusCount, isReview: boolean): string {
+  switch (entry.status) {
+    case "open":
+      return `${entry.count} 项待处理`;
+    case "deferred": {
+      const m = /^(\d+)\s+deferred to (.+)$/.exec(entry.text);
+      return m ? `${entry.count} 项已延期至 ${m[2]}` : `${entry.count} 项已延期`;
+    }
+    case "fixed":
+      return isReview ? `${entry.count} 项已修复待确认` : `已修复 ${entry.count} 项`;
+    case "confirmed":
+      return `${entry.count} 项已确认`;
+    case "rejected":
+      return `${entry.count} 项已驳回`;
+    case "wontfix":
+      return `${entry.count} 项不修复`;
+  }
+}
+
+function localizedVerdictHeadline(report: FindingsReport): { text: string; tone: VerdictTone } | null {
+  const verdict = report.review?.verdict;
+  if (verdict == null) return null;
+  const labelMap: Record<string, string> = {
+    ship: "可放行",
+    "fix-required": "需修复",
+    blocked: "已阻塞",
+  };
+  const label = labelMap[verdict.kind] ?? verdict.text;
+  const open = report.findings.filter(needsFix);
+  const awaiting = report.findings.filter((item) => item.status === "fixed").length;
+  const severities: readonly Severity[] = ["critical", "high", "medium", "low", "info"];
+  const counts: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  for (const item of open) counts[item.severity]++;
+  const openText =
+    open.length === 0
+      ? "无待处理项"
+      : `${severities
+          .filter((s) => counts[s] > 0)
+          .map((s) => `${counts[s]} 项${localizedSeverityLabel(s, report.scale)}`)
+          .join("、")}待处理`;
+  const text = `${label}：${openText}${awaiting === 0 ? "" : ` · ${awaiting} 项待确认`}`;
+  const tone: VerdictTone = counts.critical + counts.high > 0 ? "bad" : open.length + awaiting > 0 ? "warn" : "good";
+  return { text, tone };
+}
+
+function localizedStatusSentence(item: Finding): string {
+  const revision = item.revision === null ? "" : `（提交 ${item.revision}）`;
+  const checker = item.by ?? item.owner;
+  let base: string;
+  switch (item.status ?? "open") {
+    case "open":
+      base = item.owner === null ? "待处理" : `待处理（负责人：${item.owner}）`;
+      break;
+    case "deferred":
+      base = `已延期至 ${item.owner ?? "其他负责人"}`;
+      break;
+    case "fixed":
+      base = `已由 ${item.owner ?? "负责人"} 修复${revision}，尚待复审确认`;
+      break;
+    case "confirmed":
+      base = `已由 ${item.by ?? "复审员"} 确认修复${revision}`;
+      break;
+    case "rejected":
+      base = `已由 ${checker ?? "负责人"} 驳回`;
+      break;
+    case "wontfix":
+      base = `不修复${checker === null ? "" : `（${checker}）`}`;
+      break;
+  }
+  const round =
+    item.round === null ? "" : ` · ${/^\d+$/.test(item.round) ? `第 ${item.round} 轮` : item.round}`;
+  return `${base}${round}`;
+}
+
 export function Findings({ props }: { props: Props }) {
   const { theme, run, openFile, locale } = useUiRuntime();
   const isZh = locale === "zh-CN";
@@ -312,12 +413,12 @@ export function Findings({ props }: { props: Props }) {
   const open = sorted.filter(needsFix);
   const lifecycle = hasLifecycle(report.findings);
   const counts = statusCounts(report.findings);
-  const verdict = verdictHeadline(report);
+  const verdict = isZh ? localizedVerdictHeadline(report) : verdictHeadline(report);
   const heading =
     title ??
     (report.review?.subject
-      ? `${report.review.subject} review`
-      : `${report.findings.length} finding${report.findings.length === 1 ? "" : "s"}`);
+      ? (isZh ? `${report.review.subject} 审查` : `${report.review.subject} review`)
+      : (isZh ? `共 ${report.findings.length} 项问题` : `${report.findings.length} finding${report.findings.length === 1 ? "" : "s"}`));
 
   return (
     <View style={{ gap: 8 }}>
@@ -354,9 +455,10 @@ export function Findings({ props }: { props: Props }) {
             {!verdict
               ? counts.map((entry) => {
                   const meta = findingStatusMeta(entry.status, isZh);
-                  const badgeLabel =
-                    entry.status === "fixed" && !report.review
-                      ? (isZh ? `已修复 ${entry.count} 项` : `${entry.count} fixed`)
+                  const badgeLabel = isZh
+                    ? localizedStatusCountText(entry, Boolean(report.review))
+                    : entry.status === "fixed" && !report.review
+                      ? `${entry.count} fixed`
                       : entry.text;
                   return <FindingStatusBadge key={entry.status} label={badgeLabel} tone={meta.tone} />;
                 })
@@ -423,7 +525,7 @@ export function Findings({ props }: { props: Props }) {
               <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", gap: 4 }}>
                 {statusMeta ? <FindingStatusBadge label={statusMeta.label} tone={statusMeta.tone} /> : null}
                 <FindingStatusBadge
-                  label={severityLabel(item.severity, report.scale).toUpperCase()}
+                  label={isZh ? localizedSeverityLabel(item.severity, report.scale) : severityLabel(item.severity, report.scale).toUpperCase()}
                   tone={actionable ? sevTone : "neutral"}
                 />
               </View>
@@ -577,7 +679,7 @@ export function Findings({ props }: { props: Props }) {
                         : theme.colors.statusWarning,
                 }}
               >
-                {statusSentence(item)}
+                {isZh ? localizedStatusSentence(item) : statusSentence(item)}
               </Text>
             ) : null}
             {feedback.controls(
@@ -693,6 +795,23 @@ export function Coverage({ props }: { props: Props }) {
   );
 }
 
+const OUTDATED_GROUP_ZH: Readonly<Record<string, string>> = {
+  major: "大版本更新",
+  minor: "小版本更新",
+  patch: "补丁更新",
+  missing: "缺失依赖",
+  other: "其他更新",
+};
+
+const VULN_SEVERITY_ZH: Readonly<Record<string, string>> = {
+  critical: "严重",
+  high: "高",
+  moderate: "中",
+  medium: "中",
+  low: "低",
+  info: "提示",
+};
+
 export function Dependencies({ props }: { props: Props }) {
   const { theme, locale } = useUiRuntime();
   const isZh = locale === "zh-CN";
@@ -725,7 +844,7 @@ export function Dependencies({ props }: { props: Props }) {
                   {v.name}
                 </Text>
                 <Text style={{ color: theme.colors.statusDanger, fontSize: 11, fontWeight: "700" }}>
-                  {v.severity}
+                  {isZh ? (VULN_SEVERITY_ZH[v.severity.toLowerCase()] ?? v.severity) : v.severity}
                 </Text>
               </View>
               {v.advisories[0]?.title ? (
@@ -739,8 +858,15 @@ export function Dependencies({ props }: { props: Props }) {
       ) : null}
       {groups.map((group) => (
         <View key={group.key} style={{ gap: 4 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontWeight: "600", textTransform: "uppercase" }}>
-            {group.key} updates ({group.packages.length})
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 11.5,
+              fontWeight: "600",
+              textTransform: isZh ? "none" : "uppercase",
+            }}
+          >
+            {isZh ? `${OUTDATED_GROUP_ZH[group.key] ?? group.key}（${group.packages.length}）` : `${group.key} updates (${group.packages.length})`}
           </Text>
           <View
             style={{
@@ -777,8 +903,34 @@ export function Dependencies({ props }: { props: Props }) {
   );
 }
 
+const PIPELINE_COUNT_ZH: Readonly<Record<PipelineStatus, string>> = {
+  failure: "项失败",
+  in_progress: "项运行中",
+  queued: "项排队中",
+  cancelled: "项已取消",
+  success: "项通过",
+  neutral: "项中性",
+  skipped: "项跳过",
+};
+
+const PIPELINE_STATUS_ORDER: readonly PipelineStatus[] = [
+  "failure",
+  "in_progress",
+  "queued",
+  "cancelled",
+  "success",
+  "neutral",
+  "skipped",
+];
+
+function localizedJobCounts(counts: Readonly<Record<PipelineStatus, number>>): string {
+  const parts = PIPELINE_STATUS_ORDER.filter((s) => counts[s] > 0).map((s) => `${counts[s]} ${PIPELINE_COUNT_ZH[s]}`);
+  return parts.length === 0 ? "无任务" : parts.join(" · ");
+}
+
 export function Pipeline({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const parsed = useMemo(() => readPipeline(props.run), [props.run]);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
   const { run } = parsed;
@@ -796,10 +948,10 @@ export function Pipeline({ props }: { props: Props }) {
     >
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
         <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-          {run.title ?? run.name ?? "Pipeline"}
+          {run.title ?? run.name ?? (isZh ? "流水线" : "Pipeline")}
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-          {jobCountsText(run.counts)}
+          {isZh ? localizedJobCounts(run.counts) : jobCountsText(run.counts)}
         </Text>
       </View>
       {run.stages.map((stage, sIdx) => (
@@ -1096,8 +1248,17 @@ export function Treemap({ props }: { props: Props }) {
   );
 }
 
+function localizedTestCounts(counts: Readonly<Record<TestStatus, number>>): string {
+  const parts: string[] = [];
+  if (counts.failed > 0) parts.push(`${counts.failed} 项失败`);
+  if (counts.passed > 0) parts.push(`${counts.passed} 项通过`);
+  if (counts.skipped > 0) parts.push(`${counts.skipped} 项跳过`);
+  return parts.length === 0 ? "无测试" : parts.join(" · ");
+}
+
 export function Tests({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const parsed = useMemo(() => readTestRun(props.results), [props.results]);
   const title = optionalText(props.title);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
@@ -1116,10 +1277,10 @@ export function Tests({ props }: { props: Props }) {
     >
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
         <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-          {title ?? "Test results"}
+          {title ?? (isZh ? "测试结果" : "Test results")}
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          {countsText(run.counts)}
+          {isZh ? localizedTestCounts(run.counts) : countsText(run.counts)}
           {run.ms !== null ? ` · ${formatDuration(run.ms)}` : ""}
         </Text>
       </View>

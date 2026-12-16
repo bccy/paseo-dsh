@@ -32,12 +32,12 @@ import type { GenUiLanguage, GenUiMessagePhase } from "../../shared/genui/segmen
 import { useAudioLoader, useImageLoader, useLoadedData, useTextLoader, type FileScope } from "./loaders";
 import { RenderNodes } from "./render";
 import {
-  clearQueue,
   queueOf,
   removeQueuedSnapshot,
   runExclusiveQueueSend,
   setQueued as setQueuedFor,
   useReplyQueue,
+  type QueuedReply,
 } from "./reply-queue";
 import { UiRuntimeContext, type UiRuntime } from "./runtime";
 import {
@@ -514,19 +514,44 @@ export function LiveUi({
     [initial],
   );
 
-  // Ephemeral gallery/playground previews isolate their reply queue per instance and clean up on unmount.
-  const queueAgent = agentId ?? (ephemeral ? `local:${stateKey}` : "local");
-  const queue = useReplyQueue(queueAgent);
+  // Ephemeral gallery/playground previews keep a mount-private in-memory queue so
+  // multiple console instances never collide, never touch WebStorage, and never leak keys.
+  const queueAgent = agentId ?? "local";
+  const externalQueue = useReplyQueue(ephemeral ? null : queueAgent);
+  const [localQueue, setLocalQueue] = useState<readonly QueuedReply[]>([]);
+  const localQueueRef = useRef<readonly QueuedReply[]>([]);
+  const localSeqRef = useRef(1);
+  const localSendingRef = useRef(false);
+  const queue = ephemeral ? localQueue : externalQueue;
   const queuePrefix = blockKey ?? stateKey;
-  useEffect(() => {
-    if (!ephemeral || agentId !== null) return;
-    return () => {
-      clearQueue(queueAgent);
-    };
-  }, [ephemeral, agentId, queueAgent]);
+
   const setQueued = useCallback(
-    (id: string, text: string | null) => setQueuedFor(queueAgent, `${queuePrefix}:${id}`, text),
-    [queueAgent, queuePrefix],
+    (id: string, text: string | null) => {
+      const fullId = `${queuePrefix}:${id}`;
+      if (!ephemeral) {
+        setQueuedFor(queueAgent, fullId, text);
+        return;
+      }
+      const current = localQueueRef.current;
+      const index = current.findIndex((item) => item.id === fullId);
+      const without = current.filter((item) => item.id !== fullId);
+      let next: readonly QueuedReply[];
+      if (text === null) {
+        if (index === -1) return;
+        next = without;
+      } else {
+        const copy = [...without];
+        copy.splice(index === -1 ? copy.length : index, 0, {
+          id: fullId,
+          text,
+          seq: localSeqRef.current++,
+        });
+        next = copy;
+      }
+      localQueueRef.current = next;
+      setLocalQueue(next);
+    },
+    [ephemeral, queueAgent, queuePrefix],
   );
 
   const runAction = useCallback(
@@ -537,11 +562,31 @@ export function LiveUi({
           return;
         case "queue": {
           const id = `queue:${action.text}`;
-          const queued = queueOf(queueAgent).some((item) => item.id === `${queuePrefix}:${id}`);
+          const current = ephemeral ? localQueueRef.current : queueOf(queueAgent);
+          const queued = current.some((item) => item.id === `${queuePrefix}:${id}`);
           setQueued(id, queued ? null : action.text);
           return;
         }
         case "send":
+          if (ephemeral) {
+            if (localSendingRef.current) return;
+            localSendingRef.current = true;
+            try {
+              const snapshot = localQueueRef.current;
+              await answerThenDeliver(answer, action.text, storeAnswer, async () => {
+                await send(composeReply(snapshot.map((item) => item.text), action.text));
+                if (snapshot.length > 0) {
+                  const sentSeqs = new Set(snapshot.map((item) => item.seq));
+                  const remaining = localQueueRef.current.filter((item) => !sentSeqs.has(item.seq));
+                  localQueueRef.current = remaining;
+                  setLocalQueue(remaining);
+                }
+              });
+            } finally {
+              localSendingRef.current = false;
+            }
+            return;
+          }
           await runExclusiveQueueSend(queueAgent, async () => {
             const snapshot = queueOf(queueAgent);
             await answerThenDeliver(answer, action.text, storeAnswer, async () => {
@@ -559,7 +604,7 @@ export function LiveUi({
           return;
       }
     },
-    [answer, storeAnswer, queueAgent, queuePrefix, send, setQueued, setValue, toast, isZh],
+    [answer, ephemeral, storeAnswer, queueAgent, queuePrefix, send, setQueued, setValue, toast, isZh],
   );
 
   const runtime = useMemo<UiRuntime>(

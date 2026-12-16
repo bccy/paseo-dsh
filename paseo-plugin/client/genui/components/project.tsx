@@ -2,7 +2,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
 import React, { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { acceptanceVerdict, checkLabel, readAcceptance, verdictLine } from "../../../shared/genui/core/acceptance";
+import { acceptanceVerdict, checkLabel, readAcceptance, verdictLine, type Check } from "../../../shared/genui/core/acceptance";
 import { readCompare } from "../../../shared/genui/core/compare";
 import {
   changeTotals,
@@ -15,13 +15,16 @@ import {
   scopeLabel,
   threadStatusLabel,
   type ChangesResult,
+  type ChangesScope,
   type CommitsResult,
   type EnvironmentsResult,
+  type PullRequestInfo,
   type PullRequestResult,
+  type ThreadInfo,
   type ThreadsResult,
 } from "../../../shared/genui/core/project";
-import { chainSummary, mismatchText, readProvenance } from "../../../shared/genui/core/provenance";
-import { analyse, countsText as werCountsText, formatWer, readTracks } from "../../../shared/genui/core/transcript";
+import { chainSummary, mismatchText, readProvenance, type Provenance as ProvenanceData } from "../../../shared/genui/core/provenance";
+import { analyse, countsText as werCountsText, formatWer, readTracks, type Counts as TranscriptCounts } from "../../../shared/genui/core/transcript";
 import { optionalText, type Props } from "../../../shared/genui/logic/values";
 import { useProjectRpc } from "../loaders";
 import { ErrorLine } from "../node-renderer";
@@ -30,6 +33,110 @@ import { LoadedImageView } from "./content";
 import { Diff } from "./data";
 
 const CHANGES_ROWS = 50;
+
+function localizedScopeLabel(scope: ChangesScope): string {
+  switch (scope.kind) {
+    case "branch": {
+      const name = scope.branch ?? (scope.head === null ? "HEAD" : `分离头指针 ${scope.head}`);
+      return scope.onBase ? `${name}（含未提交改动）` : `${name} 对比 ${scope.base}（含未提交改动）`;
+    }
+    case "uncommitted":
+      return scope.unborn ? "未提交改动（尚无提交）" : "未提交改动";
+    case "commit":
+      return `提交 ${scope.sha.slice(0, 7)}`;
+  }
+}
+
+const PR_STATE_ZH: Readonly<Record<string, string>> = {
+  open: "打开中",
+  draft: "草稿",
+  merged: "已合并",
+  closed: "已关闭",
+};
+
+const PR_REVIEW_ZH: Readonly<Record<string, string>> = {
+  approved: "已批准",
+  changes_requested: "需修改",
+  commented: "已评论",
+  pending: "待评审",
+  none: "无评审",
+};
+
+function localizedCheckCounts(checks: PullRequestInfo["checks"]): string {
+  const parts = [
+    checks.failed > 0 ? `${checks.failed} 项失败` : "",
+    checks.passed > 0 ? `${checks.passed} 项通过` : "",
+    checks.pending > 0 ? `${checks.pending} 项运行中` : "",
+  ].filter(Boolean);
+  return parts.length === 0 ? "无检查" : parts.join(" · ");
+}
+
+function localizedThreadStatus(thread: Pick<ThreadInfo, "status" | "needsInput" | "archived">): string {
+  if (thread.needsInput) return "等待输入";
+  switch (thread.status) {
+    case "active":
+      return "运行中";
+    case "error":
+      return "失败";
+    case "idle":
+      return thread.archived ? "已归档" : "空闲";
+    case "pending":
+      return "排队中";
+    case "provisioning":
+      return "准备中";
+    case "starting":
+      return "启动中";
+    case "stopping":
+      return "停止中";
+    case "waiting-for-host":
+      return "等待宿主机";
+  }
+}
+
+const ENV_KIND_ZH: Readonly<Record<string, string>> = {
+  checkout: "主检出",
+  worktree: "工作树",
+  local: "本地",
+  remote: "远程",
+};
+
+function localizedWerCounts(counts: TranscriptCounts): string {
+  const parts = [
+    counts.substitutions > 0 ? `${counts.substitutions} 处误识` : null,
+    counts.deletions > 0 ? `${counts.deletions} 处漏识` : null,
+    counts.insertions > 0 ? `${counts.insertions} 处多识` : null,
+    counts.speaker !== null && counts.speaker > 0 ? `${counts.speaker} 处说话人错配` : null,
+  ].filter((part) => part !== null);
+  return parts.length === 0 ? "无错误" : parts.join(" · ");
+}
+
+const PROVENANCE_STATUS_ZH: Readonly<Record<string, string>> = {
+  passed: "已通过",
+  failed: "失败",
+  running: "运行中",
+  pending: "等待中",
+  skipped: "已跳过",
+  verified: "已验证",
+  ok: "正常",
+  done: "已完成",
+  deployed: "已部署",
+  built: "已构建",
+  unknown: "未知",
+};
+
+function localizedChainSummary(provenance: ProvenanceData): string {
+  const { stages, totalMs, timed } = provenance;
+  const counted = stages.filter((stage) => stage.receipt !== "skipped");
+  const receipts = counted.filter((stage) => stage.receipt === "receipt").length;
+  const parts = [`共 ${stages.length} 个阶段`];
+  if (receipts < counted.length) parts.push(`${receipts} 个含回执`);
+  if (totalMs !== null) {
+    const sec = Math.round(totalMs / 1000);
+    const dur = sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60}秒` : `${sec}秒`;
+    parts.push(`${dur}${timed < counted.length ? `（已计时 ${timed}/${counted.length}）` : ""}`);
+  }
+  return parts.join(" · ");
+}
 
 export function Changes({ props }: { props: Props }) {
   const { theme, agentId, blockKey, locale } = useUiRuntime();
@@ -104,7 +211,7 @@ export function Changes({ props }: { props: Props }) {
         }}
       >
         <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
-          {scopeLabel(state.scope)}
+          {isZh ? localizedScopeLabel(state.scope) : scopeLabel(state.scope)}
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontFamily: "monospace" }}>
           {isZh ? `${totals.files} 个文件 · ` : `${totals.files} files · `}
@@ -317,11 +424,13 @@ export function PullRequest({ props }: { props: Props }) {
           </Text>
         </ExternalLink>
         <Text style={{ color: theme.colors.statusSuccess, fontSize: 11.5, fontWeight: "600" }}>
-          {pr.state}
+          {isZh ? (PR_STATE_ZH[pr.state] ?? pr.state) : pr.state}
         </Text>
       </View>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-        {pr.headRef} → {pr.baseRef} · Checks: {checkCounts(pr.checks)} · Review: {pr.review.state}
+        {isZh
+          ? `${pr.headRef} → ${pr.baseRef} · 检查：${localizedCheckCounts(pr.checks)} · 评审：${PR_REVIEW_ZH[pr.review.state] ?? pr.review.state}`
+          : `${pr.headRef} → ${pr.baseRef} · Checks: ${checkCounts(pr.checks)} · Review: ${pr.review.state}`}
       </Text>
     </View>
   );
@@ -384,7 +493,7 @@ export function Threads({ props }: { props: Props }) {
                 {t.title}
               </Text>
               <Text style={{ color: theme.colors.accent, fontSize: 11.5 }}>
-                {threadStatusLabel(t)}
+                {isZh ? localizedThreadStatus(t) : threadStatusLabel(t)}
               </Text>
             </View>
             {t.lastMessage ? (
@@ -394,7 +503,7 @@ export function Threads({ props }: { props: Props }) {
             ) : null}
           </View>
         ) : (
-          <ErrorLine key={t.id} message={`Thread ${t.id} not found`} />
+          <ErrorLine key={t.id} message={isZh ? `未找到子会话 ${t.id}` : `Thread ${t.id} not found`} />
         ),
       )}
     </View>
@@ -447,7 +556,9 @@ export function Environments() {
               {env.name ?? env.id} {env.branch ? `(${env.branch})` : ""}
             </Text>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-              {env.kind} · {env.threadCounts.live} active
+              {isZh
+                ? `${ENV_KIND_ZH[env.kind] ?? env.kind} · ${env.threadCounts.live} 个活跃会话`
+                : `${env.kind} · ${env.threadCounts.live} active`}
             </Text>
           </View>
           {env.path ? (
@@ -487,10 +598,24 @@ function localizedAcceptanceVerdict(verdict: ReturnType<typeof acceptanceVerdict
   return [`${title}：已验证 ${verdict.counts.passed} / ${verdict.required} 项`, ...extras].join(" · ");
 }
 
-function localizedCheckLabel(chk: { readonly status: string; readonly notApplicable?: boolean; readonly needs?: string | null }): string {
-  if (chk.notApplicable) return "不适用";
-  if (chk.needs) return "需确认";
-  return ACCEPTANCE_STATUS_ZH[chk.status] ?? chk.status;
+function localizedCheckLabel(check: Check): string {
+  if (check.notApplicable) return "不适用";
+  if (!check.recorded) return "未记录结果";
+  const given = check.given === null ? "" : `（${check.given}）`;
+  switch (check.status) {
+    case "passed":
+      return check.by === null ? `已通过${given}` : `已由 ${check.by} 验证${given}`;
+    case "claimed":
+      return `仅自称${check.by === null ? "" : `（${check.by}）`}${given}，未经独立核验`;
+    case "untested":
+      return check.known ? `未测试${given}` : `未测试：“${check.given}”不是已知状态`;
+    case "blocked":
+      return check.needs !== null
+        ? `已阻塞，需你处理${check.needs === "" ? "" : `：${check.needs}`}`
+        : `已阻塞${given}`;
+    default:
+      return `${ACCEPTANCE_STATUS_ZH[check.status] ?? check.status}${given}`;
+  }
 }
 
 export function Acceptance({ props }: { props: Props }) {
@@ -652,10 +777,12 @@ export function Transcript({ props }: { props: Props }) {
               {comp ? (
                 <Text style={{ color: theme.colors.accent, fontSize: 11.5 }}>
                   {comp.wer !== null ? `WER ${formatWer(comp.wer)} · ` : ""}
-                  {werCountsText(comp.counts)}
+                  {isZh ? localizedWerCounts(comp.counts) : werCountsText(comp.counts)}
                 </Text>
               ) : (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>Reference</Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
+                  {isZh ? "参考轨" : "Reference"}
+                </Text>
               )}
             </View>
             <Text selectable style={{ color: theme.colors.foreground, fontSize: 12.5, lineHeight: 19 }}>
@@ -669,7 +796,8 @@ export function Transcript({ props }: { props: Props }) {
 }
 
 export function Provenance({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const parsed = useMemo(
     () => readProvenance(props.stages, props.expected),
     [props.stages, props.expected],
@@ -680,7 +808,7 @@ export function Provenance({ props }: { props: Props }) {
   return (
     <View style={{ gap: 8 }}>
       <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
-        {chainSummary(provenance)}
+        {isZh ? localizedChainSummary(provenance) : chainSummary(provenance)}
       </Text>
       {provenance.mismatches.map((m, idx) => (
         <View
@@ -715,7 +843,9 @@ export function Provenance({ props }: { props: Props }) {
               <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
                 {idx + 1}. {stage.name}
               </Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{stage.status}</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
+                {isZh ? (PROVENANCE_STATUS_ZH[stage.status.toLowerCase()] ?? stage.status) : stage.status}
+              </Text>
             </View>
             {stage.facts.length > 0 ? (
               <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, fontFamily: "monospace" }}>

@@ -73,7 +73,7 @@ export function GenUiConsoleTab({
   compact,
   platform,
   playAudio,
-  initialSection = "settings",
+  initialSection,
   paramsSection,
   subscribeSectionRequests = true,
   initialComponent = null,
@@ -85,16 +85,17 @@ export function GenUiConsoleTab({
   const listGallery = useRpc(galleryListRpc);
 
   const paramSection = parseGenUiSection(paramsSection);
+  const explicitSection = paramSection ?? initialSection;
   const lastParamSectionRef = useRef<GenUiSectionId | undefined>(paramSection);
   const lastSeqRef = useRef(0);
 
   const [section, setSection] = useState<GenUiSectionId>(() => {
-    if (paramSection !== undefined) {
+    if (explicitSection !== undefined) {
       if (subscribeSectionRequests) {
         const pending = consumePendingGenUiSection();
         if (pending) lastSeqRef.current = pending.seq;
       }
-      return paramSection;
+      return explicitSection;
     }
     if (subscribeSectionRequests) {
       const pending = consumePendingGenUiSection();
@@ -103,7 +104,7 @@ export function GenUiConsoleTab({
         return pending.section;
       }
     }
-    return initialComponent && isComponent(initialComponent) ? "gallery" : initialSection;
+    return initialComponent && isComponent(initialComponent) ? "gallery" : "settings";
   });
 
   useEffect(() => {

@@ -202,7 +202,18 @@ function createMiniReactRuntime() {
     return tree;
   }
 
-  return { react, render };
+  function unmount(rootKey) {
+    for (const [id, f] of [...fibers.entries()]) {
+      if (id === rootKey || id.startsWith(`${rootKey}/`) || id.startsWith(`${rootKey}[`)) {
+        for (const cleanup of f.cleanups) {
+          if (typeof cleanup === "function") cleanup();
+        }
+        fibers.delete(id);
+      }
+    }
+  }
+
+  return { react, render, unmount };
 }
 
 function textOf(node) {
@@ -2062,4 +2073,556 @@ test("P1-3: zh-CN runtime renders localized Chinese controls across interactive 
   assert.ok(otherText.includes("其他…") && !otherText.includes("Other…"), otherText);
 
   for (const p of targets) delete require.cache[p];
+});
+
+test("P1-2 dual-instance: ephemeral LiveUi uses mount-private queue, never touches WebStorage or global queues, and survives sibling unmount", async () => {
+  const rt = createMiniReactRuntime();
+  const originalLoad = Module._load;
+  const liveUiPath = require.resolve("../client/genui/live-ui.tsx");
+  const replyQueuePath = require.resolve("../client/genui/reply-queue.ts");
+  delete require.cache[liveUiPath];
+  delete require.cache[replyQueuePath];
+
+  const storageWrites = [];
+  const capturedRuntimes = new Map();
+  let currentSlot = "A";
+
+  Module._load = function load(id, parent, isMain) {
+    if (id === "react") {
+      return {
+        default: rt.react,
+        ...rt.react,
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+      };
+    }
+    if (id === "react/jsx-runtime") {
+      return {
+        jsx: (t, p) => {
+          if (t && t._isRuntimeProvider) {
+            capturedRuntimes.set(currentSlot, p.value);
+          }
+          return { type: t, props: p ?? {} };
+        },
+        jsxs: (t, p) => {
+          if (t && t._isRuntimeProvider) {
+            capturedRuntimes.set(currentSlot, p.value);
+          }
+          return { type: t, props: p ?? {} };
+        },
+        Fragment: "Fragment",
+      };
+    }
+    if (id === "react-native") {
+      return {
+        Animated: { Value: function () {}, timing: () => ({ start() {} }), View: "View" },
+        Easing: { out: () => {}, cubic: () => {} },
+        Platform: { OS: "ios" },
+        Pressable: "Pressable",
+        ScrollView: "ScrollView",
+        StyleSheet: { hairlineWidth: 1, create: (s) => s },
+        Text: "Text",
+        View: "View",
+      };
+    }
+    if (id === "@getpaseo/plugin/client/ui") {
+      return {
+        Icon: "Icon",
+        copyText: async () => {},
+        useToast: () => ({ show() {}, error() {} }),
+      };
+    }
+    if (id === "../use-locale") {
+      return { useCurrentLocale: () => "zh-CN" };
+    }
+    if (id === "./loaders") {
+      return {
+        useAudioLoader: () => null,
+        useImageLoader: () => null,
+        useLoadedData: () => new Map(),
+        useTextLoader: () => null,
+      };
+    }
+    if (id === "./render") {
+      return { RenderNodes: () => null };
+    }
+    if (id === "./runtime") {
+      return {
+        UiRuntimeContext: { Provider: { _isRuntimeProvider: true } },
+      };
+    }
+    if (id === "./web") {
+      return {
+        openExternalUrl: async () => {},
+        readStorage: () => null,
+        writeStorage: (k, v) => storageWrites.push({ k, v }),
+      };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let LiveUi;
+  let replyQueue;
+  try {
+    ({ LiveUi } = require(liveUiPath));
+    replyQueue = require(replyQueuePath);
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  replyQueue.resetReplyQueuesForTests();
+  const compiled = compile('Card("测试", [Other()])');
+  assert.ok(compiled.program);
+
+  const theme = {
+    colors: {
+      surface0: "#101011",
+      surface1: "#1c1c1f",
+      surface2: "#26262a",
+      border: "#2e2e33",
+      foreground: "#fafafa",
+      foregroundMuted: "#a1a1aa",
+      accent: "#8ba4ff",
+      accentForeground: "#101011",
+      statusSuccess: "#6cb17b",
+      statusWarning: "#d8b47b",
+      statusDanger: "#d8847b",
+    },
+  };
+
+  const sharedStateKey = "paseo.genui.gallery.builtin:Other:zh-CN";
+  const baseProps = {
+    program: compiled.program,
+    compileDiagnostics: [],
+    source: 'Card("测试", [Other()])',
+    stateKey: sharedStateKey,
+    data: new Map(),
+    send: async () => {},
+    openFile: null,
+    loadImage: null,
+    readText: null,
+    loadAudio: null,
+    playAudio: null,
+    agentId: null,
+    blockKey: null,
+    theme,
+    compact: true,
+    platform: "ios",
+    ephemeral: true,
+  };
+
+  currentSlot = "A";
+  rt.render("live-A", { type: LiveUi, props: baseProps });
+  currentSlot = "B";
+  rt.render("live-B", { type: LiveUi, props: baseProps });
+
+  // 1. Editing queue in A MUST NOT leak into B, WebStorage, or global reply-queue Map.
+  capturedRuntimes.get("A").setQueued("other:其他…", "测试草稿");
+  currentSlot = "A";
+  rt.render("live-A", { type: LiveUi, props: baseProps });
+  currentSlot = "B";
+  rt.render("live-B", { type: LiveUi, props: baseProps });
+
+  assert.equal(capturedRuntimes.get("A").queued("other:其他…"), "测试草稿");
+  assert.equal(capturedRuntimes.get("B").queued("other:其他…"), null, "sibling instance B must stay isolated from A");
+  assert.equal(storageWrites.length, 0, "ephemeral queue must never write WebStorage");
+  assert.deepEqual(replyQueue.knownQueueAgents(), [], "ephemeral queue must never populate global queues Map");
+
+  // 2. Unmounting B must NOT clear A's draft.
+  rt.unmount("live-B");
+  currentSlot = "A";
+  rt.render("live-A", { type: LiveUi, props: baseProps });
+  assert.equal(capturedRuntimes.get("A").queued("other:其他…"), "测试草稿", "unmounting B must not wipe A");
+
+  // 3. Repeated resets with different stateKeys never leak entries into global queues Map.
+  for (let i = 0; i < 5; i++) {
+    currentSlot = `R${i}`;
+    rt.render(`live-R${i}`, { type: LiveUi, props: { ...baseProps, stateKey: `paseo.genui.playground:calc:${i}` } });
+    capturedRuntimes.get(`R${i}`).setQueued("other:其他…", `draft-${i}`);
+    rt.unmount(`live-R${i}`);
+  }
+  assert.deepEqual(replyQueue.knownQueueAgents(), []);
+  assert.equal(storageWrites.length, 0);
+
+  rt.unmount("live-A");
+  delete require.cache[liveUiPath];
+  delete require.cache[replyQueuePath];
+});
+
+test("P1-3 deep semantic check: Acceptance preserves needs/failed/by semantics and all 7 remaining components render zh-CN status labels", () => {
+  const originalLoad = Module._load;
+  const devPath = require.resolve("../client/genui/components/dev.tsx");
+  const projectPath = require.resolve("../client/genui/components/project.tsx");
+  delete require.cache[devPath];
+  delete require.cache[projectPath];
+
+  const theme = {
+    colors: {
+      surface0: "#101011",
+      surface1: "#1c1c1f",
+      surface2: "#26262a",
+      border: "#2e2e33",
+      foreground: "#fafafa",
+      foregroundMuted: "#a1a1aa",
+      accent: "#8ba4ff",
+      accentForeground: "#101011",
+      statusSuccess: "#6cb17b",
+      statusWarning: "#d8b47b",
+      statusDanger: "#d8847b",
+    },
+  };
+
+  const zhRuntime = {
+    setValue() {},
+    async run() {},
+    openFile: null,
+    loadImage: null,
+    readText: null,
+    loadAudio: null,
+    playAudio: null,
+    answer: null,
+    dismiss() {},
+    queue: [],
+    setQueued() {},
+    queued: () => null,
+    superseded: false,
+    ephemeral: true,
+    locale: "zh-CN",
+    agentId: null,
+    blockKey: null,
+    theme,
+    compact: true,
+    platform: "ios",
+  };
+
+  let stateValues = [];
+  let stateCursor = 0;
+  const fakeReact = {
+    createContext: (d) => ({ _default: d }),
+    useContext: () => "",
+    useState: (init) => {
+      const idx = stateCursor++;
+      if (idx < stateValues.length) return [stateValues[idx], () => {}];
+      return [typeof init === "function" ? init() : init, () => {}];
+    },
+    useEffect: () => {},
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useRef: (v) => ({ current: v }),
+    createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children } }),
+    Fragment: "Fragment",
+  };
+
+  Module._load = function load(id, parent, isMain) {
+    if (id === "react") return { default: fakeReact, ...fakeReact };
+    if (id === "react/jsx-runtime") {
+      return { jsx: (t, p) => ({ type: t, props: p ?? {} }), jsxs: (t, p) => ({ type: t, props: p ?? {} }), Fragment: "Fragment" };
+    }
+    if (id === "react-native") {
+      return {
+        Image: "Image",
+        Platform: { OS: "ios" },
+        Pressable: "Pressable",
+        ScrollView: "ScrollView",
+        StyleSheet: { hairlineWidth: 1, create: (s) => s },
+        Text: "Text",
+        View: "View",
+      };
+    }
+    if (id === "@getpaseo/plugin/client/ui") {
+      return {
+        ExternalLink: "ExternalLink",
+        Icon: "Icon",
+        ScrollView: "ScrollView",
+        TextInput: "TextInput",
+        copyText: async () => {},
+        useToast: () => ({ show() {}, error() {} }),
+      };
+    }
+    if (id === "../runtime") {
+      return {
+        NodeKeyContext: { _default: "" },
+        useUiRuntime: () => zhRuntime,
+        usePersistedState: (_id, init) => [init, () => {}],
+        propsKey: (v) => String(JSON.stringify(v)?.length ?? 0),
+        toneColor: () => "#fafafa",
+      };
+    }
+    if (id === "../node-renderer") {
+      return { ErrorLine: ({ message }) => ({ type: "ErrorLine", props: { children: message } }) };
+    }
+    if (id === "../markdown") {
+      return { InlineMarkdown: ({ text }) => ({ type: "InlineMarkdown", props: { children: text } }) };
+    }
+    if (id === "../loaders") {
+      return {
+        useProjectRpc: () => ({
+          changes: async () => ({ ok: false, message: "noop" }),
+          commits: async () => ({ ok: false, message: "noop" }),
+          pullRequest: async () => ({ ok: false, message: "noop" }),
+          threads: async () => ({ ok: false, message: "noop" }),
+          environments: async () => ({ ok: false, message: "noop" }),
+        }),
+      };
+    }
+    if (id === "./feedback") {
+      return { useItemFeedback: () => ({ fields: (_i, orig) => orig, controls: (_i, _l, _o, lead) => lead ?? null }) };
+    }
+    if (id === "./content") {
+      return { LoadedImageView: () => null };
+    }
+    if (id === "./data") {
+      return { Diff: () => null };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let Findings;
+  let Dependencies;
+  let Pipeline;
+  let Tests;
+  let Changes;
+  let PullRequest;
+  let Threads;
+  let Environments;
+  let Acceptance;
+  let Transcript;
+  let Provenance;
+  try {
+    ({ Findings, Dependencies, Pipeline, Tests } = require(devPath));
+    ({ Changes, PullRequest, Threads, Environments, Acceptance, Transcript, Provenance } = require(projectPath));
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  function renderText(fn, props, seededStates = []) {
+    stateValues = seededStates;
+    stateCursor = 0;
+    const tree = fn(props);
+    const out = [];
+    function walk(node) {
+      if (node == null || typeof node === "boolean") return;
+      if (typeof node === "string" || typeof node === "number") {
+        out.push(String(node));
+        return;
+      }
+      if (Array.isArray(node)) {
+        for (const x of node) walk(x);
+        return;
+      }
+      if (typeof node === "object") {
+        if (typeof node.type === "function") {
+          walk(node.type(node.props ?? {}));
+          return;
+        }
+        if (node.props?.children !== undefined) walk(node.props.children);
+      }
+    }
+    walk(tree);
+    return out.join(" | ");
+  }
+
+  // 1. Findings: localized severity + localized statusSentence (no "LOW" or "Fixed by its owner").
+  const findingsTxt = renderText(Findings, {
+    props: { items: [{ severity: "low", title: "测试项", status: "fixed" }] },
+  });
+  assert.ok(findingsTxt.includes("低") && findingsTxt.includes("尚待复审确认"), findingsTxt);
+  assert.ok(!findingsTxt.includes("LOW") && !findingsTxt.includes("Fixed by its owner"), findingsTxt);
+
+  // 2. Dependencies: localized group header (no "other updates").
+  const depsTxt = renderText(Dependencies, {
+    props: { report: [{ name: "a", current: "1.0.0", latest: "2.0.0" }, { name: "b", current: "foo", latest: "bar" }] },
+  });
+  assert.ok(depsTxt.includes("大版本更新（1）") && depsTxt.includes("其他更新（1）"), depsTxt);
+  assert.ok(!depsTxt.includes("updates ("), depsTxt);
+
+  // 3. Pipeline & Tests localized counts.
+  const pipeTxt = renderText(Pipeline, { props: { run: [{ name: "构建", status: "success" }] } });
+  assert.ok(pipeTxt.includes("流水线") && pipeTxt.includes("1 项通过"), pipeTxt);
+  const testsTxt = renderText(Tests, { props: { results: [{ name: "单测", status: "passed" }] } });
+  assert.ok(testsTxt.includes("测试结果") && testsTxt.includes("1 项通过"), testsTxt);
+
+  // 4. Changes / PullRequest / Threads / Environments / Transcript / Provenance localized statuses.
+  const changesTxt = renderText(
+    Changes,
+    { props: {} },
+    [
+      {
+        ok: true,
+        scope: { kind: "branch", branch: "feat/x", base: "main", head: "abc1234", onBase: false },
+        files: [{ path: "a.ts", additions: 3, deletions: 1, status: "M" }],
+        patches: [],
+      },
+      null,
+      null,
+    ],
+  );
+  assert.ok(changesTxt.includes("feat/x 对比 main（含未提交改动）") && !changesTxt.includes("incl. uncommitted"), changesTxt);
+
+  const prTxt = renderText(
+    PullRequest,
+    { props: {} },
+    [
+      {
+        ok: true,
+        branch: "feat/x",
+        pullRequest: {
+          number: 42,
+          title: "优化",
+          url: "https://example.com/pr/42",
+          state: "open",
+          headRef: "feat/x",
+          baseRef: "main",
+          checks: { state: "success", passed: 6, failed: 0, pending: 0 },
+          review: { state: "approved" },
+        },
+      },
+    ],
+  );
+  assert.ok(prTxt.includes("打开中") && prTxt.includes("检查：6 项通过") && prTxt.includes("评审：已批准"), prTxt);
+  assert.ok(!prTxt.includes("Checks:") && !prTxt.includes("Review:"), prTxt);
+
+  const threadsTxt = renderText(
+    Threads,
+    { props: {} },
+    [
+      {
+        ok: true,
+        threads: [
+          { id: "t1", found: true, title: "子任务1", status: "idle", needsInput: false, archived: false },
+          { id: "t2", found: true, title: "子任务2", status: "active", needsInput: false, archived: false },
+        ],
+      },
+    ],
+  );
+  assert.ok(threadsTxt.includes("空闲") && threadsTxt.includes("运行中") && !threadsTxt.includes("Idle") && !threadsTxt.includes("Running"), threadsTxt);
+
+  const envTxt = renderText(
+    Environments,
+    undefined,
+    [
+      {
+        ok: true,
+        environments: [{ id: "e1", name: "main", branch: "main", kind: "worktree", path: "/repo", threadCounts: { live: 1 } }],
+      },
+    ],
+  );
+  assert.ok(envTxt.includes("工作树") && envTxt.includes("1 个活跃会话") && !envTxt.includes("1 active"), envTxt);
+
+  const trTxt = renderText(Transcript, {
+    props: { tracks: [{ name: "参考", text: "hello world" }, { name: "识别", text: "hello world" }] },
+  });
+  assert.ok(trTxt.includes("参考轨") && trTxt.includes("无错误") && !trTxt.includes("Reference") && !trTxt.includes("no errors"), trTxt);
+
+  const provTxt = renderText(Provenance, {
+    props: { stages: [{ name: "构建", status: "passed", facts: { branch: "main" } }] },
+  });
+  assert.ok(provTxt.includes("共 1 个阶段") && provTxt.includes("已完成") && !provTxt.includes("1 stage"), provTxt);
+
+  // 5. Acceptance semantic fidelity (Codex 3 edge cases + verified by + claimed by).
+  const accTxt = renderText(Acceptance, {
+    props: {
+      criteria: [
+        { name: "C1", status: "blocked", needs: "请连接设备" },
+        { name: "C2", status: "failed", needs: "请上传报告" },
+        { name: "C3", status: "needs you" },
+        { name: "C4", status: "passed", by: "Codex" },
+        { name: "C5", status: "claimed", by: "owner" },
+      ],
+    },
+  });
+  assert.ok(accTxt.includes("已阻塞，需你处理：请连接设备"), `C1 lost needs detail: ${accTxt}`);
+  assert.ok(accTxt.includes("未通过"), `C2 failed must NOT be downgraded to needs: ${accTxt}`);
+  assert.ok(accTxt.includes("已阻塞，需你处理 | ") || accTxt.includes("已阻塞，需你处理"), `C3 empty-string needs must stay visible: ${accTxt}`);
+  assert.ok(accTxt.includes("已由 Codex 验证"), `C4 by lost: ${accTxt}`);
+  assert.ok(accTxt.includes("仅自称（owner），未经独立核验"), `C5 claimed by lost: ${accTxt}`);
+
+  delete require.cache[devPath];
+  delete require.cache[projectPath];
+});
+
+test("P2-1: explicit initialSection takes priority over stale pendingGenUiSection and consumes it", () => {
+  const rt = createMiniReactRuntime();
+  const originalLoad = Module._load;
+  const galleryPath = require.resolve("../client/genui/gallery.tsx");
+  const copyPath = require.resolve("../client/genui/console-tab-copy.ts");
+  delete require.cache[galleryPath];
+
+  let selectedSection = null;
+  Module._load = function load(id, parent, isMain) {
+    if (id === "react") return { default: rt.react, ...rt.react };
+    if (id === "react/jsx-runtime") {
+      return { jsx: (t, p) => ({ type: t, props: p ?? {} }), jsxs: (t, p) => ({ type: t, props: p ?? {} }), Fragment: "Fragment" };
+    }
+    if (id === "react-native") {
+      return { Pressable: "Pressable", StyleSheet: { hairlineWidth: 1, create: (s) => s }, Text: "Text", View: "View" };
+    }
+    if (id === "@getpaseo/plugin/client") {
+      return { useRpc: () => async () => ({ names: [] }) };
+    }
+    if (id === "@getpaseo/plugin/client/ui") {
+      return {
+        Icon: "Icon",
+        ScrollView: "ScrollView",
+        SettingsSection: ({ children }) => ({ type: "SettingsSection", props: { children } }),
+        SettingsCard: ({ children }) => ({ type: "SettingsCard", props: { children } }),
+        SettingsAction: () => null,
+        TextInput: "TextInput",
+        copyText: async () => {},
+        useToast: () => ({ show() {}, error() {} }),
+      };
+    }
+    if (id === "../console-ui") {
+      return {
+        SegmentedControl: (props) => {
+          selectedSection = props.value;
+          return { type: "SegmentedControl", props };
+        },
+      };
+    }
+    if (id === "../use-locale") return { useCurrentLocale: () => "zh-CN" };
+    if (id === "./settings") return { GenUiSettingsContent: () => null };
+    if (id === "./live-ui") return { SpecBlockView: () => null };
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let GenUiConsoleTab;
+  let copyMod;
+  try {
+    ({ GenUiConsoleTab } = require(galleryPath));
+    copyMod = require(copyPath);
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  const theme = {
+    colors: {
+      surface0: "#101011",
+      surface1: "#1c1c1f",
+      surface2: "#26262a",
+      border: "#2e2e33",
+      foreground: "#fafafa",
+      foregroundMuted: "#a1a1aa",
+      accent: "#8ba4ff",
+      accentForeground: "#101011",
+      statusDanger: "#d8847b",
+    },
+  };
+
+  copyMod.resetGenUiSectionRequestsForTests();
+  copyMod.requestGenUiSection("playground");
+
+  rt.render("explicit-initial", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {}, initialSection: "gallery" },
+  });
+  assert.equal(selectedSection, "gallery", "explicit initialSection must override stale pending section");
+
+  // Pending request was consumed, so a subsequent default mount lands on settings.
+  rt.render("plain-next", {
+    type: GenUiConsoleTab,
+    props: { theme, compact: true, platform: "ios", playAudio: async () => {} },
+  });
+  assert.equal(selectedSection, "settings", "consumed pending request must not leak to later default mounts");
+
+  delete require.cache[galleryPath];
 });
