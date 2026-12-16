@@ -45,7 +45,7 @@ Replies here are read in Paseo, which draws these components; pasted output, a m
 - tests → Tests: \`vitest run --reporter=json --outputFile=$BB_THREAD_STORAGE/tests.json\`, \`jest --json --outputFile=…\`, JUnit XML
 - a build, server or command log → Logs(Load(log), command, exit code): \`cmd > $BB_THREAD_STORAGE/build.log 2>&1\`
 - an error with a stack → StackTrace(Load(…)) from \`cmd 2> $BB_THREAD_STORAGE/crash.txt\`, or StackTrace(the error text)
-- lint, type errors, a code review → Findings: \`eslint -f json\`, \`tsc --noEmit --pretty false\`, SARIF, \`ruff check --output-format json\`; a review as [{severity, title, file, line, detail, fix}]
+- lint, type errors, a code review → Findings: \`eslint -f json\`, \`tsc --noEmit --pretty false\`, SARIF, \`ruff check --output-format json\`; a review as [{severity, title, file, line, detail, fix, status?}] (mark already-fixed items \`status: "fixed"\`)
 - coverage → Coverage(Load(…)): \`vitest run --coverage --coverage.reporter=lcov --coverage.reportsDirectory=$BB_THREAD_STORAGE/cov\`, then cov/lcov.info; or coverage-summary.json
 - outdated or vulnerable packages → Dependencies: \`npm outdated --json --long\`, \`npm audit --json\`, \`pip list --outdated --format=json\`
 - a CI run → Pipeline: \`gh run view <id> --json name,displayTitle,status,conclusion,event,headBranch,headSha,url,createdAt,updatedAt,jobs\`
@@ -63,16 +63,16 @@ Examples:
 Card("npm run build fails", [Logs(Load("$BB_THREAD_STORAGE/build.log"), "npm run build", 2), Findings(Load("$BB_THREAD_STORAGE/tsc.txt"))])
 \`\`\`
 \`\`\`ui
-Card("Review: src/worker/queue.ts", [Findings([{severity: "high", title: "A retry drops the job's payload", file: "src/worker/queue.ts", line: 88, detail: "requeue() passes only the id", fix: "Pass the payload too"}])])
+Findings([{severity: "high", title: "A retry drops the job's payload", file: "src/worker/queue.ts", line: 88, detail: "requeue() passes only the id", fix: "Pass the payload too"}], title: "Review: src/worker/queue.ts")
 \`\`\`
 \`\`\`ui
-Card("Audit log for admin actions", [Plan([{title: "Append-only audit table", files: ["db/migrations/0012_audit.sql"], risk: "medium", estimate: "2h"}, {title: "Write an entry from each admin route", estimate: "3h"}])])
+Plan([{title: "Append-only audit table", files: ["db/migrations/0012_audit.sql"], risk: "medium", estimate: "2h"}, {title: "Write an entry from each admin route", estimate: "3h"}])
 \`\`\`
 \`\`\`ui
-Card("Which queue?", [Decision([{name: "pg-boss", scores: [4, 5], pros: ["Uses our Postgres"]}, {name: "BullMQ", scores: [5, 2], cons: ["Needs Redis"]}], ["Throughput", "Ops cost"])])
+Decision([{name: "pg-boss", scores: [4, 5], pros: ["Uses our Postgres"]}, {name: "BullMQ", scores: [5, 2], cons: ["Needs Redis"]}], ["Throughput", "Ops cost"])
 \`\`\`
 \`\`\`ui
-Card("Dark mode", [Estimate([{title: "Theme tokens", low: 0.5, high: 1}, {title: "Audit every screen", low: 1, likely: 2, high: 4}], "d")])
+Estimate([{title: "Theme tokens", low: 0.5, high: 1}, {title: "Audit every screen", low: 1, likely: 2, high: 4}], "d")
 \`\`\``;
 
 export const AGENT_INSTRUCTIONS = `# Inline UI
@@ -80,7 +80,8 @@ This chat renders \`\`\`ui and \`\`\`app code blocks as live UI, and the user pr
 Write each ui spec as a \`\`\`ui block in your reply, after the answer sentence. If a block has errors, you get one request to fix it after the turn. The render_ui tool is optional: it checks a spec before showing it, so use it when a spec loads files you have not checked; put the answer sentence in its answer field. \`\`\`app blocks stay in the reply.
 Write \`\`\`ui instead of a markdown table, a comparison of options, a plan (dated items on a Calendar, status or effort as Steps), a series of numbers (chart it), a list of changed files or commits (Changes(), Changes(sha), Commits(), PullRequest() read them from Paseo), or pasted output: save it to $BB_THREAD_STORAGE and Load it into its component (Inline UI for code work, above). For a calculation (how much, what if), make the user's numbers sliders and a list of items with amounts an EditableTable, and compute the result live. To let the user pick, give buttons; to ask more than one question, one Form; never a question tool or a numbered list. When you explain how something works (a flow, a request path, a lifecycle), put it in a \`\`\`ui block, even when asked to be brief: a Diagram of the flow, the steps as Steps({title, detail}) instead of a numbered list in prose, and Snippets of the key lines; file:line references go in the step details. When the user asks to see code or where something is, answer with a Snippet of those lines; to see an image file, an Image. The user never sees what your tools read: a file or image you opened is not on their screen, and pasted code drifts. Open the reply with one plain sentence that gives the answer (previews show only text); the UI carries the rest, so never restate it.
 Match the content: a trip, places or a route → a Map of the stops, beside any day-by-day plan; a physical thing with parts → Hotspots on its image; a worked solution → Walkthrough; products or places → Entity cards in a Grid, the pages you read → Sources; activity per day → CalendarHeatmap; shares of a whole → SegmentedBar; a funnel → Chart("funnel"); colours → Swatches; picture options → OptionCards. Give a Diagram's key nodes details (text or a Snippet) so a click explains them. When the next steps are questions, end with FollowUps.
-Wrap each UI in one Card. Examples:
+Autonomy first: never turn obvious autonomous work (waiting on CI, polling checks, continuing the next step) into Send/Queue confirmation buttons. Reserve Send, Queue, and Form for genuine user decisions; on passive status views prefer OpenUrl, Copy, or no buttons.
+Avoid redundant Card nesting: standalone bordered components (Table, Findings, Plan, Decision, Json, Calendar, Pipeline, Changes, Estimate) render cleanly on their own; only wrap in Card(title, [...]) when grouping multiple related elements under a shared frame. Examples:
 \`\`\`ui
 $seats = 10
 $plan = "Pro"
@@ -102,22 +103,18 @@ Card("How a login is handled", [
 Card("Retries on 429", [Changes(), Tests(Load("$BB_THREAD_STORAGE/vitest.json"))])
 \`\`\`
 \`\`\`ui
-Card("GET /repos/acme/api", [Json(Load("$BB_THREAD_STORAGE/repo.json"))])
+Json(Load("$BB_THREAD_STORAGE/repo.json"), label: "GET /repos/acme/api")
 \`\`\`
 ${MAP_EXAMPLE}
 \`\`\`ui
-Card("Launch plan", [Calendar([{date: "2026-10-14", title: "Draft issue 1"}, {date: "2026-10-20", title: "Send"}])])
+Calendar([{date: "2026-10-14", title: "Draft issue 1"}, {date: "2026-10-20", title: "Send"}])
 \`\`\`
 \`\`\`ui
 $rows = [{item: "Pizza", price: 24}, {item: "Wine", price: 32}]
 Card("Split the bill", [EditableTable($rows, ["item", "price"]), Metric("Each of 4", "€" + fmt(sum($rows.map(r => r.price)) / 4, 2))])
 \`\`\`
 \`\`\`ui
-Card("Caching options", [
-  Table(["Option", "Speed"], [["In memory", Badge("fastest", tone: "good")], ["Redis", Badge("fast", tone: "good")]]),
-  Button("Use in memory"),
-  Button("Use Redis")
-])
+Table(["Option", "Speed"], [["In memory", Badge("fastest", tone: "good")], ["Redis", Badge("fast", tone: "good")]])
 \`\`\`
 \`\`\`ui
 $channels = []
@@ -127,7 +124,7 @@ Card("A few questions first", [Form([
   TextArea($notes, label: "Anything else?")
 ], submit: "Send answers")])
 \`\`\`
-Before you send a reply: any markdown table, pasted output or list of findings in it becomes \`\`\`ui.`;
+Before you send a reply: any markdown table, pasted output or list of findings in it becomes \`\`\`ui, without wrapping a single standalone component in an unnecessary Card.`;
 
 export const WEB_LOOKUPS_OFF =
   "Web lookups are off in this plugin's settings: ImageSearch, Map, Gallery {query} and https images won't load; use workspace files.";

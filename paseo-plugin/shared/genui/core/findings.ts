@@ -274,6 +274,197 @@ function looksLikePatch(text: string): boolean {
   return /^@@ -\d/m.test(text) || (/^--- /m.test(text) && /^\+\+\+ /m.test(text)) || /^diff --git /m.test(text);
 }
 
+const CJK_OR_FULLWIDTH_RE = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af，。；：！？（）【】「」]/;
+
+/**
+ * Strip quoted string literals and `//` line comments without regex lookbehind
+ * (Hermes-safe). Keeps English contractions/possessives like `don't` and `job's`.
+ */
+function stripStringsAndComments(line: string): string {
+  let out = "";
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i]!;
+    const next = line[i + 1];
+    if (ch === "/" && next === "/" && (i === 0 || line[i - 1] !== ":")) {
+      break;
+    }
+    if (ch === '"' || ch === "`" || (ch === "'" && (i === 0 || !/[A-Za-z]/.test(line[i - 1]!)))) {
+      let j = i + 1;
+      let closed = false;
+      while (j < line.length) {
+        if (line[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (line[j] === ch) {
+          closed = true;
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (closed) {
+        out += '""';
+        i = j;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/** Split `text` on `;` only at top-level delimiter depth so `for (...; ...)` and `{ a; }` stay intact. */
+function splitTopLevelSemicolons(text: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "(" || ch === "{" || ch === "[") depth++;
+    else if ((ch === ")" || ch === "}" || ch === "]") && depth > 0) depth--;
+    else if (ch === ";" && depth === 0) {
+      const piece = text.slice(start, i).trim();
+      if (piece !== "") parts.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail !== "") parts.push(tail);
+  return parts;
+}
+
+/** Whether `segment` is a standalone function/method call expression like `foo.bar(baz)` or `save()`. */
+function isCallExpression(segment: string): boolean {
+  const head = /^(?:[!~+\-]\s*)?[A-Za-z_$][\w$]*(?:(?:\?\.|\.)[A-Za-z_$][\w$]*|\[[^\]]*\])*(?:<[^<>]+>)?\(/.exec(segment);
+  if (head === null) return false;
+  let depth = 0;
+  let i = head[0].length - 1;
+  while (i < segment.length) {
+    const ch = segment[i]!;
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) {
+        const tail = segment.slice(i + 1).trim();
+        if (tail === "") return true;
+        if (/^(?:(?:\?\.|\.)[A-Za-z_$][\w$]*|\[[^\]]*\])+$/.test(tail)) return true;
+        const nextDot = /^(?:\?\.|\.)/.exec(tail);
+        if (nextDot !== null) return isCallExpression(tail.slice(nextDot[0].length));
+        if (tail.startsWith("(")) return isCallExpression(`f${tail}`);
+        return false;
+      }
+    }
+    i++;
+  }
+  return false;
+}
+
+const CODE_DECL_RE =
+  /^(?:export\s+)?(?:(?:const|var)\s+[A-Za-z_$[\]{}].*[=:]|let\s+(?:mut\s+)?[A-Za-z_$[\]{}].*[=:]|import\s+(?:[*{'"]|type\s+|[A-Za-z_$][\w$]*(?:\s*,\s*|\s+from\b|\s+as\b|\s*$))|from\s+[.\w]+\s+import\s+|export\s+(?:\*|\{|default\b|type\b|interface\b|enum\b|const\b|let\b|var\b|async\b|function\b|class\b))/;
+const CODE_DEF_RE =
+  /^(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:function\*?\s+[A-Za-z_$][\w$]*\s*[<(]|fn\s+[A-Za-z_]\w*\s*[<(]|func\s+(?:\([^)]*\)\s*)?[A-Za-z_]\w*\s*[<(]|def\s+[A-Za-z_]\w*\s*\(|class\s+[A-Za-z_$][\w$]*(?:\s*(?:extends|implements|<|\(|\{|:))|interface\s+[A-Za-z_$][\w$]*(?:\s*extends\b|\s*<|\s*\{)|type\s+[A-Za-z_$][\w$]*(?:<[^>]+>)?\s*=|enum\s+[A-Za-z_$][\w$]*\s*\{|struct\s+[A-Za-z_]\w*\s*[<{(])/;
+const CODE_RETURN_RE =
+  /^return(?:\s*$|\s+(?:[!~+\-([{"\d]|new\b|typeof\b|void\b|null\b|undefined\b|true\b|false\b|this\b|await\b|[A-Za-z_$][\w$.]*(?:\s*(?:[([?:=!<>&|+\-*/]|$))))/;
+const CODE_AWAIT_RE = /^(?:return\s+)?await\s+[A-Za-z_$([{]/;
+const CODE_AWAIT_PROSE_RE = /^(?:return\s+)?await\s+(?:the|a|an|for|until)\s+[a-z]/;
+const CODE_THROW_RE = /^throw\s+(?:new\s+[A-Za-z_$]|[!~+\-([{"]|[A-Za-z_$][\w$.]*(?:\(|$))/;
+const CODE_DELETE_RE = /^delete\s+[A-Za-z_$][\w$.[\]"]+$/;
+const CODE_CONTROL_RE =
+  /^(?:(?:else\s+)?(?:if|while|for|switch|catch)\s*\([^)]*\)|(?:if|elif|while|for)\s+[^,;]+:\s*$|(?:try|else|finally)\s*[:{]\s*$)/;
+const CODE_ASSIGN_RE = /^[A-Za-z_$][\w$.?[\]"]*\s*(?:\?\?=|\|\|=|&&=|[+\-*/%&|^]?=)\s*\S/;
+const CODE_ARROW_RE = /^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\S/;
+const CODE_JSX_RE = /^<[A-Za-z][\w.-]*(?:\s+[^>]*|\s*\/)>$/;
+const CODE_OP_EXPR_RE = /(?:===|!==|\?\.|\?\?|&&|\|\|)/;
+const PROSE_WORDS_RE = /\b[A-Za-z]{2,}\s+[a-z]{2,}\s+[a-z]{2,}\b/;
+
+function looksLikeCodeStatement(segment: string): boolean {
+  const s = segment.trim();
+  if (s === "") return false;
+  if (CJK_OR_FULLWIDTH_RE.test(s)) return false;
+  if (
+    CODE_DECL_RE.test(s) ||
+    CODE_DEF_RE.test(s) ||
+    CODE_RETURN_RE.test(s) ||
+    CODE_THROW_RE.test(s) ||
+    CODE_DELETE_RE.test(s) ||
+    CODE_CONTROL_RE.test(s)
+  ) {
+    return true;
+  }
+  if (CODE_AWAIT_RE.test(s) && !CODE_AWAIT_PROSE_RE.test(s)) {
+    if (/[.([\]{}=]/.test(s) || /^\s*(?:return\s+)?await\s+[A-Za-z_$][\w$]*\s*$/.test(s)) return true;
+  }
+  if (CODE_ASSIGN_RE.test(s) || CODE_ARROW_RE.test(s) || CODE_JSX_RE.test(s)) return true;
+  if (isCallExpression(s)) return true;
+  if (/^\{[^}]*\}$/.test(s) && !PROSE_WORDS_RE.test(s)) return true;
+  if (CODE_OP_EXPR_RE.test(s) && !PROSE_WORDS_RE.test(s)) return true;
+  return false;
+}
+
+function looksLikeCodeLine(rawLine: string): boolean {
+  const trimmed = rawLine.trim();
+  if (trimmed === "") return false;
+  if (/^(?:\/\/|\/\*|\*\/|#!)/.test(trimmed)) return true;
+  const stripped = stripStringsAndComments(trimmed).trim();
+  if (stripped === "") return false;
+  if (CJK_OR_FULLWIDTH_RE.test(stripped)) return false;
+  const parts = splitTopLevelSemicolons(stripped);
+  return parts.length > 0 && parts.every(looksLikeCodeStatement);
+}
+
+/**
+ * Whether a finding's `fix` text looks like executable code (single-line statement/expression
+ * or multi-line code snippet) rather than a natural-language fix proposal.
+ */
+export function looksLikeCode(fix: string): boolean {
+  const trimmed = fix.trim();
+  if (trimmed === "") return false;
+  if (trimmed.startsWith("```") && trimmed.endsWith("```")) return true;
+  if (!trimmed.includes("\n")) return looksLikeCodeLine(trimmed);
+
+  const rawLines = trimmed.split("\n").filter((line) => line.trim() !== "");
+  if (rawLines.length === 0) return false;
+
+  const strippedLines = rawLines.map((line) => stripStringsAndComments(line).trim());
+  if (strippedLines.some((line) => CJK_OR_FULLWIDTH_RE.test(line))) return false;
+
+  // Multi-line single statement/call such as `await save(\n  payload\n)`.
+  const collapsed = strippedLines.filter((line) => line !== "").join(" ");
+  if (collapsed !== "" && looksLikeCodeLine(collapsed)) return true;
+
+  let statementCount = 0;
+  let structuralOrCommentCount = 0;
+  let hasCodeIndent = false;
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i]!;
+    const trimmedLine = raw.trim();
+    const stripped = strippedLines[i]!;
+    if (/^(?: {2,}|\t)/.test(raw) && !/^\s*(?:[-*+]|\d+\.)\s/.test(raw)) {
+      hasCodeIndent = true;
+    }
+    if (looksLikeCodeLine(raw)) {
+      statementCount++;
+    } else if (
+      /^(?:\/\/|\/\*|\*\/|#)/.test(trimmedLine) ||
+      /^[{}\])(,;]+$/.test(stripped) ||
+      /^[}\])]+\s*(?:else|catch|finally)\b/.test(stripped)
+    ) {
+      structuralOrCommentCount++;
+    }
+  }
+  if (statementCount === 0) return false;
+  if (hasCodeIndent) return true;
+  return (statementCount + structuralOrCommentCount) * 2 >= rawLines.length;
+}
+
+/** Classify a finding's `fix` text as `"code"` or prose `"proposal"`. */
+export function classifyFindingFix(fix: string): "code" | "proposal" {
+  return looksLikeCode(fix) ? "code" : "proposal";
+}
+
 /** `src/a.ts:12:3`, `src/a.ts:12` or `src/a.ts(12,3)` → its parts; anything else is all path. */
 function splitLocation(raw: string): { file: string; line: number | null; column: number | null } {
   const match = /^(.+?)(?::(\d+)(?::(\d+))?|\((\d+),(\d+)\))$/.exec(raw.trim());
@@ -304,8 +495,9 @@ function listFinding(item: Value): { finding: Finding; scale: SeverityScale | nu
   const located = where === null ? null : splitLocation(where);
   const fixText = str(fields.fix) ?? str(fields.suggestion);
   const patch = fixText !== null && looksLikePatch(fixText);
-  // A review's `fix` is the reviewer's proposal in prose; elsewhere it is code to apply.
-  const proposal = fixText !== null && !patch && (fields.issue !== undefined || fields.area !== undefined);
+  // A review's `fix` or a prose description is a proposal; code snippets are code.
+  const proposal =
+    fixText !== null && !patch && (fields.issue !== undefined || fields.area !== undefined || !looksLikeCode(fixText));
   return {
     finding: finding({
       severity,
@@ -1043,9 +1235,11 @@ export function fixThisMessage(item: Finding, path: string | null = item.file): 
 const FIX_ALL_LINES = 40;
 
 /**
- * What "Fix all N" sends: the count per severity, then one line per finding
- * (most severe first), cut after FIX_ALL_LINES. Findings with a status are
- * called open, and `subject` names the review they come from.
+ * What "Fix all N" sends: the count per severity, then one line per open
+ * finding (most severe first), cut after FIX_ALL_LINES. Already-fixed,
+ * confirmed, rejected, and won't-fix findings are excluded; returns "" when
+ * nothing needs a fix. Findings with a lifecycle status are called open, and
+ * `subject` names the review they come from.
  */
 export function fixAllMessage(
   findings: readonly Finding[],
@@ -1053,7 +1247,9 @@ export function fixAllMessage(
   path: (item: Finding) => string | null = (item) => item.file,
   subject: string | null = null,
 ): string {
-  const sorted = sortFindings(findings);
+  const actionable = findings.filter(needsFix);
+  if (actionable.length === 0) return "";
+  const sorted = sortFindings(actionable);
   const counts = countSeverities(sorted);
   const breakdown = SEVERITIES.filter((severity) => counts[severity] > 0)
     .map((severity) => severityCount(severity, scale, counts[severity]))
@@ -1065,7 +1261,7 @@ export function fixAllMessage(
     return `- ${where === "" ? "" : `${where} `}${severityLabel(item.severity, scale)}: ${item.title}${rule}${deferred}`;
   });
   const more = sorted.length - lines.length;
-  const open = hasLifecycle(sorted) ? "open " : "";
+  const open = hasLifecycle(findings) ? "open " : "";
   const source = subject === null ? "" : ` from the ${subject} review`;
   return [
     `Fix all ${sorted.length} ${open}${sorted.length === 1 ? "finding" : "findings"}${source} (${breakdown}):`,
