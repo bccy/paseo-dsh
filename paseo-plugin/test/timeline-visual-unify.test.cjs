@@ -14,6 +14,7 @@ const Module = require("node:module");
 const { test } = require("node:test");
 
 const { TIMELINE_STYLE_DEFAULTS } = require("../shared/settings.ts");
+const { withAlpha } = require("../client/tokens.ts");
 const { isRenderUiToolName, shouldSilenceToolRow, toolCallData } = require("../client/tool-call-data.ts");
 
 function createMiniReactRuntime() {
@@ -183,6 +184,14 @@ function findAll(node, predicate, out = []) {
   if (predicate(node)) out.push(node);
   if (node.props && "children" in node.props) findAll(node.props.children, predicate, out);
   return out;
+}
+
+function textOf(node) {
+  if (node === null || node === undefined || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  if (typeof node === "object" && node.props && "children" in node.props) return textOf(node.props.children);
+  return "";
 }
 
 function flatStyle(style) {
@@ -702,27 +711,95 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   assert.equal(bgInterval({ state: { data: { subagents: [{ state: "running" }] } } }), false, "backgrounded useSubagents must pause 3s polling");
   assert.equal(bgInterval({ state: { data: { subagents: [{ state: "done" }] } } }), false, "backgrounded useSubagents must pause 15s polling");
 
-  // SubagentCardRow expanded: foreground polls at 3000ms, background pauses to false; frameless 2px rail + AnimatedBodyParagraph.
+  // SubagentCardRow: light-washed micro-card (surface1 @ 0.55), 2px left semantic rail,
+  // max 2 collapsed lines (merged single-line summary, task hidden unless both activity & meta absent),
+  // expanded section separated by hairline top divider, foreground/background polling gate, Markdown isolation.
   appActiveFlag = true;
+  const longTaskPrompt = "你是『探查员』，请完整检查所有文件并输出长报告。";
   const subCardProps = {
     agentId: "ag-1",
     theme,
     layout: { compact: false },
-    item: { data: { id: "sub-1", status: "running", role: "scout", origin: "swarm", task: "Check files" } },
+    item: { data: { id: "sub-1", status: "running", role: "scout", origin: "swarm", task: longTaskPrompt } },
   };
   const subCollapsed = rt.render("sub-card", { type: SubagentCardRow, props: subCardProps });
-  assert.equal(flatStyle(subCollapsed.props.style).marginVertical, 4);
-  assert.equal(flatStyle(subCollapsed.props.style).borderRadius, undefined, "SubagentCardRow is frameless (no outer box)");
+  const subCardRootStyle = flatStyle(subCollapsed.props.style);
+  assert.equal(subCardRootStyle.backgroundColor, withAlpha(theme.colors.surface1, 0.55));
+  assert.equal(subCardRootStyle.borderRadius, 8);
+  assert.equal(subCardRootStyle.borderWidth, 1);
+  assert.equal(subCardRootStyle.borderColor, withAlpha(theme.colors.border, 0.65));
+  assert.equal(subCardRootStyle.borderLeftWidth, 2);
+  assert.equal(subCardRootStyle.borderLeftColor, theme.colors.accent, "running SubagentCardRow keeps vivid 2px status rail");
+  assert.equal(subCardRootStyle.paddingHorizontal, 10);
+  assert.equal(subCardRootStyle.paddingVertical, 7);
+  assert.equal(subCardRootStyle.marginVertical, 3);
+  assert.equal(subCardRootStyle.overflow, "hidden");
+
   const subHead = findAll(subCollapsed, (n) => n.type === "Pressable")[0];
+  const subHeadChildren = Array.isArray(subHead.props.children) ? subHead.props.children.filter(Boolean) : [subHead.props.children];
+  assert.equal(subHeadChildren.length, 2, "collapsed SubagentCardRow renders head row + 1 merged subline container");
+  const collapsedSublineTexts = findAll(subHeadChildren[1], (n) => n.type === "Text");
+  assert.equal(collapsedSublineTexts.length, 1, "collapsed subline must render a single Text line");
+  assert.equal(collapsedSublineTexts[0].props.numberOfLines, 1);
+  const collapsedSublineStr = textOf(collapsedSublineTexts[0]);
+  assert.ok(
+    collapsedSublineStr.includes("subagents.thinking") && collapsedSublineStr.includes(" · ") && collapsedSublineStr.includes("subagents.steps"),
+    `expected merged activity · metaText subline, got: ${collapsedSublineStr}`,
+  );
+  assert.equal(
+    collapsedSublineStr.includes(longTaskPrompt),
+    false,
+    "collapsed SubagentCardRow must not print verbose card.task when activity or metaText is present",
+  );
+
+  // Fallback when neither activity nor metaText exists: show single-line truncated card.task as sole subline.
+  const subFallbackTree = rt.render("sub-card-fallback", {
+    type: SubagentCardRow,
+    props: {
+      agentId: "ag-1",
+      theme,
+      layout: { compact: false },
+      item: { data: { id: "sub-missing", status: "running", role: "scout", origin: "swarm", task: longTaskPrompt } },
+    },
+  });
+  const subFallbackHead = findAll(subFallbackTree, (n) => n.type === "Pressable")[0];
+  const subFallbackChildren = Array.isArray(subFallbackHead.props.children) ? subFallbackHead.props.children.filter(Boolean) : [subFallbackHead.props.children];
+  const subFallbackTexts = findAll(subFallbackChildren[1], (n) => n.type === "Text");
+  assert.equal(subFallbackTexts.length, 1, "fallback collapsed subline must still be a single Text line");
+  assert.equal(subFallbackTexts[0].props.numberOfLines, 1);
+  assert.equal(textOf(subFallbackTexts[0]), longTaskPrompt);
+
+  // Settled state softens left 2px status rail to 0.55 alpha.
+  const prevSubagentsList = currentSubagentsList;
+  currentSubagentsList = [{ ...prevSubagentsList[0], state: "done", phase: "idle" }];
+  const subDoneTree = rt.render("sub-card-done", { type: SubagentCardRow, props: subCardProps });
+  assert.equal(
+    flatStyle(subDoneTree.props.style).borderLeftColor,
+    withAlpha(theme.colors.statusSuccess, 0.55),
+    "settled SubagentCardRow softens 2px left rail to 0.55 alpha",
+  );
+  currentSubagentsList = prevSubagentsList;
+
+  // Expand running SubagentCardRow: hairline top divider inside card, no duplicate inner 2px rail, AnimatedBodyParagraph + fullTask + Markdown.
   capturedQueries.length = 0;
   markdownRenders = 0;
   subHead.props.onPress();
   const subExpandedFg = rt.render("sub-card", { type: SubagentCardRow, props: subCardProps });
   assert.equal(findAll(subExpandedFg, (n) => n.type === "AnimatedBodyParagraph").length, 1);
-  assert.ok(
-    findAll(subExpandedFg, (n) => n.type === "View" && flatStyle(n.props.style).borderLeftWidth === 2).length >= 1,
-    "SubagentCardRow expanded body uses 2px left rail",
+  const expandedDividerViews = findAll(
+    subExpandedFg,
+    (n) =>
+      n.type === "View" &&
+      flatStyle(n.props.style).borderTopWidth === 1 &&
+      flatStyle(n.props.style).borderTopColor === withAlpha(theme.colors.border, 0.65),
   );
+  assert.equal(expandedDividerViews.length, 1, "expanded SubagentCardRow separates body with hairline top border");
+  const innerRailViews = findAll(
+    expandedDividerViews[0],
+    (n) => n.type === "View" && flatStyle(n.props.style).borderLeftWidth === 2,
+  );
+  assert.equal(innerRailViews.length, 0, "expanded SubagentCardRow does not nest a duplicate 2px left rail inside the card");
+  assert.ok(textOf(expandedDividerViews[0]).includes("Audit module"), "expanded SubagentCardRow renders fullTask");
   const fgDetailQuery = capturedQueries.find((q) => q.queryKey?.[1] === "subagent");
   assert.equal(fgDetailQuery.refetchInterval, 3000, "expanded running SubagentCardRow polls detail every 3s in foreground");
   assert.equal(markdownRenders, 1, "report Markdown rendered once");
@@ -733,6 +810,81 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   rt.render("sub-card", { type: SubagentCardRow, props: subCardProps });
   const bgDetailQuery = capturedQueries.find((q) => q.queryKey?.[1] === "subagent");
   assert.equal(bgDetailQuery.refetchInterval, false, "backgrounded SubagentCardRow must pause 3s detail polling");
+
+  // 6. DSH SubagentCard: 100% aligned light-washed micro-card + 2px status rail + max 2 collapsed lines.
+  const dshSubCompletedTree = rt.render("dsh-sub-done", {
+    type: SubagentCard,
+    props: {
+      colors: theme.colors,
+      subagent: {
+        kind: "subagent",
+        status: "completed",
+        role: "scout-1",
+        title: "探查子代理",
+        task: longTaskPrompt,
+        report: "Final DSH report.",
+        steps: 4,
+        durationMs: 12000,
+        outputTokens: 640,
+      },
+    },
+  });
+  const dshDoneStyle = flatStyle(dshSubCompletedTree.props.style);
+  assert.equal(dshDoneStyle.backgroundColor, withAlpha(theme.colors.surface1, 0.55));
+  assert.equal(dshDoneStyle.borderRadius, 8);
+  assert.equal(dshDoneStyle.borderWidth, 1);
+  assert.equal(dshDoneStyle.borderColor, withAlpha(theme.colors.border, 0.65));
+  assert.equal(dshDoneStyle.borderLeftWidth, 2);
+  assert.equal(dshDoneStyle.borderLeftColor, withAlpha(theme.colors.statusSuccess, 0.55));
+  assert.equal(dshDoneStyle.paddingHorizontal, 10);
+  assert.equal(dshDoneStyle.paddingVertical, 7);
+  assert.equal(dshDoneStyle.marginVertical, 3);
+  assert.equal(dshDoneStyle.overflow, "hidden");
+  const dshDoneHead = findAll(dshSubCompletedTree, (n) => n.type === "Pressable")[0];
+  const dshDoneHeadChildren = Array.isArray(dshDoneHead.props.children) ? dshDoneHead.props.children.filter(Boolean) : [dshDoneHead.props.children];
+  assert.equal(dshDoneHeadChildren.length, 2);
+  const dshDoneSubTexts = findAll(dshDoneHeadChildren[1], (n) => n.type === "Text");
+  assert.equal(dshDoneSubTexts.length, 1, "DSH SubagentCard collapsed subline renders a single Text");
+  assert.equal(dshDoneSubTexts[0].props.numberOfLines, 1);
+  assert.ok(
+    textOf(dshDoneSubTexts[0]).includes("4") && !textOf(dshDoneSubTexts[0]).includes(longTaskPrompt),
+    "DSH SubagentCard collapsed subline shows fact summary and hides verbose task when facts exist",
+  );
+
+  // DSH SubagentCard running with no facts falls back to 1-line task preview and vivid 2px accent rail; expanded uses top divider.
+  const dshSubRunningProps = {
+    colors: theme.colors,
+    subagent: {
+      kind: "subagent",
+      status: "running",
+      role: "scout-2",
+      task: longTaskPrompt,
+    },
+  };
+  const dshSubRunningCollapsed = rt.render("dsh-sub-run", { type: SubagentCard, props: dshSubRunningProps });
+  assert.equal(flatStyle(dshSubRunningCollapsed.props.style).borderLeftColor, theme.colors.accent);
+  const dshRunHead = findAll(dshSubRunningCollapsed, (n) => n.type === "Pressable")[0];
+  const dshRunChildren = Array.isArray(dshRunHead.props.children) ? dshRunHead.props.children.filter(Boolean) : [dshRunHead.props.children];
+  const dshRunSubTexts = findAll(dshRunChildren[1], (n) => n.type === "Text");
+  assert.equal(dshRunSubTexts.length, 1);
+  assert.equal(textOf(dshRunSubTexts[0]), longTaskPrompt);
+
+  dshRunHead.props.onPress();
+  const dshSubRunningExpanded = rt.render("dsh-sub-run", { type: SubagentCard, props: dshSubRunningProps });
+  assert.equal(findAll(dshSubRunningExpanded, (n) => n.type === "AnimatedBodyParagraph").length, 1);
+  const dshExpandedDivider = findAll(
+    dshSubRunningExpanded,
+    (n) =>
+      n.type === "View" &&
+      flatStyle(n.props.style).borderTopWidth === 1 &&
+      flatStyle(n.props.style).borderTopColor === withAlpha(theme.colors.border, 0.65),
+  );
+  assert.equal(dshExpandedDivider.length, 1, "expanded DSH SubagentCard separates body with hairline top divider");
+  assert.equal(
+    findAll(dshExpandedDivider[0], (n) => n.type === "View" && flatStyle(n.props.style).borderLeftWidth === 2).length,
+    0,
+    "expanded DSH SubagentCard does not duplicate 2px grey left rail inside card",
+  );
 
   // Verify SubagentCheckRow honors timelineStyleSettings.
   const checkTree = rt.render("sub-check", {
@@ -761,6 +913,10 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   rt.unmountPrefix("steps");
   rt.unmountPrefix("fallback");
   rt.unmountPrefix("sub-card");
+  rt.unmountPrefix("sub-card-fallback");
+  rt.unmountPrefix("sub-card-done");
+  rt.unmountPrefix("dsh-sub-done");
+  rt.unmountPrefix("dsh-sub-run");
   rt.unmountPrefix("sub-check");
   store.resetTimelineStyleStoreForTests();
   for (const p of modulesToReset) delete require.cache[p];

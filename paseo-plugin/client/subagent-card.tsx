@@ -25,7 +25,7 @@
  */
 import { Icon, ScrollView, copyText } from "@getpaseo/plugin/client/ui";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { parseSubagentActivation, type SubagentStatus } from "../shared/subagent-card";
 import { duration, integer, tokens } from "./console-format";
 import {
@@ -45,13 +45,11 @@ import { StatusRingMark } from "./status-ring";
 import { useLiveSubagentCard } from "./subagent-live";
 import { resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "./timeline-style-store";
 import {
-  BODY_INDENT,
   FRAMELESS_PADDING_LEFT,
   ROW_FONT_SIZE,
-  ROW_GAP,
-  framelessBlockStyle,
   framelessRailStyle,
   separatorStyle,
+  withAlpha,
   type TokenColors,
 } from "./tokens";
 import type { SubagentCardData, SubagentStatusChipsData } from "./tool-call-data";
@@ -595,15 +593,16 @@ export interface SubagentCardProps {
 }
 
 /**
- * Compact frameless expandable timeline row for `subagent` and `subagent_fork`,
- * aligned with the 13px/24px process-layer head and 2px left semantic rail.
+ * Compact light-washed micro-card timeline row for `subagent` and
+ * `subagent_fork`, aligned with `antigravity/subagents.tsx`'s `SubagentCardRow`
+ * (`surface1 @ 0.55` wash, 2px semantic left rail, max 2 collapsed lines).
  */
 function SubagentCard({
   subagent,
   agentId,
   callId,
   colors,
-  hairline: _hairline = 1,
+  hairline = StyleSheet.hairlineWidth,
   expandedMaxHeight: expandedMaxHeightProp,
   compact = false,
   expanded: controlledExpanded,
@@ -722,18 +721,31 @@ function SubagentCard({
   const iconSize = compact ? 14 : 16;
   const tokenColors = colors as unknown as TokenColors;
   const sepBox = separatorStyle(tokenColors);
-  const railStyle = framelessBlockStyle(tokenColors);
   const sublineIndent = iconSize + spacing.gap;
-  const showMetaSubline =
-    factLine !== "" ||
-    (!expanded && errorPreview !== "") ||
-    (!expanded && taskPreview !== "") ||
-    (expanded && showTitleInPreview && trimmedTask !== "");
+  const singleLineTaskPreview = taskPreview.replace(/\s+/g, " ").trim();
+  const collapsedSummaryLine = [errorPreview, factLine].filter(Boolean).join(" · ");
+  const sublineText = expanded
+    ? factLine || (showTitleInPreview && trimmedTask !== "" ? trimmedTitle : "")
+    : collapsedSummaryLine || singleLineTaskPreview;
+  const sublineIsError = !expanded && errorPreview !== "";
+  const isActiveState = liveSubagent.status === "running";
+  const cardBorderColor = withAlpha(colors.border, 0.65);
 
   return (
     <View
       testID={SUBAGENT_CARD_TEST_ID}
-      style={{ gap: ROW_GAP }}
+      style={{
+        backgroundColor: withAlpha(colors.surface1, 0.55),
+        borderRadius: 8,
+        borderWidth: hairline,
+        borderColor: cardBorderColor,
+        borderLeftWidth: 2,
+        borderLeftColor: isActiveState ? statusColor : withAlpha(statusColor, 0.55),
+        paddingHorizontal: 10,
+        paddingVertical: 7,
+        marginVertical: 3,
+        overflow: "hidden",
+      }}
     >
       {styleSync}
       <Pressable
@@ -788,7 +800,7 @@ function SubagentCard({
                 color:
                   liveSubagent.status === "failed"
                     ? colors.statusDanger
-                    : liveSubagent.status === "running"
+                    : isActiveState
                       ? colors.foreground
                       : colors.foregroundMuted,
                 flexShrink: 1,
@@ -848,59 +860,35 @@ function SubagentCard({
           ) : null}
         </View>
 
-        {showMetaSubline ? (
-          <View style={{ marginLeft: sublineIndent, gap: 2 }}>
-            {!expanded && taskPreview !== "" ? (
-              <Text
-                numberOfLines={1}
-                style={{ ...font.caption, color: colors.foregroundMuted }}
-              >
-                {taskPreview}
-              </Text>
-            ) : expanded && showTitleInPreview && trimmedTask !== "" ? (
-              <Text
-                numberOfLines={1}
-                style={{ ...font.caption, color: colors.foregroundMuted }}
-              >
-                {trimmedTitle}
-              </Text>
-            ) : null}
-
-            {!expanded && errorPreview !== "" ? (
-              <Text
-                numberOfLines={1}
-                style={{ ...font.caption, color: colors.statusDanger }}
-              >
-                {errorPreview}
-              </Text>
-            ) : null}
-
-            {factLine !== "" ? (
-              <Text
-                numberOfLines={1}
-                style={{
-                  ...font.caption,
-                  ...tabular,
-                  color: colors.foregroundMuted,
-                }}
-              >
-                {factLine}
-              </Text>
-            ) : null}
+        {sublineText !== "" ? (
+          <View style={{ marginLeft: sublineIndent }}>
+            <Text
+              numberOfLines={1}
+              style={{
+                ...font.caption,
+                ...(factLine !== "" ? tabular : {}),
+                color: sublineIsError ? colors.statusDanger : colors.foregroundMuted,
+              }}
+            >
+              {sublineText}
+            </Text>
           </View>
         ) : null}
       </Pressable>
 
       {expanded && canExpand ? (
-        <View style={{ marginLeft: BODY_INDENT }}>
+        <View
+          style={{
+            marginTop: 6,
+            paddingTop: 8,
+            borderTopWidth: hairline,
+            borderTopColor: cardBorderColor,
+          }}
+        >
           <AnimatedBodyParagraph animate durationMs={260}>
             <View
               testID={SUBAGENT_CARD_BODY_TEST_ID}
-              style={{
-                ...railStyle,
-                paddingVertical: 4,
-                gap: space.sm,
-              }}
+              style={{ gap: space.sm }}
             >
               {hasErrorBlock ? (
                 <View
@@ -959,7 +947,7 @@ function SubagentCard({
                   <Expandable
                     colors={colors}
                     height={EXPANDABLE_TASK_HEIGHT}
-                    background={colors.surface0}
+                    background={colors.surface1}
                     expandLabel={copy.showMore}
                     collapseLabel={copy.showLess}
                   >

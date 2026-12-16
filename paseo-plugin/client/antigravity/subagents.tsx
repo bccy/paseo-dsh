@@ -13,6 +13,7 @@ import {
   Image,
   Platform,
   Pressable,
+  StyleSheet,
   Text,
   View,
   type PressableStateCallbackType,
@@ -49,11 +50,9 @@ import { Badge } from "../console-ui";
 import { AnimatedBodyParagraph } from "../row-entrance";
 import { memoHostComponent, resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "../timeline-style-store";
 import {
-  BODY_INDENT,
   ROW_FONT_SIZE,
-  ROW_GAP,
-  framelessBlockStyle,
   separatorStyle,
+  withAlpha,
   type TokenColors,
 } from "../tokens";
 import { toolLabel } from "../tool-call-data";
@@ -544,14 +543,25 @@ export function createSubagentViews(
     const reportText = detail?.report?.trim() ?? "";
     const metaText = summary ? metaLine(summary, t, locale, pricing.data) : "";
     const sublineIndent = 16 + spacing.gap;
-    const showSubline = Boolean((!expanded && card.task) || activity || metaText);
+    const summaryLine = [activity, metaText].filter((part): part is string => Boolean(part)).join(" · ");
+    const fallbackTaskLine = !expanded && !summaryLine ? card.task.replace(/\s+/g, " ").trim() : "";
+    const sublineText = summaryLine || fallbackTaskLine;
+    const isActiveState = state === "running" || state === "starting";
+    const cardBorderColor = withAlpha(colors.border, 0.65);
 
     return (
       <View
         style={{
-          gap: ROW_GAP,
-          marginVertical: spacing.marginVertical,
-          paddingVertical: spacing.paddingVertical,
+          backgroundColor: withAlpha(colors.surface1, 0.55),
+          borderRadius: 8,
+          borderWidth: StyleSheet.hairlineWidth,
+          borderColor: cardBorderColor,
+          borderLeftWidth: 2,
+          borderLeftColor: isActiveState ? statusColor : withAlpha(statusColor, 0.55),
+          paddingHorizontal: 10,
+          paddingVertical: 7,
+          marginVertical: 3,
+          overflow: "hidden",
         }}
       >
         {styleSync}
@@ -598,7 +608,7 @@ export function createSubagentViews(
                   color:
                     state === "failed"
                       ? colors.statusDanger
-                      : state === "running" || state === "starting"
+                      : isActiveState
                         ? colors.foreground
                         : colors.foregroundMuted,
                   flexShrink: 1,
@@ -646,50 +656,43 @@ export function createSubagentViews(
             </View>
           </View>
 
-          {showSubline ? (
-            <View style={{ marginLeft: sublineIndent, gap: 2 }}>
-              {!expanded && card.task ? (
-                <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
-                  {card.task}
-                </Text>
-              ) : null}
-              {activity ? (
-                <Text
-                  numberOfLines={1}
-                  style={
-                    thinking
-                      ? { ...font.caption, color: colors.foregroundMuted, fontStyle: "italic" }
-                      : { ...font.caption, color: colors.foregroundMuted, fontFamily: mono }
-                  }
-                >
-                  {activity}
-                </Text>
-              ) : null}
-              {metaText ? (
-                <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
-                  {metaText}
-                </Text>
-              ) : null}
+          {sublineText ? (
+            <View style={{ marginLeft: sublineIndent }}>
+              <Text
+                numberOfLines={1}
+                style={
+                  metaText
+                    ? { ...font.caption, ...tabular, color: colors.foregroundMuted }
+                    : activity
+                      ? thinking
+                        ? { ...font.caption, color: colors.foregroundMuted, fontStyle: "italic" }
+                        : { ...font.caption, color: colors.foregroundMuted, fontFamily: mono }
+                      : { ...font.caption, color: colors.foregroundMuted }
+                }
+              >
+                {sublineText}
+              </Text>
             </View>
           ) : null}
         </Pressable>
 
         {expanded ? (
-          <View style={{ marginLeft: BODY_INDENT }}>
+          <View
+            style={{
+              marginTop: 6,
+              paddingTop: 8,
+              borderTopWidth: StyleSheet.hairlineWidth,
+              borderTopColor: cardBorderColor,
+            }}
+          >
             <AnimatedBodyParagraph animate durationMs={260}>
-              <View
-                style={{
-                  ...framelessBlockStyle(tokenColors),
-                  paddingVertical: 4,
-                  gap: space.sm,
-                }}
-              >
+              <View style={{ gap: space.sm }}>
                 {fullTask ? (
                   <View style={{ gap: 4 }}>
                     <Text style={{ ...font.overline, color: colors.foregroundMuted }}>
                       {t("subagents.task")}
                     </Text>
-                    <Expandable colors={colors} height={108} background={colors.surface0} t={t}>
+                    <Expandable colors={colors} height={108} background={colors.surface1} t={t}>
                       <Text selectable style={{ ...font.caption, color: colors.foregroundMuted, lineHeight: 18 }}>
                         {fullTask}
                       </Text>
@@ -747,7 +750,7 @@ export function createSubagentViews(
                         </Text>
                       </Pressable>
                     </View>
-                    <Expandable colors={colors} height={spacing.expandedMaxHeight} background={colors.surface0} t={t}>
+                    <Expandable colors={colors} height={spacing.expandedMaxHeight} background={colors.surface1} t={t}>
                       <MemoizedReportMarkdown content={reportText} />
                     </Expandable>
                   </View>
