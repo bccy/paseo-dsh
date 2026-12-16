@@ -31,6 +31,8 @@ const {
   shouldAnimateGenUiReveal,
   shouldCompactRowStayHorizontal,
   shouldCompileGenUiBlock,
+  shouldStackKeyValuePair,
+  shouldStackKeyValueTextRows,
   shouldStreamCompileGenUi,
 } = require("../client/genui/theme.ts");
 const { compile, compileStreaming, evaluate, initialState } = require("../shared/genui/core/index.ts");
@@ -111,6 +113,26 @@ test("GenUI typography and noise-reduced card tokens align with dsh-assistant-st
   assert.equal(genUiCompactRowItemFlexBasis(2), "47%");
   assert.equal(genUiCompactRowItemFlexBasis(3), "30%");
   assert.equal(genUiCompactRowItemFlexBasis(4), "47%");
+
+  // Compact KeyValue stacks long text entries vertically for clean left-alignment while keeping short pairs side-by-side.
+  assert.equal(shouldStackKeyValuePair(false, "行内 Markdown (#50)", "支持 **加粗**、`行内代码` 与链接"), false);
+  assert.equal(shouldStackKeyValuePair(true, "行内 Markdown (#50)", "支持 **加粗**、`行内代码` 与链接"), true);
+  assert.equal(shouldStackKeyValuePair(true, "版本", "0.21.5"), false);
+  assert.equal(shouldStackKeyValuePair(true, "状态", null), false);
+  assert.equal(
+    shouldStackKeyValueTextRows(true, [
+      { key: "版本", valueText: "0.21.5" },
+      { key: "状态", valueText: null },
+    ]),
+    false,
+  );
+  assert.equal(
+    shouldStackKeyValueTextRows(true, [
+      { key: "当前基线", valueText: "main @ dcb27bc · 33/33 单测" },
+      { key: "版本", valueText: "0.21.5" },
+    ]),
+    true,
+  );
 });
 
 test("streaming build status row mirrors thinking/tool row metrics and localized copy", () => {

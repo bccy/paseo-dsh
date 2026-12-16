@@ -184,6 +184,46 @@ export function genUiCompactRowItemFlexBasis(count: number): `${number}%` {
   return "47%";
 }
 
+/** Estimates monospace-equivalent visual width (CJK/full-width chars count as 2). */
+function estimateVisualWidth(value: string): number {
+  let width = 0;
+  for (const ch of value) {
+    const cp = ch.codePointAt(0) ?? 0;
+    width += cp > 0x2e7f ? 2 : 1;
+  }
+  return width;
+}
+
+/**
+ * Decides whether a single `KeyValue` text pair is too wide for side-by-side
+ * mobile layout and should stack vertically (`label` on top, left-aligned value
+ * below) to prevent vertical-center misalignment and ragged right-aligned wraps.
+ */
+export function shouldStackKeyValuePair(
+  compact: boolean,
+  key: string,
+  valueText: string | null,
+): boolean {
+  if (!compact || valueText === null) return false;
+  if (valueText.includes("\n")) return true;
+  const valWidth = estimateVisualWidth(valueText.trim());
+  if (valWidth > 22) return true;
+  const keyWidth = estimateVisualWidth(key.trim());
+  return keyWidth + valWidth > 32;
+}
+
+/**
+ * Returns `true` when any text entry in a compact `KeyValue` list needs
+ * stacked layout, so sibling text rows in the same block align consistently.
+ */
+export function shouldStackKeyValueTextRows(
+  compact: boolean,
+  entries: readonly { readonly key: string; readonly valueText: string | null }[],
+): boolean {
+  if (!compact) return false;
+  return entries.some((entry) => shouldStackKeyValuePair(compact, entry.key, entry.valueText));
+}
+
 /** Outer wrapper spacing for a rendered GenUI block inside the chat timeline. */
 export function genUiBlockWrapperStyle(): {
   gap: number;

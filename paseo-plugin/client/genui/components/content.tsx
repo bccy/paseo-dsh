@@ -11,6 +11,7 @@ import { finiteNumber, isNode, list, optionalText, text, tone, type Props } from
 import { InlineMarkdown, MarkdownText } from "../markdown";
 import { ErrorLine, RenderNode } from "../node-renderer";
 import { InTableContext, NodeKeyContext, propsKey, toneColor, toneMutedColor, usePersistedState, useUiRuntime, type ImageUrl } from "../runtime";
+import { shouldStackKeyValueTextRows } from "../theme";
 import { useItemFeedback } from "./feedback";
 
 export function Text({ props }: { props: Props }) {
@@ -246,9 +247,14 @@ export function Icon({ props }: { props: Props }) {
 }
 
 export function KeyValue({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, compact } = useUiRuntime();
   const pairs = keyValuePairs(props.pairs);
   if (pairs === null) return <ErrorLine message="KeyValue expects an object or [[key, value]] list" />;
+
+  const stackTextRows = shouldStackKeyValueTextRows(
+    compact,
+    pairs.map(([k, v]) => ({ key: k, valueText: isNode(v) ? null : text(v) })),
+  );
 
   return (
     <View
@@ -259,35 +265,53 @@ export function KeyValue({ props }: { props: Props }) {
         overflow: "hidden",
       }}
     >
-      {pairs.map(([k, v], idx) => (
-        <View
-          key={`${k}:${idx}`}
-          style={{
-            flexDirection: "row",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: 12,
-            paddingHorizontal: 12,
-            paddingVertical: 8,
-            borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
-            borderTopColor: theme.colors.border,
-          }}
-        >
-          <RNText style={{ color: theme.colors.foregroundMuted, fontSize: 12.5, flexShrink: 0 }}>
-            {k}
-          </RNText>
-          {isNode(v) ? (
-            <RenderNode node={v} instanceKey={`${v.key}:${idx}`} />
-          ) : (
+      {pairs.map(([k, v], idx) => {
+        const nodeValue = isNode(v);
+        const stacked = !nodeValue && stackTextRows;
+        return (
+          <View
+            key={`${k}:${idx}`}
+            style={{
+              flexDirection: stacked ? "column" : "row",
+              justifyContent: stacked ? "flex-start" : "space-between",
+              alignItems: stacked ? "stretch" : nodeValue ? "center" : "flex-start",
+              gap: stacked ? 3 : 12,
+              paddingHorizontal: compact ? 10 : 12,
+              paddingVertical: compact ? 7 : 8,
+              borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
+              borderTopColor: theme.colors.border,
+            }}
+          >
             <RNText
-              selectable
-              style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1, minWidth: 0, textAlign: "right" }}
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: stacked ? 11.5 : 12.5,
+                lineHeight: stacked ? 16 : 19,
+                flexShrink: 0,
+              }}
             >
-              <InlineMarkdown text={text(v)} theme={theme} />
+              {k}
             </RNText>
-          )}
-        </View>
-      ))}
+            {nodeValue ? (
+              <RenderNode node={v} instanceKey={`${v.key}:${idx}`} />
+            ) : (
+              <RNText
+                selectable
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: stacked ? 13 : 12.5,
+                  lineHeight: 19,
+                  flex: stacked ? undefined : 1,
+                  minWidth: 0,
+                  textAlign: stacked ? "left" : "right",
+                }}
+              >
+                <InlineMarkdown text={text(v)} theme={theme} />
+              </RNText>
+            )}
+          </View>
+        );
+      })}
     </View>
   );
 }
