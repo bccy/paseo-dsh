@@ -1,7 +1,7 @@
-import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { InlineMarkdown } from "../markdown";
 import React, { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { formMessage } from "../../../shared/genui/core/form";
 import type { Action, Scalar, UiNode, Value } from "../../../shared/genui/core/types";
 import {
@@ -745,9 +745,9 @@ export function EditableTable({ props }: { props: Props }) {
   const label = optionalText(props.label);
 
   return (
-    <View style={{ gap: 6 }}>
+    <View style={{ gap: 6, minWidth: 0 }}>
       <FieldLabel label={label} />
-      <ScrollView horizontal>
+      <ScrollView horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }}>
         <View
           style={{
             borderRadius: 8,

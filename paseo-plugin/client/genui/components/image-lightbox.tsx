@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Image,
   Modal,
@@ -30,16 +30,26 @@ type StageNode = {
  */
 export function ImageLightbox({
   uri,
+  width,
+  height,
   title,
   onClose,
 }: {
   uri: string;
+  width?: number;
+  height?: number;
   title: string;
   onClose(): void;
 }) {
   const web = Platform.OS === "web";
   const viewport = useWindowDimensions();
-  const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
+  const known = width !== undefined && height !== undefined && width > 0 && height > 0;
+  const [measured, setMeasured] = useState<{ width: number; height: number } | null>(null);
+  const [unmeasurable, setUnmeasurable] = useState<string | null>(null);
+  const natural = useMemo(
+    () => (known ? { width: width!, height: height! } : measured),
+    [known, width, height, measured],
+  );
   const [actual, setActual] = useState(false);
   const [stage, setStage] = useState<{ width: number; height: number } | null>(null);
   const [view, setView] = useState<LightboxView | null>(null);
@@ -47,18 +57,21 @@ export function ImageLightbox({
   const moved = useRef(false);
 
   useEffect(() => {
+    if (known) return;
     let live = true;
     Image.getSize(
       uri,
       (width, height) => {
-        if (live) setNatural({ width, height });
+        if (live) setMeasured({ width, height });
       },
-      () => undefined,
+      () => {
+        if (live) setUnmeasurable(uri);
+      },
     );
     return () => {
       live = false;
     };
-  }, [uri]);
+  }, [uri, known]);
 
   const stageWidth = stage?.width ?? viewport.width;
   const stageHeight = stage?.height ?? Math.max(200, viewport.height - 96);
@@ -67,6 +80,15 @@ export function ImageLightbox({
   const current = view ?? { zoom: fit, x: 0, y: 0 };
   const scale = web ? current.zoom : actual ? 1 : fit;
   const shown = natural === null ? null : { width: natural.width * scale, height: natural.height * scale };
+  const fitted =
+    natural === null && unmeasurable === uri ? (
+      <Image
+        source={{ uri }}
+        accessibilityLabel={title}
+        resizeMode="contain"
+        style={{ width: stageWidth, height: stageHeight }}
+      />
+    ) : null;
 
   const latest = useRef({ current, fit });
   useLayoutEffect(() => {
@@ -176,7 +198,7 @@ export function ImageLightbox({
                   <Image source={{ uri }} resizeMode="contain" style={shown} />
                 </Pressable>
               ) : (
-                <Text style={[styles.percent, styles.loading]}>Loading…</Text>
+                fitted ?? <Text style={[styles.percent, styles.loading]}>Loading…</Text>
               )}
             </View>
           ) : (
@@ -207,7 +229,7 @@ export function ImageLightbox({
                     {shown !== null ? (
                       <Image source={{ uri }} resizeMode="contain" style={shown} />
                     ) : (
-                      <Text style={styles.percent}>Loading…</Text>
+                      fitted ?? <Text style={styles.percent}>Loading…</Text>
                     )}
                   </Pressable>
                 </ScrollView>

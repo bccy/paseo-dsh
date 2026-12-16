@@ -6,7 +6,7 @@ import type { QueuedReply } from "./reply-queue";
 import { readStorage, writeStorage } from "./web";
 
 export type ImageUrl =
-  | { readonly ok: true; readonly url: string }
+  | { readonly ok: true; readonly url: string; readonly width?: number; readonly height?: number }
   | { readonly ok: false; readonly error: string; readonly off?: boolean };
 
 export type TextFile =
@@ -48,6 +48,7 @@ export function useUiRuntime(): UiRuntime {
 
 export const CardDepthContext = createContext(0);
 export const InTableContext = createContext(false);
+export const NodeKeyContext = createContext("");
 
 export function toneColor(theme: PluginTheme, t: Tone): string {
   switch (t) {

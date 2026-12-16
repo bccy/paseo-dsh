@@ -189,12 +189,46 @@ export function mountSandboxedAppIframe(
   };
 }
 
-/**
- * Opens an absolute file path in a file tab of the workspace on screen, the way the
- * host does for file links in chat. The plugin SDK has no call for it, so this goes
- * through the host's `?open=file:<base64url path>` route. Web and desktop only.
- */
-export function openWorkspaceFile(path: string): boolean {
+// workspaceLayout was added in Paseo 0.19. Keep the plugin compatible with older SDK stubs.
+export type WorkspaceLayout = (workspaceId: string) => {
+  open(target: { panelId: "paseo/file"; params: { path: string; lineStart?: number } }): unknown;
+};
+
+const windowsRoot = /^(?:[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i;
+
+// Paths belong to the agent's host, which may use a different OS than the client.
+function filePath(path: string, cwd?: string): string | null {
+  if (!path.trim() || path.includes("\0")) return null;
+  if (path.startsWith("/") || windowsRoot.test(path)) return path;
+  if (!cwd || /^[a-z][\w+.-]*:/i.test(path)) return null;
+  const windows = windowsRoot.test(cwd);
+  if (!windows && !cwd.startsWith("/")) return null;
+  if (windows && path.startsWith("\\")) return null; // Drive-relative paths need host context.
+  const separator = windows && cwd.includes("\\") ? "\\" : "/";
+  const parts = path.split(windows ? /[\\/]/ : "/").filter((part) => part && part !== ".");
+  if (!parts.length || parts.includes("..")) return null;
+  const root = cwd.endsWith(separator) || cwd.endsWith("/") ? cwd : cwd + separator;
+  return root + parts.join(separator);
+}
+
+export function openWorkspaceFile(
+  requested: string,
+  line?: number,
+  agent?: { cwd: string; workspaceId: string } | null,
+  workspaceLayout?: WorkspaceLayout,
+): boolean {
+  const path = filePath(requested, agent?.cwd);
+  if (!path) return false;
+  if (workspaceLayout) {
+    if (!agent?.workspaceId) return false;
+    // A repeated URL can be ignored after the user closes the tab. Send a fresh open each time.
+    const start = Math.round(line ?? 0);
+    const params = Number.isSafeInteger(start) && start > 0 ? { path, lineStart: start } : { path };
+    workspaceLayout(agent.workspaceId).open({ panelId: "paseo/file", params });
+    return true;
+  }
+
+  // Older web and desktop clients only understand the absolute-path route.
   const web = getWeb();
   const win = web?.window;
   if (!win?.location || !win.history || !win.dispatchEvent || !web?.PopStateEvent) return false;

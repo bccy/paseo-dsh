@@ -1,6 +1,6 @@
-import { ExternalLink } from "@getpaseo/plugin/client/ui";
+import { ExternalLink, ScrollView } from "@getpaseo/plugin/client/ui";
 import React, { useEffect, useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useAppActive } from "../../app-active";
 import { hasOwnNumber } from "../../../shared/genui/logic/reply";
 import { useItemFeedback } from "./feedback";
@@ -651,7 +651,7 @@ export function Board({ props }: { props: Props }) {
   const board = parsed.value;
 
   return (
-    <ScrollView horizontal showsHorizontalScrollIndicator={!compact}>
+    <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator style={{ width: "100%", minWidth: 0 }}>
       <View style={{ flexDirection: "row", gap: 10 }}>
         {board.columns.map((col) => (
           <View

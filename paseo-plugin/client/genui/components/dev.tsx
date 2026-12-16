@@ -1,8 +1,7 @@
-import { Icon, TextInput, copyText as copyToClipboard, useToast } from "@getpaseo/plugin/client/ui";
-import { ExternalLink } from "@getpaseo/plugin/client/ui";
+import { ExternalLink, Icon, ScrollView, TextInput, copyText as copyToClipboard, useToast } from "@getpaseo/plugin/client/ui";
 import { InlineMarkdown } from "../markdown";
 import React, { useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { formatRatio, readBenchmark } from "../../../shared/genui/core/benchmark";
 import {
   coverageTone,
@@ -148,7 +147,7 @@ export function Logs({ props }: { props: Props }) {
           }}
         />
       </View>
-      <ScrollView horizontal>
+      <ScrollView horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }}>
         <View style={{ padding: 10, gap: 2 }}>
           {shown.map((line) => {
             const color =

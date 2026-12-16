@@ -1,7 +1,8 @@
-import { ExternalLink, Icon as PaseoIcon, Modal, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { ExternalLink, Icon as PaseoIcon, Modal, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { ImageLightbox } from "./image-lightbox";
-import React, { useContext, useEffect, useState } from "react";
+import React, { useContext, useEffect, useRef, useState } from "react";
 import { Image as RNImage, Platform, Pressable, StyleSheet, Text as RNText, View } from "react-native";
+import { acceptDraftEdit, draftScope, draftText, resolveDraftEdit, type SavedDraftEdit } from "../../../shared/genui/logic/reply";
 import { keyValuePairs } from "../../../shared/genui/logic/content-model";
 import { parseListRows } from "../../../shared/genui/logic/explain-logic";
 import { resolveIconName } from "../../../shared/genui/logic/icons";
@@ -9,7 +10,7 @@ import { entityKind, imageRef, inlineFacts, sourceLinks } from "../../../shared/
 import { finiteNumber, isNode, list, optionalText, text, tone, type Props } from "../../../shared/genui/logic/values";
 import { InlineMarkdown, MarkdownText } from "../markdown";
 import { ErrorLine, RenderNode } from "../node-renderer";
-import { InTableContext, propsKey, toneColor, toneMutedColor, useUiRuntime, type ImageUrl } from "../runtime";
+import { InTableContext, NodeKeyContext, propsKey, toneColor, toneMutedColor, usePersistedState, useUiRuntime, type ImageUrl } from "../runtime";
 import { useItemFeedback } from "./feedback";
 
 export function Text({ props }: { props: Props }) {
@@ -59,11 +60,43 @@ export function Callout({ props }: { props: Props }) {
 const CALLOUT_ICONS = { good: "CircleCheck", warn: "AlertTriangle", bad: "CircleX", info: "Info" } as const;
 
 export function Draft({ props }: { props: Props }) {
-  const { theme, compact } = useUiRuntime();
-  const toast = useToast();
-  const [source, setSource] = useState(false);
-  const body = text(props.markdown);
+  const nodeKey = useContext(NodeKeyContext);
+  const original = text(props.markdown);
   const title = optionalText(props.title);
+  const scope = draftScope(nodeKey !== "" ? nodeKey : propsKey([title, original]));
+  return <DraftBody key={scope} scope={scope} original={original} title={title} />;
+}
+
+function DraftBody({ scope, original, title }: { scope: string; original: string; title: string | null }) {
+  const { theme, compact, answer, superseded, queued, setQueued } = useUiRuntime();
+  const toast = useToast();
+  const [mode, setMode] = useState<"view" | "source" | "edit">("view");
+  const [saved, setSaved] = usePersistedState<SavedDraftEdit | null>(scope, null, acceptDraftEdit);
+  const edited = resolveDraftEdit(saved, original);
+  const body = edited ?? original;
+  const open = !answer && !superseded;
+  const prevTitle = useRef(title);
+
+  useEffect(() => {
+    if (saved !== null && saved.original !== original) {
+      setSaved(null);
+      if (open) setQueued(scope, null);
+      setMode((value) => (value === "edit" ? "view" : value));
+    }
+  }, [saved, original, open, scope, setSaved, setQueued]);
+
+  useEffect(() => {
+    if (prevTitle.current === title) return;
+    prevTitle.current = title;
+    if (open && edited !== null && queued(scope) !== null) {
+      setQueued(scope, draftText(title, original, edited));
+    }
+  }, [title, open, edited, original, scope, queued, setQueued]);
+
+  const edit = (next: string | null) => {
+    setSaved(next === null ? null : { original, edited: next });
+    setQueued(scope, next === null ? null : draftText(title, original, next));
+  };
   const action = (label: string, onPress: () => void, active = false) => (
     <Pressable accessibilityRole="button" onPress={onPress} hitSlop={8}>
       <RNText style={{ color: active ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 11.5, fontWeight: "500" }}>
@@ -71,6 +104,7 @@ export function Draft({ props }: { props: Props }) {
       </RNText>
     </Pressable>
   );
+  const toggle = (target: "source" | "edit") => setMode((value) => (value === target ? "view" : target));
 
   return (
     <View
@@ -94,9 +128,11 @@ export function Draft({ props }: { props: Props }) {
         }}
       >
         <RNText numberOfLines={1} style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-          {title ?? "Draft"}
+          {(title ?? "Draft") + (edited !== null && edited.trim() !== original.trim() ? " · edited" : "")}
         </RNText>
-        {action("Source", () => setSource((value) => !value), source)}
+        {open && edited !== null ? action("Undo edit", () => { edit(null); setMode("view"); }) : null}
+        {open ? action(mode === "edit" ? "Done" : "Edit", () => toggle("edit"), mode === "edit") : null}
+        {mode === "edit" ? null : action("Source", () => toggle("source"), mode === "source")}
         {action("Copy", () => {
           void copyText(body).then(
             () => toast.show("Copied", { variant: "success" }),
@@ -105,7 +141,23 @@ export function Draft({ props }: { props: Props }) {
         })}
       </View>
       <View style={{ padding: 10 }}>
-        {source ? (
+        {mode === "edit" && open ? (
+          <TextInput
+            multiline
+            autoFocus
+            value={body}
+            onChangeText={edit}
+            style={{
+              minHeight: 160,
+              color: theme.colors.foreground,
+              fontFamily: "monospace",
+              fontSize: 12,
+              lineHeight: 19,
+              textAlignVertical: "top",
+              padding: 0,
+            }}
+          />
+        ) : mode === "source" ? (
           <RNText selectable style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 19 }}>
             {body}
           </RNText>
@@ -225,13 +277,13 @@ export function KeyValue({ props }: { props: Props }) {
             {k}
           </RNText>
           {isNode(v) ? (
-            <RenderNode node={v} />
+            <RenderNode node={v} instanceKey={`${v.key}:${idx}`} />
           ) : (
             <RNText
               selectable
-              style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1, textAlign: "right" }}
+              style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1, minWidth: 0, textAlign: "right" }}
             >
-              {text(v)}
+              <InlineMarkdown text={text(v)} theme={theme} />
             </RNText>
           )}
         </View>
@@ -327,7 +379,15 @@ export function LoadedImageView({
       {alt ? (
         <RNText style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{alt}</RNText>
       ) : null}
-      {zoomed ? <ImageLightbox uri={state.url} title={alt ?? src} onClose={() => setZoomed(false)} /> : null}
+      {zoomed ? (
+        <ImageLightbox
+          uri={state.url}
+          width={state.width}
+          height={state.height}
+          title={alt ?? src}
+          onClose={() => setZoomed(false)}
+        />
+      ) : null}
     </View>
   );
 }
@@ -559,7 +619,7 @@ export function List({ props }: { props: Props }) {
             </View>
             {item.value !== null ? (
               isNode(item.value) ? (
-                <RenderNode node={item.value} />
+                <RenderNode node={item.value} instanceKey={`${item.value.key}:${idx}`} />
               ) : (
                 <RNText style={{ color: toneColor(theme, t), fontSize: 12.5, fontWeight: "500" }}>
                   {text(item.value)}

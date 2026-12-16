@@ -6,9 +6,9 @@ import {
   type PluginSidebarItemProps,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import { Icon, SidebarRow, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, SidebarRow, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { COMPONENTS, componentSignature, type ComponentGroup, type ComponentName } from "../../shared/genui/core/catalog";
 
 const COMPONENT_COUNT = Object.keys(COMPONENTS).length;
@@ -250,7 +250,7 @@ function GalleryBody({
               }}
             />
 
-            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false}>
               <View style={{ flexDirection: "row", gap: 6 }}>
                 {GALLERY_GROUPS.map((group) => {
                   const active = !selectedComponent && !query.trim() && activeGroup === group;

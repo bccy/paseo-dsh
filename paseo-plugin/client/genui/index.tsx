@@ -42,6 +42,7 @@ import {
 import { GenUiBuildingRow, LiveUi, SpecBlockView, TimelineBlockItem, TimelineTextItem } from "./live-ui";
 import { registerQueuePills } from "./queue-pill";
 import { GenUiSettingsScreen } from "./settings";
+import type { WorkspaceLayout } from "./web";
 
 export const GENUI_GALLERY_SCREEN_ID = "genui-gallery";
 export const GENUI_GALLERY_PANEL_ID = "genui-gallery";
@@ -73,6 +74,10 @@ export function contributeGenUiClient(
     await client.playAudio({ base64, mimeType });
   };
 
+  const host = client as PluginClientContext & { workspaceLayout?: WorkspaceLayout };
+  const workspaceLayout =
+    typeof host.workspaceLayout === "function" ? host.workspaceLayout.bind(host) : undefined;
+
   cleanups.push(registerQueuePills(client));
 
   if (options.registerTimelineTransformer === true) {
@@ -96,7 +101,9 @@ export function contributeGenUiClient(
       kind: GENUI_BLOCK_KIND,
       version: 1,
       schema: genuiBlockDataSchema,
-      Component: (props) => <TimelineBlockItem {...props} playAudio={playAudio} />,
+      Component: (props) => (
+        <TimelineBlockItem {...props} playAudio={playAudio} workspaceLayout={workspaceLayout} />
+      ),
     }),
   );
 

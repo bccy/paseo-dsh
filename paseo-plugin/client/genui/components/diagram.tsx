@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, Modal, ScrollView as SheetScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import React, { useMemo, useState } from "react";
-import { LayoutChangeEvent, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react-native";
 import { parseFlowchart, type Flowchart, type NodeShape } from "../../../shared/genui/diagram/flowchart";
 import {
   EDGE_LABEL_FONT,
@@ -177,7 +177,7 @@ export function Diagram({ props }: { props: Props }) {
           </Text>
         </View>
       ) : (
-        <ScrollView horizontal showsHorizontalScrollIndicator={!compact}>
+        <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator style={{ width: "100%", minWidth: 0 }}>
           <View style={box}>
             <View
               style={{
@@ -238,7 +238,7 @@ export function Diagram({ props }: { props: Props }) {
           onOpenChange={setPopped}
         >
           <Modal.Content>
-            <SheetScrollView horizontal>
+            <ScrollView horizontal nestedScrollEnabled>
               <Drawing
                 parsed={parsed}
                 theme={theme}
@@ -248,7 +248,7 @@ export function Diagram({ props }: { props: Props }) {
                   setSelectedDetail((prev) => (prev?.key === detail.key ? null : detail))
                 }
               />
-            </SheetScrollView>
+            </ScrollView>
           </Modal.Content>
         </Modal>
       ) : null}
