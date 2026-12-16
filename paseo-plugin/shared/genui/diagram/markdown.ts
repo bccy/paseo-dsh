@@ -25,8 +25,8 @@ export type Block =
 
 // A bare URL drops trailing punctuation, so "see https://x.dev." links to https://x.dev.
 const INLINE =
-  /(`[^`]+`|\[[^\]\n]+\]\([^)\s]+\)|https?:\/\/[^\s<>]*[^\s<>.,;:!?'")\]*_]|\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_)/;
-const LINK = /^\[([^\]\n]+)\]\(([^)\s]+)\)$/;
+  /(`[^`]+`|\[[^\]\n]+\]\((?:[^()\s]|\([^()\s]*\))+\)|https?:\/\/[^\s<>]*[^\s<>.,;:!?'")\]*_]|\*\*[^\s*\n](?:[^*\n]*[^\s*\n])?\*\*|__[^\s_\n](?:[^_\n]*[^\s_\n])?__|\*[^\s*\n](?:[^*\n]*[^\s*\n])?\*|_[^\s_\n](?:[^_\n]*[^\s_\n])?_)/;
+const LINK = /^\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)$/;
 
 const WORD_CHAR = /[A-Za-z0-9]/;
 
@@ -42,6 +42,11 @@ export function parseInline(text: string): Inline[] {
   const pieces = text.split(INLINE);
   for (const [index, piece] of pieces.entries()) {
     if (piece.length === 0) continue;
+    // INLINE has one capturing group, so even indices are unmatched literal text.
+    if (index % 2 === 0) {
+      out.push({ kind: "text", text: piece });
+      continue;
+    }
     if (piece.startsWith("_") && piece.endsWith("_") && intraword(pieces, index)) {
       out.push({ kind: "text", text: piece });
       continue;

@@ -108,7 +108,7 @@ export const COMPONENTS = {
   Draft: {
     group: "Content",
     params: [{ name: "markdown", kind: "text" }, { name: "title", kind: "string", optional: true }],
-    summary: "text the user approves before it is posted: rendered, with Source and Copy",
+    summary: "text the user approves before it is posted: rendered, with Edit, Source and Copy; an edit comes back with their reply",
   },
   Metric: {
     group: "Content",
@@ -146,6 +146,7 @@ export const COMPONENTS = {
       { name: "path", kind: "string" },
       { name: "line", kind: "number", optional: true },
     ],
+    summary: "open a workspace file, optionally at a 1-based source line (omit for Markdown preview)",
   },
   Table: {
     group: "Data",
@@ -396,7 +397,7 @@ export const COMPONENTS = {
   Sources: {
     group: "Content",
     params: [{ name: "links", kind: "list" }],
-    summary: "https URLs or {url, title?, note?}",
+    summary: "http(s) URLs or {url, title?, note?}",
   },
   List: {
     group: "Content",

@@ -758,8 +758,8 @@ function block(node: UiNode): string {
         // A streaming `{title: …` has not reached its url yet.
         if (raw === "" && index === list(props.links).length - 1) return [];
         const marker = `${index + 1}. `;
-        const url = webUrl(raw, ["https:"]);
-        if (url === null) return [`${marker}${raw || "—"} _(not an https link)_`];
+        const url = webUrl(raw, ["https:", "http:"]);
+        if (url === null) return [`${marker}${raw || "—"} _(not an http(s) link)_`];
         const domain = url.host.replace(/^www\./i, "");
         const title = inline(source.title).trim();
         const note = inline(source.note).trim();

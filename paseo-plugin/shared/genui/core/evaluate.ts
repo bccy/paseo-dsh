@@ -104,6 +104,27 @@ export function isPlainObject(value: Value): value is PlainObject {
   return kindOf(value) === "object";
 }
 
+function isSeriesValues(value: Value | undefined): value is readonly (number | null)[] {
+  return value !== undefined && isList(value) && value.every((n) => typeof n === "number" || n === null);
+}
+
+// Accept the common [{name, values}] / [{name, data}] shorthand at the
+// interpreter boundary so the renderer and Markdown fallback see the same map.
+function namedSeries(rows: readonly Value[]): PlainObject | undefined {
+  const series: Record<string, Value> = Object.create(null);
+  for (const row of rows) {
+    if (!isPlainObject(row)) return undefined;
+    const { name, values, data, tone } = row as PlainObject;
+    if (typeof name !== "string" || !name.trim() || Object.hasOwn(series, name)) return undefined;
+    if ((FORBIDDEN_PROPERTIES as readonly string[]).includes(name)) return undefined;
+    if (values !== undefined && data !== undefined) return undefined;
+    const points = values ?? data;
+    if (!isSeriesValues(points)) return undefined;
+    series[name] = tone === undefined ? points : { values: points, tone };
+  }
+  return series;
+}
+
 function isNode(value: Value): value is UiNode {
   return kindOf(value) === "node";
 }
@@ -534,10 +555,19 @@ const Interpreter = defineClass(
           if (isList(value)) return value;
           break;
         case "series": {
-          const isNumbers = (item: Value) => isList(item) && item.every((n) => typeof n === "number" || n === null);
-          // A named series is a list of numbers or {values, tone?}, as the catalog documents and Chart renders.
-          const isEntry = (item: Value) => isNumbers(item) || (isPlainObject(item) && isNumbers((item as Readonly<Record<string, Value>>).values ?? null));
-          if (isNumbers(value) || (isPlainObject(value) && Object.values(value).every(isEntry))) return value;
+          if (isList(value)) {
+            if (isSeriesValues(value)) return value;
+            const named = namedSeries(value);
+            if (named) return named;
+            throw new RuntimeError(
+              arg.pos,
+              `${label} list needs numbers or uniquely named rows like [{name: "Sales", values: [1, 2]}]`,
+            );
+          } else if (isPlainObject(value)) {
+            const isEntry = (item: Value) =>
+              isSeriesValues(item) || (isPlainObject(item) && isSeriesValues((item as PlainObject).values));
+            if (Object.values(value).every(isEntry)) return value;
+          }
           break;
         }
         case "any":

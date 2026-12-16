@@ -112,18 +112,18 @@ export function sourceLinks(items: readonly Value[]): SourceLink[] {
     const fields: Readonly<Record<string, unknown>> | null =
       typeof item === "string" ? { url: item } : isObject(item) && !isNode(item) ? item : null;
     if (fields === null) {
-      out.push({ ok: false, number, error: "Each source must be an https URL or {url, title?, note?}" });
+      out.push({ ok: false, number, error: "Each source must be an http(s) URL or {url, title?, note?}" });
       return;
     }
     // A streaming `{title: "…"` has not reached its url yet.
     if (fields.url === undefined && last) return;
     const raw = text(fields.url).trim();
-    const url = parseUrl(raw, ["https"]);
+    const url = parseUrl(raw, ["https", "http"]);
     if (url === null) {
       out.push({
         ok: false,
         number,
-        error: raw === "" ? "This source has no url" : `Not an https link: ${raw}`,
+        error: raw === "" ? "This source has no url" : `Not an http(s) link: ${raw}`,
       });
       return;
     }

@@ -5,6 +5,7 @@ import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { collectLoads, compile, parseDataFile, type LoadedData } from "../../shared/genui/core";
 import { COMPONENTS, componentSignature, type ComponentName } from "../../shared/genui/core/catalog";
+import { imageSize } from "./web/image";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -39,7 +40,7 @@ const AUDIO_TYPES: Readonly<Record<string, string>> = {
 };
 
 export type LoadedImage =
-  | { readonly ok: true; readonly dataUrl: string }
+  | { readonly ok: true; readonly dataUrl: string; readonly width?: number; readonly height?: number }
   | { readonly ok: false; readonly error: string; readonly off?: boolean };
 
 type FileContent =
@@ -253,7 +254,9 @@ async function loadMediaWith(
   if (!file.ok) return file;
   const base64 =
     file.encoding === "base64" ? file.content : Buffer.from(file.content, "utf8").toString("base64");
-  return { ok: true, dataUrl: `data:${types[extension]};base64,${base64}` };
+  const mime = types[extension]!;
+  const size = mime.startsWith("image/") ? imageSize(Buffer.from(base64, "base64")) : undefined;
+  return { ok: true, dataUrl: `data:${mime};base64,${base64}`, ...size };
 }
 
 export function loadAgentFile(

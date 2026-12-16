@@ -99,8 +99,23 @@ Card("Estimate", [
 
 const RENDER_UI_PERMISSION_RE = /^(mcp__paseo__|paseo\.)render_ui$/;
 
+/** Put this in an agent's system prompt to keep the GenUI instructions out of it. */
+export const GENUI_OFF_MARKER = "[paseo-plugin-genui:off]";
+/** paseo-bots opens every bot chat's system prompt with this line (shared/bot.ts promptSections). */
+export const PASEO_BOTS_PERSONA = /^You are .+, a personal bot running inside Paseo\./;
+
 export function isRenderUiPermissionName(name: string): boolean {
   return RENDER_UI_PERMISSION_RE.test(name);
+}
+
+/**
+ * Surfaces that draw replies as plain Markdown (paseo-bots chats) show ```ui blocks as raw code,
+ * so their agents must not be told to write them. Any agent can also opt out by placing
+ * `GENUI_OFF_MARKER` in its system prompt.
+ */
+export function shouldSkipGenUiInstructions(prompt: string | undefined): boolean {
+  if (!prompt) return false;
+  return prompt.includes(GENUI_OFF_MARKER) || PASEO_BOTS_PERSONA.test(prompt);
 }
 
 /**
@@ -113,7 +128,7 @@ export function appendGenUiInstructionsToPrompt(
 ): string | undefined {
   if (!settings.autoInstructions) return existing;
   const current = existing ?? "";
-  if (current.includes(GENUI_MARKER)) return existing;
+  if (current.includes(GENUI_MARKER) || shouldSkipGenUiInstructions(current)) return existing;
   const extraFolders = parseFolders(settings.extraFolders);
   return [current, buildFullInstructions(settings.webLookups, extraFolders)]
     .filter((part) => part.length > 0)
@@ -284,12 +299,20 @@ export function contributeGenUiServer(
     await mkdir(storageDir, { recursive: true }).catch(() => undefined);
 
     const existingPrompt = Array.isArray(request.appendSystemPrompt) ? request.appendSystemPrompt : [];
+    const baseSystemPrompt =
+      typeof (request as { systemPrompt?: unknown }).systemPrompt === "string"
+        ? (request as { systemPrompt?: string }).systemPrompt
+        : undefined;
+    const optOutPrompt =
+      shouldSkipGenUiInstructions(baseSystemPrompt) ||
+      existingPrompt.some((part) => shouldSkipGenUiInstructions(part));
     const alreadyHasPrompt = existingPrompt.some((part) => part.includes(GENUI_MARKER));
     const shouldAppendPrompt =
       request.purpose !== "history" &&
       current.autoInstructions &&
       Boolean(request.capabilities?.appendSystemPrompt) &&
-      !alreadyHasPrompt;
+      !alreadyHasPrompt &&
+      !optOutPrompt;
     const appendSystemPrompt = shouldAppendPrompt
       ? [...existingPrompt, buildFullInstructions(current.webLookups, parseFolders(current.extraFolders))]
       : request.appendSystemPrompt;
@@ -300,7 +323,8 @@ export function contributeGenUiServer(
       request.purpose !== "history" &&
       current.autoInstructions &&
       Boolean(request.capabilities?.tools) &&
-      !alreadyHasRenderTool;
+      !alreadyHasRenderTool &&
+      !optOutPrompt;
 
     return {
       ...request,
