@@ -73,10 +73,27 @@ export function getGenUiSettingsCopy(locale: string): GenUiSettingsCopy {
 
 const EMPTY_PATCH: Partial<GenUiSettingsValues> = {};
 
-function clearPatchIfNeeded(
-  prev: Partial<GenUiSettingsValues>,
+function diffSettingsPatch(
+  current: GenUiSettingsValues,
+  patch: Partial<GenUiSettingsValues>,
 ): Partial<GenUiSettingsValues> {
-  return Object.keys(prev).length === 0 ? prev : EMPTY_PATCH;
+  const diff: Partial<GenUiSettingsValues> = {};
+  if (patch.autoInstructions !== undefined && patch.autoInstructions !== current.autoInstructions) {
+    diff.autoInstructions = patch.autoInstructions;
+  }
+  if (patch.autoRepair !== undefined && patch.autoRepair !== current.autoRepair) {
+    diff.autoRepair = patch.autoRepair;
+  }
+  if (patch.webLookups !== undefined && patch.webLookups !== current.webLookups) {
+    diff.webLookups = patch.webLookups;
+  }
+  if (patch.extraFolders !== undefined && patch.extraFolders !== current.extraFolders) {
+    diff.extraFolders = patch.extraFolders;
+  }
+  if (patch.sidebarItem !== undefined && patch.sidebarItem !== current.sidebarItem) {
+    diff.sidebarItem = patch.sidebarItem;
+  }
+  return diff;
 }
 
 export function GenUiSettingsContent({
@@ -90,11 +107,9 @@ export function GenUiSettingsContent({
   const copy = getGenUiSettingsCopy(locale);
   const settings = useSettings(genuiSettings);
   const [folders, setFolders] = React.useState<string | null>(null);
-  const [optimisticPatch, setOptimisticPatch] = React.useState<Partial<GenUiSettingsValues>>(EMPTY_PATCH);
-  const pendingPatchRef = React.useRef<Partial<GenUiSettingsValues> | null>(null);
-  const inFlightPatchRef = React.useRef<Partial<GenUiSettingsValues> | null>(null);
+  const [localSaving, setLocalSaving] = React.useState(false);
+  const [inFlightPatch, setInFlightPatch] = React.useState<Partial<GenUiSettingsValues>>(EMPTY_PATCH);
   const inFlightRef = React.useRef(false);
-  const waitingForRevisionRef = React.useRef<string | null>(null);
   const mountedRef = React.useRef(true);
   const latestRef = React.useRef(settings);
   latestRef.current = settings;
@@ -106,88 +121,26 @@ export function GenUiSettingsContent({
     };
   }, []);
 
-  const settingsStatus = settings.status;
-  const settingsRevision = settings.status === "ready" ? settings.revision : null;
-
-  const flushPendingSave = React.useCallback(() => {
-    if (!mountedRef.current || inFlightRef.current) return;
+  const commitPatch = React.useCallback((patch: Partial<GenUiSettingsValues>) => {
+    if (inFlightRef.current) return;
     const current = latestRef.current;
-    if (current.status !== "ready") return;
-    if (waitingForRevisionRef.current !== null && current.revision === waitingForRevisionRef.current) {
-      return;
-    }
-    waitingForRevisionRef.current = null;
-    const batch = pendingPatchRef.current;
-    if (!batch) {
-      setOptimisticPatch(clearPatchIfNeeded);
-      return;
-    }
-    pendingPatchRef.current = null;
-    inFlightPatchRef.current = batch;
+    if (current.status !== "ready" || current.saving) return;
+    const diff = diffSettingsPatch(current.values, patch);
+    if (Object.keys(diff).length === 0) return;
+
     inFlightRef.current = true;
-    const targetRevision = current.revision;
-    const nextValues: GenUiSettingsValues = { ...current.values, ...batch };
+    setLocalSaving(true);
+    setInFlightPatch(diff);
+    const nextValues: GenUiSettingsValues = { ...current.values, ...diff };
     void current
-      .save(nextValues, targetRevision)
-      .then((ok) => {
-        if (!mountedRef.current) return;
-        const after = latestRef.current;
-        if (ok) {
-          if (after.status === "ready" && after.revision === targetRevision) {
-            waitingForRevisionRef.current = targetRevision;
-          } else {
-            waitingForRevisionRef.current = null;
-          }
-        } else {
-          // Only revert keys from the failed batch that were not superseded by newer queued edits.
-          const queued = pendingPatchRef.current;
-          if (queued && Object.keys(queued).length > 0) {
-            setOptimisticPatch({ ...queued });
-          } else {
-            setOptimisticPatch(clearPatchIfNeeded);
-          }
-        }
-      })
+      .save(nextValues, current.revision)
       .finally(() => {
         inFlightRef.current = false;
-        inFlightPatchRef.current = null;
         if (!mountedRef.current) return;
-        if (pendingPatchRef.current !== null) {
-          if (waitingForRevisionRef.current === null) {
-            flushPendingSave();
-          }
-          return;
-        }
-        if (waitingForRevisionRef.current === null) {
-          setOptimisticPatch(clearPatchIfNeeded);
-        }
+        setLocalSaving(false);
+        setInFlightPatch(EMPTY_PATCH);
       });
   }, []);
-
-  React.useEffect(() => {
-    if (settingsStatus !== "ready") return;
-    if (waitingForRevisionRef.current !== null && settingsRevision !== waitingForRevisionRef.current) {
-      waitingForRevisionRef.current = null;
-    }
-    if (pendingPatchRef.current !== null) {
-      flushPendingSave();
-    } else if (!inFlightRef.current && waitingForRevisionRef.current === null) {
-      setOptimisticPatch(clearPatchIfNeeded);
-    }
-  }, [settingsStatus, settingsRevision, flushPendingSave]);
-
-  const queuePatch = React.useCallback(
-    (patch: Partial<GenUiSettingsValues>) => {
-      pendingPatchRef.current = { ...(pendingPatchRef.current ?? {}), ...patch };
-      setOptimisticPatch((prev) => ({
-        ...prev,
-        ...(inFlightPatchRef.current ?? EMPTY_PATCH),
-        ...pendingPatchRef.current,
-      }));
-      flushPendingSave();
-    },
-    [flushPendingSave],
-  );
 
   if (settings.status === "loading") {
     return (
@@ -205,7 +158,11 @@ export function GenUiSettingsContent({
     );
   }
 
-  const values: GenUiSettingsValues = { ...settings.values, ...optimisticPatch };
+  const busy = settings.saving || localSaving;
+  const values: GenUiSettingsValues =
+    Object.keys(inFlightPatch).length > 0
+      ? { ...settings.values, ...inFlightPatch }
+      : settings.values;
   const saveError = settings.saveError;
 
   return (
@@ -219,16 +176,18 @@ export function GenUiSettingsContent({
             label={copy.autoInstructionsLabel}
             hint={copy.autoInstructionsHint}
             value={values.autoInstructions}
+            disabled={busy}
             onValueChange={(autoInstructions) => {
-              queuePatch({ autoInstructions });
+              commitPatch({ autoInstructions });
             }}
           />
           <SettingsSwitch
             label={copy.autoRepairLabel}
             hint={copy.autoRepairHint}
             value={values.autoRepair}
+            disabled={busy}
             onValueChange={(autoRepair) => {
-              queuePatch({ autoRepair });
+              commitPatch({ autoRepair });
             }}
           />
         </SettingsCard>
@@ -240,8 +199,9 @@ export function GenUiSettingsContent({
             label={copy.webLookupsLabel}
             hint={copy.webLookupsHint}
             value={values.webLookups}
+            disabled={busy}
             onValueChange={(webLookups) => {
-              queuePatch({ webLookups });
+              commitPatch({ webLookups });
             }}
           />
         </SettingsCard>
@@ -267,14 +227,15 @@ export function GenUiSettingsContent({
             hint={copy.extraFoldersHint}
             initialValue={values.extraFolders}
             placeholder="~/dev/scratch"
+            disabled={busy}
             onChangeText={setFolders}
           />
           <SettingsAction
             label={copy.applyFoldersLabel}
             actionLabel={copy.saveAction}
-            disabled={folders === null || folders === values.extraFolders}
+            disabled={busy || folders === null || folders === values.extraFolders}
             onPress={() => {
-              if (folders !== null) queuePatch({ extraFolders: folders });
+              if (folders !== null) commitPatch({ extraFolders: folders });
             }}
           />
         </SettingsCard>

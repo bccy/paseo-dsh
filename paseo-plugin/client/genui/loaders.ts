@@ -52,17 +52,14 @@ interface CachedLoadedEntry {
 
 interface InFlightLoadEntry {
   readonly promise: Promise<LoadedData>;
-  readonly version: number;
   subscribers: number;
 }
 
 const LOADED_CACHE = new Map<string, CachedLoadedEntry>();
 const IN_FLIGHT_LOADS = new Map<string, InFlightLoadEntry>();
-const LATEST_KEY_VERSION = new Map<string, number>();
 const MAX_LOADED = 200;
 export const MAX_LOADED_BYTES = 16 * 1024 * 1024;
 let loadedBytes = 0;
-let nextLoadVersion = 1;
 
 function normalizeBlockScope(blockKey?: string | null): string {
   return typeof blockKey === "string" && blockKey.length > 0 ? blockKey : "default";
@@ -135,15 +132,14 @@ function acquireSharedLoad(
     };
   }
 
-  const version = nextLoadVersion++;
-  LATEST_KEY_VERSION.set(cacheKey, version);
   let entry!: InFlightLoadEntry;
   const promise = fetcher().then(
     (loaded) => {
-      if (IN_FLIGHT_LOADS.get(cacheKey) === entry) {
+      const isLatest = IN_FLIGHT_LOADS.get(cacheKey) === entry;
+      if (isLatest) {
         IN_FLIGHT_LOADS.delete(cacheKey);
       }
-      if (entry.subscribers > 0 && LATEST_KEY_VERSION.get(cacheKey) === version) {
+      if (isLatest && entry.subscribers > 0) {
         rememberLoaded(cacheKey, loaded);
       }
       return loaded;
@@ -155,7 +151,7 @@ function acquireSharedLoad(
       throw cause;
     },
   );
-  entry = { promise, version, subscribers: 1 };
+  entry = { promise, subscribers: 1 };
   IN_FLIGHT_LOADS.set(cacheKey, entry);
 
   let released = false;
@@ -175,9 +171,7 @@ function acquireSharedLoad(
 export function clearLoadedCacheForTests(): void {
   LOADED_CACHE.clear();
   IN_FLIGHT_LOADS.clear();
-  LATEST_KEY_VERSION.clear();
   loadedBytes = 0;
-  nextLoadVersion += 1;
 }
 
 export function getLoadedCacheStatsForTests(): { readonly count: number; readonly bytes: number } {

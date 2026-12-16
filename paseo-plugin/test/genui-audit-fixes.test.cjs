@@ -1082,7 +1082,7 @@ test("Single entry point: contributeGenUiClient does not register duplicate sett
   assert.ok(registered.commands.includes("genui-open-settings"));
 });
 
-test("P1-1: GenUiSettingsContent never loops on fresh useSettings objects and handles early revision & failed saves", async () => {
+test("P1-1: GenUiSettingsContent never loops on fresh useSettings objects, disables during save, and never stalls on same-revision saves", async () => {
   const rt = createMiniReactRuntime();
   const originalLoad = Module._load;
   const settingsPath = require.resolve("../client/genui/settings.tsx");
@@ -1096,7 +1096,7 @@ test("P1-1: GenUiSettingsContent never loops on fresh useSettings objects and ha
     extraFolders: "",
     sidebarItem: false,
   };
-  let hostRevision = "rev-1";
+  let hostRevision = "sha256-rev-1";
   let saveError = null;
   const saveCalls = [];
   let saveImpl = async (nextValues, rev) => {
@@ -1177,68 +1177,62 @@ test("P1-1: GenUiSettingsContent never loops on fresh useSettings objects and ha
     },
   };
 
-  // 1. Idle mount with fresh useSettings() object every render must settle in <= 2 renders (no loop).
+  // 1. Idle mount with fresh useSettings() object every render settles in 1 render (no loop).
   renderCount = 0;
   rt.render("settings-idle", { type: GenUiSettingsContent, props: { theme } });
-  assert.ok(renderCount <= 2, `expected <= 2 idle renders, got ${renderCount}`);
+  assert.equal(renderCount, 1, `expected 1 idle render, got ${renderCount}`);
+  assert.equal(capturedSwitches.get(copy.autoInstructionsLabel).disabled, false);
 
-  // 2. Early revision arrival BEFORE save() resolves + queued second toggle still flushes cleanly.
+  // 2. No-op same-value call does not trigger save() at all.
+  capturedSwitches.get(copy.autoInstructionsLabel).onValueChange(true);
+  assert.equal(saveCalls.length, 0);
+
+  // 3. While save is in flight, switches are disabled & concurrent calls are ignored (no unpersisted client queue lost on tab switch).
   let resolveFirstSave = null;
   saveImpl = (nextValues, rev) => {
     saveCalls.push({ nextValues, rev });
-    if (saveCalls.length === 1) {
-      return new Promise((resolve) => {
-        resolveFirstSave = resolve;
-      });
-    }
-    hostValues = { ...nextValues };
-    hostRevision = `rev-${saveCalls.length + 1}`;
-    return Promise.resolve(true);
+    return new Promise((resolve) => {
+      resolveFirstSave = resolve;
+    });
   };
-
-  capturedSwitches.get(copy.autoInstructionsLabel).onValueChange(false);
+  capturedSwitches.get(copy.autoRepairLabel).onValueChange(false);
   rt.render("settings-idle", { type: GenUiSettingsContent, props: { theme } });
   assert.equal(saveCalls.length, 1);
-  assert.equal(saveCalls[0].nextValues.autoInstructions, false);
-  assert.equal(saveCalls[0].rev, "rev-1");
+  assert.equal(capturedSwitches.get(copy.webLookupsLabel).disabled, true);
+  // Even if called programmatically while busy, second edit is rejected instead of accepted into a volatile queue.
+  capturedSwitches.get(copy.webLookupsLabel).onValueChange(false);
+  assert.equal(saveCalls.length, 1);
+  assert.equal(capturedSwitches.get(copy.webLookupsLabel).value, true);
 
-  // Second toggle arrives while first save is in flight; host revision ALSO arrives before first Promise resolves!
-  capturedSwitches.get(copy.autoRepairLabel).onValueChange(false);
-  hostValues = { ...hostValues, autoInstructions: false };
-  hostRevision = "rev-2";
-  rt.render("settings-idle", { type: GenUiSettingsContent, props: { theme } });
-  assert.equal(saveCalls.length, 1, "still serialized behind first in-flight save");
-
-  // First save resolves; finally must flush the queued second toggle against rev-2!
+  // 4. First save completes WITHOUT changing revision (same SHA-256 hash); next edit MUST NOT stall!
+  hostValues = { ...hostValues, autoRepair: false };
   resolveFirstSave(true);
   await new Promise((r) => setTimeout(r, 15));
   rt.render("settings-idle", { type: GenUiSettingsContent, props: { theme } });
-  assert.equal(saveCalls.length, 2, "queued second toggle must flush after early revision + first save settle");
-  assert.equal(saveCalls[1].rev, "rev-2");
-  assert.equal(saveCalls[1].nextValues.autoInstructions, false);
-  assert.equal(saveCalls[1].nextValues.autoRepair, false);
+  assert.equal(capturedSwitches.get(copy.webLookupsLabel).disabled, false);
 
-  // 3. Failed first save must NOT drop a subsequent edit queued while the first save was in flight.
-  saveCalls.length = 0;
-  let resolveFailSave = null;
-  saveImpl = (nextValues, rev) => {
+  saveImpl = async (nextValues, rev) => {
     saveCalls.push({ nextValues, rev });
-    if (saveCalls.length === 1) {
-      return new Promise((resolve) => {
-        resolveFailSave = resolve;
-      });
-    }
     hostValues = { ...nextValues };
-    hostRevision = "rev-after-retry";
-    return Promise.resolve(true);
+    return true;
   };
   capturedSwitches.get(copy.webLookupsLabel).onValueChange(false);
-  capturedSwitches.get(copy.autoRepairLabel).onValueChange(true);
-  resolveFailSave(false);
   await new Promise((r) => setTimeout(r, 15));
   rt.render("settings-idle", { type: GenUiSettingsContent, props: { theme } });
-  assert.equal(saveCalls.length, 2, "queued edit must still run after an earlier save returns false");
-  assert.equal(saveCalls[1].nextValues.autoRepair, true);
+  assert.equal(saveCalls.length, 2, "subsequent save after same-revision completion must not stall");
+  assert.equal(saveCalls[1].nextValues.webLookups, false);
+  assert.equal(hostValues.webLookups, false);
+
+  // 5. Failed save unlocks cleanly so the next user retry works.
+  saveImpl = async (nextValues, rev) => {
+    saveCalls.push({ nextValues, rev });
+    return false;
+  };
+  capturedSwitches.get(copy.autoInstructionsLabel).onValueChange(false);
+  await new Promise((r) => setTimeout(r, 15));
+  rt.render("settings-idle", { type: GenUiSettingsContent, props: { theme } });
+  assert.equal(capturedSwitches.get(copy.autoInstructionsLabel).disabled, false);
+  assert.equal(capturedSwitches.get(copy.autoInstructionsLabel).value, true);
 
   delete require.cache[settingsPath];
 });
