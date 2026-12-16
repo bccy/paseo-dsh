@@ -21,7 +21,7 @@
  *
  * @module dsh-paseo/client/inline-thinking
  */
-import { useSettings, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import {
   Animated,
@@ -35,11 +35,7 @@ import {
   type TextStyle,
   type ViewStyle,
 } from "react-native";
-import {
-  EXPANDED_MAX_HEIGHT_DEFAULT,
-  TIMELINE_STYLE_DEFAULTS,
-  timelineStyleSettings,
-} from "../shared/settings";
+import { EXPANDED_MAX_HEIGHT_DEFAULT } from "../shared/settings";
 import { isAppActiveNow, useAppActive } from "./app-active";
 import { animateNativeValue, nativeFrameTime as nowMonotonicMs } from "./native-frames";
 import { subscribeDurationTick } from "./shared-duration-ticker";
@@ -92,7 +88,16 @@ import {
   advanceFrameBudget,
   type FrameBudgetState,
 } from "./stream-reveal";
-import { BODY_INDENT, ROW_FONT_SIZE, ROW_GAP, ROW_LINE_HEIGHT, withAlpha } from "./tokens";
+import { useTimelineStyle } from "./timeline-style-store";
+import {
+  BODY_INDENT,
+  FRAMELESS_BORDER_WIDTH,
+  FRAMELESS_PADDING_LEFT,
+  ROW_FONT_SIZE,
+  ROW_GAP,
+  ROW_LINE_HEIGHT,
+  withAlpha,
+} from "./tokens";
 import { useLocaleText } from "./use-locale";
 
 /**
@@ -2581,8 +2586,7 @@ export function InlineThinking({
   // collapsed the window to a couple of characters on the desktop client while
   // the settled row (which needs no width) looked fine. The row, the label, and
   // the trailing duration box are all definite, so the line is what is left over.
-  const styleState = useSettings(timelineStyleSettings);
-  const style = styleState.status === "ready" ? styleState.values : TIMELINE_STYLE_DEFAULTS;
+  const { style, sync: styleSync } = useTimelineStyle();
   const expandedMaxHeight =
     "expandedMaxHeight" in style &&
     typeof (style as { expandedMaxHeight?: unknown }).expandedMaxHeight === "number"
@@ -3125,6 +3129,7 @@ export function InlineThinking({
   }, [copy.thinking, stream.labelProgress]);
 
   const mutedColor = theme.colors.foregroundMuted;
+  const railBorderColor = theme.colors.border ?? mutedColor;
   const { rowMarginY, toolRowPaddingY, toolRowGap, toolRowMinHeight } = style;
   const styles = useMemo(() => {
     return {
@@ -3182,10 +3187,13 @@ export function InlineThinking({
         fontVariant: ["tabular-nums" as const],
       },
       fullScroll: {
+        marginLeft: BODY_INDENT,
+        paddingLeft: FRAMELESS_PADDING_LEFT,
+        borderLeftWidth: FRAMELESS_BORDER_WIDTH,
+        borderLeftColor: railBorderColor,
         maxHeight: expandedMaxHeight,
       },
       full: {
-        marginLeft: BODY_INDENT,
         color: mutedColor,
         fontSize: layout.compact ? 13 : 14,
         lineHeight: layout.compact ? 19 : 21,
@@ -3194,6 +3202,7 @@ export function InlineThinking({
     };
   }, [
     mutedColor,
+    railBorderColor,
     layout.compact,
     growing,
     marqueeDraining,
@@ -3209,20 +3218,31 @@ export function InlineThinking({
   const thinkingStatusLabel =
     thinkingIconStatus === "idle" ? "" : copy.rowStatus[thinkingIconStatus];
 
+  // Mount shimmer sweep overlay only while collapsed, owning the live pulse,
+  // and foreground-visible (zero highlight slice allocation while backgrounded,
+  // expanded, or settled).
+  const shimmerAppActive = useAppActive(!open && thinkingPulseOwner);
+  const shimmerActive = !open && thinkingPulseOwner && shimmerAppActive;
+
   const marqueeHighlightLineStyle = useMemo(
     () => [styles.line, { color: theme.colors.foreground }],
     [styles.line, theme.colors.foreground],
   );
-  const baseChunks = useNativeMarqueeChunks(nativeMarquee, styles.line, true);
-  const highlightChunks = useNativeMarqueeChunks(nativeMarquee, marqueeHighlightLineStyle, false);
+  const baseChunks = useNativeMarqueeChunks(nativeMarquee, styles.line, true, true);
+  const highlightChunks = useNativeMarqueeChunks(
+    nativeMarquee,
+    marqueeHighlightLineStyle,
+    false,
+    shimmerActive,
+  );
   // While the marquee is active, `renderThinkingShimmerMain` never renders the
   // fallback `line` text; keeping it constant avoids busting `shimmerMainNode`
-  // and re-reconciling SweepNative's 24 highlight slices on every incoming token.
+  // and re-reconciling SweepNative's highlight slices on every incoming token.
   const shimmerFallbackLine = showMarquee ? "" : line;
 
   // Memoize the shimmer + marquee main slot so 10Hz thinking-duration ticks
   // and off-window marquee token arrivals only update affected leaves instead
-  // of reconciling TextShimmer and SweepNative's 24 highlight slices.
+  // of reconciling TextShimmer and SweepNative's highlight slices.
   const shimmerMainNode = useMemo(
     () =>
       renderThinkingShimmerMain({
@@ -3233,7 +3253,7 @@ export function InlineThinking({
         highlightLineStyle: marqueeHighlightLineStyle,
         growing,
         open,
-        thinkingPulseOwner,
+        shimmerActive,
         foregroundColor: theme.colors.foreground,
         foregroundMutedColor: theme.colors.foregroundMuted,
         surfaceColor: theme.colors.surface0,
@@ -3258,7 +3278,7 @@ export function InlineThinking({
       marqueeHighlightLineStyle,
       growing,
       open,
-      thinkingPulseOwner,
+      shimmerActive,
       theme.colors.foreground,
       theme.colors.foregroundMuted,
       theme.colors.surface0,
@@ -3284,6 +3304,7 @@ export function InlineThinking({
       liveHint={phase === "streaming" || growing}
     >
       <View style={styles.root}>
+        {styleSync}
         {/* The head row toggles open/closed; the expanded body sits beside it in
             its own bounded ScrollView so scrolling long thoughts never competes
             with tapping the toggle or pushes the timeline off screen. */}
@@ -3467,9 +3488,9 @@ function renderThinkingShimmerMain({
   label,
   lineStyle,
   highlightLineStyle,
-  growing,
+  growing: _growing,
   open,
-  thinkingPulseOwner,
+  shimmerActive,
   foregroundColor,
   foregroundMutedColor,
   surfaceColor,
@@ -3505,7 +3526,7 @@ function renderThinkingShimmerMain({
   highlightLineStyle: StyleProp<TextStyle>;
   growing: boolean;
   open: boolean;
-  thinkingPulseOwner: boolean;
+  shimmerActive: boolean;
   foregroundColor: string;
   foregroundMutedColor: string;
   surfaceColor: string;
@@ -3525,7 +3546,7 @@ function renderThinkingShimmerMain({
   return (
     <View style={mainStyle}>
       <TextShimmer
-        active={!open && thinkingPulseOwner}
+        active={shimmerActive}
         contentStyle={textRowStyle}
         highlightColor={foregroundColor}
         surfaceColor={surfaceColor}
@@ -3655,6 +3676,7 @@ function useNativeMarqueeChunks(
   controller: NativeMarqueeController,
   style: StyleProp<TextStyle>,
   measure: boolean,
+  enabled = true,
 ) {
   const chunkStyle = useMemo<StyleProp<TextStyle>>(
     () => [style, NATIVE_MARQUEE_CHUNK_FLEX_STYLE],
@@ -3662,7 +3684,7 @@ function useNativeMarqueeChunks(
   );
   const { active, mountedChunks, retiredCount, resetKey, onChunkLayout } = controller;
   return useMemo(() => {
-    if (!active) return null;
+    if (!active || !enabled) return null;
     return mountedChunks.map((chunk, localIndex) => {
       const chunkIndex = retiredCount + localIndex;
       return (
@@ -3676,7 +3698,7 @@ function useNativeMarqueeChunks(
         />
       );
     });
-  }, [active, mountedChunks, retiredCount, resetKey, chunkStyle, measure, onChunkLayout]);
+  }, [active, enabled, mountedChunks, retiredCount, resetKey, chunkStyle, measure, onChunkLayout]);
 }
 
 const NativeSmoothMarqueeLine = safeMemo(function NativeSmoothMarqueeLine({

@@ -44,7 +44,18 @@ import {
   type Currency,
   type PricingState,
 } from "../../shared/pricing";
+import { useAppActive } from "../app-active";
 import { Badge } from "../console-ui";
+import { AnimatedBodyParagraph } from "../row-entrance";
+import { resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "../timeline-style-store";
+import {
+  BODY_INDENT,
+  ROW_FONT_SIZE,
+  ROW_GAP,
+  framelessBlockStyle,
+  separatorStyle,
+  type TokenColors,
+} from "../tokens";
 import { toolLabel } from "../tool-call-data";
 import {
   CHEVRON_BOX,
@@ -116,15 +127,27 @@ const STATE_ICON: Record<ShownState, string> = {
 /** Which subagent a panel should show when it opens, per agent. */
 const requested = new Map<string, string>();
 
+/** Isolated memoized `<Markdown>` leaf so 3s subagent polling ticks never re-parse unchanged reports. */
+const MemoizedReportMarkdown = safeMemo(function MemoizedReportMarkdown({
+  content,
+}: {
+  content: string;
+}) {
+  return <Markdown>{content}</Markdown>;
+});
+
 export function useSubagents(agentId: string, enabled = true) {
   const list = useRpc(listSubagentsRpc);
+  const appActive = useAppActive(enabled);
   return useQuery({
     queryKey: ["antigravity-accounts", "subagents", agentId],
     queryFn: () => list({ agentId }),
     enabled,
     staleTime: 1000,
-    refetchInterval: (query) =>
-      query.state.data?.subagents.some((subagent) => subagent.state === "running") ? 3000 : 15000,
+    refetchInterval: (query) => {
+      if (!appActive) return false;
+      return query.state.data?.subagents.some((subagent) => subagent.state === "running") ? 3000 : 15000;
+    },
   });
 }
 
@@ -462,7 +485,10 @@ export function createSubagentViews(
 
   function SubagentCardRow({ agentId, item, theme }: PluginTimelineItemProps<SubagentCard>) {
     const { colors } = theme;
+    const tokenColors = colors as unknown as TokenColors;
     const { t, locale } = useAntigravityTranslation();
+    const { style: timelineStyle, sync: styleSync } = useTimelineStyle();
+    const spacing = resolveTimelineRowSpacing(timelineStyle);
     const toast = useToast();
     const readDetail = useRpc(subagentDetailRpc);
     const query = useSubagents(agentId);
@@ -504,229 +530,263 @@ export function createSubagentViews(
         typeLabel ??
         t("subagents.title");
     const targetId = summary?.id || card.id || undefined;
+    const detailPollActive = useAppActive(expanded && Boolean(targetId) && state === "running");
 
     const detailQuery = useQuery({
       queryKey: ["antigravity-accounts", "subagent", agentId, targetId],
       queryFn: () => readDetail({ agentId, subagentId: targetId! }),
       enabled: expanded && Boolean(targetId),
       staleTime: 1000,
-      refetchInterval: expanded && state === "running" ? 3000 : false,
+      refetchInterval: expanded && state === "running" && detailPollActive ? 3000 : false,
     });
     const detail = detailQuery.data;
     const fullTask = detail?.entries.find((entry) => entry.kind === "task")?.text || summary?.task || card.task;
     const reportText = detail?.report?.trim() ?? "";
+    const metaText = summary ? metaLine(summary, t, locale, pricing.data) : "";
+    const sublineIndent = 16 + spacing.gap;
+    const showSubline = Boolean((!expanded && card.task) || activity || metaText);
 
     return (
       <View
         style={{
-          borderRadius: radius.lg,
-          borderWidth: 1,
-          borderColor: colors.border,
-          backgroundColor: colors.surface1,
-          overflow: "hidden",
+          gap: ROW_GAP,
+          marginVertical: spacing.marginVertical,
+          paddingVertical: spacing.paddingVertical,
         }}
       >
+        {styleSync}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`${title} · ${t(`subagents.state.${state}`)}`}
           accessibilityState={{ expanded }}
           onPress={() => setExpanded((prev) => !prev)}
-          style={(pressState) => ({
-            flexDirection: "row",
-            alignItems: "flex-start",
-            gap: space.sm + 2,
-            paddingHorizontal: space.md,
-            paddingVertical: space.sm + 2,
-            backgroundColor: (pressState as { hovered?: boolean }).hovered || pressState.pressed
-              ? tint(colors.foreground, 0.04)
-              : "transparent",
-          })}
+          style={{ gap: 2 }}
         >
           <View
             style={{
-              width: 28,
-              height: 28,
-              borderRadius: radius.md,
+              flexDirection: "row",
               alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: tint(statusColor, 0.13),
-              flexShrink: 0,
+              gap: spacing.gap,
+              minHeight: spacing.minHeight,
             }}
           >
-            <Icon name="Bot" size={15} color={statusColor} />
-          </View>
-          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  flex: 1,
-                  minWidth: 0,
-                }}
-              >
-                <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
-                  {title}
-                </Text>
-                {isSwarm ? (
-                  <Badge colors={colors} label={t("subagents.swarmTag")} tone="neutral" style={{ flexShrink: 0 }} />
-                ) : typeLabel && resolvedRole ? (
-                  <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, flexShrink: 2 }}>
-                    {typeLabel}
-                  </Text>
-                ) : null}
-              </View>
-              <Badge
-                colors={colors}
-                tone={statusTone}
-                icon={statusBadgeIcon(state, statusColor)}
-                label={t(`subagents.state.${state}`)}
-                style={{ flexShrink: 0 }}
-              />
+            <View
+              style={{
+                width: 16,
+                height: 16,
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              <Icon name="Bot" size={15} color={statusColor} />
             </View>
-            {!expanded && card.task ? (
-              <Text numberOfLines={2} style={{ ...font.caption, color: colors.foregroundMuted }}>
-                {card.task}
-              </Text>
-            ) : null}
-            {activity ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
               <Text
                 numberOfLines={1}
-                style={
-                  thinking
-                    ? { ...font.caption, color: colors.foregroundMuted, fontStyle: "italic" }
-                    : { ...font.caption, color: colors.foreground, fontFamily: mono }
-                }
+                style={{
+                  fontSize: ROW_FONT_SIZE,
+                  lineHeight: spacing.lineHeight,
+                  fontWeight: "500",
+                  color:
+                    state === "failed"
+                      ? colors.statusDanger
+                      : state === "running" || state === "starting"
+                        ? colors.foreground
+                        : colors.foregroundMuted,
+                  flexShrink: 1,
+                }}
               >
-                {activity}
+                {title}
               </Text>
-            ) : null}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, marginTop: 2 }}>
-              <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, flex: 1 }}>
-                {summary ? metaLine(summary, t, locale, pricing.data) : ""}
+              {isSwarm ? (
+                <Badge
+                  colors={colors}
+                  label={t("subagents.swarmTag")}
+                  tone="neutral"
+                  style={{ marginLeft: 6, height: 18, paddingHorizontal: 6, flexShrink: 0 }}
+                />
+              ) : typeLabel && resolvedRole ? (
+                <>
+                  <View style={separatorStyle(tokenColors)} />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: ROW_FONT_SIZE,
+                      lineHeight: spacing.lineHeight,
+                      color: colors.foregroundMuted,
+                      flexShrink: 2,
+                      minWidth: 0,
+                    }}
+                  >
+                    {typeLabel}
+                  </Text>
+                </>
+              ) : null}
+            </View>
+            <Badge
+              colors={colors}
+              tone={statusTone}
+              icon={statusBadgeIcon(state, statusColor)}
+              label={t(`subagents.state.${state}`)}
+              style={{ height: 18, paddingHorizontal: 6, gap: 4, flexShrink: 0 }}
+            />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+              <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+                {expanded ? t("subagents.less") : t("subagents.more")}
               </Text>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                <Text style={{ ...font.caption, fontWeight: "500", color: colors.foregroundMuted }}>
-                  {expanded ? t("subagents.less") : t("subagents.more")}
-                </Text>
-                <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={13} color={colors.foregroundMuted} />
-              </View>
+              <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={13} color={colors.foregroundMuted} />
             </View>
           </View>
+
+          {showSubline ? (
+            <View style={{ marginLeft: sublineIndent, gap: 2 }}>
+              {!expanded && card.task ? (
+                <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+                  {card.task}
+                </Text>
+              ) : null}
+              {activity ? (
+                <Text
+                  numberOfLines={1}
+                  style={
+                    thinking
+                      ? { ...font.caption, color: colors.foregroundMuted, fontStyle: "italic" }
+                      : { ...font.caption, color: colors.foregroundMuted, fontFamily: mono }
+                  }
+                >
+                  {activity}
+                </Text>
+              ) : null}
+              {metaText ? (
+                <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+                  {metaText}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
         </Pressable>
 
         {expanded ? (
-          <View
-            style={{
-              borderTopWidth: 1,
-              borderTopColor: tint(colors.border, 0.7),
-              paddingHorizontal: space.md,
-              paddingVertical: space.sm + 2,
-              gap: space.sm + 2,
-            }}
-          >
-            {fullTask ? (
-              <View style={{ gap: 4 }}>
-                <Text style={{ ...font.caption, fontWeight: "600", color: colors.foregroundMuted }}>
-                  {t("subagents.task")}
-                </Text>
-                <Expandable colors={colors} height={108} background={colors.surface1} t={t}>
-                  <Text selectable style={{ ...font.caption, color: colors.foreground, lineHeight: 18 }}>
-                    {fullTask}
-                  </Text>
-                </Expandable>
-              </View>
-            ) : null}
-
-            {detailQuery.isLoading && !detail ? (
-              <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("loading")}</Text>
-            ) : detailQuery.error && !detail ? (
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-                <Text selectable style={{ ...font.caption, color: colors.statusDanger, flex: 1 }}>
-                  {errorMessage(detailQuery.error)}
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("retry")}
-                  onPress={(event) => {
-                    (event as { stopPropagation?: () => void })?.stopPropagation?.();
-                    void detailQuery.refetch();
-                  }}
-                  style={{ paddingHorizontal: space.xs + 2, paddingVertical: 2 }}
-                >
-                  <Text style={{ ...font.caption, fontWeight: "500", color: colors.accent }}>{t("retry")}</Text>
-                </Pressable>
-              </View>
-            ) : reportText ? (
-              <View style={{ gap: 4 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                  <Text style={{ ...font.caption, fontWeight: "600", color: colors.foregroundMuted }}>
-                    {t("subagents.report")}
-                  </Text>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={t("subagents.copy")}
-                    onPress={(event) => {
-                      (event as { stopPropagation?: () => void })?.stopPropagation?.();
-                      void copyText(reportText).then(() => toast.show(t("subagents.copied"), { durationMs: 2500 }));
-                    }}
-                    style={(pressState) => ({
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4,
-                      paddingHorizontal: 6,
-                      height: 22,
-                      borderRadius: radius.sm,
-                      backgroundColor: (pressState as { hovered?: boolean }).hovered || pressState.pressed
-                        ? tint(colors.foreground, 0.07)
-                        : "transparent",
-                    })}
-                  >
-                    <Icon name="Copy" size={12} color={colors.foregroundMuted} />
-                    <Text style={{ ...font.caption, fontWeight: "500", color: colors.foregroundMuted }}>
-                      {t("subagents.copy")}
+          <View style={{ marginLeft: BODY_INDENT }}>
+            <AnimatedBodyParagraph animate durationMs={260}>
+              <View
+                style={{
+                  ...framelessBlockStyle(tokenColors),
+                  paddingVertical: 4,
+                  gap: space.sm,
+                }}
+              >
+                {fullTask ? (
+                  <View style={{ gap: 4 }}>
+                    <Text style={{ ...font.overline, color: colors.foregroundMuted }}>
+                      {t("subagents.task")}
                     </Text>
-                  </Pressable>
-                </View>
-                <Expandable colors={colors} height={220} background={colors.surface1} t={t}>
-                  <Markdown>{reportText}</Markdown>
-                </Expandable>
-              </View>
-            ) : state === "running" || state === "starting" ? (
-              <Text style={{ ...font.caption, color: colors.foregroundMuted, fontStyle: "italic" }}>
-                {t("subagents.runningNoReport")}
-              </Text>
-            ) : null}
+                    <Expandable colors={colors} height={108} background={colors.surface0} t={t}>
+                      <Text selectable style={{ ...font.caption, color: colors.foregroundMuted, lineHeight: 18 }}>
+                        {fullTask}
+                      </Text>
+                    </Expandable>
+                  </View>
+                ) : null}
 
-            {workspaceId ? (
-              <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("subagents.openInTab")}
-                  onPress={(event) => {
-                    (event as { stopPropagation?: () => void })?.stopPropagation?.();
-                    open(agentId, workspaceId, targetId);
-                  }}
-                  style={(pressState) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    paddingHorizontal: 8,
-                    height: 24,
-                    borderRadius: radius.sm,
-                    backgroundColor: (pressState as { hovered?: boolean }).hovered || pressState.pressed
-                      ? tint(colors.accent, 0.14)
-                      : tint(colors.accent, 0.08),
-                  })}
-                >
-                  <Icon name="PanelRightOpen" size={12} color={colors.accent} />
-                  <Text style={{ ...font.caption, fontWeight: "500", color: colors.accent }}>
-                    {t("subagents.openInTab")}
+                {detailQuery.isLoading && !detail ? (
+                  <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("loading")}</Text>
+                ) : detailQuery.error && !detail ? (
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+                    <Text selectable style={{ ...font.caption, color: colors.statusDanger, flex: 1 }}>
+                      {errorMessage(detailQuery.error)}
+                    </Text>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("retry")}
+                      onPress={(event) => {
+                        (event as { stopPropagation?: () => void })?.stopPropagation?.();
+                        void detailQuery.refetch();
+                      }}
+                      style={{ paddingHorizontal: space.xs + 2, paddingVertical: 2 }}
+                    >
+                      <Text style={{ ...font.caption, fontWeight: "500", color: colors.accent }}>{t("retry")}</Text>
+                    </Pressable>
+                  </View>
+                ) : reportText ? (
+                  <View style={{ gap: 4 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                      <Text style={{ ...font.overline, color: colors.foregroundMuted }}>
+                        {t("subagents.report")}
+                      </Text>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={t("subagents.copy")}
+                        onPress={(event) => {
+                          (event as { stopPropagation?: () => void })?.stopPropagation?.();
+                          void copyText(reportText).then(() => toast.show(t("subagents.copied"), { durationMs: 2500 }));
+                        }}
+                        style={(pressState) => ({
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 4,
+                          paddingHorizontal: 6,
+                          height: 22,
+                          borderRadius: radius.sm,
+                          backgroundColor: (pressState as { hovered?: boolean }).hovered || pressState.pressed
+                            ? tint(colors.foreground, 0.07)
+                            : "transparent",
+                        })}
+                      >
+                        <Icon name="Copy" size={12} color={colors.foregroundMuted} />
+                        <Text style={{ ...font.caption, fontWeight: "500", color: colors.foregroundMuted }}>
+                          {t("subagents.copy")}
+                        </Text>
+                      </Pressable>
+                    </View>
+                    <Expandable colors={colors} height={spacing.expandedMaxHeight} background={colors.surface0} t={t}>
+                      <MemoizedReportMarkdown content={reportText} />
+                    </Expandable>
+                  </View>
+                ) : state === "running" || state === "starting" ? (
+                  <Text style={{ ...font.caption, color: colors.foregroundMuted, fontStyle: "italic" }}>
+                    {t("subagents.runningNoReport")}
                   </Text>
-                </Pressable>
+                ) : null}
+
+                {workspaceId ? (
+                  <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("subagents.openInTab")}
+                      onPress={(event) => {
+                        (event as { stopPropagation?: () => void })?.stopPropagation?.();
+                        open(agentId, workspaceId, targetId);
+                      }}
+                      style={(pressState) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        paddingHorizontal: 8,
+                        height: 24,
+                        borderRadius: radius.sm,
+                        backgroundColor: (pressState as { hovered?: boolean }).hovered || pressState.pressed
+                          ? tint(colors.accent, 0.14)
+                          : tint(colors.accent, 0.08),
+                      })}
+                    >
+                      <Icon name="PanelRightOpen" size={12} color={colors.accent} />
+                      <Text style={{ ...font.caption, fontWeight: "500", color: colors.accent }}>
+                        {t("subagents.openInTab")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
               </View>
-            ) : null}
+            </AnimatedBodyParagraph>
           </View>
         ) : null}
       </View>
@@ -737,7 +797,10 @@ export function createSubagentViews(
 
   function SubagentCheckRow({ agentId, item, theme }: PluginTimelineItemProps<SubagentCheck>) {
     const { colors } = theme;
+    const tokenColors = colors as unknown as TokenColors;
     const { t, locale } = useAntigravityTranslation();
+    const { style: timelineStyle, sync: styleSync } = useTimelineStyle();
+    const spacing = resolveTimelineRowSpacing(timelineStyle);
     const check = item.data;
     const killed = check.action === "kill" || check.action === "kill_all" || check.action === "swarm:kill";
     const isSwarm = check.action.startsWith("swarm:");
@@ -803,6 +866,7 @@ export function createSubagentViews(
           .join(" · ")
       : "";
     const checkTitle = check.title?.trim() ?? "";
+    const detailText = [checkTitle, names].filter(Boolean).join(" · ");
     return (
       <View
         accessible
@@ -810,30 +874,54 @@ export function createSubagentViews(
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: 9,
-          paddingVertical: space.xs,
-          paddingHorizontal: 1,
+          gap: spacing.gap,
+          minHeight: spacing.minHeight,
+          marginVertical: spacing.marginVertical,
+          paddingVertical: spacing.paddingVertical,
         }}
       >
-        <Icon name={iconName} size={12} color={colors.foregroundMuted} />
-        <Text numberOfLines={1} style={{ ...font.small, color: colors.foregroundMuted }}>
-          {title}
-        </Text>
-        {checkTitle ? (
-          <Text numberOfLines={1} style={{ ...font.small, color: colors.foreground, flexShrink: 1 }}>
-            {checkTitle}
+        {styleSync}
+        <Icon name={iconName} size={15} color={colors.foregroundMuted} />
+        <View style={{ flexDirection: "row", alignItems: "center", flex: 1, minWidth: 0 }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: ROW_FONT_SIZE,
+              lineHeight: spacing.lineHeight,
+              color: colors.foregroundMuted,
+              flexShrink: 0,
+            }}
+          >
+            {title}
           </Text>
-        ) : null}
-        {names ? (
-          <Text numberOfLines={1} style={{ ...font.small, color: colors.foreground, flexShrink: 1 }}>
-            {names}
-          </Text>
-        ) : null}
+          {detailText ? (
+            <>
+              <View style={separatorStyle(tokenColors)} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: ROW_FONT_SIZE,
+                  lineHeight: spacing.lineHeight,
+                  color: colors.foregroundMuted,
+                  flexShrink: 1,
+                  minWidth: 0,
+                }}
+              >
+                {detailText}
+              </Text>
+            </>
+          ) : null}
+        </View>
         {chips.map((chip) => (
           <Text
             key={chip.raw}
             numberOfLines={1}
-            style={{ ...font.caption, ...tabular, color: toneColor(colors, STATE_TONE[chip.state as ShownState]) }}
+            style={{
+              ...font.caption,
+              ...tabular,
+              color: toneColor(colors, STATE_TONE[chip.state as ShownState]),
+              flexShrink: 0,
+            }}
           >
             {chip.text}
           </Text>
@@ -841,6 +929,9 @@ export function createSubagentViews(
       </View>
     );
   }
+
+  const MemoSubagentCardRow = safeMemo(SubagentCardRow);
+  const MemoSubagentCheckRow = safeMemo(SubagentCheckRow);
 
   // ---- Popover: DSH-style frameless composer popover -------------------------------------------
 
@@ -1532,7 +1623,14 @@ export function createSubagentViews(
     );
   }
 
-  return { SubagentCardRow, SubagentCheckRow, SubagentsPanel: SubagentsScreen, SubagentsScreen, open, makePopover };
+  return {
+    SubagentCardRow: MemoSubagentCardRow,
+    SubagentCheckRow: MemoSubagentCheckRow,
+    SubagentsPanel: SubagentsScreen,
+    SubagentsScreen,
+    open,
+    makePopover,
+  };
 }
 
 function PopoverSubagentMark({ state, theme }: { state: SubagentState; theme: PopoverTheme }) {
@@ -1913,7 +2011,7 @@ function ArtifactPreview({
       ) : null}
       {data.isMarkdown ? (
         <Expandable colors={colors} height={360} background={colors.surface1} t={t}>
-          <Markdown>{data.content}</Markdown>
+          <MemoizedReportMarkdown content={data.content} />
         </Expandable>
       ) : (
         <Expandable colors={colors} height={280} background={colors.surface1} t={t}>
@@ -1954,11 +2052,13 @@ function Detail({
   const [openArtifact, setOpenArtifact] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
+  const detailPollActive = useAppActive(summary.state === "running");
+
   const query = useQuery({
     queryKey: ["antigravity-accounts", "subagent", agentId, summary.id],
     queryFn: () => read({ agentId, subagentId: summary.id }),
     staleTime: 1000,
-    refetchInterval: summary.state === "running" ? 3000 : false,
+    refetchInterval: summary.state === "running" && detailPollActive ? 3000 : false,
   });
   const { refetch: refetchDetail } = query;
   const detailSignal = `${summary.state}|${summary.steps}|${summary.reportedAt ?? ""}|${summary.updatedAt ?? ""}`;
@@ -2187,7 +2287,7 @@ function Detail({
             }}
           >
             <Expandable colors={colors} height={320} background={colors.surface1} t={t}>
-              <Markdown>{detail.report}</Markdown>
+              <MemoizedReportMarkdown content={detail.report} />
             </Expandable>
           </View>
         </Section>
@@ -2559,11 +2659,13 @@ function PopoverSubagentDetail({
   const read = useRpc(subagentDetailRpc);
   const [openArtifact, setOpenArtifact] = useState<string | null>(null);
 
+  const detailPollActive = useAppActive(summary.state === "running");
+
   const query = useQuery({
     queryKey: ["antigravity-accounts", "subagent", agentId, summary.id],
     queryFn: () => read({ agentId, subagentId: summary.id }),
     staleTime: 1000,
-    refetchInterval: summary.state === "running" ? 3000 : false,
+    refetchInterval: summary.state === "running" && detailPollActive ? 3000 : false,
   });
   const detail = query.data;
   const entries = detail?.entries ?? [];
@@ -2838,7 +2940,7 @@ function PopoverSubagentDetail({
               </View>
             </View>
             <Expandable colors={colors} height={240} background={colors.surface0} t={t}>
-              <Markdown>{reportText}</Markdown>
+              <MemoizedReportMarkdown content={reportText} />
             </Expandable>
           </View>
         </>

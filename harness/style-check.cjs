@@ -770,5 +770,68 @@ console.log("frameless layout guards on tool-call.tsx and team-card.tsx");
   );
 }
 
+console.log("content-layer & GenUI shared baseline tokens");
+{
+  const {
+    CONTENT_BLOCK_MARGIN_VERTICAL,
+    CONTENT_CODE_FONT_SIZE,
+    CONTENT_CODE_LINE_HEIGHT,
+    CONTENT_FONT_SIZE,
+    CONTENT_LINE_HEIGHT,
+    CONTENT_PADDING_VERTICAL,
+    GENUI_CARD_GAP,
+    GENUI_CARD_PADDING_HORIZONTAL,
+    GENUI_CARD_PADDING_VERTICAL,
+    GENUI_CARD_RADIUS,
+    GENUI_SUBCARD_RADIUS,
+    PROCESS_TO_CONTENT_GAP,
+    contentBodyTextStyle,
+    contentCodeTextStyle,
+    framelessRailStyle,
+    genuiCardStyle,
+    processExpandedContainerStyle,
+  } = tokensModule;
+
+  equal("content body font size (15px)", CONTENT_FONT_SIZE, 15);
+  equal("content body line height (21px)", CONTENT_LINE_HEIGHT, 21);
+  equal("content code font size (12px)", CONTENT_CODE_FONT_SIZE, 12);
+  equal("content code line height (19px)", CONTENT_CODE_LINE_HEIGHT, 19);
+  equal("content vertical breathing padding", CONTENT_PADDING_VERTICAL, 12);
+  equal("content/GenUI block breathing margin", CONTENT_BLOCK_MARGIN_VERTICAL, 8);
+  equal("process-to-content breathing gap", PROCESS_TO_CONTENT_GAP, 8);
+  equal("GenUI outer card radius", GENUI_CARD_RADIUS, 10);
+  equal("GenUI nested subcard radius", GENUI_SUBCARD_RADIUS, 8);
+  equal("GenUI card padding horizontal", GENUI_CARD_PADDING_HORIZONTAL, 14);
+  equal("GenUI card padding vertical", GENUI_CARD_PADDING_VERTICAL, 12);
+  equal("GenUI card inner gap", GENUI_CARD_GAP, 10);
+
+  const bodyStyle = contentBodyTextStyle(COLORS);
+  equal("contentBodyTextStyle size", bodyStyle.fontSize, 15);
+  equal("contentBodyTextStyle lineHeight", bodyStyle.lineHeight, 21);
+  equal("contentBodyTextStyle color", bodyStyle.color, COLORS.foreground);
+
+  const codeStyle = contentCodeTextStyle(COLORS);
+  equal("contentCodeTextStyle fontFamily", codeStyle.fontFamily, CODE_FONT_FAMILY);
+  equal("contentCodeTextStyle size", codeStyle.fontSize, 12);
+  equal("contentCodeTextStyle lineHeight", codeStyle.lineHeight, 19);
+
+  const card = genuiCardStyle(COLORS, 0.5);
+  equal("genuiCardStyle borderRadius", card.borderRadius, 10);
+  equal("genuiCardStyle borderWidth", card.borderWidth, 0.5);
+  equal("genuiCardStyle borderColor", card.borderColor, COLORS.border);
+  equal("genuiCardStyle backgroundColor", card.backgroundColor, COLORS.surface1);
+  equal("genuiCardStyle marginVertical", card.marginVertical, 8);
+
+  const defaultRail = framelessRailStyle(COLORS);
+  equal("framelessRailStyle default rail width", defaultRail.borderLeftWidth, 2);
+  equal("framelessRailStyle default rail color", defaultRail.borderLeftColor, COLORS.border);
+  const dangerRail = framelessRailStyle(COLORS, COLORS.statusDanger);
+  equal("framelessRailStyle accepts semantic override", dangerRail.borderLeftColor, COLORS.statusDanger);
+
+  const expandedContainer = processExpandedContainerStyle();
+  equal("processExpandedContainerStyle indent", expandedContainer.marginLeft, BODY_INDENT);
+  equal("processExpandedContainerStyle gap", expandedContainer.gap, ROW_GAP);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

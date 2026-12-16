@@ -23,8 +23,19 @@ import {
   PopoverPill,
   type PopoverTheme,
 } from "../popover-ui";
+import { AnimatedBodyParagraph, SCROLL_BOX_TEST_ID } from "../row-entrance";
 import { createSeenCloseGate } from "../seen-close-gate";
 import { StatusRingMark } from "../status-ring";
+import { resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "../timeline-style-store";
+import {
+  BODY_INDENT,
+  ROW_FONT_SIZE,
+  ROW_GAP,
+  expandedScrollStyle,
+  framelessBlockStyle,
+  separatorStyle,
+  type TokenColors,
+} from "../tokens";
 import { useAntigravityTranslation } from "./messages";
 import {
   summarizeSteps,
@@ -140,9 +151,12 @@ function StepItemRow({
 export function createStepsViews(store: StepsStore) {
   function StepsTimelineRow({ agentId, item, theme, timestamp }: PluginTimelineItemProps<StepsCard>) {
     const { t } = useAntigravityTranslation();
+    const { style: timelineStyle, sync: styleSync } = useTimelineStyle();
+    const spacing = resolveTimelineRowSpacing(timelineStyle);
     const [expanded, setExpanded] = useState(false);
     const [isLatest, setIsLatest] = useState(() => store.isLatestCall(agentId, item.data.callId));
     const { colors } = theme;
+    const tokenColors = colors as unknown as TokenColors;
     const steps = item.data.steps;
     const timestampMs = timestamp instanceof Date ? timestamp.getTime() : 0;
 
@@ -177,55 +191,79 @@ export function createStepsViews(store: StepsStore) {
     }
 
     const headIcon = summary.allDone ? (
-      <Icon name="CircleCheck" size={14} color={colors.statusSuccess} />
+      <Icon name="CircleCheck" size={15} color={colors.statusSuccess} />
     ) : summary.failed > 0 ? (
-      <Icon name="CircleX" size={14} color={colors.statusDanger} />
+      <Icon name="CircleX" size={15} color={colors.statusDanger} />
     ) : summary.inProgress.length > 0 && isLatest ? (
-      <StatusRingMark size={14} ring={12} color={ringColorFor(colors.surface0)} />
+      <StatusRingMark size={15} ring={13} color={ringColorFor(colors.surface0)} />
     ) : (
-      <Icon name="ListChecks" size={14} color={colors.foregroundMuted} />
+      <Icon name="ListChecks" size={15} color={colors.foregroundMuted} />
     );
 
-    const muted = extraMutedColor(theme);
-
     return (
-      <View style={{ gap: 6 }}>
+      <View
+        style={{
+          gap: ROW_GAP,
+          marginVertical: spacing.marginVertical,
+          paddingVertical: spacing.paddingVertical,
+        }}
+      >
+        {styleSync}
         <Pressable
           accessibilityRole="button"
           accessibilityState={{ expanded }}
           accessibilityLabel={`${t("tasks.title")} ${summary.done}/${summary.total} ${headline}`}
           onPress={() => setExpanded((prev) => !prev)}
-          style={({ hovered = false, pressed }: HoverState) => {
-            const fill = rowActiveFill(hovered, pressed);
-            return [
-              {
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 7,
-                paddingVertical: 3,
-                paddingHorizontal: 4,
-                marginHorizontal: -4,
-                borderRadius: 6,
-              },
-              fill === undefined ? undefined : { backgroundColor: colors[fill] },
-            ];
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: spacing.gap,
+            minHeight: spacing.minHeight,
           }}
         >
           {({ hovered = false, pressed }: HoverState) => (
             <>
-              <View style={{ width: 14, height: 14, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+              <View style={{ width: 16, height: 16, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
                 {headIcon}
               </View>
-              <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "500", color: colors.foreground }}>
-                {t("tasks.title")}
-              </Text>
-              <Text style={{ fontSize: 12, ...tabular, color: colors.foregroundMuted }}>
-                {`${summary.done}/${summary.total}`}
-              </Text>
-              <Text style={{ fontSize: 13, color: muted }}>·</Text>
-              <Text numberOfLines={1} style={{ fontSize: 13, color: colors.foregroundMuted, flex: 1, minWidth: 0 }}>
-                {headline}
-              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", flex: 1, minWidth: 0 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: ROW_FONT_SIZE,
+                    lineHeight: spacing.lineHeight,
+                    color: colors.foregroundMuted,
+                    flexShrink: 0,
+                  }}
+                >
+                  {t("tasks.title")}
+                </Text>
+                <Text
+                  style={{
+                    fontSize: ROW_FONT_SIZE - 1,
+                    lineHeight: spacing.lineHeight,
+                    marginLeft: 6,
+                    ...tabular,
+                    color: colors.foregroundMuted,
+                    flexShrink: 0,
+                  }}
+                >
+                  {`${summary.done}/${summary.total}`}
+                </Text>
+                <View style={separatorStyle(tokenColors)} />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: ROW_FONT_SIZE,
+                    lineHeight: spacing.lineHeight,
+                    color: colors.foregroundMuted,
+                    flex: 1,
+                    minWidth: 0,
+                  }}
+                >
+                  {headline}
+                </Text>
+              </View>
               <View
                 style={{
                   width: CHEVRON_BOX,
@@ -242,32 +280,36 @@ export function createStepsViews(store: StepsStore) {
         </Pressable>
 
         {expanded ? (
-          <View
-            style={{
-              marginLeft: 6,
-              paddingLeft: 12,
-              paddingVertical: 3,
-              borderLeftWidth: 1.5,
-              borderColor: colors.border,
-              gap: 6,
-            }}
-          >
-            {steps.map((step, index) => (
-              <StepItemRow
-                key={`${index}:${step.title}`}
-                step={step}
-                theme={theme}
-                compact={false}
-                inPopover={false}
-                skippedLabel={t("tasks.statusSkipped")}
-                failedLabel={t("tasks.statusFailed")}
-              />
-            ))}
+          <View style={{ marginLeft: BODY_INDENT }}>
+            <AnimatedBodyParagraph animate durationMs={260}>
+              <View style={framelessBlockStyle(tokenColors)}>
+                <ScrollView
+                  style={expandedScrollStyle(spacing.expandedMaxHeight)}
+                  contentContainerStyle={{ paddingVertical: 4, gap: 6 }}
+                  nestedScrollEnabled
+                  testID={SCROLL_BOX_TEST_ID}
+                >
+                  {steps.map((step, index) => (
+                    <StepItemRow
+                      key={`${index}:${step.title}`}
+                      step={step}
+                      theme={theme}
+                      compact={false}
+                      inPopover={false}
+                      skippedLabel={t("tasks.statusSkipped")}
+                      failedLabel={t("tasks.statusFailed")}
+                    />
+                  ))}
+                </ScrollView>
+              </View>
+            </AnimatedBodyParagraph>
           </View>
         ) : null}
       </View>
     );
   }
+
+  const MemoStepsTimelineRow = safeMemo(StepsTimelineRow);
 
   function makePopover(
     agentId: string,
@@ -517,5 +559,5 @@ export function createStepsViews(store: StepsStore) {
     return StepsPopover;
   }
 
-  return { StepsTimelineRow, makePopover };
+  return { StepsTimelineRow: MemoStepsTimelineRow, makePopover };
 }

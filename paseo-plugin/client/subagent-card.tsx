@@ -43,6 +43,17 @@ import type { Locale } from "./locale";
 import { AnimatedBodyParagraph, SCROLL_BOX_TEST_ID } from "./row-entrance";
 import { StatusRingMark } from "./status-ring";
 import { useLiveSubagentCard } from "./subagent-live";
+import { resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "./timeline-style-store";
+import {
+  BODY_INDENT,
+  FRAMELESS_PADDING_LEFT,
+  ROW_FONT_SIZE,
+  ROW_GAP,
+  framelessBlockStyle,
+  framelessRailStyle,
+  separatorStyle,
+  type TokenColors,
+} from "./tokens";
 import type { SubagentCardData, SubagentStatusChipsData } from "./tool-call-data";
 import { useCurrentLocale } from "./use-locale";
 
@@ -584,15 +595,16 @@ export interface SubagentCardProps {
 }
 
 /**
- * Compact expandable timeline card for `subagent` and `subagent_fork`.
+ * Compact frameless expandable timeline row for `subagent` and `subagent_fork`,
+ * aligned with the 13px/24px process-layer head and 2px left semantic rail.
  */
-export function SubagentCard({
+function SubagentCard({
   subagent,
   agentId,
   callId,
   colors,
-  hairline = 1,
-  expandedMaxHeight = 260,
+  hairline: _hairline = 1,
+  expandedMaxHeight: expandedMaxHeightProp,
   compact = false,
   expanded: controlledExpanded,
   onToggle,
@@ -605,6 +617,9 @@ export function SubagentCard({
 }: SubagentCardProps) {
   const locale = useCurrentLocale();
   const copy = SUBAGENT_COPY[locale];
+  const { style: timelineStyle, sync: styleSync } = useTimelineStyle();
+  const spacing = resolveTimelineRowSpacing(timelineStyle);
+  const expandedMaxHeight = expandedMaxHeightProp ?? spacing.expandedMaxHeight;
   const liveSubagent = useLiveSubagentCard(agentId, callId, subagent);
   const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
   const expanded = controlledExpanded ?? uncontrolledExpanded;
@@ -704,20 +719,23 @@ export function SubagentCard({
     .filter(Boolean)
     .join(" · ");
 
-  const padX = compact ? space.sm + 2 : space.md;
-  const padY = space.sm + 2;
+  const iconSize = compact ? 14 : 16;
+  const tokenColors = colors as unknown as TokenColors;
+  const sepBox = separatorStyle(tokenColors);
+  const railStyle = framelessBlockStyle(tokenColors);
+  const sublineIndent = iconSize + spacing.gap;
+  const showMetaSubline =
+    factLine !== "" ||
+    (!expanded && errorPreview !== "") ||
+    (!expanded && taskPreview !== "") ||
+    (expanded && showTitleInPreview && trimmedTask !== "");
 
   return (
     <View
       testID={SUBAGENT_CARD_TEST_ID}
-      style={{
-        borderRadius: radius.lg,
-        borderWidth: 1,
-        borderColor: colors.border,
-        backgroundColor: colors.surface1,
-        overflow: "hidden",
-      }}
+      style={{ gap: ROW_GAP }}
     >
+      {styleSync}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={cardAccessibilityLabel}
@@ -726,286 +744,283 @@ export function SubagentCard({
         onPress={() => {
           if (canExpand) toggle();
         }}
-        style={(pressState) => ({
-          flexDirection: "row",
-          alignItems: "flex-start",
-          gap: space.sm + 2,
-          paddingHorizontal: padX,
-          paddingVertical: padY,
-          backgroundColor:
-            canExpand &&
-            ((pressState as { hovered?: boolean }).hovered || pressState.pressed)
-              ? tint(colors.foreground, 0.04)
-              : "transparent",
-        })}
+        style={{ gap: 2 }}
       >
         <View
-          testID={SUBAGENT_CARD_ICON_TEST_ID}
           style={{
-            width: 28,
-            height: 28,
-            borderRadius: radius.md,
+            flexDirection: "row",
             alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: tint(statusColor, 0.13),
-            flexShrink: 0,
+            gap: spacing.gap,
+            minHeight: spacing.minHeight,
           }}
         >
-          <Icon
-            name={isFork ? "GitFork" : "Bot"}
-            size={15}
-            color={statusColor}
-          />
-        </View>
+          <View
+            testID={SUBAGENT_CARD_ICON_TEST_ID}
+            style={{
+              width: iconSize,
+              height: iconSize,
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+            }}
+          >
+            <Icon
+              name={isFork ? "GitFork" : "Bot"}
+              size={iconSize}
+              color={statusColor}
+            />
+          </View>
 
-        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-            <View
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              flex: 1,
+              minWidth: 0,
+            }}
+          >
+            <Text
+              numberOfLines={1}
               style={{
-                flexDirection: "row",
-                alignItems: "baseline",
-                gap: 6,
-                flex: 1,
-                minWidth: 0,
+                fontSize: ROW_FONT_SIZE,
+                lineHeight: spacing.lineHeight,
+                fontWeight: "500",
+                color:
+                  liveSubagent.status === "failed"
+                    ? colors.statusDanger
+                    : liveSubagent.status === "running"
+                      ? colors.foreground
+                      : colors.foregroundMuted,
+                flexShrink: 1,
               }}
             >
-              <Text
-                numberOfLines={1}
-                style={{
-                  ...font.small,
-                  fontWeight: "600",
-                  color: colors.foreground,
-                  flexShrink: 1,
-                }}
-              >
-                {primaryTitle}
-              </Text>
-              {secondaryLabel !== "" ? (
+              {primaryTitle}
+            </Text>
+            {secondaryLabel !== "" ? (
+              <>
+                <View style={sepBox} />
                 <Text
                   numberOfLines={1}
                   style={{
-                    ...font.caption,
+                    fontSize: ROW_FONT_SIZE,
+                    lineHeight: spacing.lineHeight,
                     color: colors.foregroundMuted,
                     flexShrink: 2,
+                    minWidth: 0,
                   }}
                 >
                   {secondaryLabel}
                 </Text>
-              ) : null}
-            </View>
-            <Badge
-              colors={colors}
-              tone={statusTone}
-              icon={statusIcon}
-              label={statusLabel}
-              style={{ flexShrink: 0 }}
-            />
+              </>
+            ) : null}
           </View>
 
-          {!expanded && taskPreview !== "" ? (
-            <Text
-              numberOfLines={2}
-              style={{ ...font.caption, color: colors.foregroundMuted }}
-            >
-              {taskPreview}
-            </Text>
-          ) : expanded && showTitleInPreview && trimmedTask !== "" ? (
-            <Text
-              numberOfLines={1}
-              style={{ ...font.caption, color: colors.foregroundMuted }}
-            >
-              {trimmedTitle}
-            </Text>
-          ) : null}
-
-          {!expanded && errorPreview !== "" ? (
-            <Text
-              numberOfLines={1}
-              style={{ ...font.caption, color: colors.statusDanger }}
-            >
-              {errorPreview}
-            </Text>
-          ) : null}
-
-          {factLine !== "" || canExpand ? (
+          <Badge
+            colors={colors}
+            tone={statusTone}
+            icon={statusIcon}
+            label={statusLabel}
+            style={{ height: 18, paddingHorizontal: 6, gap: 4, flexShrink: 0 }}
+          />
+          {canExpand ? (
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                gap: space.sm,
-                marginTop: 1,
+                gap: 2,
+                flexShrink: 0,
               }}
             >
+              <Text
+                style={{
+                  ...font.caption,
+                  color: colors.foregroundMuted,
+                }}
+              >
+                {expanded ? copy.collapse : copy.expand}
+              </Text>
+              <Icon
+                name={expanded ? "ChevronUp" : "ChevronDown"}
+                size={13}
+                color={colors.foregroundMuted}
+              />
+            </View>
+          ) : null}
+        </View>
+
+        {showMetaSubline ? (
+          <View style={{ marginLeft: sublineIndent, gap: 2 }}>
+            {!expanded && taskPreview !== "" ? (
+              <Text
+                numberOfLines={1}
+                style={{ ...font.caption, color: colors.foregroundMuted }}
+              >
+                {taskPreview}
+              </Text>
+            ) : expanded && showTitleInPreview && trimmedTask !== "" ? (
+              <Text
+                numberOfLines={1}
+                style={{ ...font.caption, color: colors.foregroundMuted }}
+              >
+                {trimmedTitle}
+              </Text>
+            ) : null}
+
+            {!expanded && errorPreview !== "" ? (
+              <Text
+                numberOfLines={1}
+                style={{ ...font.caption, color: colors.statusDanger }}
+              >
+                {errorPreview}
+              </Text>
+            ) : null}
+
+            {factLine !== "" ? (
               <Text
                 numberOfLines={1}
                 style={{
                   ...font.caption,
                   ...tabular,
                   color: colors.foregroundMuted,
-                  flex: 1,
-                  minWidth: 0,
                 }}
               >
                 {factLine}
               </Text>
-              {canExpand ? (
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 2,
-                    flexShrink: 0,
-                  }}
-                >
-                  <Text
-                    style={{
-                      ...font.caption,
-                      fontWeight: "500",
-                      color: colors.accent,
-                    }}
-                  >
-                    {expanded ? copy.collapse : copy.expand}
-                  </Text>
-                  <Icon
-                    name={expanded ? "ChevronUp" : "ChevronDown"}
-                    size={13}
-                    color={colors.accent}
-                  />
-                </View>
-              ) : null}
-            </View>
-          ) : null}
-        </View>
+            ) : null}
+          </View>
+        ) : null}
       </Pressable>
 
       {expanded && canExpand ? (
-        <AnimatedBodyParagraph animate durationMs={260}>
-          <View
-            testID={SUBAGENT_CARD_BODY_TEST_ID}
-          style={{
-            borderTopWidth: hairline,
-            borderTopColor: colors.border,
-            paddingHorizontal: padX,
-            paddingVertical: padY,
-            gap: space.sm + 2,
-          }}
-        >
-          {hasErrorBlock ? (
+        <View style={{ marginLeft: BODY_INDENT }}>
+          <AnimatedBodyParagraph animate durationMs={260}>
             <View
+              testID={SUBAGENT_CARD_BODY_TEST_ID}
               style={{
-                borderRadius: radius.md,
-                padding: space.sm,
-                backgroundColor: tint(colors.statusDanger, 0.08),
-                gap: 4,
+                ...railStyle,
+                paddingVertical: 4,
+                gap: space.sm,
               }}
             >
-              <Text style={{ ...font.overline, color: colors.statusDanger }}>
-                {copy.errorLabel}
-              </Text>
-              {errorHint !== "" || errorCode !== "" ? (
-                <Text style={{ ...font.caption, color: colors.foregroundMuted }} selectable>
-                  {[
-                    errorHint,
-                    errorCode !== ""
-                      ? `${errorCode}${errorName ? ` (${errorName})` : ""}`
-                      : "",
-                  ]
-                    .filter(Boolean)
-                    .join("  ")}
+              {hasErrorBlock ? (
+                <View
+                  style={{
+                    ...framelessRailStyle(tokenColors, colors.statusDanger),
+                    paddingLeft: FRAMELESS_PADDING_LEFT,
+                    paddingVertical: 2,
+                  }}
+                >
+                  <Text style={{ ...font.overline, color: colors.statusDanger }}>
+                    {copy.errorLabel}
+                  </Text>
+                  {errorHint !== "" || errorCode !== "" ? (
+                    <Text style={{ ...font.caption, color: colors.foregroundMuted }} selectable>
+                      {[
+                        errorHint,
+                        errorCode !== ""
+                          ? `${errorCode}${errorName ? ` (${errorName})` : ""}`
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join("  ")}
+                    </Text>
+                  ) : null}
+                  {trimmedError !== "" ? (
+                    <Text
+                      selectable
+                      style={{ ...font.caption, lineHeight: 18, color: colors.statusDanger }}
+                    >
+                      {trimmedError}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {fullTaskText !== "" ? (
+                <View style={{ gap: 4 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: space.sm,
+                    }}
+                  >
+                    <Text style={{ ...font.overline, color: colors.foregroundMuted }}>
+                      {copy.taskLabel}
+                    </Text>
+                    <CopyChipButton
+                      text={fullTaskText}
+                      copyLabel={copy.copy}
+                      copiedLabel={copy.copied}
+                      colors={colors}
+                    />
+                  </View>
+                  <Expandable
+                    colors={colors}
+                    height={EXPANDABLE_TASK_HEIGHT}
+                    background={colors.surface0}
+                    expandLabel={copy.showMore}
+                    collapseLabel={copy.showLess}
+                  >
+                    <Text
+                      selectable
+                      style={{ ...font.caption, lineHeight: 18, color: colors.foregroundMuted }}
+                    >
+                      {fullTaskText}
+                    </Text>
+                  </Expandable>
+                </View>
+              ) : null}
+
+              {reportText !== "" ? (
+                <View style={{ gap: 4 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: space.sm,
+                    }}
+                  >
+                    <Text style={{ ...font.overline, color: colors.foregroundMuted }}>
+                      {hasExplicitReport ? copy.reportLabel : copy.outputLabel}
+                    </Text>
+                    <CopyChipButton
+                      text={reportText}
+                      copyLabel={copy.copy}
+                      copiedLabel={copy.copied}
+                      colors={colors}
+                    />
+                  </View>
+                  <ScrollView
+                    style={{ maxHeight: expandedMaxHeight }}
+                    nestedScrollEnabled
+                    testID={SCROLL_BOX_TEST_ID}
+                  >
+                    <Text
+                      selectable
+                      style={{ ...font.caption, lineHeight: 18, color: colors.foreground }}
+                    >
+                      {reportText}
+                    </Text>
+                  </ScrollView>
+                </View>
+              ) : liveSubagent.status === "running" && !liveSubagent.liveUnavailable ? (
+                <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+                  {copy.runningNoReport}
                 </Text>
               ) : null}
-              {trimmedError !== "" ? (
-                <Text
-                  selectable
-                  style={{ ...font.caption, lineHeight: 18, color: colors.statusDanger }}
-                >
-                  {trimmedError}
-                </Text>
-              ) : null}
             </View>
-          ) : null}
-
-          {fullTaskText !== "" ? (
-            <View style={{ gap: 4 }}>
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: space.sm,
-                }}
-              >
-                <Text style={{ ...font.overline, color: colors.foregroundMuted }}>
-                  {copy.taskLabel}
-                </Text>
-                <CopyChipButton
-                  text={fullTaskText}
-                  copyLabel={copy.copy}
-                  copiedLabel={copy.copied}
-                  colors={colors}
-                />
-              </View>
-              <Expandable
-                colors={colors}
-                height={EXPANDABLE_TASK_HEIGHT}
-                background={colors.surface1}
-                expandLabel={copy.showMore}
-                collapseLabel={copy.showLess}
-              >
-                <Text
-                  selectable
-                  style={{ ...font.caption, lineHeight: 18, color: colors.foreground }}
-                >
-                  {fullTaskText}
-                </Text>
-              </Expandable>
-            </View>
-          ) : null}
-
-          {reportText !== "" ? (
-            <View style={{ gap: 4 }}>
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: space.sm,
-                }}
-              >
-                <Text style={{ ...font.overline, color: colors.foregroundMuted }}>
-                  {hasExplicitReport ? copy.reportLabel : copy.outputLabel}
-                </Text>
-                <CopyChipButton
-                  text={reportText}
-                  copyLabel={copy.copy}
-                  copiedLabel={copy.copied}
-                  colors={colors}
-                />
-              </View>
-              <ScrollView
-                style={{ maxHeight: expandedMaxHeight }}
-                nestedScrollEnabled
-                testID={SCROLL_BOX_TEST_ID}
-              >
-                <Text
-                  selectable
-                  style={{ ...font.caption, lineHeight: 18, color: colors.foreground }}
-                >
-                  {reportText}
-                </Text>
-              </ScrollView>
-            </View>
-          ) : liveSubagent.status === "running" && !liveSubagent.liveUnavailable ? (
-            <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
-              {copy.runningNoReport}
-            </Text>
-          ) : null}
-          </View>
-        </AnimatedBodyParagraph>
+          </AnimatedBodyParagraph>
+        </View>
       ) : null}
     </View>
   );
 }
+
+const MemoSubagentCard = safeMemo(SubagentCard);
+export { MemoSubagentCard as SubagentCard };
 
 export interface SubagentStatusChipsProps {
   chips: SubagentStatusChipsData;
@@ -1020,7 +1035,7 @@ export interface SubagentStatusChipsProps {
  * Inline status-count `Badge` strip rendered on the right of a single-line
  * `list_agents` or `archive_subagents` tool row.
  */
-export function SubagentStatusChips({
+function SubagentStatusChips({
   chips,
   colors,
   hasSummary = false,
@@ -1071,3 +1086,6 @@ export function SubagentStatusChips({
     </View>
   );
 }
+
+const MemoSubagentStatusChips = safeMemo(SubagentStatusChips);
+export { MemoSubagentStatusChips as SubagentStatusChips };

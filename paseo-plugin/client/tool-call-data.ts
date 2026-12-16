@@ -4591,3 +4591,34 @@ export function toolCallData(
       (teamError?.original === undefined ? (toolFailure?.hint ?? "") : teamError.message),
   };
 }
+
+/**
+ * Whether a tool name refers to Paseo / GenUI's `render_ui` tool in bare or
+ * namespaced/MCP wire form (`render_ui`, `mcp__paseo__render_ui`,
+ * `mcp__genui__render_ui`, `paseo.render_ui`, `paseo:render_ui`, `paseo/render_ui`).
+ */
+export function isRenderUiToolName(name: string): boolean {
+  const trimmed = name.trim().toLowerCase();
+  if (trimmed === "") return false;
+  if (trimmed === "render_ui") return true;
+  return /(?:^|__|[.:/])render_ui$/.test(trimmed);
+}
+
+/**
+ * Whether a completed tool call row should be silently suppressed in the
+ * timeline because its output is already presented inline as a GenUI surface.
+ *
+ * Uses existing `ToolCallData` fields (`name`, `status`, `failed`, `error`) so
+ * the wire schema stays 100% aligned with `index.client.tsx`. Running, failed,
+ * or canceled calls remain visible for progress feedback and troubleshooting.
+ */
+export function shouldSilenceToolRow(
+  data: Pick<ToolCallData, "name" | "status" | "failed" | "error">,
+): boolean {
+  return (
+    isRenderUiToolName(data.name) &&
+    data.status === "completed" &&
+    !data.failed &&
+    data.error === ""
+  );
+}

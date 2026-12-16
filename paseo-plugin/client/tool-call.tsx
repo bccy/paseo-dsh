@@ -23,7 +23,7 @@
  *
  * @module dsh-paseo/client/tool-call
  */
-import { useAgent, useRpc, useSettings, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { useAgent, useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, copyText } from "@getpaseo/plugin/client/react-native";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -33,7 +33,6 @@ import {
   StyleSheet,
   Text,
   View,
-  useWindowDimensions,
   type StyleProp,
   type TextStyle,
   type ViewStyle,
@@ -41,9 +40,7 @@ import {
 import { imagePreviewRpc, type ImageErrorCode } from "../shared/image-preview";
 import {
   EXPANDED_MAX_HEIGHT_DEFAULT,
-  TIMELINE_STYLE_DEFAULTS,
   resolveCommandMaxHeight,
-  timelineStyleSettings,
   type TimelineStyleValues,
 } from "../shared/settings";
 import { useAntigravityCommandSummary } from "./antigravity/tool-summaries";
@@ -65,6 +62,7 @@ import { RowStatusIcon, resolveRowIconStatus } from "./row-status-icon";
 import { SubagentCard, SubagentStatusChips } from "./subagent-card";
 import { TeamBlockView } from "./team-card";
 import { TextShimmer } from "./text-shimmer";
+import { safeMemo, useTimelineStyleAndWindow } from "./timeline-style-store";
 import { useAppActive } from "./app-active";
 import { getCachedMcpToolLabel, useMcpToolLabelTranslation } from "./mcp-label-translate";
 import {
@@ -72,6 +70,7 @@ import {
   resolveMcpTranslationTarget,
   resolveRowDisplayIcon,
   resolveRowDisplayLabel,
+  shouldSilenceToolRow,
   type GoalBlockData,
   type ReadBlockData,
   type SearchBlockData,
@@ -1537,7 +1536,7 @@ function renderToolCallSubagentChips(params: {
   );
 }
 
-export function InlineToolCall({
+function InlineToolCall({
   theme,
   layout,
   item,
@@ -1545,7 +1544,11 @@ export function InlineToolCall({
   timestamp,
 }: PluginTimelineItemProps<ToolCallData>) {
   const data = item.data;
+  const silenced = shouldSilenceToolRow(data);
   const [expanded, setExpanded] = useState(false);
+  const toggleExpanded = useCallback(() => {
+    setExpanded((value) => !value);
+  }, []);
   const collapseBody = useCallback((event?: unknown) => {
     if (shouldCollapseOnBodyPress(event)) setExpanded(false);
   }, []);
@@ -1637,6 +1640,7 @@ export function InlineToolCall({
   const errorLine = data.error === "" ? "" : data.error.split("\n")[0];
   const errorHeadline = data.failed && errorLine !== "";
   const needsAgSummary =
+    !silenced &&
     normalizedName === "run_command" &&
     !data.titled &&
     !errorHeadline &&
@@ -1671,16 +1675,14 @@ export function InlineToolCall({
   // green when an edit completed, muted otherwise. The label and the summary stay
   // muted on every state (`client/tokens.ts`).
   const iconColor = rowIconColor(colors, data.status, data.diff);
-  const styleState = useSettings(timelineStyleSettings);
-  const style = styleState.status === "ready" ? styleState.values : TIMELINE_STYLE_DEFAULTS;
-  const { height: windowHeight } = useWindowDimensions();
+  const { style, windowHeight, sync: styleSync } = useTimelineStyleAndWindow();
   const commandMaxHeight = resolveCommandMaxHeight(style, windowHeight);
   const expandedMaxHeight = style.expandedMaxHeight ?? EXPANDED_MAX_HEIGHT_DEFAULT;
   // Subscribe via `useLocaleText()` so language changes immediately re-render
   // this row (including tool labels and all nested block views reading `blockCopy()`).
   const text = useLocaleText();
   const displayLabel = resolveRowDisplayLabel(data);
-  const mcpTranslationTarget = resolveMcpTranslationTarget(data);
+  const mcpTranslationTarget = silenced ? undefined : resolveMcpTranslationTarget(data);
   // Only subscribe to AppState/visibility changes while this row actually needs
   // an uncached Layer 2 translation RPC (zero subscription overhead for settled
   // or Layer-1/cached rows).
@@ -1694,17 +1696,17 @@ export function InlineToolCall({
   const TOOL_BLOOM_TRAIL_WIDTH = 9;
   const isSubagentRow = data.subagent !== null;
   const stream = useInkStreamReveal({
-    enabled: !isSubagentRow,
+    enabled: !isSubagentRow && !silenced,
     agentId,
     timestamp,
     rowKey,
     liveHint: liveArrivalHint,
-    label: isSubagentRow ? "" : effectiveLabel,
-    summary: !isSubagentRow && showSummary ? headSummary : "",
+    label: isSubagentRow || silenced ? "" : effectiveLabel,
+    summary: !isSubagentRow && !silenced && showSummary ? headSummary : "",
     // Let fast completed tools finish their gentle rgba bloom instead of
     // teleporting to 100% after 10ms; only snap immediately on failure/cancel.
     snapOnSettle: false,
-    snapNow: isSubagentRow || data.failed || data.status === "canceled",
+    snapNow: isSubagentRow || silenced || data.failed || data.status === "canceled",
     trailWidth: TOOL_BLOOM_TRAIL_WIDTH,
     leadDelayMs: 25,
   });
@@ -1762,6 +1764,12 @@ export function InlineToolCall({
     [data.subagentChips, colors, showSummary, compact],
   );
 
+  // Completed, error-free `render_ui` tool calls are silently suppressed so the
+  // rendered GenUI card stands cleanly without a noisy tool row above it.
+  if (silenced) {
+    return styleSync;
+  }
+
   return (
     <RowEntrance
       agentId={agentId}
@@ -1771,6 +1779,7 @@ export function InlineToolCall({
     >
       {data.subagent !== null ? (
         <View style={styles.root}>
+          {styleSync}
           <SubagentCard
             subagent={data.subagent}
             agentId={agentId}
@@ -1780,7 +1789,7 @@ export function InlineToolCall({
             expandedMaxHeight={expandedMaxHeight}
             compact={compact}
             expanded={expanded}
-            onToggle={() => setExpanded((value) => !value)}
+            onToggle={toggleExpanded}
             error={data.error}
             errorShort={data.errorShort}
             errorHint={data.errorHint}
@@ -1791,6 +1800,7 @@ export function InlineToolCall({
         </View>
       ) : (
         <View style={styles.root}>
+          {styleSync}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={headAccessibilityLabel}
@@ -2064,3 +2074,6 @@ export function InlineToolCall({
     </RowEntrance>
   );
 }
+
+const MemoInlineToolCall = safeMemo(InlineToolCall);
+export { MemoInlineToolCall as InlineToolCall };

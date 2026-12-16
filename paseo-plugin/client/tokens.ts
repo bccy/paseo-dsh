@@ -1202,3 +1202,128 @@ export const GOAL_FIELD_ROW_GAP = 4;
 export const GOAL_FIELD_COLUMN_GAP = 12;
 export const GOAL_FIELD_LABEL_WIDTH = 72;
 export const GOAL_CARD_LINE_HEIGHT = 20;
+
+/* -------------------------------------------------------------------------- */
+/* Unified process-layer & content/GenUI baseline tokens                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Shared editorial typography baseline for assistant prose and GenUI surfaces.
+ *
+ * Matches `client/assistant-stream.tsx` (15px / 21px body, 12px / 19px code)
+ * so assistant text and inline GenUI blocks read as one continuous document
+ * separated cleanly from the quieter 13px / 24px process layer above.
+ */
+export const CONTENT_FONT_SIZE = 15;
+export const CONTENT_LINE_HEIGHT = 21;
+export const CONTENT_CODE_FONT_SIZE = 12;
+export const CONTENT_CODE_LINE_HEIGHT = 19;
+
+/** Vertical breathing padding around assistant prose segments. */
+export const CONTENT_PADDING_VERTICAL = 12;
+/** Vertical breathing margin around GenUI blocks/cards separating them from prose & process rows. */
+export const CONTENT_BLOCK_MARGIN_VERTICAL = 8;
+/** Minimum breathing separation between a process-layer group and a content-layer block. */
+export const PROCESS_TO_CONTENT_GAP = 8;
+
+/** De-noised GenUI outer card radius (replaces heavier 12-16px boxes). */
+export const GENUI_CARD_RADIUS = 10;
+/** Nested sub-container radius inside a GenUI card. */
+export const GENUI_SUBCARD_RADIUS = 8;
+/** Inner horizontal & vertical padding for a de-noised GenUI card. */
+export const GENUI_CARD_PADDING_HORIZONTAL = 14;
+export const GENUI_CARD_PADDING_VERTICAL = 12;
+/** Default vertical stack gap inside a GenUI card. */
+export const GENUI_CARD_GAP = 10;
+
+/**
+ * Frameless 2px vertical semantic rail for expanded process blocks.
+ *
+ * Identical to {@link framelessBlockStyle} with an optional semantic rail
+ * colour override (e.g. `colors.statusDanger` for error details or
+ * `colors.statusWarning` for exhausted fallback notices).
+ */
+export function framelessRailStyle(
+  colors: TokenColors,
+  railColor?: string,
+): {
+  paddingLeft: number;
+  borderLeftWidth: number;
+  borderLeftColor: string;
+  gap: number;
+} {
+  return {
+    paddingLeft: FRAMELESS_PADDING_LEFT,
+    borderLeftWidth: FRAMELESS_BORDER_WIDTH,
+    borderLeftColor: railColor ?? colors.border,
+    gap: FRAMELESS_GAP,
+  };
+}
+
+/** Indented wrapper aligning a process row's expanded rail under its head icon. */
+export function processExpandedContainerStyle(): {
+  marginLeft: number;
+  gap: number;
+} {
+  return {
+    marginLeft: BODY_INDENT,
+    gap: ROW_GAP,
+  };
+}
+
+/** Shared body text style for content-layer prose and GenUI paragraphs (15/21). */
+export function contentBodyTextStyle(colors: TokenColors): {
+  fontSize: number;
+  lineHeight: number;
+  color: string;
+} {
+  return {
+    fontSize: CONTENT_FONT_SIZE,
+    lineHeight: CONTENT_LINE_HEIGHT,
+    color: colors.foreground,
+  };
+}
+
+/** Shared code text style for content-layer and GenUI code surfaces (12/19). */
+export function contentCodeTextStyle(colors: TokenColors): {
+  fontFamily: string;
+  fontSize: number;
+  lineHeight: number;
+  color: string;
+} {
+  return {
+    fontFamily: CODE_FONT_FAMILY,
+    fontSize: CONTENT_CODE_FONT_SIZE,
+    lineHeight: CONTENT_CODE_LINE_HEIGHT,
+    color: colors.foreground,
+  };
+}
+
+/**
+ * De-noised GenUI card surface container aligned with `PluginTheme["colors"]`:
+ * 10px radius, hairline border, quiet `surface1` fill, and 8px vertical breathing room.
+ */
+export function genuiCardStyle(
+  colors: TokenColors,
+  hairline: number = HAIRLINE,
+): {
+  borderRadius: number;
+  borderWidth: number;
+  borderColor: string;
+  backgroundColor: string;
+  paddingHorizontal: number;
+  paddingVertical: number;
+  marginVertical: number;
+  gap: number;
+} {
+  return {
+    borderRadius: GENUI_CARD_RADIUS,
+    borderWidth: hairline,
+    borderColor: colors.border,
+    backgroundColor: colors.surface1,
+    paddingHorizontal: GENUI_CARD_PADDING_HORIZONTAL,
+    paddingVertical: GENUI_CARD_PADDING_VERTICAL,
+    marginVertical: CONTENT_BLOCK_MARGIN_VERTICAL,
+    gap: GENUI_CARD_GAP,
+  };
+}
