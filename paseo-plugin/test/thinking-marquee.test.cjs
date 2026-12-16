@@ -773,7 +773,7 @@ test("narrow Latin 4x80pt and 18x30pt chunks adaptively expand past retirement t
   }
 });
 
-test("7-copy lightweight SweepNative visual contract, retirement screen continuity, and off-window 0 re-renders", async () => {
+test("single-texture zero-clone SweepNative visual contract, retirement screen continuity, and off-window 0 re-renders", async () => {
   const h = createNativeThinkingHarness();
   try {
     let text = Array.from({ length: 6 }, (_, i) => String.fromCharCode(0x4e00 + i).repeat(24)).join("");
@@ -782,19 +782,17 @@ test("7-copy lightweight SweepNative visual contract, retirement screen continui
     h.layoutChunks(() => 300);
     await h.flushMicrotasks();
 
-    // Verify 3 concentric sweep rings x 2 periods + 1 base = 7 copies & 16+14 Hermite strips.
-    const rings = concentricBeamLayers(SWEEP_PEAK_OPACITY_DARK).filter((r) => r.alpha > 0.005).length;
-    assert.equal(rings, 3);
-    assert.equal(h.findComponents("NativeSmoothMarqueeLine").length, 1 + (SWEEP_BEAMS + 1) * rings);
+    // Verify 0 text clones: exactly 1 NativeSmoothMarqueeLine (with measure=true) + 1 PNG veil Image + 16+14 Hermite strips.
     const lines = h.findComponents("NativeSmoothMarqueeLine");
-    const highlights = lines.filter((line) => line !== h.baseLine());
-    assert.equal(new Set(highlights.map((line) => line.props.chunks)).size, 1);
-    assert.notEqual(highlights[0].props.chunks, h.baseLine().props.chunks);
-    assert.equal(lines.filter((line) => line.props.chunks[0].props.measure).length, 1);
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].props.chunks[0].props.measure, true);
+    const veilImages = h.findHost("Image").filter((img) => img.props?.resizeMode === "stretch");
+    assert.equal(veilImages.length, 1);
+    assert.equal(veilImages[0].props.tintColor, "#111111");
     assert.equal(buildHermiteEdgeFadeAlphas(16, "left").length, 16);
     assert.equal(buildHermiteEdgeFadeAlphas(14, "right").length, 14);
 
-    // Off-window appends keep 25 marquee copies & 100 chunks at 0 re-renders!
+    // Off-window appends keep the single marquee copy & chunks at 0 re-renders!
     const beforeLines = h.renderCounts.get("NativeSmoothMarqueeLine");
     const beforeChunks = h.renderCounts.get("NativeMarqueeChunk");
     const beforeVeil = h.renderCounts.get("NativeMarqueeEdgeVeil");
@@ -841,7 +839,7 @@ test("marquee detaches saturated edge transforms, restores them on resize, and n
       assert.ok(Math.abs(sample(controller.clipX) - (clamp(position / limit) * limit - limit)) < 1e-6);
       assert.equal(sample(controller.leftFadeOpacity), clamp((position - limit) / 36));
       assert.equal(sample(controller.rightFadeOpacity), clamp(position / 28));
-      assert.equal(harness.findComponents("NativeSmoothMarqueeLine").length, 1 + (SWEEP_BEAMS + 1) * 3);
+      assert.equal(harness.findComponents("NativeSmoothMarqueeLine").length, 1);
       assert.equal(harness.findComponents("NativeMarqueeEdgeVeil").length, 1);
     };
     harness.render(makeProps({ text }));

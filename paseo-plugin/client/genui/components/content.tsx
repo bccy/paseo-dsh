@@ -33,10 +33,10 @@ export function Callout({ props }: { props: Props }) {
         borderWidth: StyleSheet.hairlineWidth,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface2,
-        paddingHorizontal: 12,
-        paddingVertical: 10,
+        paddingHorizontal: compact ? 10 : 12,
+        paddingVertical: compact ? 8 : 10,
         flexDirection: "row",
-        gap: 8,
+        gap: compact ? 6 : 8,
       }}
     >
       {t === "neutral" ? null : (
@@ -118,7 +118,7 @@ export function Draft({ props }: { props: Props }) {
 }
 
 export function Metric({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, compact } = useUiRuntime();
   const label = text(props.label);
   const value = text(props.value);
   const note = optionalText(props.note);
@@ -131,24 +131,27 @@ export function Metric({ props }: { props: Props }) {
         borderWidth: StyleSheet.hairlineWidth,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface2,
-        paddingHorizontal: 12,
-        paddingVertical: 10,
-        gap: 2,
+        paddingHorizontal: compact ? 9 : 12,
+        paddingVertical: compact ? 7 : 10,
+        gap: compact ? 1 : 2,
       }}
     >
-      <RNText selectable style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>{label}</RNText>
+      <RNText numberOfLines={1} selectable style={{ color: theme.colors.foregroundMuted, fontSize: compact ? 11 : 11.5 }}>{label}</RNText>
       <RNText
         selectable
+        numberOfLines={compact ? 1 : undefined}
+        adjustsFontSizeToFit={compact}
+        minimumFontScale={compact ? 0.78 : undefined}
         style={{
           color: toneColor(theme, t),
-          fontSize: 20,
+          fontSize: compact ? 17 : 20,
           fontWeight: "700",
         }}
       >
         {value}
       </RNText>
       {note ? (
-        <RNText selectable style={{ color: toneMutedColor(theme, t), fontSize: 11.5 }}>{note}</RNText>
+        <RNText numberOfLines={compact ? 2 : undefined} selectable style={{ color: toneMutedColor(theme, t), fontSize: compact ? 11 : 11.5 }}>{note}</RNText>
       ) : null}
     </View>
   );

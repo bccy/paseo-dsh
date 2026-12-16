@@ -15,19 +15,25 @@ const {
   GENUI_STATUS_FONT_SIZE,
   GENUI_STATUS_LINE_HEIGHT,
   GENUI_STATUS_ROW_HEIGHT,
+  GENUI_STREAM_COMPILE_THROTTLE_MS,
   genUiBlockWrapperStyle,
   genUiBuildStatusLabel,
   genUiBuildStatusRowStyle,
   genUiBuildStatusTextStyle,
   genUiCardContainerStyle,
   genUiCardSurfaceColor,
+  genUiCompactRowItemFlexBasis,
   genUiMarkdownBodyStyle,
   genUiMarkdownCodeStyle,
+  hasRenderableGenUiContent,
   latchGenUiFadeInWrapper,
   shouldAnimateGenUiFadeIn,
+  shouldAnimateGenUiReveal,
+  shouldCompactRowStayHorizontal,
   shouldCompileGenUiBlock,
+  shouldStreamCompileGenUi,
 } = require("../client/genui/theme.ts");
-const { compile, evaluate, initialState } = require("../shared/genui/core/index.ts");
+const { compile, compileStreaming, evaluate, initialState } = require("../shared/genui/core/index.ts");
 
 const DARK_THEME = {
   surface0: "#0f1115",
@@ -62,8 +68,9 @@ test("GenUI typography and noise-reduced card tokens align with dsh-assistant-st
   assert.equal(GENUI_CODE_LINE_HEIGHT, 19);
   assert.equal(GENUI_CARD_RADIUS, 10);
   assert.equal(GENUI_INNER_RADIUS, 8);
-  assert.equal(GENUI_BLOCK_MARGIN_VERTICAL, 8);
+  assert.equal(GENUI_BLOCK_MARGIN_VERTICAL, 6);
   assert.equal(GENUI_FADE_IN_DURATION_MS, 280);
+  assert.equal(GENUI_STREAM_COMPILE_THROTTLE_MS, 200);
 
   for (const colors of [DARK_THEME, LIGHT_ZAYNE_THEME]) {
     const body = genUiMarkdownBodyStyle(colors);
@@ -87,9 +94,23 @@ test("GenUI typography and noise-reduced card tokens align with dsh-assistant-st
     const nested = genUiCardContainerStyle(colors, { depth: 1, compact: false, hairline: 0.5 });
     assert.equal(nested.borderRadius, 8);
     assert.equal(nested.backgroundColor, colors.surface2);
+
+    const mobileCard = genUiCardContainerStyle(colors, { depth: 0, compact: true, hairline: 0.5 });
+    assert.equal(mobileCard.padding, 10);
+    assert.equal(mobileCard.gap, 6);
   }
 
-  assert.deepEqual(genUiBlockWrapperStyle(), { gap: 6, marginVertical: 8 });
+  assert.deepEqual(genUiBlockWrapperStyle(), { gap: 6, marginVertical: 6 });
+
+  // Compact mobile Row heuristic keeps Metric/Badge/Choice tiles side-by-side while stacking wide blocks.
+  assert.equal(shouldCompactRowStayHorizontal(["Metric", "Metric", "Metric"]), true);
+  assert.equal(shouldCompactRowStayHorizontal(["Choice", "Slider"]), true);
+  assert.equal(shouldCompactRowStayHorizontal(["Metric"]), false);
+  assert.equal(shouldCompactRowStayHorizontal(["Table", "Chart"]), false);
+  assert.equal(shouldCompactRowStayHorizontal(["Card", "Card"]), false);
+  assert.equal(genUiCompactRowItemFlexBasis(2), "47%");
+  assert.equal(genUiCompactRowItemFlexBasis(3), "30%");
+  assert.equal(genUiCompactRowItemFlexBasis(4), "47%");
 });
 
 test("streaming build status row mirrors thinking/tool row metrics and localized copy", () => {
@@ -114,15 +135,30 @@ test("streaming build status row mirrors thinking/tool row metrics and localized
   assert.equal(genUiBuildStatusLabel("app"), "正在构建交互应用…");
 });
 
-test("compile gate blocks open streaming fences and runs once after closure; fade-in skips historic blocks", () => {
-  // Open streaming fence: never compile, never fade-in
+test("progressive streaming compile gate, renderable-content guard, and reveal animation rules", () => {
+  // Open streaming fence: throttled progressive compile enabled only when non-empty; final compile waits for closure
   assert.equal(shouldCompileGenUiBlock(false), false);
+  assert.equal(shouldStreamCompileGenUi(false, ""), false);
+  assert.equal(shouldStreamCompileGenUi(false, "   \n "), false);
+  assert.equal(shouldStreamCompileGenUi(false, 'Card("Summary", [Metric("A", "1")])'), true);
+  assert.equal(shouldStreamCompileGenUi(true, 'Card("Summary", [Metric("A", "1")])'), false);
   assert.equal(
     shouldAnimateGenUiFadeIn({ wasIncomplete: true, complete: false, phase: "streaming" }),
     false,
   );
+  assert.equal(
+    shouldAnimateGenUiReveal({ wasIncomplete: true, complete: false, phase: "streaming" }),
+    true,
+  );
 
-  // Fence closed during live streaming: compile once and animate fade-in
+  // Empty Card shell during early streaming is NOT promoted to a card yet
+  const emptyCard = compileStreaming('Card("Summary", [');
+  assert.equal(hasRenderableGenUiContent(emptyCard.program), false);
+  const partialCard = compileStreaming('Card("Summary", [Metric("Items", "3"),');
+  assert.ok(partialCard.program);
+  assert.equal(hasRenderableGenUiContent(partialCard.program), true);
+
+  // Fence closed during live streaming: compile once and animate reveal
   assert.equal(shouldCompileGenUiBlock(true), true);
   assert.equal(
     shouldAnimateGenUiFadeIn({ wasIncomplete: true, complete: true, phase: "streaming" }),
@@ -137,13 +173,21 @@ test("compile gate blocks open streaming fences and runs once after closure; fad
     true,
   );
 
-  // Historic/replayed message: static render with zero entrance flash
+  // Historic/replayed message: static render with zero entrance flash or height clipping
   assert.equal(
     shouldAnimateGenUiFadeIn({ wasIncomplete: false, complete: true, phase: "complete" }),
     false,
   );
   assert.equal(
     shouldAnimateGenUiFadeIn({ wasIncomplete: false, complete: true, phase: undefined }),
+    false,
+  );
+  assert.equal(
+    shouldAnimateGenUiReveal({ wasIncomplete: false, complete: true, phase: "complete" }),
+    false,
+  );
+  assert.equal(
+    shouldAnimateGenUiReveal({ wasIncomplete: false, complete: true, phase: undefined }),
     false,
   );
 
@@ -158,15 +202,17 @@ test("compile gate blocks open streaming fences and runs once after closure; fad
   assert.equal(evaluated.roots[0].type, "Card");
 });
 
-test("client GenUI source guardrails: no per-chunk compileStreaming, native fade-in, app-active Timer, no deprecated RN SDK", () => {
+test("client GenUI source guardrails: throttled compileStreaming, 60Hz linear unfold, native fade-in, app-active gates", () => {
   const genuiClientDir = path.join(__dirname, "..", "client", "genui");
   const liveUiSource = fs.readFileSync(path.join(genuiClientDir, "live-ui.tsx"), "utf8");
-  assert.equal(/\bcompileStreaming\s*\(/.test(liveUiSource), false, "live-ui must not invoke compileStreaming per chunk");
-  assert.equal(/\bimport\s+[^;]*\bcompileStreaming\b/.test(liveUiSource), false, "live-ui must not import compileStreaming");
+  assert.ok(liveUiSource.includes("GENUI_STREAM_COMPILE_THROTTLE_MS"), "streaming compile must be throttled");
+  assert.ok(liveUiSource.includes("compileStreaming("), "streaming fences must progressively compile when throttled");
+  assert.ok(liveUiSource.includes("stepLinearHeight("), "live GenUI reveal must unfold via 60Hz stepLinearHeight");
+  assert.ok(liveUiSource.includes("quantizeNativeScrollHeight("), "live GenUI reveal must quantize native height commits");
   assert.ok(liveUiSource.includes("Animated.timing("), "live-ui must animate opacity via Animated.timing");
   assert.ok(liveUiSource.includes("useNativeDriver: true"), "fade-in animation must use native driver");
   assert.ok(liveUiSource.includes("TextShimmer"), "streaming building row must reuse TextShimmer");
-  assert.ok(liveUiSource.includes("useAppActive"), "streaming building row must gate shimmer with useAppActive");
+  assert.ok(liveUiSource.includes("useAppActive"), "streaming animations & throttled compile must gate via useAppActive");
 
   const widgetsSource = fs.readFileSync(path.join(genuiClientDir, "components", "widgets.tsx"), "utf8");
   assert.ok(widgetsSource.includes("useAppActive("), "Timer widget must gate setInterval via useAppActive");
@@ -381,4 +427,196 @@ test("GenUiFadeIn degrades safely to plain children under minimal RN test stubs 
   assert.equal(tree.type, minimalStub.Fragment);
   assert.equal(tree.props.children, child);
   minimalStub.unmount();
+});
+
+test("GenUiSmoothReveal unfolds live cards monotonically at <=60Hz, releases height on settle, and bypasses historic blocks", (context) => {
+  const Module = require("node:module");
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalCancel = globalThis.cancelAnimationFrame;
+  const rafQueue = new Map();
+  let nextRafId = 1;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+  context.after(() => {
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.cancelAnimationFrame = originalCancel;
+  });
+
+  function mountReveal() {
+    const hooks = [];
+    let hookIdx = 0;
+    const pendingEffects = [];
+    const cleanups = new Map();
+    const reactStub = {
+      Fragment: Symbol.for("react.fragment"),
+      useRef(initial) {
+        const idx = hookIdx++;
+        if (hooks.length <= idx) hooks.push({ current: initial });
+        return hooks[idx];
+      },
+      useState(initial) {
+        const idx = hookIdx++;
+        if (hooks.length <= idx) {
+          hooks.push({ value: typeof initial === "function" ? initial() : initial });
+        }
+        return [
+          hooks[idx].value,
+          (next) => {
+            hooks[idx].value = typeof next === "function" ? next(hooks[idx].value) : next;
+          },
+        ];
+      },
+      useEffect(fn, deps) {
+        const idx = hookIdx++;
+        const prev = hooks[idx];
+        const changed =
+          prev === undefined ||
+          deps === undefined ||
+          prev.deps === undefined ||
+          deps.length !== prev.deps.length ||
+          deps.some((d, i) => !Object.is(d, prev.deps[i]));
+        hooks[idx] = { deps };
+        if (changed) pendingEffects.push({ idx, fn });
+      },
+      useCallback(fn, deps) {
+        const idx = hookIdx++;
+        const prev = hooks[idx];
+        const changed =
+          prev === undefined ||
+          deps === undefined ||
+          prev.deps === undefined ||
+          deps.length !== prev.deps.length ||
+          deps.some((d, i) => !Object.is(d, prev.deps[i]));
+        if (changed) hooks[idx] = { fn, deps };
+        return hooks[idx].fn;
+      },
+      useMemo: (fn) => fn(),
+    };
+    const jsxRuntimeStub = {
+      Fragment: reactStub.Fragment,
+      jsx: (type, props) => ({ type, props }),
+      jsxs: (type, props) => ({ type, props }),
+    };
+    const origLoad = Module._load;
+    const liveUiPath = require.resolve("../client/genui/live-ui.tsx");
+    delete require.cache[liveUiPath];
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === "react") return reactStub;
+      if (request === "react/jsx-runtime" || request === "react/jsx-dev-runtime") return jsxRuntimeStub;
+      if (request === "react-native") {
+        return {
+          Animated: { Value: function FakeVal() {} },
+          Easing: {},
+          PixelRatio: { roundToNearestPixel: (pt) => Math.round(pt * 2) / 2 },
+          Platform: { OS: "ios" },
+          Pressable: "Pressable",
+          StyleSheet: { hairlineWidth: 0.5 },
+          Text: "Text",
+          View: "View",
+        };
+      }
+      if (request === "@getpaseo/plugin/client" || request === "@getpaseo/plugin/client/ui") {
+        return new Proxy({}, { get: () => () => null });
+      }
+      if (request === "../app-active") return { useAppActive: () => true };
+      if (request === "../text-shimmer") return { TextShimmer: () => null };
+      if (
+        request === "./loaders" ||
+        request === "./render" ||
+        request === "./reply-queue" ||
+        request === "./runtime" ||
+        request === "./web"
+      ) {
+        return new Proxy({}, { get: () => () => null });
+      }
+      return origLoad.call(this, request, parent, isMain);
+    };
+    let GenUiSmoothReveal;
+    try {
+      ({ GenUiSmoothReveal } = require(liveUiPath));
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[liveUiPath];
+    }
+    const flushEffects = () => {
+      while (pendingEffects.length > 0) {
+        const { idx, fn } = pendingEffects.shift();
+        const prevCleanup = cleanups.get(idx);
+        if (typeof prevCleanup === "function") prevCleanup();
+        const nextCleanup = fn();
+        if (typeof nextCleanup === "function") cleanups.set(idx, nextCleanup);
+        else cleanups.delete(idx);
+      }
+    };
+    return {
+      Fragment: reactStub.Fragment,
+      render(props) {
+        hookIdx = 0;
+        const tree = GenUiSmoothReveal(props);
+        flushEffects();
+        return tree;
+      },
+      unmount() {
+        for (const cleanup of cleanups.values()) cleanup();
+        cleanups.clear();
+      },
+    };
+  }
+
+  const child = { kind: "card-tree" };
+  // 1. Historic block: plain Fragment, zero rAF scheduled
+  const historic = mountReveal();
+  const historicTree = historic.render({ live: false, complete: true, children: child });
+  assert.equal(historicTree.type, historic.Fragment);
+  assert.equal(rafQueue.size, 0);
+  historic.unmount();
+
+  // 2. Live streaming block: starts at 24pt, smoothly grows toward 220pt, then releases on complete
+  const live = mountReveal();
+  const initialTree = live.render({ live: true, complete: false, children: child });
+  const outer0 = initialTree.props.children;
+  assert.equal(outer0.type, "View");
+  assert.equal(outer0.props.style.height, GENUI_STATUS_ROW_HEIGHT);
+  assert.equal(outer0.props.style.overflow, "hidden");
+  const inner0 = outer0.props.children;
+  assert.equal(inner0.props.style.position, "absolute");
+
+  // Layout reports 220pt card height while streaming
+  inner0.props.onLayout({ nativeEvent: { layout: { width: 340, height: 220 } } });
+  assert.equal(rafQueue.size, 1, "60Hz height glide loop scheduled after layout");
+
+  // Advance 3 frames at 16.7ms: must grow smoothly, never snap straight to 220pt in 1 frame
+  const heights = [GENUI_STATUS_ROW_HEIGHT];
+  let now = 1000;
+  for (let i = 0; i < 3; i += 1) {
+    const [id, cb] = rafQueue.entries().next().value;
+    rafQueue.delete(id);
+    cb(now);
+    now += 16.7;
+    const t = live.render({ live: true, complete: false, children: child });
+    heights.push(t.props.children.props.style.height);
+  }
+  assert.ok(heights[1] > heights[0] && heights[1] < 220, `frame 1 should glide smoothly, got ${heights[1]}`);
+  assert.ok(heights[3] >= heights[1] && heights[3] < 220, `still smoothly unfolding at frame 3: ${heights.join(" -> ")}`);
+
+  // Fence closes (complete=true), advance until settled: must release outer height to undefined
+  let finalTree = live.render({ live: true, complete: true, children: child });
+  for (let i = 0; i < 90 && rafQueue.size > 0; i += 1) {
+    const [id, cb] = rafQueue.entries().next().value;
+    rafQueue.delete(id);
+    cb(now);
+    now += 16.7;
+    finalTree = live.render({ live: true, complete: true, children: child });
+  }
+  assert.equal(rafQueue.size, 0, "rAF loop stops cleanly once settled");
+  assert.equal(finalTree.props.children.type, "View", "keeps same outer View tree identity");
+  assert.equal(finalTree.props.children.props.style, undefined, "releases clipped height after settle");
+  assert.equal(finalTree.props.children.props.children.props.style, undefined, "releases absolute positioning after settle");
+  live.unmount();
 });

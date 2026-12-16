@@ -186,7 +186,7 @@ test("enabling a previously idle hook in the background never exposes one active
   mini.unmount();
 });
 
-test("SweepNative pauses loop in background, builds 6 soft-glow slices, and invokes children(highlightColor) once", async (context) => {
+test("SweepNative pauses loop in background, mounts single seamless PNG veil, and invokes children(highlightColor) once", async (context) => {
   const mini = createMiniReact();
   let appStateValue = "active";
   let changeHandler = null;
@@ -233,6 +233,7 @@ test("SweepNative pauses loop in background, builds 6 soft-glow slices, and invo
       },
     },
     StyleSheet: { absoluteFill: { position: "absolute", top: 0, bottom: 0, left: 0, right: 0 } },
+    Image: "Image",
     View: "View",
     Easing: { linear: "linear" },
     Animated: {
@@ -245,12 +246,15 @@ test("SweepNative pauses loop in background, builds 6 soft-glow slices, and invo
   const { resetAppActiveForTests } = require(appActivePath);
 
   let highlightBuilds = 0;
+  let primaryFlags = [];
   const renderSweep = () =>
     mini.render(() =>
       SweepNative({
         active: true,
         highlightColor: "#ffffff",
-        children: (color) => {
+        surfaceColor: "#101011",
+        children: (color, isPrimary) => {
+          primaryFlags.push(isPrimary);
           if (color !== null) highlightBuilds += 1;
           return { type: "Text", props: { color } };
         },
@@ -260,15 +264,21 @@ test("SweepNative pauses loop in background, builds 6 soft-glow slices, and invo
   // Initial render before onLayout: no overlay yet.
   const firstTree = renderSweep();
   assert.equal(highlightBuilds, 0);
+  assert.deepEqual(primaryFlags, [true]);
 
-  // Measure layout -> mounts the conveyor layers, but builds the highlight
-  // subtree ONCE. The shared clock keeps the sweep's 120ms lead-in before it
-  // starts moving, so the overlay is on screen while the loop is still pending.
+  // Measure layout -> mounts the single seamless PNG veil over the single
+  // foreground text copy (zero text cloning). The shared clock keeps the
+  // sweep's 120ms lead-in before it starts moving, so the veil is on screen
+  // while the loop is still pending.
   firstTree.props.onLayout({ nativeEvent: { layout: { width: 300, height: 20 } } });
   const measuredTree = renderSweep();
-  assert.equal(highlightBuilds, 1, "children(highlightColor) called once, not per slice");
-  assert.ok(measuredTree.props.children[1], "overlay mounted while foreground active");
-  assert.equal(measuredTree.props.children[1].props.children.length, 6, "lightweight 2x3=6 soft-glow slices");
+  assert.equal(highlightBuilds, 1, "children(highlightColor) called once with zero text clones");
+  const overlay = measuredTree.props.children[1];
+  assert.ok(overlay, "veil overlay mounted while foreground active");
+  assert.equal(overlay.props.children.type, "AnimatedView", "single animated veil track");
+  assert.equal(overlay.props.children.props.children.type, "Image", "single 256-level seamless PNG veil");
+  assert.equal(overlay.props.children.props.children.props.tintColor, "#101011");
+  assert.equal(overlay.props.children.props.children.props.resizeMode, "stretch");
   assert.equal(pending.size, 0, "sweep waits for its 120ms lead-in before animating");
   await new Promise((resolve) => setTimeout(resolve, 180));
   assert.equal(pending.size, 1, "sweep loop runs after the lead-in");

@@ -4,7 +4,13 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { finiteNumber, list, nodes, optionalText, text, type Props } from "../../../shared/genui/logic/values";
 import { isButtonLike, RenderNode, RenderNodes } from "../node-renderer";
 import { CardDepthContext, propsKey, usePersistedState, useUiRuntime } from "../runtime";
-import { GENUI_BODY_FONT_SIZE, GENUI_BODY_LINE_HEIGHT, genUiCardContainerStyle } from "../theme";
+import {
+  GENUI_BODY_FONT_SIZE,
+  GENUI_BODY_LINE_HEIGHT,
+  genUiCardContainerStyle,
+  genUiCompactRowItemFlexBasis,
+  shouldCompactRowStayHorizontal,
+} from "../theme";
 
 export function Card({ props }: { props: Props }) {
   const { theme, compact } = useUiRuntime();
@@ -33,7 +39,7 @@ export function Card({ props }: { props: Props }) {
             {title}
           </Text>
         ) : null}
-        <View style={{ gap: compact ? 8 : 10 }}>
+        <View style={{ gap: compact ? 6 : 10 }}>
           <RenderNodes nodes={children} />
         </View>
       </View>
@@ -46,17 +52,30 @@ export function Row({ props }: { props: Props }) {
   const children = nodes(props.children);
   // Equal columns suit content; a row of buttons reads as one group instead.
   if (children.length > 0 && children.every(isButtonLike)) return <RenderNodes nodes={children} />;
+  const horizontalCompact =
+    compact && shouldCompactRowStayHorizontal(children.map((child) => child.type));
+  const flexBasis = horizontalCompact ? genUiCompactRowItemFlexBasis(children.length) : undefined;
+
   return (
     <View
       style={{
-        flexDirection: compact ? "column" : "row",
+        flexDirection: compact && !horizontalCompact ? "column" : "row",
         flexWrap: "wrap",
-        gap: compact ? 8 : 12,
+        gap: compact ? 6 : 12,
         alignItems: "stretch",
       }}
     >
       {children.map((child, idx) => (
-        <View key={`${child.key}:${idx}`} style={compact ? { width: "100%" } : { flex: 1, minWidth: 160 }}>
+        <View
+          key={`${child.key}:${idx}`}
+          style={
+            horizontalCompact
+              ? { flexGrow: 1, flexShrink: 1, flexBasis, minWidth: 92 }
+              : compact
+                ? { width: "100%" }
+                : { flex: 1, minWidth: 160 }
+          }
+        >
           <RenderNode node={child} />
         </View>
       ))}

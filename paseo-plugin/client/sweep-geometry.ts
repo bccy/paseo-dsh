@@ -14,12 +14,12 @@
  * @module dsh-paseo/client/sweep-geometry
  */
 
-/** Full-row transit duration (`1.5s` for one beam to cross the full row width). */
-export const SWEEP_CYCLE_MS = 1500;
+/** Full-row transit duration (`3.6s` for one beam to cross the full row width; `1.8s` per seamless beam step). */
+export const SWEEP_CYCLE_MS = 3600;
 /** Brief initial delay (`0.12s`), keeping active rows in step without hiding short runs. */
 export const SWEEP_DELAY_MS = 120;
-/** Number of evenly spaced beams visible across the row at any instant. */
-export const SWEEP_BEAMS = 1;
+/** Number of evenly spaced beams visible across the row at any instant (continuous flow, zero long dark gaps). */
+export const SWEEP_BEAMS = 2;
 /** Seamless continuous conveyor: travels 100% of the cycle with zero pause seam. */
 export const SWEEP_TRAVEL_FRACTION = 1;
 /** Balanced peak shimmer highlight opacity on dark surfaces. */
@@ -28,6 +28,25 @@ export const SWEEP_PEAK_OPACITY_DARK = 0.82;
 export const SWEEP_PEAK_OPACITY_LIGHT = 0.68;
 /** Gentle base-text dim while active for clean yet understated contrast. */
 export const SWEEP_ACTIVE_BASE_OPACITY = 0.78;
+/**
+ * Single-texture translucent veil opacity applied at dark troughs on native:
+ * tints bright `foreground` text softly down to match `foregroundMuted` while
+ * staying 100% invisible over the matching `surface0` background.
+ */
+export const SWEEP_VEIL_DIM_DARK = 0.48;
+export const SWEEP_VEIL_DIM_LIGHT = 0.45;
+/** Number of identical seamless periods baked into `SWEEP_MASK_PNG_URI` (`SWEEP_BEAMS + 1 = 3`). */
+export const SWEEP_MASK_PERIODS = SWEEP_BEAMS + 1;
+/**
+ * Pre-rendered `384x1` RGBA PNG containing 3 identical seamless 256-level
+ * raised-cosine alpha periods (`128px` each, RGB=#FFFFFF for `tintColor={surface0}`).
+ * At each beam peak (`u = 0.5`), alpha = 0 (full foreground highlight); at each
+ * trough (`u = 0, 1`), alpha = 255 (dimmed gently by `SWEEP_VEIL_DIM_*`).
+ * Shifting by exactly 1 period (`rowWidth / SWEEP_BEAMS`) wraps pixel-for-pixel
+ * seamlessly on CoreAnimation with 0 text clones and 0 slice banding.
+ */
+export const SWEEP_MASK_PNG_URI =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAYAAAAABCAYAAADXXHl2AAAA9klEQVR42u3RIUyCURiFYZA5Njc2A8FCsJAsJhPJRLOZbDQbzUazkWw0E8lEMpEsFAvBYnAjuLE5Nsdkoo9/OG4Gg13u9pW7e893znlLfj+fmQ+s8Y4V3rDEKxZ4wRzPmOEJj3jAFPeY4A5j3GKEGwxxjQGu0MclesWuC3Rxjg7OcFronaCNY7RwhEMcoIl9NLBXaNaxixp2Cu0qtlHBFsrFrtKPKee+knfV/KtFpx7dRvY0s/cwPlrx1Y7P0/juJEc3uXrJ2U/uQXoYppdRehqnt0l6nKbXx/Q8S+/zcFiEyzKcVuG2Dsdvpn85G/4b/hv+/4D/F0InUL2ZWsXcAAAAAElFTkSuQmCC";
 
 /** Slices per beam period (7 per beam = 5 feathered visible steps; dark troughs skipped). */
 export const SWEEP_SLICES_PER_BEAM = 7;

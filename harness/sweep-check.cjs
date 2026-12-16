@@ -24,11 +24,15 @@ const {
   SWEEP_CONCENTRIC_LAYERS,
   SWEEP_CYCLE_MS,
   SWEEP_DELAY_MS,
+  SWEEP_MASK_PERIODS,
+  SWEEP_MASK_PNG_URI,
   SWEEP_PEAK_OPACITY_DARK,
   SWEEP_PEAK_OPACITY_LIGHT,
   SWEEP_PERIOD_MS,
   SWEEP_STEPS,
   SWEEP_TRAVEL_FRACTION,
+  SWEEP_VEIL_DIM_DARK,
+  SWEEP_VEIL_DIM_LIGHT,
   bandAlpha,
   bandLeft,
   bandWidth,
@@ -54,13 +58,15 @@ function check(label, condition, detail) {
 
 const near = (a, b, epsilon = 1e-6) => Math.abs(a - b) < epsilon;
 
-console.log("the mask profile matches the seamless raised-cosine single-beam wave");
+console.log("the mask profile matches the seamless raised-cosine 2-beam wave");
 {
-  check("1 visible beam per row (2 conveyor periods for seamless wrap)", SWEEP_BEAMS === 1);
+  check("2 visible beams per row (3 conveyor periods baked in single PNG veil)", SWEEP_BEAMS === 2 && SWEEP_MASK_PERIODS === 3);
+  check("single-texture 256-level PNG veil data URI is embedded", typeof SWEEP_MASK_PNG_URI === "string" && SWEEP_MASK_PNG_URI.startsWith("data:image/png;base64,") && SWEEP_MASK_PNG_URI.length > 200);
+  check("veil dim opacities stay gentle on dark and light surfaces", SWEEP_VEIL_DIM_DARK >= 0.4 && SWEEP_VEIL_DIM_DARK <= 0.6 && SWEEP_VEIL_DIM_LIGHT >= 0.35 && SWEEP_VEIL_DIM_LIGHT <= 0.55);
   check("zero at period dark troughs", near(beamPeriodProfile(0), 0) && near(beamPeriodProfile(1), 0));
   check("beam peaks smoothly at center of each period", near(beamPeriodProfile(0.5), 1));
-  check("visible beam peaks at row center", near(sweepProfile(0.5), 1));
-  check("dark troughs sit cleanly at wrap boundaries", near(sweepProfile(0), 0) && near(sweepProfile(1), 0));
+  check("both visible beams peak at 1/4 and 3/4 of the row", near(sweepProfile(0.25), 1) && near(sweepProfile(0.75), 1));
+  check("dark troughs sit cleanly at wrap boundaries and center", near(sweepProfile(0), 0) && near(sweepProfile(0.5), 0) && near(sweepProfile(1), 0));
   check(
     "smooth monotonic cosine rise and symmetric fall with soft shoulders",
     beamPeriodProfile(0.1) < beamPeriodProfile(0.25) &&
@@ -72,8 +78,8 @@ console.log("the mask profile matches the seamless raised-cosine single-beam wav
 
 console.log("the feathered slice staircase");
 {
-  check("7 slices resolve 1 beam with 7 feathered slices per period", SWEEP_BANDS === 7);
-  check("beam center slice reaches full peak alpha", near(bandAlpha(3), 1));
+  check("14 slices resolve 2 beams with 7 feathered slices per period", SWEEP_BANDS === 14);
+  check("beam center slice reaches full peak alpha", near(bandAlpha(3), 1) && near(bandAlpha(10), 1));
   check(
     "beam ramps smoothly through multi-step feathered edges",
     bandAlpha(0) < 0.04 &&
@@ -82,8 +88,8 @@ console.log("the feathered slice staircase");
       bandAlpha(2) < bandAlpha(3),
   );
   check(
-    "slice alphas are symmetric around center",
-    [0, 1, 2].every((sub) => near(bandAlpha(sub), bandAlpha(SWEEP_BANDS - 1 - sub))),
+    "slice alphas are symmetric within each beam period",
+    [0, 1, 2].every((sub) => near(bandAlpha(sub), bandAlpha(6 - sub))),
   );
   check(
     "the slices tile the window",
@@ -93,10 +99,10 @@ console.log("the feathered slice staircase");
   );
 }
 
-console.log("the seamless 1.5s conveyor clock");
+console.log("the seamless 1.8s conveyor clock");
 {
   check("starts at offset 0", near(sweepOffset(0), 0));
-  check("halfway through one period sits at 1/2 row width", near(sweepOffset(SWEEP_PERIOD_MS / 2), 0.5));
+  check("halfway through one period sits at 1/4 row width", near(sweepOffset(SWEEP_PERIOD_MS / 2), 0.25));
   check("wraps seamlessly at SWEEP_PERIOD_MS", near(sweepOffset(SWEEP_PERIOD_MS), 0));
   check("travels continuously with zero pause seam", SWEEP_TRAVEL_FRACTION === 1);
   let monotonic = true;
@@ -106,7 +112,7 @@ console.log("the seamless 1.5s conveyor clock");
     if (b <= a) monotonic = false;
   }
   check("advances strictly linearly within every period", monotonic);
-  check("1.5s full-row cycle and 1.5s period shift are kept", SWEEP_DELAY_MS === 120 && SWEEP_CYCLE_MS === 1500 && SWEEP_PERIOD_MS === 1500);
+  check("3.6s full-row cycle and 1.8s period shift are kept", SWEEP_DELAY_MS === 120 && SWEEP_CYCLE_MS === 3600 && SWEEP_PERIOD_MS === 1800);
   check(
     "balanced peak shimmer opacity on both dark and light themes",
     SWEEP_PEAK_OPACITY_DARK >= 0.75 &&
@@ -116,11 +122,10 @@ console.log("the seamless 1.5s conveyor clock");
   );
 }
 
-console.log("concentric nested beam layers (lightweight 2x3 = 6 slices, zero adjacent seams)");
+console.log("concentric nested beam layers helper compatibility");
 {
   const layers = concentricBeamLayers(SWEEP_PEAK_OPACITY_DARK);
-  const totalConveyorSlices = (SWEEP_BEAMS + 1) * layers.length;
-  check("builds 3 nested rings per beam (4..6 total conveyor slices, >=75% reduction from 24)", layers.length === SWEEP_CONCENTRIC_LAYERS && layers.length === 3 && totalConveyorSlices >= 4 && totalConveyorSlices <= 6, `rings=${layers.length}, total=${totalConveyorSlices}`);
+  check("builds SWEEP_CONCENTRIC_LAYERS nested rings per beam", layers.length === SWEEP_CONCENTRIC_LAYERS && layers.length === 3, `rings=${layers.length}`);
   check("outermost ring keeps soft shoulder width (>= 0.72) with clean dark trough", layers[0] !== undefined && layers[0].widthInPeriod >= 0.72 && layers[0].widthInPeriod <= 0.88);
   let nested = true;
   let maxStep = 0;

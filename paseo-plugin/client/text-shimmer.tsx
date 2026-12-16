@@ -29,12 +29,17 @@ import {
   isLightColor,
   setShimmerColor,
 } from "./shimmer-css";
-import { SWEEP_PEAK_OPACITY_DARK, SWEEP_PEAK_OPACITY_LIGHT } from "./sweep-geometry";
+import {
+  SWEEP_PEAK_OPACITY_DARK,
+  SWEEP_PEAK_OPACITY_LIGHT,
+  SWEEP_VEIL_DIM_DARK,
+  SWEEP_VEIL_DIM_LIGHT,
+} from "./sweep-geometry";
 import { SweepNative } from "./sweep-native";
 
 interface TextShimmerProps {
   /** Builds the row's text runs; see the module note about the colour. */
-  children: (color: string | null) => ReactNode;
+  children: (color: string | null, isPrimary?: boolean) => ReactNode;
   /** Whether the sweep runs. Inactive rows render the plain text. */
   active: boolean;
   /** The flex row holding the runs, so the copy lines up run for run. */
@@ -71,9 +76,9 @@ export function TextShimmer({
   highlightColor,
   surfaceColor,
 }: TextShimmerProps) {
-  const peakOpacity = isLightColor(surfaceColor)
-    ? SWEEP_PEAK_OPACITY_LIGHT
-    : SWEEP_PEAK_OPACITY_DARK;
+  const light = isLightColor(surfaceColor);
+  const peakOpacity = light ? SWEEP_PEAK_OPACITY_LIGHT : SWEEP_PEAK_OPACITY_DARK;
+  const dimOpacity = light ? SWEEP_VEIL_DIM_LIGHT : SWEEP_VEIL_DIM_DARK;
 
   useEffect(() => {
     if (!SHIMMER_SUPPORTED) return;
@@ -87,6 +92,8 @@ export function TextShimmer({
         active={active}
         contentStyle={contentStyle}
         highlightColor={highlightColor}
+        surfaceColor={surfaceColor}
+        dimOpacity={dimOpacity}
         peakOpacity={peakOpacity}
       >
         {children}
@@ -97,14 +104,14 @@ export function TextShimmer({
   return (
     <View testID={SHIMMER_ROOT}>
       <View style={contentStyle} testID={SHIMMER_CONTENT}>
-        {children(null)}
+        {children(null, true)}
       </View>
       {active ? (
         // The decorative copy is painted by CSS, so it must not be announced.
         <View testID={SHIMMER_DECORATION} aria-hidden>
           <View testID={SHIMMER_SWEEP}>
             <View style={contentStyle} testID={SHIMMER_HIGHLIGHT}>
-              {children(highlightColor)}
+              {children(highlightColor, false)}
             </View>
           </View>
         </View>

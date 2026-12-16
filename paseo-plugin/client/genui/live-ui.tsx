@@ -2,12 +2,22 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl, usePaseo, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import React, { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Animated, Easing, Pressable, StyleSheet, Text, View } from "react-native";
+import { Animated, Easing, PixelRatio, Platform, Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from "react-native";
 import { useAppActive } from "../app-active";
+import {
+  quantizeNativeScrollHeight,
+  stepLinearHeight,
+} from "../assistant-stream-blocks";
+import {
+  advanceFrameBudget,
+  MAX_60HZ_FRAME_INTERVAL_MS,
+  type FrameBudgetState,
+} from "../stream-reveal";
 import { TextShimmer } from "../text-shimmer";
 import {
   collectLoads,
   compile,
+  compileStreaming,
   evaluate,
   initialState,
   type LoadedData,
@@ -28,14 +38,19 @@ import {
   GENUI_CODE_LINE_HEIGHT,
   GENUI_FADE_IN_DURATION_MS,
   GENUI_INNER_RADIUS,
+  GENUI_STATUS_ROW_HEIGHT,
+  GENUI_STREAM_COMPILE_THROTTLE_MS,
   genUiBlockWrapperStyle,
   genUiBuildStatusLabel,
   genUiBuildStatusRowStyle,
   genUiBuildStatusTextStyle,
   genUiCardSurfaceColor,
+  hasRenderableGenUiContent,
   latchGenUiFadeInWrapper,
   shouldAnimateGenUiFadeIn,
+  shouldAnimateGenUiReveal,
   shouldCompileGenUiBlock,
+  shouldStreamCompileGenUi,
 } from "./theme";
 import { canRenderWebIframe, mountSandboxedAppIframe, openWorkspaceFile, readStorage, writeStorage } from "./web";
 
@@ -177,6 +192,225 @@ export function GenUiFadeIn({
   return <Animated.View style={{ opacity: opacityRef.current }}>{children}</Animated.View>;
 }
 
+const ABSOLUTE_MEASURE_STYLE = {
+  position: "absolute" as const,
+  top: 0,
+  left: 0,
+  right: 0,
+};
+
+function roundGenUiPixel(pt: number): number {
+  const ratio = PixelRatio as unknown as { roundToNearestPixel?: (value: number) => number } | undefined;
+  if (typeof ratio?.roundToNearestPixel === "function") {
+    return ratio.roundToNearestPixel(pt);
+  }
+  return Math.round(pt * 2) / 2;
+}
+
+function isNativePlatform(): boolean {
+  const os = (Platform as unknown as { OS?: string } | undefined)?.OS;
+  return os === "ios" || os === "android";
+}
+
+function canUseSmoothHeightRaf(): boolean {
+  return typeof requestAnimationFrame === "function" && typeof cancelAnimationFrame === "function";
+}
+
+/**
+ * 60Hz linear height reveal container for live GenUI cards, paired with a
+ * one-shot native-driver opacity fade-in (`GenUiFadeIn`).
+ *
+ * - Historic/replayed blocks (`live === false` on initial mount) return plain
+ *   `{children}` with zero clipping, zero measurement pass, and zero animation.
+ * - Live streaming blocks unfold smoothly from `initialHeight` (`24pt`, matching
+ *   `GenUiBuildingRow`) using `stepLinearHeight` + `quantizeNativeScrollHeight`
+ *   at `<= 60Hz` so cards grow with the exact same linear upward-scroll cadence
+ *   as prose instead of snapping full-screen in one frame.
+ * - Once `complete === true` and height catches up to the measured natural size,
+ *   the outer container releases its fixed height (`undefined`) while keeping
+ *   the exact same two-`<View>` tree identity so interactive expansions
+ *   (`Source`, `Details`, `Form`) never clip and `<LiveUi>` never remounts.
+ */
+export function GenUiSmoothReveal({
+  live,
+  complete,
+  initialHeight = GENUI_STATUS_ROW_HEIGHT,
+  children,
+}: {
+  live: boolean;
+  complete: boolean;
+  initialHeight?: number;
+  children: ReactNode;
+}) {
+  const canAnimate = canUseSmoothHeightRaf();
+  const liveSessionRef = useRef<boolean>(live);
+  if (live) liveSessionRef.current = true;
+  const isLiveSession = liveSessionRef.current;
+
+  const [released, setReleased] = useState<boolean>(() => !isLiveSession || !canAnimate);
+  const [displayHeight, setDisplayHeight] = useState<number>(() => roundGenUiPixel(initialHeight));
+  const appActive = useAppActive(isLiveSession && !released);
+
+  const targetHeightRef = useRef<number>(0);
+  const currentHeightRef = useRef<number>(initialHeight);
+  const lastCommittedRef = useRef<number>(roundGenUiPixel(initialHeight));
+  const velocityRef = useRef<number>(0);
+  const budgetRef = useRef<FrameBudgetState | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const completeRef = useRef<boolean>(complete);
+  const releasedRef = useRef<boolean>(released);
+  const appActiveRef = useRef<boolean>(appActive);
+
+  completeRef.current = complete;
+  releasedRef.current = released;
+  appActiveRef.current = appActive;
+
+  const stopRaf = useCallback(() => {
+    if (rafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    budgetRef.current = null;
+  }, []);
+
+  const scheduleTick = useCallback(() => {
+    if (!isLiveSession || !canAnimate || releasedRef.current || !appActiveRef.current) return;
+    if (rafRef.current !== null) return;
+    const stepFrame = (timestampMs: number) => {
+      rafRef.current = null;
+      if (releasedRef.current || !appActiveRef.current) return;
+      const target = targetHeightRef.current;
+      if (target <= 0) return;
+
+      const budgetStep = advanceFrameBudget(
+        budgetRef.current,
+        timestampMs,
+        MAX_60HZ_FRAME_INTERVAL_MS,
+      );
+      if (budgetStep === null) {
+        rafRef.current = requestAnimationFrame(stepFrame);
+        return;
+      }
+      budgetRef.current = budgetStep.state;
+
+      const next = stepLinearHeight(
+        currentHeightRef.current,
+        velocityRef.current,
+        target,
+        budgetStep.elapsedMs,
+      );
+      currentHeightRef.current = next.height;
+      velocityRef.current = next.velocity;
+
+      const quantized = quantizeNativeScrollHeight(
+        next.height,
+        lastCommittedRef.current,
+        target,
+        next.settled,
+        isNativePlatform(),
+        roundGenUiPixel,
+      );
+      if (quantized !== lastCommittedRef.current) {
+        lastCommittedRef.current = quantized;
+        setDisplayHeight(quantized);
+      }
+
+      if (next.settled) {
+        budgetRef.current = null;
+        if (completeRef.current) {
+          releasedRef.current = true;
+          setReleased(true);
+        }
+        return;
+      }
+      rafRef.current = requestAnimationFrame(stepFrame);
+    };
+    rafRef.current = requestAnimationFrame(stepFrame);
+  }, [isLiveSession, canAnimate]);
+
+  // Resume / pause cleanly with app foreground state and release when already settled on completion.
+  useEffect(() => {
+    if (!isLiveSession || !canAnimate || released) {
+      stopRaf();
+      return;
+    }
+    if (!appActive) {
+      stopRaf();
+      return;
+    }
+    const target = targetHeightRef.current;
+    if (target > 0) {
+      if (currentHeightRef.current >= target - 0.5) {
+        currentHeightRef.current = target;
+        velocityRef.current = 0;
+        const snapped = roundGenUiPixel(target);
+        if (snapped !== lastCommittedRef.current) {
+          lastCommittedRef.current = snapped;
+          setDisplayHeight(snapped);
+        }
+        if (complete) {
+          releasedRef.current = true;
+          setReleased(true);
+        }
+      } else {
+        scheduleTick();
+      }
+    }
+    return stopRaf;
+  }, [isLiveSession, canAnimate, released, appActive, complete, scheduleTick, stopRaf]);
+
+  const handleInnerLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const measured = event.nativeEvent.layout.height;
+      if (!Number.isFinite(measured) || measured <= 0) return;
+      targetHeightRef.current = measured;
+      if (releasedRef.current) return;
+
+      if (measured < currentHeightRef.current - 0.5) {
+        currentHeightRef.current = measured;
+        velocityRef.current = 0;
+        const snapped = roundGenUiPixel(measured);
+        lastCommittedRef.current = snapped;
+        setDisplayHeight(snapped);
+        if (completeRef.current) {
+          stopRaf();
+          releasedRef.current = true;
+          setReleased(true);
+        }
+        return;
+      }
+
+      if (measured <= currentHeightRef.current + 0.5) {
+        currentHeightRef.current = measured;
+        velocityRef.current = 0;
+        if (completeRef.current) {
+          stopRaf();
+          releasedRef.current = true;
+          setReleased(true);
+        }
+        return;
+      }
+
+      scheduleTick();
+    },
+    [scheduleTick, stopRaf],
+  );
+
+  if (!isLiveSession) {
+    return <>{children}</>;
+  }
+
+  return (
+    <GenUiFadeIn animate={live}>
+      <View style={released ? undefined : { height: displayHeight, overflow: "hidden" }}>
+        <View style={released ? undefined : ABSOLUTE_MEASURE_STYLE} onLayout={handleInnerLayout}>
+          {children}
+        </View>
+      </View>
+    </GenUiFadeIn>
+  );
+}
+
 export function LiveUi({
   program,
   compileDiagnostics,
@@ -196,6 +430,7 @@ export function LiveUi({
   compact,
   platform,
   footerLabel,
+  showFooter = true,
 }: {
   program: Program;
   compileDiagnostics: readonly Diagnostic[];
@@ -215,6 +450,7 @@ export function LiveUi({
   compact: boolean;
   platform: "ios" | "android" | "web";
   footerLabel?: string;
+  showFooter?: boolean;
 }) {
   const toast = useToast();
   const initial = useMemo(() => initialState(program, data), [program, data]);
@@ -357,16 +593,18 @@ export function LiveUi({
   return (
     <UiRuntimeContext.Provider value={runtime}>
       <View style={genUiBlockWrapperStyle()}>
-        <View style={{ gap: compact ? 8 : 10 }}>
+        <View style={{ gap: compact ? 6 : 10 }}>
           <RenderNodes nodes={roots} isolate />
         </View>
-        <SourceFooter
-          source={source}
-          diagnostics={allDiagnostics}
-          fileCount={files.length}
-          theme={theme}
-          label={footerLabel}
-        />
+        {showFooter ? (
+          <SourceFooter
+            source={source}
+            diagnostics={allDiagnostics}
+            fileCount={files.length}
+            theme={theme}
+            label={footerLabel}
+          />
+        ) : null}
       </View>
     </UiRuntimeContext.Provider>
   );
@@ -510,14 +748,14 @@ export function AppBlockView({
     return <GenUiBuildingRow language="app" theme={theme} />;
   }
 
-  const animateFadeIn = shouldAnimateGenUiFadeIn({
+  const animateReveal = shouldAnimateGenUiFadeIn({
     wasIncomplete: wasIncompleteRef.current,
     complete,
     phase,
   });
 
   return (
-    <GenUiFadeIn animate={animateFadeIn}>
+    <GenUiSmoothReveal live={animateReveal} complete={complete}>
       <View style={genUiBlockWrapperStyle()}>
         <View
           style={{
@@ -525,7 +763,7 @@ export function AppBlockView({
             borderWidth: StyleSheet.hairlineWidth,
             borderColor: theme.colors.border,
             backgroundColor: genUiCardSurfaceColor(theme.colors, 0),
-            padding: 12,
+            padding: 10,
             gap: 6,
           }}
         >
@@ -555,8 +793,69 @@ export function AppBlockView({
         </View>
         <SourceFooter source={html} diagnostics={[]} fileCount={0} theme={theme} />
       </View>
-    </GenUiFadeIn>
+    </GenUiSmoothReveal>
   );
+}
+
+interface CompiledSpec {
+  readonly program: Program | null;
+  readonly diagnostics: readonly Diagnostic[];
+}
+
+/**
+ * Throttled progressive compiler for open ```` ```ui ```` fences (~5Hz via
+ * `GENUI_STREAM_COMPILE_THROTTLE_MS`, gated by `useAppActive`). Keeps the last
+ * valid renderable program across partial-line gaps so the card grows smoothly
+ * without ever flickering back to `GenUiBuildingRow`.
+ */
+function useThrottledStreamingCompile(code: string, complete: boolean): CompiledSpec | null {
+  const streamingActive = shouldStreamCompileGenUi(complete, code);
+  const appActive = useAppActive(streamingActive);
+  const [streamCompiled, setStreamCompiled] = useState<CompiledSpec | null>(null);
+  const lastCompileAtRef = useRef<number>(0);
+  const lastCodeRef = useRef<string>("");
+  const latestCodeRef = useRef<string>(code);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  latestCodeRef.current = code;
+
+  useEffect(() => {
+    const clearPending = () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+
+    if (!streamingActive || !appActive) {
+      clearPending();
+      return;
+    }
+
+    const runCompile = () => {
+      timerRef.current = null;
+      const snapshot = latestCodeRef.current;
+      if (snapshot === lastCodeRef.current) return;
+      lastCodeRef.current = snapshot;
+      lastCompileAtRef.current = Date.now();
+      const result = compileStreaming(snapshot);
+      if (result.program !== null && hasRenderableGenUiContent(result.program)) {
+        setStreamCompiled({ program: result.program, diagnostics: [] });
+      }
+    };
+
+    const elapsed = Date.now() - lastCompileAtRef.current;
+    if (lastCompileAtRef.current === 0 || elapsed >= GENUI_STREAM_COMPILE_THROTTLE_MS) {
+      clearPending();
+      runCompile();
+    } else if (timerRef.current === null) {
+      timerRef.current = setTimeout(runCompile, GENUI_STREAM_COMPILE_THROTTLE_MS - elapsed);
+    }
+
+    return clearPending;
+  }, [code, streamingActive, appActive]);
+
+  return complete ? null : streamCompiled;
 }
 
 export function SpecBlockView({
@@ -589,31 +888,33 @@ export function SpecBlockView({
   const wasIncompleteRef = useRef(!complete);
   if (!complete) wasIncompleteRef.current = true;
 
-  // Strict single-shot compile gate: NEVER invoke `compileStreaming` per chunk
-  // while the fence is still open. Compile once after the fence closes.
-  const compiled = useMemo(
+  // Authoritative full compile once the fence closes; throttled (~200ms)
+  // progressive `compileStreaming` while open so cards unfold smoothly.
+  const finalCompiled = useMemo(
     () => (shouldCompileGenUiBlock(complete) ? compile(code) : null),
     [complete, code],
   );
+  const streamingCompiled = useThrottledStreamingCompile(code, complete);
+  const activeCompiled = complete ? finalCompiled : streamingCompiled;
 
-  const data = useLoadedData(scope, compiled?.program ?? null);
+  const data = useLoadedData(scope, activeCompiled?.program ?? null);
   const loadImage = useImageLoader(scope);
   const readText = useTextLoader(scope);
   const loadAudio = useAudioLoader(scope);
 
-  if (!complete || compiled === null) {
+  if (activeCompiled === null) {
     return <GenUiBuildingRow language="ui" theme={theme} />;
   }
 
-  const animateFadeIn = shouldAnimateGenUiFadeIn({
+  const animateReveal = shouldAnimateGenUiReveal({
     wasIncomplete: wasIncompleteRef.current,
     complete,
     phase,
   });
 
-  if (compiled.program === null) {
+  if (activeCompiled.program === null) {
     return (
-      <GenUiFadeIn animate={animateFadeIn}>
+      <GenUiSmoothReveal live={animateReveal} complete={complete}>
         <View
           style={{
             ...genUiBlockWrapperStyle(),
@@ -621,13 +922,13 @@ export function SpecBlockView({
             borderWidth: StyleSheet.hairlineWidth,
             borderColor: theme.colors.statusDanger,
             backgroundColor: genUiCardSurfaceColor(theme.colors, 0),
-            padding: 12,
+            padding: 10,
           }}
         >
           <Text style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "600" }}>
             This UI couldn&apos;t be rendered
           </Text>
-          {compiled.diagnostics.map((d, idx) => (
+          {activeCompiled.diagnostics.map((d, idx) => (
             <Text
               key={idx}
               style={{
@@ -640,18 +941,18 @@ export function SpecBlockView({
               {d.line}:{d.column} {d.severity}: {d.message}
             </Text>
           ))}
-          <SourceFooter source={code} diagnostics={compiled.diagnostics} fileCount={0} theme={theme} />
+          <SourceFooter source={code} diagnostics={activeCompiled.diagnostics} fileCount={0} theme={theme} />
         </View>
-      </GenUiFadeIn>
+      </GenUiSmoothReveal>
     );
   }
 
   const agentId = scope === "gallery" ? null : scope.agentId;
   return (
-    <GenUiFadeIn animate={animateFadeIn}>
+    <GenUiSmoothReveal live={animateReveal} complete={complete}>
       <LiveUi
-        program={compiled.program}
-        compileDiagnostics={compiled.diagnostics}
+        program={activeCompiled.program}
+        compileDiagnostics={activeCompiled.diagnostics}
         source={code}
         stateKey={stateKey}
         data={data}
@@ -667,8 +968,9 @@ export function SpecBlockView({
         compact={compact}
         platform={platform}
         footerLabel={footerLabel}
+        showFooter={complete}
       />
-    </GenUiFadeIn>
+    </GenUiSmoothReveal>
   );
 }
 

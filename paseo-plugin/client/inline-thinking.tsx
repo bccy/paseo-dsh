@@ -3232,7 +3232,7 @@ export function InlineThinking({
   const highlightChunks = useNativeMarqueeChunks(
     nativeMarquee,
     marqueeHighlightLineStyle,
-    false,
+    true,
     shimmerActive,
   );
   // While the marquee is active, `renderThinkingShimmerMain` never renders the
@@ -3551,64 +3551,67 @@ function renderThinkingShimmerMain({
         highlightColor={foregroundColor}
         surfaceColor={surfaceColor}
       >
-        {(color) => (
-          <>
-            {/* DSH titles every reasoning row "思考" (its English table says
-                "Thinking") and never swaps it for a finished form; the
-                "已思考" string it ships belongs to its collapsed whole-turn
-                summary, not to this row. */}
-            <Text
-              style={[label, color === null ? null : { color }]}
-              onLayout={
-                color === null
-                  ? (event) => {
-                      const w = event.nativeEvent.layout.width;
-                      setLabelWidth((prev) => (Math.abs(prev - w) < 0.25 ? prev : w));
-                    }
-                  : undefined
-              }
-            >
-              {renderInkTrailText(
-                thinkingLabel,
-                labelProgress,
-                foregroundColor,
-                color,
-                0,
-                foregroundMutedColor,
-              )}
-              {unrevealedLabelTail !== "" ? (
-                <Text style={{ color: "transparent" }}>{unrevealedLabelTail}</Text>
+        {(color, isPrimary) => {
+          const primary = isPrimary ?? color === null;
+          return (
+            <>
+              {/* DSH titles every reasoning row "思考" (its English table says
+                  "Thinking") and never swaps it for a finished form; the
+                  "已思考" string it ships belongs to its collapsed whole-turn
+                  summary, not to this row. */}
+              <Text
+                style={[label, color === null ? null : { color }]}
+                onLayout={
+                  primary
+                    ? (event) => {
+                        const w = event.nativeEvent.layout.width;
+                        setLabelWidth((prev) => (Math.abs(prev - w) < 0.25 ? prev : w));
+                      }
+                    : undefined
+                }
+              >
+                {renderInkTrailText(
+                  thinkingLabel,
+                  labelProgress,
+                  foregroundColor,
+                  color,
+                  0,
+                  foregroundMutedColor,
+                )}
+                {unrevealedLabelTail !== "" ? (
+                  <Text style={{ color: "transparent" }}>{unrevealedLabelTail}</Text>
+                ) : null}
+              </Text>
+              {!open ? (
+                webMarquee.active ? (
+                  <SmoothMarqueeLine
+                    controller={webMarquee}
+                    style={color === null ? lineStyle : highlightLineStyle}
+                  />
+                ) : nativeMarquee.active ? (
+                  <NativeSmoothMarqueeLine
+                    controller={nativeMarquee}
+                    chunks={color === null ? baseChunks : highlightChunks}
+                  />
+                ) : (
+                  <Text
+                    style={[lineStyle, color === null ? null : { color }]}
+                    numberOfLines={1}
+                  >
+                    {renderInkTrailText(
+                      line,
+                      summaryProgress,
+                      foregroundColor,
+                      color,
+                      0,
+                      foregroundMutedColor,
+                    )}
+                  </Text>
+                )
               ) : null}
-            </Text>
-            {!open ? (
-              webMarquee.active ? (
-                <SmoothMarqueeLine
-                  controller={webMarquee}
-                  style={color === null ? lineStyle : highlightLineStyle}
-                />
-              ) : nativeMarquee.active ? (
-                <NativeSmoothMarqueeLine
-                  controller={nativeMarquee}
-                  chunks={color === null ? baseChunks : highlightChunks}
-                />
-              ) : (
-                <Text
-                  style={[lineStyle, color === null ? null : { color }]}
-                  numberOfLines={1}
-                >
-                  {renderInkTrailText(
-                    line,
-                    summaryProgress,
-                    foregroundColor,
-                    color,
-                    0,
-                    foregroundMutedColor,
-                  )}
-                </Text>
-              )
-            ) : null}
-          </>
-        )}
+            </>
+          );
+        }}
       </TextShimmer>
       {!open && nativeMarquee.active ? (
         <NativeMarqueeEdgeVeil
