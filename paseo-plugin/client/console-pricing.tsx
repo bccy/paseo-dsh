@@ -61,6 +61,7 @@ import {
   type SyncedCatalogEntry,
   type SyncedPricingCatalog,
 } from "../shared/pricing";
+import { useAppActive } from "./app-active";
 import { currencySymbol, integer, money, relative, tokens } from "./console-format";
 import { font, mono, radius, space, tabular, tint, type Colors } from "./console-theme";
 import { Badge, Button, Callout, Card, Divider, Muted, SegmentedControl } from "./console-ui";
@@ -1962,11 +1963,15 @@ export function PricingDialog({
     void loadState();
   }, [visible, loadState]);
 
+  const shouldPollBackgroundSync = Boolean(visible && state?.sync.syncing && !syncBusy);
+  const pollAppActive = useAppActive(shouldPollBackgroundSync);
+
   // Poll silently until a background auto-sync settles so >1.5s fetches never stall
   // the Sync strip, without clobbering an unsaved exchange-rate draft, and notify
   // parent tabs (`onUpdated`) as soon as `syncing` transitions from `true` -> `false`.
+  // Gated by `useAppActive` so backgrounding stops timers immediately and foregrounding resumes.
   useEffect(() => {
-    if (!visible || !state?.sync.syncing || syncBusy) return;
+    if (!shouldPollBackgroundSync || !pollAppActive) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let attempts = 0;
@@ -2015,7 +2020,7 @@ export function PricingDialog({
         timer = null;
       }
     };
-  }, [visible, state?.sync.syncing, syncBusy, client, onUpdated]);
+  }, [shouldPollBackgroundSync, pollAppActive, client, onUpdated]);
 
   const applyUpdate = useCallback(
     async (payload: PricingUpdateInput): Promise<PricingState> => {

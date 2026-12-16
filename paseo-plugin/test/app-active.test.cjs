@@ -186,7 +186,7 @@ test("enabling a previously idle hook in the background never exposes one active
   mini.unmount();
 });
 
-test("SweepNative pauses loop in background and builds highlight subtree once per render (not 24x)", async (context) => {
+test("SweepNative pauses loop in background, builds 6 soft-glow slices, and invokes children(highlightColor) once", async (context) => {
   const mini = createMiniReact();
   let appStateValue = "active";
   let changeHandler = null;
@@ -266,8 +266,9 @@ test("SweepNative pauses loop in background and builds highlight subtree once pe
   // starts moving, so the overlay is on screen while the loop is still pending.
   firstTree.props.onLayout({ nativeEvent: { layout: { width: 300, height: 20 } } });
   const measuredTree = renderSweep();
-  assert.equal(highlightBuilds, 1, "children(highlightColor) called once, not 24 times");
+  assert.equal(highlightBuilds, 1, "children(highlightColor) called once, not per slice");
   assert.ok(measuredTree.props.children[1], "overlay mounted while foreground active");
+  assert.equal(measuredTree.props.children[1].props.children.length, 6, "lightweight 2x3=6 soft-glow slices");
   assert.equal(pending.size, 0, "sweep waits for its 120ms lead-in before animating");
   await new Promise((resolve) => setTimeout(resolve, 180));
   assert.equal(pending.size, 1, "sweep loop runs after the lead-in");
@@ -600,4 +601,135 @@ test("createJobStatusPoller single-flights a job across resume restarts and retr
   assert.equal(attempts.length, terminalAttempts, "terminal job state stops the poller");
 
   poller.stop();
+});
+
+test("ArtifactsPanel pauses 8s refetchInterval in background and resumes + refreshes on foreground", () => {
+  const artifactsPath = path.resolve(__dirname, "../client/antigravity/artifacts.tsx");
+  const originalLoad = Module._load;
+  const mini = createMiniReact();
+  let appActive = true;
+  let lastQueryOptions = null;
+  let refetchCalls = 0;
+
+  delete require.cache[artifactsPath];
+  Module._load = function patchedLoad(id, parent, isMain) {
+    if (id === "react") return mini.hooks;
+    if (id === "react/jsx-runtime") {
+      return {
+        jsx: (type, props, key) => ({ type, props, key }),
+        jsxs: (type, props, key) => ({ type, props, key }),
+        Fragment: "Fragment",
+      };
+    }
+    if (id === "react-native") {
+      return {
+        ActivityIndicator: "ActivityIndicator",
+        Image: "Image",
+        Pressable: "Pressable",
+        Text: "Text",
+        View: "View",
+      };
+    }
+    if (id === "@getpaseo/plugin") {
+      return {
+        defineAttachmentSource: (spec) => spec,
+        defineRpc: (spec) => spec,
+        defineSubscription: (spec) => spec,
+      };
+    }
+    if (id === "../../shared/antigravity/contracts") {
+      return {
+        isAntigravityProvider: (provider) => provider === "antigravity",
+        listAgentArtifactsRpc: { name: "listAgentArtifacts" },
+        readAgentArtifactRpc: { name: "readAgentArtifact" },
+        searchArtifactsAttachmentRpc: { name: "searchArtifactsAttachment" },
+      };
+    }
+    if (id === "@getpaseo/plugin/client") {
+      return {
+        useAgent: () => "antigravity|1",
+        useRpc: () => async () => ({ items: [], partial: false }),
+      };
+    }
+    if (id === "@getpaseo/plugin/client/ui") {
+      return {
+        Icon: "Icon",
+        Markdown: "Markdown",
+        ScrollView: "ScrollView",
+        TextInput: "TextInput",
+        copyText: async () => {},
+        useToast: () => ({ show() {}, error() {} }),
+      };
+    }
+    if (id === "@tanstack/react-query") {
+      return {
+        useQuery: (options) => {
+          lastQueryOptions = options;
+          return {
+            data: { items: [], partial: false },
+            isLoading: false,
+            isError: false,
+            isFetching: false,
+            error: null,
+            refetch: async () => {
+              refetchCalls += 1;
+              return {};
+            },
+          };
+        },
+      };
+    }
+    if (id === "../app-active") {
+      return {
+        useAppActive: (enabled) => (enabled ? appActive : true),
+      };
+    }
+    if (id === "./messages") {
+      return {
+        errorMessage: (e) => String(e),
+        messages: { message: (k) => k },
+        useAntigravityTranslation: () => ({ t: (k) => k, locale: "en" }),
+      };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let createArtifactsView;
+  try {
+    ({ createArtifactsView } = require(artifactsPath));
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  const { ArtifactsPanel } = createArtifactsView({ composers: () => [] });
+  const colors = new Proxy({}, { get: () => "#444" });
+  const renderPanel = () =>
+    mini.render(() =>
+      ArtifactsPanel({
+        theme: { colors },
+        layout: { compact: false },
+        params: { agentId: "ag-1" },
+        revision: 0,
+      }),
+    );
+
+  // Foreground active + agent running -> 8000ms polling, no extra refetch on mount.
+  renderPanel();
+  assert.equal(lastQueryOptions.refetchInterval, 8000);
+  assert.equal(refetchCalls, 0);
+
+  // Background -> refetchInterval turns off immediately.
+  appActive = false;
+  renderPanel();
+  assert.equal(lastQueryOptions.refetchInterval, false);
+  assert.equal(refetchCalls, 0);
+
+  // Return to foreground -> restores 8000ms interval and triggers immediate catch-up refetch.
+  appActive = true;
+  renderPanel();
+  assert.equal(lastQueryOptions.refetchInterval, 8000);
+  assert.equal(refetchCalls, 1);
+
+  mini.unmount();
+  delete require.cache[artifactsPath];
 });

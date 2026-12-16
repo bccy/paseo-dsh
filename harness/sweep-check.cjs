@@ -54,13 +54,13 @@ function check(label, condition, detail) {
 
 const near = (a, b, epsilon = 1e-6) => Math.abs(a - b) < epsilon;
 
-console.log("the mask profile matches the seamless raised-cosine 3-beam wave");
+console.log("the mask profile matches the seamless raised-cosine single-beam wave");
 {
-  check("3 evenly spaced beams per row", SWEEP_BEAMS === 3);
+  check("1 visible beam per row (2 conveyor periods for seamless wrap)", SWEEP_BEAMS === 1);
   check("zero at period dark troughs", near(beamPeriodProfile(0), 0) && near(beamPeriodProfile(1), 0));
   check("beam peaks smoothly at center of each period", near(beamPeriodProfile(0.5), 1));
-  check("all three beams peak at identical spacing 1/3 apart", near(sweepProfile(1 / 6), 1) && near(sweepProfile(3 / 6), 1) && near(sweepProfile(5 / 6), 1));
-  check("dark troughs sit identically between every beam and at wrap boundaries", near(sweepProfile(0), 0) && near(sweepProfile(1 / 3), 0) && near(sweepProfile(2 / 3), 0) && near(sweepProfile(1), 0));
+  check("visible beam peaks at row center", near(sweepProfile(0.5), 1));
+  check("dark troughs sit cleanly at wrap boundaries", near(sweepProfile(0), 0) && near(sweepProfile(1), 0));
   check(
     "smooth monotonic cosine rise and symmetric fall with soft shoulders",
     beamPeriodProfile(0.1) < beamPeriodProfile(0.25) &&
@@ -70,20 +70,20 @@ console.log("the mask profile matches the seamless raised-cosine 3-beam wave");
   check("clamped outside 0..1", sweepProfile(-3) === 0 && sweepProfile(9) === 0);
 }
 
-console.log("the feathered triple-beam slice staircase");
+console.log("the feathered slice staircase");
 {
-  check("21 slices resolve 3 beams with 7 feathered slices per period", SWEEP_BANDS === 21);
-  check("each beam center slice reaches full peak alpha", near(bandAlpha(3), 1) && near(bandAlpha(10), 1) && near(bandAlpha(17), 1));
+  check("7 slices resolve 1 beam with 7 feathered slices per period", SWEEP_BANDS === 7);
+  check("beam center slice reaches full peak alpha", near(bandAlpha(3), 1));
   check(
-    "each beam ramps smoothly through multi-step feathered edges",
+    "beam ramps smoothly through multi-step feathered edges",
     bandAlpha(0) < 0.04 &&
       bandAlpha(1) > 0.1 &&
       bandAlpha(1) < bandAlpha(2) &&
       bandAlpha(2) < bandAlpha(3),
   );
   check(
-    "all 3 periods have identical slice alphas (100% uniform spacing)",
-    [0, 1, 2, 3, 4, 5, 6].every((sub) => near(bandAlpha(sub), bandAlpha(sub + 7)) && near(bandAlpha(sub), bandAlpha(sub + 14))),
+    "slice alphas are symmetric around center",
+    [0, 1, 2].every((sub) => near(bandAlpha(sub), bandAlpha(SWEEP_BANDS - 1 - sub))),
   );
   check(
     "the slices tile the window",
@@ -93,10 +93,10 @@ console.log("the feathered triple-beam slice staircase");
   );
 }
 
-console.log("the seamless 4.5s conveyor clock");
+console.log("the seamless 1.5s conveyor clock");
 {
   check("starts at offset 0", near(sweepOffset(0), 0));
-  check("halfway through one period sits at 1/6 row width", near(sweepOffset(SWEEP_PERIOD_MS / 2), 1 / 6));
+  check("halfway through one period sits at 1/2 row width", near(sweepOffset(SWEEP_PERIOD_MS / 2), 0.5));
   check("wraps seamlessly at SWEEP_PERIOD_MS", near(sweepOffset(SWEEP_PERIOD_MS), 0));
   check("travels continuously with zero pause seam", SWEEP_TRAVEL_FRACTION === 1);
   let monotonic = true;
@@ -106,7 +106,7 @@ console.log("the seamless 4.5s conveyor clock");
     if (b <= a) monotonic = false;
   }
   check("advances strictly linearly within every period", monotonic);
-  check("4.5s full-row cycle and 1.5s period shift are kept", SWEEP_DELAY_MS === 120 && SWEEP_CYCLE_MS === 4500 && SWEEP_PERIOD_MS === 1500);
+  check("1.5s full-row cycle and 1.5s period shift are kept", SWEEP_DELAY_MS === 120 && SWEEP_CYCLE_MS === 1500 && SWEEP_PERIOD_MS === 1500);
   check(
     "balanced peak shimmer opacity on both dark and light themes",
     SWEEP_PEAK_OPACITY_DARK >= 0.75 &&
@@ -116,11 +116,12 @@ console.log("the seamless 4.5s conveyor clock");
   );
 }
 
-console.log("concentric nested beam layers (zero adjacent seams)");
+console.log("concentric nested beam layers (lightweight 2x3 = 6 slices, zero adjacent seams)");
 {
   const layers = concentricBeamLayers(SWEEP_PEAK_OPACITY_DARK);
-  check("builds SWEEP_CONCENTRIC_LAYERS nested rings", layers.length === SWEEP_CONCENTRIC_LAYERS && layers.length >= 6);
-  check("outermost ring keeps full soft shoulder width (>= 0.85)", layers[0] !== undefined && layers[0].widthInPeriod >= 0.85);
+  const totalConveyorSlices = (SWEEP_BEAMS + 1) * layers.length;
+  check("builds 3 nested rings per beam (4..6 total conveyor slices, >=75% reduction from 24)", layers.length === SWEEP_CONCENTRIC_LAYERS && layers.length === 3 && totalConveyorSlices >= 4 && totalConveyorSlices <= 6, `rings=${layers.length}, total=${totalConveyorSlices}`);
+  check("outermost ring keeps soft shoulder width (>= 0.72) with clean dark trough", layers[0] !== undefined && layers[0].widthInPeriod >= 0.72 && layers[0].widthInPeriod <= 0.88);
   let nested = true;
   let maxStep = 0;
   let composited = 0;
@@ -138,7 +139,7 @@ console.log("concentric nested beam layers (zero adjacent seams)");
   }
   check("every ring sits strictly inside the previous ring (zero edge-to-edge seams)", nested);
   check("composited core reaches exact peakOpacity", near(composited, SWEEP_PEAK_OPACITY_DARK, 1e-3), `${composited} vs ${SWEEP_PEAK_OPACITY_DARK}`);
-  check("every single concentric step stays gentle (<= 0.22)", maxStep <= 0.22, `maxStep=${maxStep.toFixed(3)}`);
+  check("every single concentric step stays balanced and gentle (<= 0.32)", maxStep <= 0.32, `maxStep=${maxStep.toFixed(3)}`);
 }
 
 console.log("steps(96, end)");

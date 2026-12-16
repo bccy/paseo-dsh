@@ -14,12 +14,12 @@
  * @module dsh-paseo/client/sweep-geometry
  */
 
-/** Full-row transit duration (`4.5s` for one beam to cross the full row width; `1.5s` per beam step). */
-export const SWEEP_CYCLE_MS = 4500;
+/** Full-row transit duration (`1.5s` for one beam to cross the full row width). */
+export const SWEEP_CYCLE_MS = 1500;
 /** Brief initial delay (`0.12s`), keeping active rows in step without hiding short runs. */
 export const SWEEP_DELAY_MS = 120;
 /** Number of evenly spaced beams visible across the row at any instant. */
-export const SWEEP_BEAMS = 3;
+export const SWEEP_BEAMS = 1;
 /** Seamless continuous conveyor: travels 100% of the cycle with zero pause seam. */
 export const SWEEP_TRAVEL_FRACTION = 1;
 /** Balanced peak shimmer highlight opacity on dark surfaces. */
@@ -31,7 +31,7 @@ export const SWEEP_ACTIVE_BASE_OPACITY = 0.78;
 
 /** Slices per beam period (7 per beam = 5 feathered visible steps; dark troughs skipped). */
 export const SWEEP_SLICES_PER_BEAM = 7;
-/** Total slice count across the visible row width (`3 * 7 = 21`). */
+/** Total slice count across the visible row width (`1 * 7 = 7`). */
 export const SWEEP_BANDS = SWEEP_BEAMS * SWEEP_SLICES_PER_BEAM;
 
 /**
@@ -47,7 +47,7 @@ export function beamPeriodProfile(u: number): number {
 }
 
 /**
- * Seamless 3-beam periodic mask profile sampled across the row `t` in `0..1`.
+ * Seamless periodic mask profile sampled across the row `t` in `0..1`.
  * Every beam has identical width and identical spacing — even across loop wrap.
  */
 export function sweepProfile(t: number): number {
@@ -85,8 +85,13 @@ export function sweepOffset(elapsedMs: number, cycleMs: number = SWEEP_CYCLE_MS)
   return phase / SWEEP_BEAMS;
 }
 
-/** Concentric nested highlight layers per beam (zero adjacent slice seams on iOS Retina). */
-export const SWEEP_CONCENTRIC_LAYERS = 6;
+/**
+ * Concentric nested highlight layers per beam (zero adjacent slice seams on iOS Retina).
+ * Combined with `(SWEEP_BEAMS + 1) = 2` conveyor periods, this renders `2 × 3 = 6`
+ * lightweight soft-glow slices instead of `4 × 6 = 24` full text clones (75% fewer
+ * UIKit clipping subtrees) while preserving a smooth feathered highlight.
+ */
+export const SWEEP_CONCENTRIC_LAYERS = 3;
 
 export interface ConcentricBeamLayer {
   /** Left inset within a single `[0, 1]` beam period. */
@@ -104,7 +109,7 @@ export interface ConcentricBeamLayer {
  *
  * Unlike side-by-side tiled slices (which create 1px sub-pixel seams and sharp
  * vertical steps on iOS `@3x` screens), concentric nested layers NEVER meet
- * edge-to-edge and build brightness gradually (~7%..18% per step) up to `peakOpacity`.
+ * edge-to-edge and build brightness smoothly in balanced steps up to `peakOpacity`.
  */
 export function concentricBeamLayers(
   peakOpacity: number,
@@ -114,16 +119,16 @@ export function concentricBeamLayers(
   if (clampedPeak <= 0 || layerCount <= 0) return [];
   const layers: ConcentricBeamLayer[] = [];
   let prevCumulative = 0;
-  // Widths shrink smoothly from 86% (outer mist) to 16% (velvet core).
-  const outerW = 0.86;
-  const innerW = 0.16;
+  // Widths shrink smoothly from 76% (outer mist, leaving a clean dark trough) to 18% (velvet core).
+  const outerW = 0.76;
+  const innerW = 0.18;
   for (let i = 0; i < layerCount; i += 1) {
     const frac = layerCount === 1 ? 1 : i / (layerCount - 1);
     const widthInPeriod = outerW - (outerW - innerW) * frac;
     const leftInPeriod = (1 - widthInPeriod) / 2;
-    // Sample our smooth raised-cosine bell at the midpoint of this concentric ring
-    // (or exact peak at the innermost core).
-    const u = i === layerCount - 1 ? 0.5 : leftInPeriod + (outerW - innerW) / (2 * Math.max(1, layerCount - 1));
+    // Sample our smooth raised-cosine bell along each ring's shoulder
+    // (or exact peak at the innermost core) so cumulative opacity rises evenly.
+    const u = i === layerCount - 1 ? 0.5 : 0.5 - (widthInPeriod / 2) * 0.65;
     const profile = i === layerCount - 1 ? 1 : beamPeriodProfile(u);
     const targetCumulative = Math.max(prevCumulative, Math.min(clampedPeak, profile * clampedPeak));
     const denom = Math.max(1e-6, 1 - prevCumulative);
@@ -139,7 +144,7 @@ export function concentricBeamLayers(
   return layers;
 }
 
-/** `steps(96, end)`: smooth stepping finer than the 21-slice feathered staircase. */
+/** `steps(96, end)`: smooth stepping finer than the feathered staircase. */
 export const SWEEP_STEPS = 96;
 
 /** Quantize a 0..1 progress the way `steps(96, end)` does. */

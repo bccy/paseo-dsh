@@ -44,6 +44,8 @@ const hooks = {
   },
 };
 
+let pricingAppActive = true;
+
 function loadComponents() {
   const original = Module._load;
   const names = new Proxy({}, { get: (_, key) => key });
@@ -60,7 +62,7 @@ function loadComponents() {
     "./console-settings": names,
     "./dsh-plugins-guard": { PluginsBoundary: "Boundary", report() {} },
     "./dsh-plugins-page": names,
-    "./app-active": { useAppActive: () => false },
+    "./app-active": { useAppActive: (enabled) => (enabled === undefined ? false : pricingAppActive) },
     "./use-locale": { useCurrentLocale: () => "en", useLocaleText: () => ({ console: { tabs: {} } }) },
   };
   Module._load = function (name, ...args) {
@@ -731,3 +733,29 @@ for (const mode of ["empty", "filtered", "populated"]) {
     assert.doesNotMatch(text(render()), /refresh refused/);
   });
 }
+
+test("CTC-12 backgrounding pauses 1.5s sync polling immediately and foregrounding resumes it", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  pricingAppActive = true;
+  context.after(() => {
+    pricingAppActive = true;
+  });
+  const client = clientFixture();
+  const state = pricing();
+  const syncing = { ...state, sync: { ...state.sync, syncing: true } };
+  const render = await dialog(context, client, syncing);
+
+  // Switch app to background -> pending 1.5s timer is cleared and no RPC fires.
+  pricingAppActive = false;
+  render();
+  context.mock.timers.tick(6000);
+  assert.equal(client.queue.length, 0, "no background sync poll while app is inactive");
+
+  // Return to foreground -> polling resumes and observes completion.
+  pricingAppActive = true;
+  render();
+  context.mock.timers.tick(1500);
+  client.take(pricingGetRpc).resolve({ ...state, usdToCnyRate: 7.6 });
+  await settle();
+  assert.equal(rate(render()).value, "7.6");
+});

@@ -38,20 +38,182 @@ interface AgentLiveEntry {
   unavailable: boolean;
 }
 
-let boundClient: PluginClientContext | null = null;
-let storeRevision = 0;
-const entries = new Map<string, AgentLiveEntry>();
-const listeners = new Set<() => void>();
+interface CardStoreSnapshot {
+  readonly card: SubagentCardData | undefined;
+  readonly unavailable: boolean;
+}
 
-function notify(): void {
-  storeRevision += 1;
-  for (const listener of [...listeners]) {
+interface CardChannel {
+  readonly key: string;
+  readonly agentId: string;
+  readonly callId: string;
+  readonly listeners: Set<() => void>;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getSnapshot: () => CardStoreSnapshot;
+  snapshot: CardStoreSnapshot;
+}
+
+const EMPTY_SNAPSHOT: CardStoreSnapshot = Object.freeze({
+  card: undefined,
+  unavailable: false,
+});
+
+function noopUnsubscribe(): void {}
+
+function noopSubscribe(): () => void {
+  return noopUnsubscribe;
+}
+
+function getEmptySnapshot(): CardStoreSnapshot {
+  return EMPTY_SNAPSHOT;
+}
+
+let boundClient: PluginClientContext | null = null;
+const entries = new Map<string, AgentLiveEntry>();
+const cardChannels = new Map<string, CardChannel>();
+const agentChannels = new Map<string, Set<CardChannel>>();
+
+function channelKey(agentId: string, callId: string): string {
+  return `${agentId}\0${callId}`;
+}
+
+function subagentCardEqual(a: SubagentCardData, b: SubagentCardData): boolean {
+  if (a === b) return true;
+  if (
+    a.kind !== b.kind ||
+    a.status !== b.status ||
+    a.role !== b.role ||
+    a.title !== b.title ||
+    a.task !== b.task ||
+    a.report !== b.report ||
+    a.childSessionId !== b.childSessionId ||
+    a.mode !== b.mode ||
+    a.preset !== b.preset ||
+    a.model !== b.model ||
+    a.steps !== b.steps ||
+    a.durationMs !== b.durationMs ||
+    a.outputTokens !== b.outputTokens
+  ) {
+    return false;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i]!;
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!Object.is((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function readSnapshot(agentId: string, callId: string): CardStoreSnapshot {
+  const entry = entries.get(agentId);
+  if (entry === undefined) return EMPTY_SNAPSHOT;
+  const card = entry.cards.get(callId);
+  const unavailable = entry.unavailable;
+  if (card === undefined && !unavailable) return EMPTY_SNAPSHOT;
+  return { card, unavailable };
+}
+
+function syncChannelSnapshot(channel: CardChannel): boolean {
+  const entry = entries.get(channel.agentId);
+  const nextCard = entry?.cards.get(channel.callId);
+  const nextUnavailable = Boolean(entry?.unavailable);
+  const prev = channel.snapshot;
+  if (prev.card === nextCard && prev.unavailable === nextUnavailable) {
+    return false;
+  }
+  channel.snapshot =
+    nextCard === undefined && !nextUnavailable
+      ? EMPTY_SNAPSHOT
+      : { card: nextCard, unavailable: nextUnavailable };
+  return true;
+}
+
+function emitChannel(channel: CardChannel): void {
+  if (channel.listeners.size === 0) return;
+  for (const listener of [...channel.listeners]) {
     try {
       listener();
     } catch {
       /* isolate React subscriber errors */
     }
   }
+}
+
+function notifyCard(agentId: string, callId: string): void {
+  const channel = cardChannels.get(channelKey(agentId, callId));
+  if (channel === undefined) return;
+  if (syncChannelSnapshot(channel)) {
+    emitChannel(channel);
+  }
+}
+
+function notifyAgent(agentId: string): void {
+  const set = agentChannels.get(agentId);
+  if (set === undefined || set.size === 0) return;
+  for (const channel of [...set]) {
+    if (syncChannelSnapshot(channel)) {
+      emitChannel(channel);
+    }
+  }
+}
+
+function detachChannelIfUnused(channel: CardChannel): void {
+  if (channel.listeners.size > 0) return;
+  if (cardChannels.get(channel.key) === channel) {
+    cardChannels.delete(channel.key);
+  }
+  const set = agentChannels.get(channel.agentId);
+  if (set !== undefined) {
+    set.delete(channel);
+    if (set.size === 0) agentChannels.delete(channel.agentId);
+  }
+}
+
+function getOrCreateCardChannel(agentId: string, callId: string): CardChannel {
+  const key = channelKey(agentId, callId);
+  const existing = cardChannels.get(key);
+  if (existing !== undefined) {
+    if (existing.listeners.size === 0) syncChannelSnapshot(existing);
+    return existing;
+  }
+  const listeners = new Set<() => void>();
+  const channel: CardChannel = {
+    key,
+    agentId,
+    callId,
+    listeners,
+    snapshot: readSnapshot(agentId, callId),
+    subscribe(listener: () => void): () => void {
+      if (cardChannels.get(key) !== channel) {
+        cardChannels.set(key, channel);
+      }
+      let set = agentChannels.get(agentId);
+      if (set === undefined) {
+        set = new Set();
+        agentChannels.set(agentId, set);
+      }
+      set.add(channel);
+      listeners.add(listener);
+      syncChannelSnapshot(channel);
+      return () => {
+        listeners.delete(listener);
+        detachChannelIfUnused(channel);
+      };
+    },
+    getSnapshot(): CardStoreSnapshot {
+      if (listeners.size === 0) {
+        syncChannelSnapshot(channel);
+      }
+      return channel.snapshot;
+    },
+  };
+  cardChannels.set(key, channel);
+  return channel;
 }
 
 function getOrCreateEntry(agentId: string): AgentLiveEntry {
@@ -80,6 +242,7 @@ function trimEntries(): void {
     for (const [key, candidate] of entries) {
       if (candidate.mounted.size === 0 && candidate.refs === 0 && candidate.controller === null) {
         entries.delete(key);
+        notifyAgent(key);
         if (entries.size <= MAX_CACHED_AGENTS) break;
       }
     }
@@ -91,6 +254,7 @@ function trimCards(entry: AgentLiveEntry): void {
   for (const callId of entry.cards.keys()) {
     if (entry.mounted.has(callId)) continue;
     entry.cards.delete(callId);
+    notifyCard(entry.agentId, callId);
     if (entry.cards.size <= MAX_CACHED_CARDS_PER_AGENT) break;
   }
 }
@@ -99,27 +263,41 @@ function stopSubscription(entry: AgentLiveEntry): void {
   if (entry.retry !== undefined) clearTimeout(entry.retry);
   entry.retry = undefined;
   entry.failures = 0;
+  const wasUnavailable = entry.unavailable;
   entry.unavailable = false;
   const controller = entry.controller;
-  if (controller === null) return;
-  entry.controller = null;
-  controller.abort();
+  if (controller !== null) {
+    entry.controller = null;
+    controller.abort();
+  }
+  if (wasUnavailable) {
+    notifyAgent(entry.agentId);
+  }
 }
 
 function applyIncomingCards(entry: AgentLiveEntry, event: SubagentLiveEvent): void {
-  let changed = entry.unavailable;
+  const unavailableCleared = entry.unavailable;
   entry.unavailable = false;
   entry.failures = 0;
+  const changedCallIds: string[] = [];
   for (const [callId, raw] of Object.entries(event.cards)) {
     if (callId === "") continue;
     const next: SubagentCardData = { ...(raw as DshSubagentMetadata) };
     const prev = entry.cards.get(callId);
-    if (prev !== undefined && JSON.stringify(prev) === JSON.stringify(next)) continue;
+    if (prev !== undefined && subagentCardEqual(prev, next)) continue;
     entry.cards.set(callId, next);
-    changed = true;
+    changedCallIds.push(callId);
   }
   trimCards(entry);
-  if (changed) notify();
+  if (unavailableCleared) {
+    // Clearing `unavailable` refreshes every subscribed card under this agent
+    // (including the newly updated `callId`s) without waking other agents.
+    notifyAgent(entry.agentId);
+    return;
+  }
+  for (const callId of changedCallIds) {
+    notifyCard(entry.agentId, callId);
+  }
 }
 
 function startSubscription(entry: AgentLiveEntry): void {
@@ -143,7 +321,7 @@ function startSubscription(entry: AgentLiveEntry): void {
     if (!entry.unavailable) {
       entry.unavailable = true;
       console.error(`[dsh-paseo] subagent live updates unavailable for ${entry.agentId}`, error);
-      notify();
+      notifyAgent(entry.agentId);
     }
   };
   try {
@@ -197,6 +375,8 @@ export function bindSubagentLiveClient(client: PluginClientContext): () => void 
       stopSubscription(entry);
     }
     entries.clear();
+    cardChannels.clear();
+    agentChannels.clear();
   };
 }
 
@@ -207,40 +387,37 @@ export function resetSubagentLiveStoreForTests(): void {
     stopSubscription(entry);
   }
   entries.clear();
-  storeRevision = 0;
-}
-
-function subscribeStore(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
-function getRevision(): number {
-  return storeRevision;
+  cardChannels.clear();
+  agentChannels.clear();
 }
 
 /**
  * Subscribe to live server updates for a single `subagent` / `subagent_fork`
  * timeline card while it is `"running"`, merging settled status, report, and
  * observed metrics in place without duplicating the timeline row.
+ *
+ * Uses per-`(agentId, callId)` snapshot channels so an update to one card
+ * never wakes unrelated cards (and settled historical cards incur zero
+ * subscriptions).
  */
 export function useLiveSubagentCard(
   agentId: string | undefined,
   callId: string | undefined,
   initial: SubagentCardData,
 ): SubagentCardData & { liveUnavailable?: boolean } {
-  // Re-render when the store receives a new card snapshot.
-  useSyncExternalStore(subscribeStore, getRevision, getRevision);
-
   const normalizedAgentId = typeof agentId === "string" && agentId !== "" ? agentId : undefined;
   const normalizedCallId = typeof callId === "string" && callId !== "" ? callId : undefined;
-  const entry =
-    normalizedAgentId !== undefined && normalizedCallId !== undefined
-      ? entries.get(normalizedAgentId)
-      : undefined;
-  const cached = normalizedCallId === undefined ? undefined : entry?.cards.get(normalizedCallId);
+  const channel =
+    initial.status === "running" && normalizedAgentId !== undefined && normalizedCallId !== undefined
+      ? getOrCreateCardChannel(normalizedAgentId, normalizedCallId)
+      : null;
+
+  const snapshot = useSyncExternalStore(
+    channel === null ? noopSubscribe : channel.subscribe,
+    channel === null ? getEmptySnapshot : channel.getSnapshot,
+    channel === null ? getEmptySnapshot : channel.getSnapshot,
+  );
+  const cached = snapshot.card;
 
   // Prefer the cached live snapshot whenever the timeline item's own snapshot
   // is still `"running"` (the exact live cross-turn case where Paseo's frozen
@@ -286,5 +463,5 @@ export function useLiveSubagentCard(
     return retain(normalizedAgentId);
   }, [needsLive, normalizedAgentId]);
 
-  return needsLive && entry?.unavailable ? { ...effective, liveUnavailable: true } : effective;
+  return needsLive && snapshot.unavailable ? { ...effective, liveUnavailable: true } : effective;
 }

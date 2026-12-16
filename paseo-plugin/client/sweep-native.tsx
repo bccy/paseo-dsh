@@ -62,8 +62,9 @@ function buildConveyorLayers(peakOpacity: number): ConveyorLayer[] {
   const ringLayers = concentricBeamLayers(peakOpacity);
   const out: ConveyorLayer[] = [];
   const periodFraction = 1 / SWEEP_BEAMS;
-  // 4 repeating periods (beam indices -1, 0, 1, 2 across [-1/3, 1]) so shifting
-  // right by exactly +1/3 of row width wraps pixel-for-pixel seamlessly.
+  // `(SWEEP_BEAMS + 1)` repeating periods (indices -1..SWEEP_BEAMS-1, i.e. 2
+  // periods × 3 concentric rings = 6 slices across [-1, 1]) so shifting right
+  // by exactly one period wraps pixel-for-pixel seamlessly with 75% fewer UIKit subtrees.
   for (let beam = -1; beam < SWEEP_BEAMS; beam += 1) {
     for (let ringIdx = 0; ringIdx < ringLayers.length; ringIdx += 1) {
       const ring = ringLayers[ringIdx]!;
@@ -110,8 +111,8 @@ export function SweepNative({
   );
 
   const showOverlay = effectiveActive && box !== null && width > 0 && sweepX !== null;
-  // Cache all 24 conveyor slice style descriptors per `(width, height, peakOpacity, phase)`
-  // so parent re-renders never allocate fresh style/transform objects for the 6-layer sweep.
+  // Cache all conveyor slice style descriptors per `(width, height, peakOpacity, phase)`
+  // so parent re-renders never allocate fresh style/transform objects for the 6-slice sweep.
   const styledLayers = useMemo(() => {
     if (!showOverlay || sweepX === null || counterX === null) return null;
     const sweepTransform = [{ translateX: sweepX }];
@@ -142,8 +143,8 @@ export function SweepNative({
     });
   }, [showOverlay, conveyorLayers, width, height, sweepX, counterX]);
   const highlightBoxStyle = useMemo(() => [contentStyle, { width, height }], [contentStyle, width, height]);
-  // Build the highlight subtree once per render and share it across all 24
-  // conveyor slices instead of invoking `children(highlightColor)` 24 times.
+  // Build the highlight subtree once per render and share it across all
+  // conveyor slices instead of invoking `children(highlightColor)` per slice.
   const highlightContent = showOverlay ? children(highlightColor) : null;
 
   return (

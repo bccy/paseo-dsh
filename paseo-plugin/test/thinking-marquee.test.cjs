@@ -194,7 +194,7 @@ function createNativeThinkingHarness(translation) {
   const timingLog = [];
   const framesPath = require.resolve("../client/native-frames.ts");
   delete require.cache[framesPath];
-  const frames = require(framesPath);
+  let frames;
 
   class FakeInterpolation {
     constructor(source, config) {
@@ -403,6 +403,7 @@ function createNativeThinkingHarness(translation) {
   }
   Module._load = function load(req, parent, isMain) {
     if (req === "./native-frames") {
+      frames ??= originalLoad.call(this, framesPath, parent, false);
       return {
         ...frames,
         animateNativeValue(value, from, to, duration, easing, finish) {
@@ -772,7 +773,7 @@ test("narrow Latin 4x80pt and 18x30pt chunks adaptively expand past retirement t
   }
 });
 
-test("25-copy SweepNative visual contract, retirement screen continuity, and off-window 0 re-renders", async () => {
+test("7-copy lightweight SweepNative visual contract, retirement screen continuity, and off-window 0 re-renders", async () => {
   const h = createNativeThinkingHarness();
   try {
     let text = Array.from({ length: 6 }, (_, i) => String.fromCharCode(0x4e00 + i).repeat(24)).join("");
@@ -781,9 +782,9 @@ test("25-copy SweepNative visual contract, retirement screen continuity, and off
     h.layoutChunks(() => 300);
     await h.flushMicrotasks();
 
-    // Verify 6 concentric sweep rings x 4 periods + 1 base = 25 copies & 16+14 Hermite strips.
+    // Verify 3 concentric sweep rings x 2 periods + 1 base = 7 copies & 16+14 Hermite strips.
     const rings = concentricBeamLayers(SWEEP_PEAK_OPACITY_DARK).filter((r) => r.alpha > 0.005).length;
-    assert.equal(rings, 6);
+    assert.equal(rings, 3);
     assert.equal(h.findComponents("NativeSmoothMarqueeLine").length, 1 + (SWEEP_BEAMS + 1) * rings);
     const lines = h.findComponents("NativeSmoothMarqueeLine");
     const highlights = lines.filter((line) => line !== h.baseLine());
@@ -840,7 +841,7 @@ test("marquee detaches saturated edge transforms, restores them on resize, and n
       assert.ok(Math.abs(sample(controller.clipX) - (clamp(position / limit) * limit - limit)) < 1e-6);
       assert.equal(sample(controller.leftFadeOpacity), clamp((position - limit) / 36));
       assert.equal(sample(controller.rightFadeOpacity), clamp(position / 28));
-      assert.equal(harness.findComponents("NativeSmoothMarqueeLine").length, 25);
+      assert.equal(harness.findComponents("NativeSmoothMarqueeLine").length, 1 + (SWEEP_BEAMS + 1) * 3);
       assert.equal(harness.findComponents("NativeMarqueeEdgeVeil").length, 1);
     };
     harness.render(makeProps({ text }));

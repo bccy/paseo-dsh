@@ -7,7 +7,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Markdown, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
 import {
   isAntigravityProvider,
@@ -17,6 +17,7 @@ import {
   type AgentArtifactInfo,
   type ArtifactKind,
 } from "../../shared/antigravity/contracts";
+import { useAppActive } from "../app-active";
 import { relative } from "./format";
 import { errorMessage, messages, useAntigravityTranslation } from "./messages";
 import { font, mono, radius, space, tabular, tint, type Colors } from "./theme";
@@ -357,14 +358,32 @@ export function createArtifactsView(client: PluginClientContext) {
     const [agentProvider = "", agentBusy = "0"] = (agentInfo ?? "").split("|");
     const antigravity = isAntigravityProvider(agentProvider);
     const agentRunning = agentBusy === "1";
+    const appActive = useAppActive(antigravity && agentRunning);
     const listRpc = useRpc(listAgentArtifactsRpc);
     const query = useQuery({
       queryKey: ["antigravity-accounts", "artifacts", agentId],
       queryFn: () => listRpc({ agentId }),
       enabled: antigravity,
       staleTime: 2000,
-      refetchInterval: agentRunning ? 8000 : false,
+      refetchInterval: agentRunning && appActive ? 8000 : false,
     });
+    const refetchRef = useRef(query.refetch);
+    refetchRef.current = query.refetch;
+    const wasBackgroundedRef = useRef(false);
+    useEffect(() => {
+      if (!antigravity || !agentRunning) {
+        wasBackgroundedRef.current = false;
+        return;
+      }
+      if (!appActive) {
+        wasBackgroundedRef.current = true;
+        return;
+      }
+      if (wasBackgroundedRef.current) {
+        wasBackgroundedRef.current = false;
+        void refetchRef.current();
+      }
+    }, [antigravity, agentRunning, appActive]);
     const items = query.data?.items ?? [];
     const partial = Boolean(query.data?.partial);
     const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>("all");

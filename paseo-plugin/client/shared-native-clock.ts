@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Animated } from "react-native";
+import { Animated, Easing } from "react-native";
 import { nativeFrameTime, subscribeNativeFrames } from "./native-frames";
 
 export interface NativeClockProfile {
@@ -18,18 +18,35 @@ export interface NativeClockHandle {
   release(): void;
 }
 
+type NativeLoopMode = "unit" | "pulse" | "fallback";
+
 interface ChannelState {
   readonly value: Animated.Value;
   readonly periodMs: number;
   readonly easing: ((progress: number) => number) | undefined;
   readonly startDelayMs: number;
   unsubscribe: (() => void) | null;
+  nativeAnim: Animated.CompositeAnimation | null;
+  nativeStartedAt: number | null;
   startTimer: ReturnType<typeof setTimeout> | null;
   refs: number;
   frozenPhase: number;
 }
 
 const channels = new Map<string, ChannelState>();
+
+function linearEasing(progress: number): number {
+  return progress;
+}
+
+function resolveLinearEasing(): (progress: number) => number {
+  const candidate = (Easing as unknown as { linear?: unknown } | undefined)?.linear;
+  return typeof candidate === "function" ? (candidate as (progress: number) => number) : linearEasing;
+}
+
+function evalPhase(channel: ChannelState, phase: number): number {
+  return channel.easing ? channel.easing(phase) : phase;
+}
 
 function canAnimate(): boolean {
   return (
@@ -39,13 +56,167 @@ function canAnimate(): boolean {
   );
 }
 
-function beginChannel(channel: ChannelState): void {
+function resolveNativeLoopMode(easing: ((progress: number) => number) | undefined): NativeLoopMode {
+  if (typeof Animated?.timing !== "function" || typeof Animated?.loop !== "function") {
+    return "fallback";
+  }
+  if (easing === undefined) return "unit";
+  try {
+    const atStart = easing(0);
+    const atMid = easing(0.5);
+    const atEnd = easing(1);
+    if (Math.abs(atStart) < 1e-4 && Math.abs(atEnd - 1) < 1e-4) {
+      return "unit";
+    }
+    if (
+      typeof Animated.sequence === "function" &&
+      Math.abs(atStart) < 1e-4 &&
+      Math.abs(atMid - 1) < 1e-4 &&
+      Math.abs(atEnd) < 1e-4
+    ) {
+      return "pulse";
+    }
+  } catch {
+    return "fallback";
+  }
+  return "fallback";
+}
+
+function buildUnitLoop(channel: ChannelState): Animated.CompositeAnimation {
+  const effectiveEasing = channel.easing ?? resolveLinearEasing();
+  return Animated.loop(
+    Animated.timing(channel.value, {
+      toValue: 1,
+      duration: channel.periodMs,
+      easing: effectiveEasing,
+      useNativeDriver: true,
+    }),
+  );
+}
+
+function buildPulseLoop(channel: ChannelState): Animated.CompositeAnimation {
+  const easing = channel.easing!;
+  const halfDuration = Math.max(1, Math.round(channel.periodMs / 2));
+  const up = Animated.timing(channel.value, {
+    toValue: 1,
+    duration: halfDuration,
+    easing: (u) => easing(u * 0.5),
+    useNativeDriver: true,
+  });
+  const down = Animated.timing(channel.value, {
+    toValue: 0,
+    duration: Math.max(1, channel.periodMs - halfDuration),
+    easing: (u) => 1 - easing(0.5 + u * 0.5),
+    useNativeDriver: true,
+  });
+  return Animated.loop(Animated.sequence([up, down]));
+}
+
+function startNativeLoopNow(channel: ChannelState, mode: "unit" | "pulse"): void {
+  channel.frozenPhase = 0;
+  channel.value.setValue(evalPhase(channel, 0));
+  channel.nativeStartedAt = nativeFrameTime();
+  const loop = mode === "pulse" ? buildPulseLoop(channel) : buildUnitLoop(channel);
+  channel.nativeAnim = loop;
+  loop.start();
+}
+
+function beginNativeChannel(channel: ChannelState, mode: "unit" | "pulse"): void {
+  const phase = channel.frozenPhase;
+  if (phase <= 0.0001 || phase >= 0.9999) {
+    startNativeLoopNow(channel, mode);
+    return;
+  }
+
+  channel.value.setValue(evalPhase(channel, phase));
+  channel.nativeStartedAt = nativeFrameTime() - phase * channel.periodMs;
+
+  let resumeAnim: Animated.CompositeAnimation;
+  if (mode === "unit") {
+    const remainingMs = Math.max(1, Math.round((1 - phase) * channel.periodMs));
+    let resumeEasing: (u: number) => number;
+    if (channel.easing === undefined) {
+      resumeEasing = resolveLinearEasing();
+    } else {
+      const base = channel.easing;
+      const startVal = base(phase);
+      const span = 1 - startVal;
+      resumeEasing =
+        span > 1e-4
+          ? (u) => Math.max(0, Math.min(1, (base(phase + u * (1 - phase)) - startVal) / span))
+          : resolveLinearEasing();
+    }
+    resumeAnim = Animated.timing(channel.value, {
+      toValue: 1,
+      duration: remainingMs,
+      easing: resumeEasing,
+      useNativeDriver: true,
+    });
+  } else {
+    const base = channel.easing!;
+    const halfDuration = Math.max(1, Math.round(channel.periodMs / 2));
+    if (phase < 0.5) {
+      const upRemainingMs = Math.max(1, Math.round((0.5 - phase) * channel.periodMs));
+      const startVal = base(phase);
+      const span = 1 - startVal;
+      const upEasing =
+        span > 1e-4
+          ? (u: number) => Math.max(0, Math.min(1, (base(phase + u * (0.5 - phase)) - startVal) / span))
+          : resolveLinearEasing();
+      const finishUp = Animated.timing(channel.value, {
+        toValue: 1,
+        duration: upRemainingMs,
+        easing: upEasing,
+        useNativeDriver: true,
+      });
+      const fullDown = Animated.timing(channel.value, {
+        toValue: 0,
+        duration: Math.max(1, channel.periodMs - halfDuration),
+        easing: (u) => 1 - base(0.5 + u * 0.5),
+        useNativeDriver: true,
+      });
+      resumeAnim = Animated.sequence([finishUp, fullDown]);
+    } else {
+      const downRemainingMs = Math.max(1, Math.round((1 - phase) * channel.periodMs));
+      const startVal = base(phase);
+      const downEasing =
+        startVal > 1e-4
+          ? (u: number) => Math.max(0, Math.min(1, 1 - base(phase + u * (1 - phase)) / startVal))
+          : resolveLinearEasing();
+      resumeAnim = Animated.timing(channel.value, {
+        toValue: 0,
+        duration: downRemainingMs,
+        easing: downEasing,
+        useNativeDriver: true,
+      });
+    }
+  }
+
+  channel.nativeAnim = resumeAnim;
+  resumeAnim.start((result) => {
+    if (channel.nativeAnim !== resumeAnim || channel.refs <= 0) return;
+    channel.nativeAnim = null;
+    if (!result?.finished) return;
+    startNativeLoopNow(channel, mode);
+  });
+}
+
+function beginFallbackChannel(channel: ChannelState): void {
   const anchor = nativeFrameTime() - channel.frozenPhase * channel.periodMs;
   channel.unsubscribe = subscribeNativeFrames((now) => {
     const phase = (Math.max(0, now - anchor) % channel.periodMs) / channel.periodMs;
     channel.frozenPhase = phase;
-    channel.value.setValue(channel.easing ? channel.easing(phase) : phase);
+    channel.value.setValue(evalPhase(channel, phase));
   });
+}
+
+function beginChannel(channel: ChannelState): void {
+  const mode = resolveNativeLoopMode(channel.easing);
+  if (mode !== "fallback") {
+    beginNativeChannel(channel, mode);
+    return;
+  }
+  beginFallbackChannel(channel);
 }
 
 function startChannel(channel: ChannelState): void {
@@ -65,6 +236,17 @@ function stopChannel(channel: ChannelState): void {
   if (channel.startTimer !== null) {
     clearTimeout(channel.startTimer);
     channel.startTimer = null;
+  }
+  if (channel.nativeAnim !== null) {
+    const anim = channel.nativeAnim;
+    channel.nativeAnim = null;
+    if (channel.nativeStartedAt !== null) {
+      const elapsed = Math.max(0, nativeFrameTime() - channel.nativeStartedAt);
+      channel.frozenPhase = (elapsed % channel.periodMs) / channel.periodMs;
+      channel.nativeStartedAt = null;
+    }
+    anim.stop();
+    channel.value.setValue(evalPhase(channel, channel.frozenPhase));
   }
   channel.unsubscribe?.();
   channel.unsubscribe = null;
@@ -95,6 +277,8 @@ export function acquireNativeClock(key: string, profile: NativeClockProfile): Na
       easing: profile.easing,
       startDelayMs: Math.max(0, profile.startDelayMs ?? 0),
       unsubscribe: null,
+      nativeAnim: null,
+      nativeStartedAt: null,
       startTimer: null,
       refs: 0,
       frozenPhase: 0,

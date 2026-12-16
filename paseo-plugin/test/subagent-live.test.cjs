@@ -173,3 +173,126 @@ for (const count of [31, 32, 33]) {
     oldest.unmount(); newest.unmount();
   });
 }
+
+test("per-card fine-grained subscriptions isolate updates without global fan-out or JSON.stringify", (context) => {
+  const streams = [];
+  const originalLoad = Module._load;
+  const filename = require.resolve("../client/subagent-live.ts");
+  delete require.cache[filename];
+
+  const react = {
+    useSyncExternalStore(subscribe, getSnapshot) {
+      const slot = currentSlot++;
+      const owner = currentOwner;
+      const prev = currentHooks[slot];
+      if (!prev || prev.subscribe !== subscribe) {
+        prev?.unsub?.();
+        const unsub = subscribe(() => {
+          owner.notified += 1;
+        });
+        currentHooks[slot] = { subscribe, unsub };
+      }
+      return getSnapshot();
+    },
+    useEffect(effect, deps) {
+      const slot = currentSlot++;
+      const prev = currentHooks[slot];
+      if (prev && deps.every((v, i) => v === prev.deps[i])) return;
+      prev?.cleanup?.();
+      currentHooks[slot] = { deps, cleanup: effect() };
+    },
+  };
+
+  let currentHooks = null;
+  let currentSlot = 0;
+  let currentOwner = null;
+
+  Module._load = function (name, ...args) {
+    return name === "react" ? react : originalLoad.call(this, name, ...args);
+  };
+  let live;
+  try {
+    live = require(filename);
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  const stringifySpy = context.mock.method(JSON, "stringify");
+  context.mock.method(console, "error", () => {});
+  const unbind = live.bindSubagentLiveClient({
+    subscribe(_contract, { agentId }, push, options) {
+      const stream = { agentId, push, ...options };
+      streams.push(stream);
+      return { ready: Promise.resolve() };
+    },
+  });
+  context.after(() => {
+    unbind();
+    live.resetSubagentLiveStoreForTests();
+    delete require.cache[filename];
+  });
+
+  function mountCard(agentId, callId, initial) {
+    const owner = { hooks: [], notified: 0 };
+    const render = () => {
+      currentOwner = owner;
+      currentHooks = owner.hooks;
+      currentSlot = 0;
+      return live.useLiveSubagentCard(agentId, callId, initial);
+    };
+    render();
+    return {
+      owner,
+      render,
+      unmount() {
+        for (const h of owner.hooks.splice(0)) {
+          h?.unsub?.();
+          h?.cleanup?.();
+        }
+      },
+    };
+  }
+
+  const cardA = mountCard("agent-1", "call-a", { kind: "subagent", status: "running", role: "a" });
+  const cardB = mountCard("agent-1", "call-b", { kind: "subagent", status: "running", role: "b" });
+  const cardC = mountCard("agent-2", "call-c", { kind: "subagent", status: "running", role: "c" });
+  const settled = mountCard("agent-1", "call-settled", { kind: "subagent", status: "completed", report: "done" });
+
+  const stream1 = streams.find((s) => s.agentId === "agent-1");
+  assert.ok(stream1);
+
+  // Updating call-a must wake ONLY cardA (0 notifications on cardB, cardC, settled) and never call JSON.stringify.
+  stream1.push({
+    cards: {
+      "call-a": { kind: "subagent", status: "running", role: "a", steps: 2, outputTokens: 120 },
+    },
+  });
+  assert.equal(cardA.owner.notified, 1);
+  assert.equal(cardB.owner.notified, 0);
+  assert.equal(cardC.owner.notified, 0);
+  assert.equal(settled.owner.notified, 0);
+  assert.equal(stringifySpy.mock.callCount(), 0);
+  assert.equal(cardA.render().steps, 2);
+
+  // Identical payload push must trigger 0 notifications.
+  stream1.push({
+    cards: {
+      "call-a": { kind: "subagent", status: "running", role: "a", steps: 2, outputTokens: 120 },
+    },
+  });
+  assert.equal(cardA.owner.notified, 1);
+  assert.equal(cardB.owner.notified, 0);
+  assert.equal(cardC.owner.notified, 0);
+
+  // Transport failure on agent-1 wakes only agent-1's running cards, not agent-2 or settled cards.
+  stream1.onClosed({ error: new Error("disconnect") });
+  assert.equal(cardA.owner.notified, 2);
+  assert.equal(cardB.owner.notified, 1);
+  assert.equal(cardC.owner.notified, 0);
+  assert.equal(settled.owner.notified, 0);
+
+  cardA.unmount();
+  cardB.unmount();
+  cardC.unmount();
+  settled.unmount();
+});
