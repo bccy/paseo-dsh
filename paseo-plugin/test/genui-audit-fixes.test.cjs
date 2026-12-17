@@ -3490,3 +3490,65 @@ test("GenUI prompt pruning: compact default strips 5 unused modules (~69% smalle
     handle.dispose();
   }
 });
+
+test("Table resolveTableLayout sizes CJK prose, badges, paths, and short columns without equal-96px crushing", () => {
+  const { resolveTableLayout, visualTextWidth } = require("../shared/genui/logic/table-widths.ts");
+
+  assert.equal(visualTextWidth("abc"), 3);
+  assert.equal(visualTextWidth("中文"), 4);
+  assert.equal(visualTextWidth("Card 内边距 10px"), 16);
+
+  const badge = (label) => ({ kind: "node", type: "Badge", key: `b:${label}`, props: { text: label } });
+  const cols = ["维度", "当前实现与数值", "触发方式", "依据"];
+  const rows = [
+    ["卡片圆角与轻边框", "外卡 10px / 内层 8px / 徽标 6px；surface1 72% 轻洗底 + hairline 细边；上下外边距 6px", badge("全局生效"), "theme.ts:31-41"],
+    ["手机窄屏间距压缩", "Card 内边距 10px（桌面 14px）、子项间距 6px（桌面 10px）；Metric 数值 17px", badge("手机自动"), "theme.ts:143-167"],
+    ["窄屏容器自适应", "Row 内小控件保持横排换行，宽块自动竖排；Grid 折 1 列；宽表默认表格可手动切卡片", badge("手机自动"), "layout.tsx:50-115"],
+    ["提示词精简档位", "promptProfile = compact（精简核心版，约 5.6 KB / -69%），只精简发给模型的指令", badge("控制台可切"), "settings.ts"],
+  ];
+
+  // Mobile narrow viewport (~330px): long prose gets readable ~216px instead of equal 96px,
+  // badge and file path stay single-line, and table overflows cleanly for horizontal scroll.
+  const mobile = resolveTableLayout(cols, rows, 330, { compact: true });
+  assert.equal(mobile.overflow, true);
+  assert.equal(mobile.widths.length, 4);
+  assert.ok(mobile.widths[0] >= 120 && mobile.widths[0] <= 148, `first col expected 120..148, got ${mobile.widths[0]}`);
+  assert.ok(mobile.widths[1] >= 190 && mobile.widths[1] <= 216, `prose col expected 190..216, got ${mobile.widths[1]}`);
+  assert.ok(mobile.widths[2] >= 100, `badge col expected >= 100, got ${mobile.widths[2]}`);
+  assert.ok(mobile.widths[3] >= 130, `path col expected >= 130, got ${mobile.widths[3]}`);
+  assert.equal(mobile.tableWidth, mobile.widths.reduce((a, b) => a + b, 0) + 2);
+
+  // Short 4-column table on mobile fits without unnecessary horizontal overflow.
+  const shortMobile = resolveTableLayout(
+    ["项", "旧", "新", "差"],
+    [["A", "10", "8", "-2"], ["B", "20", "15", "-5"]],
+    330,
+    { compact: true },
+  );
+  assert.equal(shortMobile.overflow, false);
+  assert.equal(shortMobile.tableWidth, 330);
+  assert.equal(shortMobile.widths.reduce((a, b) => a + b, 0), 328);
+
+  // Desktop wide viewport fits the 4-column prose table without overflow and gives prose the widest share.
+  const desktop = resolveTableLayout(cols, rows, 760, { compact: false });
+  assert.equal(desktop.overflow, false);
+  assert.equal(desktop.tableWidth, 760);
+  assert.equal(desktop.widths.reduce((a, b) => a + b, 0), 758);
+  assert.ok(desktop.widths[1] > desktop.widths[0] && desktop.widths[1] > desktop.widths[3]);
+
+  // Pre-layout (boxWidth=0) and empty-columns guards.
+  const preLayout = resolveTableLayout(cols, rows, 0, { compact: true });
+  assert.equal(preLayout.tableWidth, 0);
+  assert.deepEqual(preLayout.widths, []);
+  assert.equal(preLayout.minWidths.length, 4);
+  assert.equal(preLayout.overflow, false);
+
+  const emptyCols = resolveTableLayout([], [], 330, { compact: true });
+  assert.deepEqual(emptyCols.widths, []);
+  assert.equal(emptyCols.overflow, false);
+
+  // Data row alignment in data.tsx uses top alignment (flex-start) rather than center.
+  const dataSrc = fs.readFileSync(path.join(__dirname, "../client/genui/components/data.tsx"), "utf8");
+  assert.ok(dataSrc.includes('flexDirection: "row", alignItems: "flex-start"'));
+  assert.ok(dataSrc.includes("resolveTableLayout(columns, rows, boxWidth, { compact })"));
+});

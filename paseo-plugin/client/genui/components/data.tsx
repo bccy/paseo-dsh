@@ -32,7 +32,7 @@ import { ErrorLine, RenderNode } from "../node-renderer";
 import { InTableContext, NodeKeyContext, propsKey, toneColor, usePersistedState, useUiRuntime } from "../runtime";
 import { GENUI_INNER_RADIUS, GENUI_TABLE_DEFAULT_VIEW, canTableToggleToCards } from "../theme";
 import { hasOwnNumber } from "../../../shared/genui/logic/reply";
-import { COL_MIN, columnWeights, columnWidths } from "../../../shared/genui/logic/table-widths";
+import { COL_MIN, columnWeights, resolveTableLayout } from "../../../shared/genui/logic/table-widths";
 import { useItemFeedback } from "./feedback";
 
 export function Table({ props }: { props: Props }) {
@@ -54,13 +54,22 @@ export function Table({ props }: { props: Props }) {
   );
   const viewMode: "cards" | "table" = canToggleCards ? (savedView ?? GENUI_TABLE_DEFAULT_VIEW) : "table";
   const weights = columnWeights(columns, rows);
-  // Give the table the visible width so cells wrap inside it; scroll only when the minimum widths don't fit.
   const [boxWidth, setBoxWidth] = useState(0);
   const [scrollX, setScrollX] = useState(0);
-  const tableWidth = boxWidth ? Math.max(boxWidth, columns.length * COL_MIN) : 0;
-  const widths = tableWidth ? columnWidths(weights, tableWidth - 2) : null;
-  const overflow = tableWidth > boxWidth + 1;
-  const cellStyle = (i: number) => (widths ? { width: widths[i], paddingHorizontal: 10, paddingVertical: 8 } : { flexGrow: weights[i], flexShrink: 1, flexBasis: 0, minWidth: COL_MIN, paddingHorizontal: 10, paddingVertical: 8 });
+  const tableLayout = resolveTableLayout(columns, rows, boxWidth, { compact });
+  const { tableWidth, overflow } = tableLayout;
+  const widths = tableLayout.widths.length > 0 ? tableLayout.widths : null;
+  const cellStyle = (i: number) =>
+    widths
+      ? { width: widths[i], paddingHorizontal: 10, paddingVertical: 8 }
+      : {
+          flexGrow: weights[i],
+          flexShrink: 1,
+          flexBasis: 0,
+          minWidth: tableLayout.minWidths[i] ?? COL_MIN,
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+        };
 
   const renderCellContent = (cell: unknown, rIdx: number, cIdx: number, emphasis = false) =>
     isNode(cell) ? (
@@ -293,7 +302,7 @@ export function Table({ props }: { props: Props }) {
                         borderTopColor: theme.colors.border,
                       }}
                     >
-                      <View style={{ flexDirection: "row", alignItems: "center" }}>
+                      <View style={{ flexDirection: "row", alignItems: "flex-start" }}>
                         {columns.map((_, cIdx) => (
                           <View
                             key={cIdx}
