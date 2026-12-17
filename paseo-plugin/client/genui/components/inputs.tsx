@@ -397,7 +397,7 @@ export function Radio({ props }: { props: Props }) {
                   />
                 ) : null}
               </View>
-              <View style={{ flex: 1, gap: 2 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                 <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}>
                   {itemText(opt.value)}
                 </Text>
@@ -452,7 +452,7 @@ export function Checklist({ props }: { props: Props }) {
               }}
             >
               <CheckBox checked={checked} />
-              <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>{itemText(opt)}</Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, flex: 1, minWidth: 0 }}>{itemText(opt)}</Text>
             </Pressable>
           );
         })}

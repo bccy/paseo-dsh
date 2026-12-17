@@ -29,7 +29,7 @@ import type {
 import { isAntigravityProvider } from "../../shared/antigravity/contracts";
 import { PROVIDER_ID } from "../../shared/provider";
 import { checkSpec, renderReplyMarkdown, repairRequest, REPAIR_MARKER } from "../../shared/genui/fallback";
-import { buildFullInstructions, GENUI_MARKER } from "../../shared/genui/instructions";
+import { buildGenUiInstructions, GENUI_MARKER, type GenUiPromptOptions } from "../../shared/genui/instructions";
 import { parsePullRequestTarget } from "../../shared/genui/core/project";
 import {
   appendDemoRpc,
@@ -126,19 +126,35 @@ export function shouldSkipGenUiInstructions(prompt: string | undefined): boolean
   return prompt.includes(GENUI_OFF_MARKER) || PASEO_BOTS_PERSONA.test(prompt);
 }
 
+export function settingsToPromptOptions(
+  settings: Partial<GenUiSettingsValues>,
+): GenUiPromptOptions {
+  return {
+    profile: settings.promptProfile ?? GENUI_SETTINGS_DEFAULTS.promptProfile,
+    webLookups: settings.webLookups ?? GENUI_SETTINGS_DEFAULTS.webLookups,
+    extraFolders: parseFolders(settings.extraFolders ?? GENUI_SETTINGS_DEFAULTS.extraFolders),
+    includeMedia: settings.includeMedia ?? GENUI_SETTINGS_DEFAULTS.includeMedia,
+    includeWidgets: settings.includeWidgets ?? GENUI_SETTINGS_DEFAULTS.includeWidgets,
+    includeMultimodalEvidence:
+      settings.includeMultimodalEvidence ?? GENUI_SETTINGS_DEFAULTS.includeMultimodalEvidence,
+    includeHtmlApp: settings.includeHtmlApp ?? GENUI_SETTINGS_DEFAULTS.includeHtmlApp,
+    includeDraft: settings.includeDraft ?? GENUI_SETTINGS_DEFAULTS.includeDraft,
+  };
+}
+
 /**
  * Pure helper that merges GenUI instructions into a session's system prompt
  * idempotently using `GENUI_MARKER`.
  */
 export function appendGenUiInstructionsToPrompt(
   existing: string | undefined,
-  settings: Pick<GenUiSettingsValues, "autoInstructions" | "webLookups" | "extraFolders">,
+  settings: Pick<GenUiSettingsValues, "autoInstructions" | "webLookups" | "extraFolders"> &
+    Partial<GenUiSettingsValues>,
 ): string | undefined {
   if (!settings.autoInstructions) return existing;
   const current = existing ?? "";
   if (current.includes(GENUI_MARKER) || shouldSkipGenUiInstructions(current)) return existing;
-  const extraFolders = parseFolders(settings.extraFolders);
-  return [current, buildFullInstructions(settings.webLookups, extraFolders)]
+  return [current, buildGenUiInstructions(settingsToPromptOptions(settings))]
     .filter((part) => part.length > 0)
     .join("\n\n");
 }
@@ -479,7 +495,9 @@ export function contributeGenUiServer(
       request.metadata?.[GENUI_SKIP_METADATA_KEY] === true ||
       shouldSkipGenUiInstructions(baseSystemPrompt) ||
       existingPrompt.some((part) => shouldSkipGenUiInstructions(part));
-    const alreadyHasPrompt = existingPrompt.some((part) => part.includes(GENUI_MARKER));
+    const alreadyHasPrompt =
+      Boolean(baseSystemPrompt?.includes(GENUI_MARKER)) ||
+      existingPrompt.some((part) => part.includes(GENUI_MARKER));
     const shouldAppendPrompt =
       request.purpose !== "history" &&
       current.autoInstructions &&
@@ -487,7 +505,7 @@ export function contributeGenUiServer(
       !alreadyHasPrompt &&
       !optOutPrompt;
     const appendSystemPrompt = shouldAppendPrompt
-      ? [...existingPrompt, buildFullInstructions(current.webLookups, parseFolders(current.extraFolders))]
+      ? [...existingPrompt, buildGenUiInstructions(settingsToPromptOptions(current))]
       : request.appendSystemPrompt;
 
     const existingTools = Array.isArray(request.tools) ? request.tools : [];
@@ -671,7 +689,7 @@ export function contributeGenUiServer(
     options.onContext?.(ctx);
     const current = await readSettingsValues();
     return {
-      instructions: buildFullInstructions(current.webLookups, parseFolders(current.extraFolders)),
+      instructions: buildGenUiInstructions(settingsToPromptOptions(current)),
     };
   });
 

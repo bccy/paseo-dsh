@@ -509,13 +509,19 @@ test("P2-2: applyAgentCreate tags opt-out metadata, injects non-DSH/non-AGY prov
     undefined,
   );
 
-  // 4. genui.instructions RPC reflects live webLookups and extraFolders settings.
+  // 4. genui.instructions RPC reflects live webLookups, extraFolders, and promptProfile settings.
   fake.setSettings({ webLookups: false, extraFolders: "/data/reports" });
   const rpcInstr = await fake.handlers.get("genui.instructions")({}, { paseo: {} });
   assert.ok(rpcInstr.instructions.includes(GENUI_MARKER));
   assert.ok(rpcInstr.instructions.includes("/data/reports"));
-  assert.equal(rpcInstr.instructions.includes("Map(places, route?)"), true); // reference still lists component
-  assert.equal(rpcInstr.instructions.includes("ImageSearch(query"), true);
+  assert.equal(rpcInstr.instructions.includes("Map(places, route?)"), false); // compact default omits Media
+  assert.equal(rpcInstr.instructions.includes("ImageSearch(query"), false);
+
+  fake.setSettings({ promptProfile: "full", webLookups: false, extraFolders: "/data/reports" });
+  const rpcFullInstr = await fake.handlers.get("genui.instructions")({}, { paseo: {} });
+  assert.ok(rpcFullInstr.instructions.includes("/data/reports"));
+  assert.equal(rpcFullInstr.instructions.includes("Map(places, route?)"), true);
+  assert.equal(rpcFullInstr.instructions.includes("ImageSearch(query"), true);
 });
 
 test("P1-2: loaders cache isolates by blockKey, enforces 16 MiB LRU budget, and ignores stale async responses", async () => {
@@ -3382,4 +3388,105 @@ test("P2-10: contributeGenUiServer with registerLifecycleHooks=true also registe
   assert.ok(hookNames.includes("agent.turn.before"), `expected agent.turn.before in ${hookNames.join(",")}`);
   assert.ok(hookNames.includes("agent.turn.after"));
   assert.ok(hookNames.includes("agent.permission.before"));
+});
+
+test("GenUI prompt pruning: compact default strips 5 unused modules (~69% smaller), toggles re-enable each, legacy settings parse cleanly, and applySessionOpen deduplicates against base systemPrompt", async () => {
+  const {
+    buildFullInstructions,
+    buildGenUiInstructions,
+    estimateGenUiPromptStats,
+  } = require("../shared/genui/instructions.ts");
+  const { GENUI_SETTINGS_DEFAULTS, genuiSettings } = require("../shared/genui/settings.ts");
+
+  // 1. Legacy persisted object missing new keys parses to compact + 5 modules disabled
+  const parsedLegacy = genuiSettings.schema.parse({
+    autoInstructions: true,
+    autoRepair: true,
+    webLookups: true,
+    extraFolders: "",
+  });
+  assert.equal(parsedLegacy.promptProfile, "compact");
+  assert.equal(parsedLegacy.includeMedia, false);
+  assert.equal(parsedLegacy.includeWidgets, false);
+  assert.equal(parsedLegacy.includeMultimodalEvidence, false);
+  assert.equal(parsedLegacy.includeHtmlApp, false);
+  assert.equal(parsedLegacy.includeDraft, false);
+  assert.equal(GENUI_SETTINGS_DEFAULTS.promptProfile, "compact");
+
+  // 2. Default compact instructions omit all 5 dropped modules while retaining core & Acceptance
+  const compact = buildGenUiInstructions();
+  const compactStats = estimateGenUiPromptStats();
+  assert.ok(compact.includes(GENUI_MARKER));
+  assert.ok(compactStats.chars < 6500, `compact should stay compact, got ${compactStats.chars}`);
+  assert.ok(compactStats.savedPercent >= 65, `expected >=65% savings, got ${compactStats.savedPercent}%`);
+  for (const dropped of [
+    "Map(",
+    "ImageSearch(",
+    "Gallery(",
+    "Hotspots(",
+    "Timer(",
+    "Quiz(",
+    "Flashcards(",
+    "Walkthrough(",
+    "Transcript(",
+    "Compare(",
+    "Provenance(",
+    "Draft(",
+    "```app",
+  ]) {
+    assert.equal(compact.includes(dropped), false, `compact default must exclude ${dropped}`);
+  }
+  for (const kept of ["Card(", "Table(", "Findings(", "Changes(", "Acceptance(", "Decision(", "Plan(", "Diagram("]) {
+    assert.equal(compact.includes(kept), true, `compact default must keep ${kept}`);
+  }
+
+  // 3. Each module toggle restores its components cleanly
+  assert.ok(buildGenUiInstructions({ includeMedia: true }).includes("Map("));
+  assert.ok(buildGenUiInstructions({ includeWidgets: true }).includes("Timer("));
+  assert.ok(buildGenUiInstructions({ includeMultimodalEvidence: true }).includes("Transcript("));
+  assert.ok(buildGenUiInstructions({ includeHtmlApp: true }).includes("```app"));
+  assert.ok(buildGenUiInstructions({ includeDraft: true }).includes("Draft("));
+
+  // 4. Minimal and full presets behave as expected
+  const minimalStats = estimateGenUiPromptStats({ profile: "minimal" });
+  assert.ok(minimalStats.chars < 2600 && minimalStats.savedPercent >= 85);
+  assert.equal(buildGenUiInstructions({ profile: "full", webLookups: true }), buildFullInstructions(true));
+
+  // 5. applySessionOpen checks base systemPrompt for GENUI_MARKER to prevent duplicate injection
+  const fake = createFakeServer({
+    promptProfile: "compact",
+    includeMedia: false,
+    includeWidgets: false,
+    includeMultimodalEvidence: false,
+    includeHtmlApp: false,
+    includeDraft: false,
+  });
+  const handle = contributeGenUiServer(fake.server);
+  try {
+    const openedOnce = await handle.applySessionOpen({
+      agentId: "ag-dedup-1",
+      purpose: "turn",
+      capabilities: { appendSystemPrompt: true, tools: true },
+      systemPrompt: `base\n\n${GENUI_MARKER}\nalready here`,
+      appendSystemPrompt: [],
+      tools: [],
+      env: {},
+    });
+    assert.equal(openedOnce.appendSystemPrompt?.length ?? 0, 0, "must not duplicate GenUI prompt when base systemPrompt already carries GENUI_MARKER");
+
+    const openedFresh = await handle.applySessionOpen({
+      agentId: "ag-dedup-2",
+      purpose: "turn",
+      capabilities: { appendSystemPrompt: true, tools: true },
+      systemPrompt: "plain base prompt",
+      appendSystemPrompt: [],
+      tools: [],
+      env: {},
+    });
+    assert.equal(openedFresh.appendSystemPrompt?.length, 1);
+    assert.ok(openedFresh.appendSystemPrompt[0].includes("# Inline UI (Compact)"));
+    assert.equal(openedFresh.appendSystemPrompt[0].includes("Map("), false);
+  } finally {
+    handle.dispose();
+  }
 });

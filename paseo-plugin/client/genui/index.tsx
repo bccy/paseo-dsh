@@ -20,7 +20,7 @@
  */
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import React from "react";
-import { buildFullInstructions } from "../../shared/genui/instructions";
+import { buildGenUiInstructions } from "../../shared/genui/instructions";
 import {
   appendDemoRpc,
   genuiBlockDataSchema,
@@ -137,7 +137,7 @@ export function contributeGenUiClient(
             const response = await rpc(genuiInstructionsRpc, {});
             instructions = response.instructions;
           } catch {
-            instructions = buildFullInstructions(false);
+            instructions = buildGenUiInstructions({ profile: "compact", webLookups: false });
           }
           const prompt = args.trim()
             ? `${instructions}\n\n${args.trim()}`

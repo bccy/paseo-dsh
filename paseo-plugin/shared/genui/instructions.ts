@@ -6,6 +6,7 @@ import {
   type ComponentGroup,
   type ComponentName,
 } from "./core/catalog";
+import type { GenUiPromptProfile } from "./settings";
 
 function componentLines(groups: readonly ComponentGroup[]): string {
   const lines = new Map<ComponentGroup, string[]>(groups.map((group) => [group, []]));
@@ -133,6 +134,164 @@ export const AGENT_INSTRUCTIONS_WEB_OFF = AGENT_INSTRUCTIONS.replace(MAP_EXAMPLE
 
 export const GENUI_MARKER = "[paseo-plugin-genui]";
 
+export interface GenUiPromptOptions {
+  readonly profile?: GenUiPromptProfile;
+  readonly webLookups?: boolean;
+  readonly extraFolders?: readonly string[];
+  readonly includeMedia?: boolean;
+  readonly includeWidgets?: boolean;
+  readonly includeMultimodalEvidence?: boolean;
+  readonly includeHtmlApp?: boolean;
+  readonly includeDraft?: boolean;
+}
+
+const COMPACT_GROUPS: readonly ComponentGroup[] = [
+  "Layout",
+  "Content",
+  "Data",
+  "Inputs",
+  "Project",
+  "Dev",
+  "Manage",
+  "Evidence",
+  "Widgets",
+  "Media",
+];
+
+const MINIMAL_COMPONENTS: readonly ComponentName[] = [
+  "Card",
+  "Row",
+  "Stack",
+  "Tabs",
+  "Details",
+  "Text",
+  "Callout",
+  "Metric",
+  "Badge",
+  "KeyValue",
+  "List",
+  "File",
+  "Image",
+  "Table",
+  "Steps",
+  "Code",
+  "Snippet",
+  "Diff",
+  "Diagram",
+  "Chart",
+  "Button",
+  "Choice",
+  "Radio",
+  "Checklist",
+  "Toggle",
+  "Input",
+  "TextArea",
+  "Form",
+  "Logs",
+  "StackTrace",
+  "Findings",
+  "Tests",
+  "Changes",
+  "Commits",
+  "PullRequest",
+  "Threads",
+  "Plan",
+  "Decision",
+  "Acceptance",
+];
+
+const MULTIMODAL_EVIDENCE_COMPONENTS: ReadonlySet<ComponentName> = new Set([
+  "Compare",
+  "Transcript",
+  "Provenance",
+]);
+
+function compactComponentLines(options: Required<Pick<
+  GenUiPromptOptions,
+  "includeMedia" | "includeWidgets" | "includeMultimodalEvidence" | "includeDraft"
+>>): string {
+  const excluded = new Set<ComponentName>();
+  if (!options.includeDraft) excluded.add("Draft");
+  if (!options.includeMultimodalEvidence) {
+    for (const name of MULTIMODAL_EVIDENCE_COMPONENTS) excluded.add(name);
+  }
+  const lines: string[] = [];
+  for (const group of COMPACT_GROUPS) {
+    if (group === "Media" && !options.includeMedia) continue;
+    if (group === "Widgets" && !options.includeWidgets) continue;
+    const entries: string[] = [];
+    for (const name of Object.keys(COMPONENTS) as ComponentName[]) {
+      if (COMPONENTS[name].group !== group || excluded.has(name)) continue;
+      entries.push(callSignature(name, COMPONENTS[name]));
+    }
+    if (entries.length > 0) lines.push(`${group}: ${entries.join(" · ")}`);
+  }
+  return lines.join("\n");
+}
+
+function buildCompactInstructions(options: {
+  readonly webLookups: boolean;
+  readonly extraFolders: readonly string[];
+  readonly includeMedia: boolean;
+  readonly includeWidgets: boolean;
+  readonly includeMultimodalEvidence: boolean;
+  readonly includeHtmlApp: boolean;
+  readonly includeDraft: boolean;
+}): string {
+  const blockKinds = options.includeHtmlApp ? "```ui and ```app" : "```ui";
+  const parts: string[] = [
+    GENUI_MARKER,
+    `# Inline UI (Compact)
+This chat renders ${blockKinds} blocks as live UI. Use them only in replies to the user (never in files, commits, PR text, or tool input). Open with one plain answer sentence; never restate what the UI shows.
+Syntax: one statement per line. \`$x = 8\` is bound state; \`name = expr\` names a value; \`f = (a, b) => expr\` defines a helper; bare expressions render. Supports JS expressions (\`? :\`, \`??\`, \`?.\`, \`...spread\`, template strings, list/string methods, \`Math.*\`, \`Object.keys/entries\`, \`round(x,d)\`, \`fmt(x,d)\`, \`sum\`, \`Load(path)\`). No \`if\`/\`for\`/reassignment. Named args go last (\`Slider($n, 0, 10, label: "N")\`). \`tone\`: \`neutral|good|warn|bad|info\`.
+Actions: ${actionList}. Use \`Queue\` for independent choices and \`Send\` to submit; \`Plan\`, \`Decision\`, \`Findings\`, and \`Form\` include their own submit controls.
+Data: \`Load("path")\` reads JSON/CSV/TSV/JSONL/text from workspace, \`$BB_THREAD_STORAGE\`, or \`/tmp\` (\`Snippet\` and \`Image\` use the same roots); never retype large command output.${options.extraFolders.length > 0 ? ` Extra readable roots: ${options.extraFolders.join(", ")}.` : ""}${options.includeHtmlApp ? "\nCustom visuals/simulations: write ```app as a self-contained sandboxed HTML page using CSS vars --foreground --muted-foreground --border --primary --card (no network)." : ""}`,
+    `# Components
+${compactComponentLines(options)}
+Icons: check x plus minus edit copy trash-2 download external-link play pause search settings git-branch git-pull-request bug code terminal file-text folder clock alert-triangle info layers.`,
+    `# Usage & Code Work
+Use \`\`\`ui instead of markdown tables, option comparisons, pasted logs/JSON/diffs, plans, or multi-question lists (use one \`Form\`).
+Mappings: tests→\`Tests\`; build/cmd log→\`Logs(Load(...), cmd, exit)\`; stack→\`StackTrace\`; review/lint/tsc→\`Findings([{severity,title,file?,line?,detail?,fix?,status?}])\`; coverage→\`Coverage\`; outdated/audit→\`Dependencies\`; CI→\`Pipeline\`; perf→\`Benchmark\`/\`Waterfall\`/\`Treemap\`; API JSON→\`Json(Load(...))\`; git→\`Changes()\`/\`Changes(sha)\`/\`Commits()\`/\`PullRequest()\`/\`Threads()\`/\`Environments()\`; plan/choice/effort/verdict→\`Plan\`/\`Decision\`/\`Estimate\`/\`Status\`/\`Roadmap\`/\`Acceptance\`; flows→\`Diagram\`+\`Steps\`+\`Snippet\`.${options.includeDraft ? " Text awaiting approval→`Draft(markdown, title)`." : ""}${options.includeMedia ? (options.webLookups ? " Places/routes→`Map`; web photos→`ImageSearch`/`Gallery`; callouts on an image→`Hotspots`." : ` ${WEB_LOOKUPS_OFF}`) : (!options.webLookups ? " Web lookups are off: https images won't load; use workspace files." : "")}
+Autonomy first: never turn obvious autonomous work (waiting on CI, polling checks, continuing the next step) into Send/Queue confirmation buttons. Reserve Send, Queue, and Form for genuine user decisions; on passive status views prefer OpenUrl, Copy, or no buttons.
+Avoid redundant Card nesting: standalone bordered components (Table, Findings, Plan, Decision, Json, Calendar, Pipeline, Changes, Estimate) render cleanly on their own; only wrap in Card(title, [...]) when grouping multiple related elements.
+If a \`\`\`ui block has errors, you get one auto-repair follow-up; optional \`render_ui\` validates before display.
+Examples:
+\`\`\`ui
+$seats = 10
+$plan = "Pro"
+price = $plan == "Pro" ? 29 : 12
+Card("Estimate", [Row([Choice($plan, ["Basic", "Pro"]), Slider($seats, 1, 50, label: "Seats")]), Metric("Total", "$" + fmt(price * $seats)), Button("Go with " + $plan, Send("Go with " + $plan), variant: "primary")])
+\`\`\`
+\`\`\`ui
+Findings([{severity: "high", title: "Retry drops payload", file: "src/queue.ts", line: 88, detail: "requeue() passes only id", fix: "Pass payload too"}], title: "Review")
+\`\`\`
+\`\`\`ui
+Card("Auth flow", [Diagram("flowchart LR\\n  B[Client] --> A[Handler] --> S[Session]"), Steps([{title: "Validate", detail: "auth.ts:14"}, {title: "Issue cookie", detail: "session.ts:8"}])])
+\`\`\``,
+  ];
+  return parts.join("\n\n");
+}
+
+function buildMinimalInstructions(options: {
+  readonly webLookups: boolean;
+  readonly extraFolders: readonly string[];
+}): string {
+  const sigs = MINIMAL_COMPONENTS.map((name) => callSignature(name, COMPONENTS[name])).join(" · ");
+  return [
+    GENUI_MARKER,
+    `# Inline UI (Minimal)
+Reply with one plain answer sentence followed by a \`\`\`ui block instead of markdown tables, pasted logs, option comparisons, or multi-question lists. Never use \`\`\`ui in files, commits, or tool input.
+Syntax: one statement per line; \`$x = val\` bound state; \`name = expr\` var; bare expr renders; named args go last; \`tone\`: \`neutral|good|warn|bad|info\`. \`Load("path")\` reads JSON/CSV/text from workspace, \`$BB_THREAD_STORAGE\`, or \`/tmp\`.${options.extraFolders.length > 0 ? ` Extra roots: ${options.extraFolders.join(", ")}.` : ""}${options.webLookups ? "" : " Web lookups are off (local files only)."}
+Actions: ${actionList}.
+Core components: ${sigs}
+Rules: Autonomy first (no confirmation buttons for autonomous steps; reserve Send/Queue/Form for real user decisions). Avoid redundant Card nesting (Table, Findings, Plan, Decision, Changes render standalone; wrap in Card only when grouping multiple items).
+Example:
+\`\`\`ui
+Card("Status", [Row([Metric("Tests", "42/42", tone: "good"), Metric("Errors", "0", tone: "good")]), Changes()])
+\`\`\``,
+  ].join("\n\n");
+}
+
 export function buildFullInstructions(webLookups: boolean, extraFolders: readonly string[] = []): string {
   return [
     GENUI_MARKER,
@@ -142,4 +301,42 @@ export function buildFullInstructions(webLookups: boolean, extraFolders: readonl
     CODE_WORK_INSTRUCTIONS,
     webLookups ? AGENT_INSTRUCTIONS : AGENT_INSTRUCTIONS_WEB_OFF,
   ].join("\n\n");
+}
+
+export function buildGenUiInstructions(options: GenUiPromptOptions = {}): string {
+  const profile: GenUiPromptProfile = options.profile ?? "compact";
+  const webLookups = options.webLookups ?? true;
+  const extraFolders = options.extraFolders ?? [];
+  if (profile === "full") {
+    return buildFullInstructions(webLookups, extraFolders);
+  }
+  if (profile === "minimal") {
+    return buildMinimalInstructions({ webLookups, extraFolders });
+  }
+  return buildCompactInstructions({
+    webLookups,
+    extraFolders,
+    includeMedia: options.includeMedia ?? false,
+    includeWidgets: options.includeWidgets ?? false,
+    includeMultimodalEvidence: options.includeMultimodalEvidence ?? false,
+    includeHtmlApp: options.includeHtmlApp ?? false,
+    includeDraft: options.includeDraft ?? false,
+  });
+}
+
+export interface GenUiPromptStats {
+  readonly chars: number;
+  readonly approxTokens: number;
+  readonly fullChars: number;
+  readonly savedPercent: number;
+}
+
+export function estimateGenUiPromptStats(options: GenUiPromptOptions = {}): GenUiPromptStats {
+  const rendered = buildGenUiInstructions(options);
+  const full = buildFullInstructions(options.webLookups ?? true, options.extraFolders ?? []);
+  const chars = rendered.length;
+  const fullChars = full.length;
+  const approxTokens = Math.max(1, Math.round(chars / 3.8));
+  const savedPercent = fullChars > 0 ? Math.max(0, Math.round(((fullChars - chars) / fullChars) * 100)) : 0;
+  return { chars, approxTokens, fullChars, savedPercent };
 }
