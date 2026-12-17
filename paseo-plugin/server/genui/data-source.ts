@@ -1,4 +1,4 @@
-import { constants, existsSync, readFileSync, readdirSync } from "node:fs";
+import { constants, existsSync, readFileSync } from "node:fs";
 import { mkdir, open, readdir, readFile, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -338,48 +338,25 @@ function resolvePluginRoot(): string {
   try {
     const raw = readFileSync(path.join(paseoHome, "config.json"), "utf8");
     const cfg = JSON.parse(raw) as { plugins?: Record<string, { path?: string }> };
-    for (const entry of Object.values(cfg.plugins ?? {})) {
-      if (typeof entry?.path === "string" && hasGallery(entry.path)) {
-        cachedPluginRoot = entry.path;
-        pluginRootResolved = true;
-        return entry.path;
-      }
+    const ownEntry = cfg.plugins?.["dsh-paseo"];
+    if (typeof ownEntry?.path === "string" && hasGallery(ownEntry.path)) {
+      cachedPluginRoot = ownEntry.path;
+      pluginRootResolved = true;
+      return ownEntry.path;
     }
   } catch {
     // Ignore config read failure
   }
 
-  try {
-    const pluginsDir = path.join(paseoHome, "plugins");
-    for (const idDir of readdirSync(pluginsDir)) {
-      const idPath = path.join(pluginsDir, idDir);
-      for (const revDir of readdirSync(idPath)) {
-        const checkout = path.join(idPath, revDir, "checkout");
-        if (hasGallery(checkout)) {
-          cachedPluginRoot = checkout;
-          pluginRootResolved = true;
-          return checkout;
-        }
-        const nm = path.join(idPath, revDir, "node_modules");
-        if (existsSync(nm)) {
-          for (const pkg of readdirSync(nm)) {
-            const pkgPath = path.join(nm, pkg);
-            if (hasGallery(pkgPath)) {
-              cachedPluginRoot = pkgPath;
-              pluginRootResolved = true;
-              return pkgPath;
-            }
-          }
-        }
-      }
-    }
-  } catch {
-    // Ignore scan failure
-  }
-
   pluginRootResolved = true;
   cachedPluginRoot = null;
   return process.cwd();
+}
+
+/** Test-only reset for `resolvePluginRoot()` memoization. */
+export function resetPluginRootCacheForTests(): void {
+  cachedPluginRoot = null;
+  pluginRootResolved = false;
 }
 
 export function packagePath(...parts: string[]): string {

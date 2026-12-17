@@ -624,25 +624,6 @@ export function GenUiConsoleTab({
                 </Pressable>
               </View>
             </View>
-          ) : filesLoaded && files.length === 0 ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
-                borderRadius: 8,
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-              }}
-            >
-              <Icon name="Info" size={14} color={theme.colors.foregroundMuted} />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, flex: 1, lineHeight: 17 }}>
-                {copy.noOfflineExamplesNote}
-              </Text>
-            </View>
           ) : null}
 
           {visibleComponents.length === 0 ? (
@@ -729,9 +710,10 @@ function GalleryComponentSection({
 }) {
   const copy = useMemo(() => getGenUiConsoleCopy(locale), [locale]);
   const meta = useMemo(() => componentDisplayMeta(name, locale), [name, locale]);
+  const useBuiltinPrimary = locale === "zh-CN" || files.length === 0;
   const [expandedAll, setExpandedAll] = useState(false);
-  const [inlinePreviewOpen, setInlinePreviewOpen] = useState(focused);
-  const shownFiles = expandedAll ? files : files.slice(0, 1);
+  const [inlinePreviewOpen, setInlinePreviewOpen] = useState(true);
+  const shownFiles = useBuiltinPrimary ? [] : expandedAll ? files : files.slice(0, 1);
   const groupText = galleryGroupLabel(COMPONENTS[name].group, locale);
 
   useEffect(() => {
@@ -739,8 +721,8 @@ function GalleryComponentSection({
   }, [focused]);
 
   const builtinDemo = useMemo(
-    () => (files.length === 0 && inlinePreviewOpen ? buildComponentStarterSpec(name, locale) : null),
-    [files.length, inlinePreviewOpen, name, locale],
+    () => (useBuiltinPrimary && inlinePreviewOpen ? buildComponentStarterSpec(name, locale) : null),
+    [useBuiltinPrimary, inlinePreviewOpen, name, locale],
   );
 
   return (
@@ -771,14 +753,14 @@ function GalleryComponentSection({
           </View>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          {files.length > 1 ? (
+          {!useBuiltinPrimary && files.length > 1 ? (
             <Pressable onPress={() => setExpandedAll((e) => !e)}>
               <Text style={{ color: theme.colors.accent, fontSize: 12 }}>
                 {expandedAll ? copy.showPrimaryExample : copy.showAllExamples(files.length)}
               </Text>
             </Pressable>
           ) : null}
-          {files.length === 0 ? (
+          {useBuiltinPrimary ? (
             <Pressable
               onPress={() => setInlinePreviewOpen((open) => !open)}
               style={{

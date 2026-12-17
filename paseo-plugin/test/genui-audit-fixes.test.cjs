@@ -2874,3 +2874,30 @@ test("zh-CN gallery completeness: CalendarHeatmap, Entity, ImageSearch, Json, Bo
 
   for (const p of paths) delete require.cache[p];
 });
+
+test("gallery isolation: listGallery never scans other disabled plugins under PASEO_HOME/plugins", async () => {
+  const { listGallery, resetPluginRootCacheForTests } = require("../server/genui/data-source.ts");
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-genui-iso-"));
+  const foreignGallery = path.join(tmpHome, "plugins", "genui", "rev-1", "checkout", "gallery");
+  fs.mkdirSync(foreignGallery, { recursive: true });
+  fs.writeFileSync(path.join(foreignGallery, "Card.ui"), 'Card("English foreign card", [])', "utf8");
+  fs.writeFileSync(path.join(foreignGallery, "Row.ui"), 'Card("This week", [])', "utf8");
+  fs.writeFileSync(
+    path.join(tmpHome, "config.json"),
+    JSON.stringify({ plugins: { genui: { path: path.join(tmpHome, "plugins", "genui", "rev-1", "checkout") } } }),
+    "utf8",
+  );
+
+  const prevHome = process.env.PASEO_HOME;
+  try {
+    process.env.PASEO_HOME = tmpHome;
+    resetPluginRootCacheForTests();
+    const names = await listGallery();
+    assert.deepEqual(names, [], "must not pull English .ui specs from foreign disabled genui plugin directory");
+  } finally {
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+    resetPluginRootCacheForTests();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
