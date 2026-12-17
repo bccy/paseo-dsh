@@ -4,6 +4,7 @@ import { foundImageSchema, pickImage, searchUrl, type FoundImage } from "./commo
 import { geocodeUrl, locatedSchema, pickLocation, type Located } from "./geocode";
 import { declaresImage, imageSize, sniffImage } from "./image";
 import { safeGet, type Fetched, type GetOptions } from "./net";
+import { resolveLocale } from "../../locale";
 
 export const MAX_REMOTE_IMAGE_BYTES = 5 * 1024 * 1024;
 const CACHE_BYTES = 64 * 1024 * 1024;
@@ -22,11 +23,16 @@ export type WebImage =
 export type WebSearch = { readonly ok: true; readonly image: FoundImage } | WebFailure;
 export type WebPlace = ({ readonly ok: true } & Located) | WebFailure;
 
-const OFF: WebFailure = {
-  ok: false,
-  off: true,
-  error: "Web lookups are off in the Generative UI plugin settings",
-};
+function webOffFailure(): WebFailure {
+  return {
+    ok: false,
+    off: true,
+    error:
+      resolveLocale() === "zh-CN"
+        ? "已在 GenUI 偏好设置中关闭联网查询"
+        : "Web lookups are off in the Generative UI plugin settings",
+  };
+}
 
 function limiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
   let active = 0;
@@ -119,12 +125,13 @@ export function createWebLookups(isEnabled: () => Promise<boolean>, isOnSync: ()
   };
 
   async function image(input: string): Promise<WebImage> {
-    if (!(await isEnabled())) return OFF;
+    if (!(await isEnabled())) return webOffFailure();
+    const isZh = resolveLocale() === "zh-CN";
     let url: string;
     try {
       url = new URL(input).href;
     } catch {
-      return { ok: false, error: "not a valid URL" };
+      return { ok: false, error: isZh ? "链接格式无效" : "not a valid URL" };
     }
     const key = `img:${url}`;
     return once(key, async (): Promise<WebImage> => {
@@ -141,7 +148,12 @@ export function createWebLookups(isEnabled: () => Promise<boolean>, isOnSync: ()
       }
       const mime = sniffImage(fetched.body);
       if (mime === null || !declaresImage(fetched.headers["content-type"])) {
-        return { ok: false, error: "the link is not a png, jpeg, gif, webp, avif or svg image" };
+        return {
+          ok: false,
+          error: isZh
+            ? "该链接不是受支持的图片格式（PNG/JPEG/GIF/WebP/AVIF/SVG）"
+            : "the link is not a png, jpeg, gif, webp, avif or svg image",
+        };
       }
       store(() => cache.put(key, fetched.body, JSON.stringify({ mime }), IMAGE_TTL_MS));
       return loadedImage(mime, fetched.body);
@@ -149,11 +161,15 @@ export function createWebLookups(isEnabled: () => Promise<boolean>, isOnSync: ()
   }
 
   async function search(query: string): Promise<WebSearch> {
-    if (!(await isEnabled())) return OFF;
+    if (!(await isEnabled())) return webOffFailure();
+    const isZh = resolveLocale() === "zh-CN";
     const normalized = normalize(query);
-    if (normalized === "") return { ok: false, error: "the search is empty" };
+    if (normalized === "") return { ok: false, error: isZh ? "搜索关键词为空" : "the search is empty" };
     const key = `search:${normalized}`;
-    const notFound: WebFailure = { ok: false, error: `no photo found for “${query.trim()}”` };
+    const notFound: WebFailure = {
+      ok: false,
+      error: isZh ? `未找到与「${query.trim()}」匹配的图片` : `no photo found for “${query.trim()}”`,
+    };
     return once(key, async (): Promise<WebSearch> => {
       const hit = cached(key);
       const parsed = hit === null ? null : foundImageSchema.nullable().safeParse(metaOf(hit).image);
@@ -177,12 +193,16 @@ export function createWebLookups(isEnabled: () => Promise<boolean>, isOnSync: ()
   }
 
   async function geocode(name: string, near: Located | null): Promise<WebPlace> {
-    if (!(await isEnabled())) return OFF;
+    if (!(await isEnabled())) return webOffFailure();
+    const isZh = resolveLocale() === "zh-CN";
     const normalized = normalize(name);
-    if (normalized === "") return { ok: false, error: "the place has no name" };
+    if (normalized === "") return { ok: false, error: isZh ? "地点名称为空" : "the place has no name" };
     const bias = near === null ? "" : `${near.lat.toFixed(1)},${near.lng.toFixed(1)}`;
     const key = `geo:${normalized}|${bias}`;
-    const notFound: WebFailure = { ok: false, error: `couldn't find “${name.trim()}” on the map` };
+    const notFound: WebFailure = {
+      ok: false,
+      error: isZh ? `在地图上未找到「${name.trim()}」` : `couldn't find “${name.trim()}” on the map`,
+    };
     return once(key, async (): Promise<WebPlace> => {
       const hit = cached(key);
       const parsed = hit === null ? null : locatedSchema.nullable().safeParse(metaOf(hit).place);
@@ -210,10 +230,11 @@ export function createWebLookups(isEnabled: () => Promise<boolean>, isOnSync: ()
   }
 
   async function tile(z: number, x: number, y: number): Promise<WebImage> {
-    if (!(await isEnabled())) return OFF;
+    if (!(await isEnabled())) return webOffFailure();
+    const isZh = resolveLocale() === "zh-CN";
     const span = 2 ** z;
     if (![z, x, y].every(Number.isInteger) || z < 0 || z > MAX_TILE_ZOOM || x < 0 || y < 0 || x >= span || y >= span) {
-      return { ok: false, error: "no such tile" };
+      return { ok: false, error: isZh ? "无效的地图瓦片坐标" : "no such tile" };
     }
     const key = `tile:${z}/${x}/${y}`;
     return once(key, async (): Promise<WebImage> => {

@@ -33,6 +33,7 @@ import {
   type ThreadsResult,
 } from "../../shared/genui/core/project";
 import { lastMessage } from "../../shared/genui/core/thread-activity";
+import { resolveLocale } from "../locale";
 import { resolveAgentCwd } from "./data-source";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -192,9 +193,10 @@ function demoChanges(target: ChangesTarget, filter: readonly string[] | null): C
       truncated: false,
     },
   ];
+  const isZh = resolveLocale() === "zh-CN";
   const scope: ChangesScope =
     target.kind === "commit"
-      ? { kind: "commit", sha: target.sha, subject: "Honour Retry-After on 429" }
+      ? { kind: "commit", sha: target.sha, subject: isZh ? "适配 429 响应的 Retry-After 退避策略" : "Honour Retry-After on 429" }
       : target.kind === "uncommitted"
         ? { kind: "uncommitted", branch: "feat/retry-after", unborn: false }
         : { kind: "branch", branch: "feat/retry-after", head: "a4f91c2", base: "main", onBase: false };
@@ -213,6 +215,7 @@ function demoChanges(target: ChangesTarget, filter: readonly string[] | null): C
 }
 
 function demoCommits(): CommitsResult {
+  const isZh = resolveLocale() === "zh-CN";
   const now = Math.floor(Date.now() / 1000);
   return {
     ok: true,
@@ -227,22 +230,22 @@ function demoCommits(): CommitsResult {
       {
         sha: "a4f91c28b019e4321c98d71a0e92341b87c65120",
         shortSha: "a4f91c2",
-        subject: "Cover Retry-After header parsing in worker tests",
-        author: "Ada Lovelace",
+        subject: isZh ? "补充 Retry-After 响应头解析的单元测试" : "Cover Retry-After header parsing in worker tests",
+        author: isZh ? "开发示例" : "Ada Lovelace",
         authoredAt: now - 900,
       },
       {
         sha: "7b3d08e912a4f50c11e9823a4b5c6d7e8f901234",
         shortSha: "7b3d08e",
-        subject: "Honour Retry-After header on 429 responses",
-        author: "Ada Lovelace",
+        subject: isZh ? "处理 429 限流响应中的 Retry-After 退避时间" : "Honour Retry-After header on 429 responses",
+        author: isZh ? "开发示例" : "Ada Lovelace",
         authoredAt: now - 2400,
       },
       {
         sha: "1c8e44a092b3d18f7e6a5c4b3a291807f6e5d4c3",
         shortSha: "1c8e44a",
-        subject: "Raise max retry cap to 60s",
-        author: "Ada Lovelace",
+        subject: isZh ? "将最大重试间隔上限提升至 60 秒" : "Raise max retry cap to 60s",
+        author: isZh ? "开发示例" : "Ada Lovelace",
         authoredAt: now - 5400,
       },
     ],
@@ -253,12 +256,13 @@ function demoCommits(): CommitsResult {
 }
 
 function demoPullRequest(): PullRequestResult {
+  const isZh = resolveLocale() === "zh-CN";
   return {
     ok: true,
     branch: "feat/retry-after",
     pullRequest: {
       number: 142,
-      title: "Honour Retry-After on 429 worker responses",
+      title: isZh ? "支持按 429 Retry-After 响应头动态退避重试" : "Honour Retry-After on 429 worker responses",
       url: "https://github.com/acme/worker/pull/142",
       state: "open",
       baseRef: "main",
@@ -285,11 +289,12 @@ function demoPullRequest(): PullRequestResult {
 }
 
 function demoThreads(ids: readonly string[] | null): ThreadsResult {
+  const isZh = resolveLocale() === "zh-CN";
   const sample: ThreadInfo[] = [
     {
       found: true,
       id: "thr_worker_tests",
-      title: "Verify retry backoff edge cases",
+      title: isZh ? "验证限流退避重试的边界用例" : "Verify retry backoff edge cases",
       status: "idle",
       needsInput: false,
       archived: false,
@@ -298,7 +303,9 @@ function demoThreads(ids: readonly string[] | null): ThreadsResult {
       reasoning: "high",
       updatedAt: Date.now() - 300_000,
       lastMessage: {
-        text: "All 14 retry backoff tests pass, including malformed Retry-After headers.",
+        text: isZh
+          ? "14 项限流退避测试全部通过，已覆盖异常格式 Retry-After 响应头。"
+          : "All 14 retry backoff tests pass, including malformed Retry-After headers.",
         truncated: false,
       },
       pending: null,
@@ -307,7 +314,7 @@ function demoThreads(ids: readonly string[] | null): ThreadsResult {
     {
       found: true,
       id: "thr_worker_bench",
-      title: "Benchmark queue throughput under 429 storms",
+      title: isZh ? "压测高频 429 场景下的队列吞吐" : "Benchmark queue throughput under 429 storms",
       status: "active",
       needsInput: false,
       archived: false,
@@ -316,7 +323,9 @@ function demoThreads(ids: readonly string[] | null): ThreadsResult {
       reasoning: "medium",
       updatedAt: Date.now() - 45_000,
       lastMessage: {
-        text: "Running hyperfine across 1,000 synthetic 429 jobs...",
+        text: isZh
+          ? "正在对 1,000 个模拟 429 任务运行基准压测…"
+          : "Running hyperfine across 1,000 synthetic 429 jobs...",
         truncated: false,
       },
       pending: null,
@@ -333,6 +342,7 @@ function demoThreads(ids: readonly string[] | null): ThreadsResult {
 }
 
 function demoEnvironments(): EnvironmentsResult {
+  const isZh = resolveLocale() === "zh-CN";
   const now = Date.now();
   const envs: EnvironmentInfo[] = [
     {
@@ -350,7 +360,7 @@ function demoEnvironments(): EnvironmentsResult {
       threads: [
         {
           id: "thr_1",
-          title: "Honour Retry-After on 429",
+          title: isZh ? "适配 429 响应的 Retry-After 退避策略" : "Honour Retry-After on 429",
           status: "idle",
           needsInput: false,
           archived: false,
@@ -380,7 +390,7 @@ function demoEnvironments(): EnvironmentsResult {
           ok: true,
           pullRequest: {
             number: 142,
-            title: "Honour Retry-After on 429 worker responses",
+            title: isZh ? "支持按 429 Retry-After 响应头动态退避重试" : "Honour Retry-After on 429 worker responses",
             url: "https://github.com/acme/worker/pull/142",
             state: "open",
             baseRef: "main",

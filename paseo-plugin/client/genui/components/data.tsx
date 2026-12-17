@@ -792,8 +792,14 @@ export function Timeline({ props }: { props: Props }) {
   );
 }
 
+function formatZhCalendarDay(day: number): string {
+  const d = new Date(day * 86_400_000);
+  return `${d.getUTCFullYear()}年${d.getUTCMonth() + 1}月${d.getUTCDate()}日`;
+}
+
 export function Calendar({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const { events } = parseEvents(props.events);
   const requested = parseMonth(props.month);
   const today = useMemo(() => localToday(new Date()), []);
@@ -801,6 +807,7 @@ export function Calendar({ props }: { props: Props }) {
   const [month, setMonth] = useState(startMonth);
 
   const weeks = useMemo(() => monthWeeks(month, 1), [month]);
+  const weekdays = isZh ? ["一", "二", "三", "四", "五", "六", "日"] : ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   const byDay = useMemo(() => {
     const map = new Map<string, typeof events>();
     for (const ev of events) {
@@ -822,7 +829,7 @@ export function Calendar({ props }: { props: Props }) {
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
         <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>
-          {monthKey(month)}
+          {isZh ? `${month.year}年${month.month}月` : monthKey(month)}
         </Text>
         <View style={{ flexDirection: "row", gap: 6 }}>
           <Pressable
@@ -838,6 +845,16 @@ export function Calendar({ props }: { props: Props }) {
             <Icon name="ChevronRight" size={14} color={theme.colors.foreground} />
           </Pressable>
         </View>
+      </View>
+      <View style={{ flexDirection: "row", gap: 4 }}>
+        {weekdays.map((wd) => (
+          <Text
+            key={wd}
+            style={{ flex: 1, textAlign: "center", color: theme.colors.foregroundMuted, fontSize: 10.5, fontWeight: "600" }}
+          >
+            {wd}
+          </Text>
+        ))}
       </View>
       {weeks.map((week, wIdx) => (
         <View key={wIdx} style={{ flexDirection: "row", gap: 4 }}>
@@ -902,7 +919,7 @@ export function CalendarHeatmap({ props }: { props: Props }) {
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
           {isZh
-            ? `共 ${formatNumber(stats.total)} 次 · ${stats.active} 个活跃日${stats.peak ? ` · 峰值 ${formatNumber(stats.peak.value)}（${dayLabel(stats.peak.day)}）` : ""}`
+            ? `共 ${formatNumber(stats.total)} 次 · ${stats.active} 个活跃日${stats.peak ? ` · 峰值 ${formatNumber(stats.peak.value)}（${formatZhCalendarDay(stats.peak.day)}）` : ""}`
             : `${formatNumber(stats.total)} total · ${stats.active} active days${stats.peak ? ` · peak ${formatNumber(stats.peak.value)} (${dayLabel(stats.peak.day)})` : ""}`}
         </Text>
       </View>

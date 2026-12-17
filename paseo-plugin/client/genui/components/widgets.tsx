@@ -54,6 +54,35 @@ import { InlineMarkdown, MarkdownText } from "../markdown";
 import { ErrorLine } from "../node-renderer";
 import { propsKey, usePersistedState, useUiRuntime } from "../runtime";
 
+const PLAN_UNIT_ZH: Readonly<Record<string, string>> = {
+  m: "分钟",
+  min: "分钟",
+  h: "小时",
+  d: "天",
+  w: "周",
+  pts: "点",
+  pt: "点",
+};
+
+function localizedQuantity(q: { readonly value: number; readonly unit: string }): string {
+  const formatted = formatQuantity(q as Parameters<typeof formatQuantity>[0]);
+  const zhUnit = PLAN_UNIT_ZH[q.unit];
+  if (!zhUnit) return formatted;
+  const num = formatted.split(" ")[0] ?? String(q.value);
+  return `${num} ${zhUnit}`;
+}
+
+function formatZhShortDay(day: number, today: number): string {
+  const d = new Date(day * 86_400_000);
+  const t = new Date(today * 86_400_000);
+  const md = `${d.getUTCMonth() + 1}月${d.getUTCDate()}日`;
+  return d.getUTCFullYear() === t.getUTCFullYear() ? md : `${d.getUTCFullYear()}年${md}`;
+}
+
+function formatZhDayRange(start: number, end: number, today: number): string {
+  return start === end ? formatZhShortDay(start, today) : `${formatZhShortDay(start, today)} – ${formatZhShortDay(end, today)}`;
+}
+
 const ROADMAP_STATUS_ZH: Readonly<Record<string, string>> = {
   planned: "计划中",
   active: "进行中",
@@ -447,7 +476,7 @@ export function Plan({ props }: { props: Props }) {
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
           {total.total
-            ? (isZh ? `预计总耗时：${formatQuantity(total.total)}` : `Estimated total: ${formatQuantity(total.total)}`)
+            ? (isZh ? `预计总耗时：${localizedQuantity(total.total)}` : `Estimated total: ${formatQuantity(total.total)}`)
             : (isZh ? `已选 ${checked.filter(Boolean).length} 步` : `${checked.filter(Boolean).length} steps selected`)}
         </Text>
         {answer ? (
@@ -814,7 +843,8 @@ export function Roadmap({ props }: { props: Props }) {
                     {item.title}
                   </Text>
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-                    {formatRange(item.start, item.end, today)} · {isZh ? (ROADMAP_STATUS_ZH[item.status] ?? ROADMAP_STATUS_LABEL[item.status]) : ROADMAP_STATUS_LABEL[item.status]}
+                    {isZh ? formatZhDayRange(item.start, item.end, today) : formatRange(item.start, item.end, today)} ·{" "}
+                    {isZh ? (ROADMAP_STATUS_ZH[item.status] ?? ROADMAP_STATUS_LABEL[item.status]) : ROADMAP_STATUS_LABEL[item.status]}
                   </Text>
                 </View>
                 <View style={{ height: 8, borderRadius: 4, backgroundColor: theme.colors.surface1 }}>
@@ -889,7 +919,9 @@ export function Status({ props }: { props: Props }) {
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
                 {[
                   item.owner,
-                  item.due !== null ? (isZh ? `截止 ${formatDay(item.due, today)}` : `Due ${formatDay(item.due, today)}`) : null,
+                  item.due !== null
+                    ? (isZh ? `截止 ${formatZhShortDay(item.due, today)}` : `Due ${formatDay(item.due, today)}`)
+                    : null,
                   item.note,
                 ]
                   .filter(Boolean)

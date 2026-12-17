@@ -259,7 +259,7 @@ export const COMPONENT_DEMOS_ZH: Readonly<Record<ComponentName, string>> = {
   ])
 ])`,
   ImageSearch: `Card("联网搜图示例", [
-  ImageSearch("Minimalist workspace desk", alt: "极简桌面参考图", aspect: "wide")
+  ImageSearch("极简桌面工作台", alt: "极简桌面参考图", aspect: "wide")
 ])`,
   Gallery: `Card("多图画册示例", [
   Gallery([
@@ -282,8 +282,8 @@ export const COMPONENT_DEMOS_ZH: Readonly<Record<ComponentName, string>> = {
   Table: `Table(
   ["组件", "分类", "特性"],
   [
-    ["Table", "数据与图表", Badge("支持横滑与卡片切换", tone: "good")],
-    ["Decision", "计划与管理", Badge("支持权重调优", tone: "info")]
+    ["数据表格", "数据与图表", Badge("支持横滑与卡片切换", tone: "good")],
+    ["方案决策卡", "计划与管理", Badge("支持权重调优", tone: "info")]
   ]
 )`,
   Chart: `Card("统计图表示例", [
@@ -373,11 +373,11 @@ Card("紧凑单选示例", [
   Choice($mode, ["省电", "均衡", "流畅"], label: "动画档位"),
   Text("当前档位：" + $mode)
 ])`,
-  Radio: `$target = "console"
+  Radio: `$target = "统一控制台"
 Card("带说明单选列表示例", [
   Radio($target, [
-    {value: "console", detail: "全部设置与画廊集中到 DSH 控制台单一入口"},
-    {value: "split", detail: "拆分为多个独立侧边栏和设置页"}
+    {value: "统一控制台", detail: "全部设置与画廊集中到 DSH 控制台单一入口"},
+    {value: "分散入口", detail: "拆分为多个独立侧边栏和设置页"}
   ], label: "入口组织方式")
 ])`,
   Select: `$theme = "暗色"
@@ -495,8 +495,8 @@ Card("可编辑表格示例", [
   {name: "88 组件试玩模板求值断言", status: "passed", file: "test/genui-audit-fixes.test.cjs", line: 1120},
   {name: "待测真机推送场景", status: "skipped"}
 ], title: "测试报告示例")`,
-  Json: `Json({plugin: "dsh-paseo", version: "0.21.5", tabs: ["usage", "antigravity", "plugins", "genui", "settings"]}, label: "插件配置快照")`,
-  Logs: `Logs("[06:00:01] tsc --noEmit: OK\\n[06:00:05] tests: 231 passed, 0 failed\\n[06:00:08] hermesc: OK", command: "npm run verify", exit: 0)`,
+  Json: `Json({"插件": "dsh-paseo", "版本": "0.21.5", "标签页": ["用量", "Antigravity", "插件", "GenUI", "设置"]}, label: "插件配置快照")`,
+  Logs: `Logs("[06:00:01] 类型检查：通过\\n[06:00:05] 单元测试：239 项通过，0 项失败\\n[06:00:08] Hermes 编译：通过", command: "npm run verify", exit: 0)`,
   StackTrace: `StackTrace("Error: 示例调用栈\\n    at renderCard (client/genui/live-ui.tsx:520:11)\\n    at evaluate (shared/genui/core/eval.ts:88:5)", title: "异常堆栈示例")`,
   Findings: `Findings([
   {severity: "low", title: "示例审查发现", file: "client/genui/gallery.tsx", line: 1, detail: "支持展示代码位置、问题说明与修复建议。", fix: "保持按需懒加载与清晰错误态", status: "fixed"}

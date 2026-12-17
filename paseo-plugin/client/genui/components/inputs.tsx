@@ -594,7 +594,9 @@ export function TextArea({ props }: { props: Props }) {
 }
 
 export function DateInput({ props }: { props: Props }) {
-  return <Input props={{ ...props, placeholder: "YYYY-MM-DD" }} />;
+  const { locale } = useUiRuntime();
+  const placeholder = optionalText(props.placeholder) ?? (locale === "zh-CN" ? "年-月-日（如 2026-12-17）" : "YYYY-MM-DD");
+  return <Input props={{ ...props, placeholder }} />;
 }
 
 export function Rating({ props }: { props: Props }) {
