@@ -33,7 +33,7 @@ import {
   type StatusCount,
   type VerdictTone,
 } from "../../../shared/genui/core/findings";
-import { readLogs, type LogLevel } from "../../../shared/genui/core/logs";
+import { readLogs, type LogLevel, type LogLine } from "../../../shared/genui/core/logs";
 import { formatAmount, formatMs, formatPercent as formatPerfPercent } from "../../../shared/genui/core/perf-units";
 import { formatElapsed, jobCountsText, readPipeline, type PipelineStatus } from "../../../shared/genui/core/pipeline";
 import { readTrace, sourcePath } from "../../../shared/genui/core/stack-trace";
@@ -64,6 +64,8 @@ const LOG_LEVEL_ZH: Readonly<Partial<Record<LogLevel | "all", string>>> = {
   fatal: "致命",
 };
 
+const EMPTY_LOG_LINES: readonly LogLine[] = [];
+
 export function Logs({ props }: { props: Props }) {
   const { theme, locale } = useUiRuntime();
   const isZh = locale === "zh-CN";
@@ -72,18 +74,19 @@ export function Logs({ props }: { props: Props }) {
   const exit = finiteNumber(props.exit);
   const [query, setQuery] = useState("");
   const [levelFilter, setLevelFilter] = useState<LogLevel | "all">("all");
-
-  if (!parsed.ok) return <ErrorLine message={parsed.error} />;
-  const { output } = parsed;
+  const lines = parsed.ok ? parsed.output.lines : EMPTY_LOG_LINES;
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return output.lines.filter((line) => {
+    return lines.filter((line) => {
       if (levelFilter !== "all" && line.level !== levelFilter) return false;
       if (q && !line.text.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [output.lines, levelFilter, query]);
+  }, [lines, levelFilter, query]);
+
+  if (!parsed.ok) return <ErrorLine message={parsed.error} />;
+  const { output } = parsed;
 
   const shown = filtered.slice(-150);
 

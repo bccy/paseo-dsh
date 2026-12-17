@@ -18,6 +18,8 @@
  */
 "use strict";
 
+const zlib = require("node:zlib");
+
 const {
   SWEEP_BANDS,
   SWEEP_BEAMS,
@@ -62,6 +64,64 @@ console.log("the mask profile matches the seamless raised-cosine 2-beam wave");
 {
   check("2 visible beams per row (3 conveyor periods baked in single PNG veil)", SWEEP_BEAMS === 2 && SWEEP_MASK_PERIODS === 3);
   check("single-texture 256-level PNG veil data URI is embedded", typeof SWEEP_MASK_PNG_URI === "string" && SWEEP_MASK_PNG_URI.startsWith("data:image/png;base64,") && SWEEP_MASK_PNG_URI.length > 200);
+  {
+    const pngBuf = Buffer.from(SWEEP_MASK_PNG_URI.slice("data:image/png;base64,".length), "base64");
+    const sigOk =
+      pngBuf.length >= 33 &&
+      pngBuf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    let width = 0;
+    let height = 0;
+    let bitDepth = 0;
+    let colorType = -1;
+    const idatParts = [];
+    let offset = 8;
+    while (sigOk && offset + 12 <= pngBuf.length) {
+      const len = pngBuf.readUInt32BE(offset);
+      const type = pngBuf.subarray(offset + 4, offset + 8).toString("ascii");
+      const dataStart = offset + 8;
+      const dataEnd = dataStart + len;
+      if (dataEnd + 4 > pngBuf.length) break;
+      if (type === "IHDR" && len === 13) {
+        width = pngBuf.readUInt32BE(dataStart);
+        height = pngBuf.readUInt32BE(dataStart + 4);
+        bitDepth = pngBuf[dataStart + 8];
+        colorType = pngBuf[dataStart + 9];
+      } else if (type === "IDAT") {
+        idatParts.push(pngBuf.subarray(dataStart, dataEnd));
+      } else if (type === "IEND") {
+        break;
+      }
+      offset = dataEnd + 4;
+    }
+    const raw = idatParts.length > 0 ? zlib.inflateSync(Buffer.concat(idatParts)) : Buffer.alloc(0);
+    const headerOk = sigOk && width === 384 && height === 1 && bitDepth === 8 && colorType === 6;
+    const expectedLen = 1 + 384 * 4;
+    let periodicOk = headerOk && raw.length === expectedLen && raw[0] === 0;
+    let whiteRgbOk = periodicOk;
+    if (periodicOk) {
+      for (let x = 0; x < 384; x += 1) {
+        const px = 1 + x * 4;
+        if (raw[px] !== 255 || raw[px + 1] !== 255 || raw[px + 2] !== 255) {
+          whiteRgbOk = false;
+          break;
+        }
+      }
+      for (let x = 0; x < 128; x += 1) {
+        const a0 = raw[1 + x * 4 + 3];
+        const a1 = raw[1 + (x + 128) * 4 + 3];
+        const a2 = raw[1 + (x + 256) * 4 + 3];
+        if (Math.abs(a0 - a1) > 1 || Math.abs(a0 - a2) > 1) {
+          periodicOk = false;
+          break;
+        }
+      }
+      const troughAlpha = raw[1 + 0 * 4 + 3];
+      const peakAlpha = raw[1 + 64 * 4 + 3];
+      if (!(troughAlpha >= 250 && peakAlpha <= 5)) periodicOk = false;
+    }
+    check("decoded SWEEP_MASK_PNG_URI is valid 384x1 RGBA PNG with white RGB", headerOk && whiteRgbOk, `w=${width},h=${height},ct=${colorType},raw=${raw.length}`);
+    check("decoded SWEEP_MASK_PNG_URI alpha encodes 3 identical 128px beam periods", periodicOk);
+  }
   check("veil dim opacities stay gentle on dark and light surfaces", SWEEP_VEIL_DIM_DARK >= 0.4 && SWEEP_VEIL_DIM_DARK <= 0.6 && SWEEP_VEIL_DIM_LIGHT >= 0.35 && SWEEP_VEIL_DIM_LIGHT <= 0.55);
   check("zero at period dark troughs", near(beamPeriodProfile(0), 0) && near(beamPeriodProfile(1), 0));
   check("beam peaks smoothly at center of each period", near(beamPeriodProfile(0.5), 1));

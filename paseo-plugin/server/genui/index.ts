@@ -516,6 +516,9 @@ export function contributeGenUiServer(
   const hookCleanups: Array<() => void> = [];
   if (options.registerLifecycleHooks === true) {
     hookCleanups.push(
+      server.addHook("agent.turn.before", async (event, ctx) => {
+        handleTurnBefore(event, ctx);
+      }),
       server.addHook("agent.turn.after", handleTurnAfter),
       server.addHook("agent.permission.before", handlePermissionBefore),
     );

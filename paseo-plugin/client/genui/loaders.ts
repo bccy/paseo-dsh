@@ -266,21 +266,29 @@ export function useLoadedData(
   useEffect(() => {
     const requests = JSON.parse(requestsKey) as DataRequest[];
     const scopeChanged = latestStateRef.current.scopeBlockId !== scopeBlockId;
-    const base = scopeChanged
-      ? readSeedFromCache(scopeKey, blockScope, requests)
-      : new Map(latestStateRef.current.map);
-
-    if (!scopeChanged) {
+    const base = new Map<string, LoadedData>();
+    if (scopeChanged) {
+      for (const [reqKey, hit] of readSeedFromCache(scopeKey, blockScope, requests)) {
+        base.set(reqKey, hit);
+      }
+    } else {
       for (const request of requests) {
         const reqKey = dataKey(request);
-        if (!base.has(reqKey)) {
-          const hit = readCachedLoaded(loadedCacheKey(scopeKey, blockScope, reqKey));
-          if (hit !== undefined) base.set(reqKey, hit);
+        const existing = latestStateRef.current.map.get(reqKey);
+        if (existing !== undefined) {
+          base.set(reqKey, existing);
+          continue;
         }
+        const hit = readCachedLoaded(loadedCacheKey(scopeKey, blockScope, reqKey));
+        if (hit !== undefined) base.set(reqKey, hit);
       }
     }
 
-    if (scopeChanged || base.size !== latestStateRef.current.map.size) {
+    const keysChanged =
+      scopeChanged ||
+      base.size !== latestStateRef.current.map.size ||
+      [...base.keys()].some((k) => !latestStateRef.current.map.has(k));
+    if (keysChanged) {
       const next = { scopeBlockId, map: base };
       latestStateRef.current = next;
       setDataState(next);
@@ -325,12 +333,22 @@ export function useLoadedData(
   return dataState.scopeBlockId === scopeBlockId ? dataState.map : readSeedFromCache(scopeKey, blockScope, JSON.parse(requestsKey) as DataRequest[]);
 }
 
+const MAX_MEDIA_PROMISE_CACHE = 64;
+
 export function useImageLoader(scope: FileScope): (src: string) => Promise<ImageUrl> {
   const loaders = useLoaders(scope);
-  const images = useRef(new Map<string, Promise<ImageUrl>>());
+  const scopeKey = scope === "gallery" ? "gallery" : scope.agentId;
+  const cacheRef = useRef<{ scopeKey: string; entries: Map<string, Promise<ImageUrl>> }>({
+    scopeKey,
+    entries: new Map(),
+  });
+  if (cacheRef.current.scopeKey !== scopeKey) {
+    cacheRef.current = { scopeKey, entries: new Map() };
+  }
   return useCallback(
     (src: string) => {
-      const cached = images.current.get(src);
+      const cache = cacheRef.current.entries;
+      const cached = cache.get(src);
       if (cached !== undefined) return cached;
       const pending = loaders.image(src).then(
         (loaded): ImageUrl =>
@@ -340,22 +358,34 @@ export function useImageLoader(scope: FileScope): (src: string) => Promise<Image
           error: cause instanceof Error ? cause.message : String(cause),
         }),
       );
-      images.current.set(src, pending);
+      if (cache.size >= MAX_MEDIA_PROMISE_CACHE) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(src, pending);
       void pending.then((image) => {
-        if (!image.ok) images.current.delete(src);
+        if (!image.ok && cache.get(src) === pending) cache.delete(src);
       });
       return pending;
     },
-    [loaders],
+    [loaders, scopeKey],
   );
 }
 
 export function useAudioLoader(scope: FileScope): (src: string) => Promise<ImageUrl> {
   const loaders = useLoaders(scope);
-  const audios = useRef(new Map<string, Promise<ImageUrl>>());
+  const scopeKey = scope === "gallery" ? "gallery" : scope.agentId;
+  const cacheRef = useRef<{ scopeKey: string; entries: Map<string, Promise<ImageUrl>> }>({
+    scopeKey,
+    entries: new Map(),
+  });
+  if (cacheRef.current.scopeKey !== scopeKey) {
+    cacheRef.current = { scopeKey, entries: new Map() };
+  }
   return useCallback(
     (src: string) => {
-      const cached = audios.current.get(src);
+      const cache = cacheRef.current.entries;
+      const cached = cache.get(src);
       if (cached !== undefined) return cached;
       const pending = loaders.audio(src).then(
         (loaded): ImageUrl => (loaded.ok ? { ok: true, url: loaded.dataUrl } : loaded),
@@ -364,13 +394,17 @@ export function useAudioLoader(scope: FileScope): (src: string) => Promise<Image
           error: cause instanceof Error ? cause.message : String(cause),
         }),
       );
-      audios.current.set(src, pending);
+      if (cache.size >= MAX_MEDIA_PROMISE_CACHE) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(src, pending);
       void pending.then((audio) => {
-        if (!audio.ok) audios.current.delete(src);
+        if (!audio.ok && cache.get(src) === pending) cache.delete(src);
       });
       return pending;
     },
-    [loaders],
+    [loaders, scopeKey],
   );
 }
 

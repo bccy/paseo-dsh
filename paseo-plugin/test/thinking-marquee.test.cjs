@@ -158,7 +158,7 @@ test("computeAdaptiveNativeWindowSize keeps 4 for CJK, expands for narrow Latin 
 // 2. Compact Native InlineThinking + SweepNative + Animated harness
 // ---------------------------------------------------------------------------
 
-function createNativeThinkingHarness(translation) {
+function createNativeThinkingHarness(translation, options = {}) {
   const inlineThinkingPath = require.resolve("../client/inline-thinking.tsx");
   const sweepNativePath = require.resolve("../client/sweep-native.tsx");
   const textShimmerPath = require.resolve("../client/text-shimmer.tsx");
@@ -233,6 +233,43 @@ function createNativeThinkingHarness(translation) {
   const Animated = {
     View: "Animated.View",
     Value: FakeAnimatedValue,
+    ...(options.nativeTiming
+      ? {
+          timing(node, config) {
+            let handle = null;
+            let stopped = false;
+            return {
+              start(cb) {
+                const dur = Math.max(0, Number(config.duration) || 0);
+                if (dur === 0) {
+                  node._value = config.toValue;
+                  cb?.({ finished: true });
+                  return;
+                }
+                const id = nextTimerId++;
+                handle = id;
+                timers.set(id, {
+                  id,
+                  at: nowMs + dur,
+                  fn: () => {
+                    if (stopped) return;
+                    handle = null;
+                    node._value = config.toValue;
+                    cb?.({ finished: true });
+                  },
+                });
+              },
+              stop() {
+                stopped = true;
+                if (handle !== null) {
+                  timers.delete(handle);
+                  handle = null;
+                }
+              },
+            };
+          },
+        }
+      : {}),
   };
 
   let activeFiber = null;
@@ -1106,6 +1143,60 @@ test("next message or tool row arriving (pulse ownership lost) stops thinking ma
       0,
       "thinking marquee must stop & unmount immediately once next message/tool row arrives",
     );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("P1-07/P2-06 native CoreAnimation timing preserves marquee progress on non-prefix revision and flips fixedEdges", async () => {
+  const prefix = "一二三四五六七八九十".repeat(25);
+  let translatedMarquee = `${prefix}甲乙丙丁戊己庚辛壬癸`;
+  const h = createNativeThinkingHarness(
+    () => ({
+      translated: translatedMarquee,
+      marqueeTranslated: translatedMarquee,
+      latestTranslatedLine: translatedMarquee,
+      pending: false,
+      failed: false,
+      disabled: false,
+      used: true,
+    }),
+    { nativeTiming: true },
+  );
+  try {
+    const width = (_index, chunk) => Array.from(chunk).length * 13;
+    const rawText1 = "Thinking step one: analyzing architecture details and verifying constraints carefully.";
+    h.render(makeProps({ text: rawText1 }));
+    h.layoutChrome({ rowWidth: 300, labelWidth: 28 });
+    h.layoutChunks(width);
+    await h.flushMicrotasks();
+    assert.ok(h.timingLog.length >= 1, "native timing animation started");
+
+    // Advance 450ms into the very first native timing animation (wrapped.current is still 0!).
+    await h.advanceTime(450, width);
+    const beforeCtrl = h.baseLine().props.controller;
+    assert.equal(beforeCtrl.resetKey, "0:zh:0");
+
+    // Trigger a non-prefix revision of the translated marquee while keeping the same thought row epoch.
+    translatedMarquee = `${prefix}修订后的新尾部内容继续流式展开`;
+    h.render(makeProps({ text: `${rawText1} Adding more reasoning details now.` }));
+    const afterCtrl = h.baseLine().props.controller;
+    assert.equal(afterCtrl.resetKey, "0:zh:1", "non-prefix revision must increment revision within same epoch");
+    const restarted = h.getRevealed();
+    assert.ok(
+      restarted.getNativeValue() > 200,
+      `non-prefix revision mid-flight must preserve estimated native progress instead of jumping back to 0 (got ${restarted.getNativeValue()})`,
+    );
+
+    // Continue running past edgeLimit so chunks retire; fixedEdges must flip to static 0/1/1 under native timing.
+    h.layoutChunks(width);
+    await h.flushMicrotasks();
+    await h.advanceTime(1200, width);
+    const saturatedCtrl = h.baseLine().props.controller;
+    assert.ok(saturatedCtrl.retiredWidth >= saturatedCtrl.lineWidth + 36, "expected chunks to retire past edgeLimit");
+    assert.equal(saturatedCtrl.clipX, 0, "fixedEdges clipX must saturate under native timing");
+    assert.equal(saturatedCtrl.leftFadeOpacity, 1, "fixedEdges leftFadeOpacity must saturate under native timing");
+    assert.equal(saturatedCtrl.rightFadeOpacity, 1, "fixedEdges rightFadeOpacity must saturate under native timing");
   } finally {
     h.cleanup();
   }

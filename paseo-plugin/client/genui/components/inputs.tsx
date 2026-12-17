@@ -1,7 +1,7 @@
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { InlineMarkdown } from "../markdown";
 import { useCurrentLocale } from "../../use-locale";
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { formMessage } from "../../../shared/genui/core/form";
 import type { Action, Scalar, UiNode, Value } from "../../../shared/genui/core/types";
@@ -67,6 +67,7 @@ function FieldLabel({ label, value }: { label: string | null; value?: string }) 
 export function Slider({ props }: { props: Props }) {
   const { theme, setValue, locale } = useUiRuntime();
   const isZh = locale === "zh-CN";
+  const trackWidthRef = useRef(0);
   const binding = isBinding(props.value) ? props.value : null;
   if (!binding) return <ErrorLine message={isZh ? "Slider 需要绑定 $state 状态变量" : "Slider expects a $state binding"} />;
   const min = finiteNumber(props.min) ?? 0;
@@ -112,10 +113,25 @@ export function Slider({ props }: { props: Props }) {
             backgroundColor: theme.colors.surface2,
             overflow: "hidden",
           }}
+          onLayout={(e) => {
+            const width = e.nativeEvent?.layout?.width;
+            if (typeof width === "number" && Number.isFinite(width) && width > 0) {
+              trackWidthRef.current = width;
+            }
+          }}
           onPress={(e) => {
             const locX = (e.nativeEvent as { locationX?: number }).locationX;
-            if (typeof locX === "number" && locX >= 0) {
-              const ratio = Math.min(1, Math.max(0, locX / 200));
+            const targetWithRect = e.currentTarget as unknown as {
+              getBoundingClientRect?: () => { width?: number };
+            } | null;
+            const measuredWidth =
+              trackWidthRef.current > 0
+                ? trackWidthRef.current
+                : typeof targetWithRect?.getBoundingClientRect === "function"
+                  ? (targetWithRect.getBoundingClientRect().width ?? 0)
+                  : 0;
+            if (typeof locX === "number" && Number.isFinite(locX) && locX >= 0 && measuredWidth > 0) {
+              const ratio = Math.min(1, Math.max(0, locX / measuredWidth));
               const next = Math.round(((min + ratio * span) - min) / step) * step + min;
               setValue(binding.name, Math.min(max, Math.max(min, Number(next.toFixed(6)))));
             }

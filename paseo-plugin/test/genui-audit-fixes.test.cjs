@@ -2901,3 +2901,485 @@ test("gallery isolation: listGallery never scans other disabled plugins under PA
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("P1-01/02/03/04 & P2-01/11: Logs/Decision/Transcript survive invalid->valid hook parity, Slider uses measured width, Status localizes not-started, named children guard works", () => {
+  const { execFileSync } = require("node:child_process");
+  const { compile } = require("../shared/genui/core/index.ts");
+  const { hasRenderableGenUiContent } = require("../client/genui/theme.ts");
+
+  // P2-11: named children: [] must be detected as empty shell
+  const namedEmptyCard = compile('Card(title: "Summary", children: [])');
+  assert.equal(namedEmptyCard.diagnostics.length, 0);
+  assert.equal(hasRenderableGenUiContent(namedEmptyCard.program), false, "Card(title:, children: []) must not bypass empty shell guard");
+  const namedEmptyRow = compile("Row(children: [])");
+  assert.equal(namedEmptyRow.diagnostics.length, 0);
+  assert.equal(hasRenderableGenUiContent(namedEmptyRow.program), false, "Row(children: []) must not bypass empty shell guard");
+  const namedNonEmptyCard = compile('Card(title: "Summary", children: [Text("ok")])');
+  assert.equal(namedNonEmptyCard.diagnostics.length, 0);
+  assert.equal(hasRenderableGenUiContent(namedNonEmptyCard.program), true);
+
+  // Strict React-like hook-order & hook-count harness (throws on any conditional hook mismatch)
+  function createStrictHookRunner() {
+    const fibers = new Map();
+    let currentFiber = null;
+    const ReactMock = {
+      createElement: (type, props, ...children) => ({
+        type,
+        props: { ...(props || {}), ...(children.length > 0 ? { children: children.length === 1 ? children[0] : children } : {}) },
+      }),
+      Fragment: "Fragment",
+      useState(init) {
+        const idx = currentFiber.cursor++;
+        currentFiber.trace.push("useState");
+        if (!(idx in currentFiber.slots)) {
+          currentFiber.slots[idx] = typeof init === "function" ? init() : init;
+        }
+        const f = currentFiber;
+        return [
+          f.slots[idx],
+          (next) => {
+            f.slots[idx] = typeof next === "function" ? next(f.slots[idx]) : next;
+          },
+        ];
+      },
+      useMemo(fn, deps) {
+        const idx = currentFiber.cursor++;
+        currentFiber.trace.push("useMemo");
+        const prev = currentFiber.slots[idx];
+        const same = prev && prev.deps && deps && prev.deps.length === deps.length && prev.deps.every((v, i) => Object.is(v, deps[i]));
+        if (same) return prev.value;
+        const value = fn();
+        currentFiber.slots[idx] = { deps, value };
+        return value;
+      },
+      useRef(init) {
+        const idx = currentFiber.cursor++;
+        currentFiber.trace.push("useRef");
+        if (!(idx in currentFiber.slots)) currentFiber.slots[idx] = { current: init };
+        return currentFiber.slots[idx];
+      },
+      useCallback(fn) {
+        const idx = currentFiber.cursor++;
+        currentFiber.trace.push("useCallback");
+        currentFiber.slots[idx] = fn;
+        return fn;
+      },
+      useEffect() {
+        currentFiber.cursor++;
+        currentFiber.trace.push("useEffect");
+      },
+    };
+    const render = (slotId, Component, props) => {
+      let fiber = fibers.get(slotId);
+      if (!fiber) {
+        fiber = { slots: [], expectedTrace: null, cursor: 0, trace: [] };
+        fibers.set(slotId, fiber);
+      }
+      fiber.cursor = 0;
+      fiber.trace = [];
+      const prev = currentFiber;
+      currentFiber = fiber;
+      let out;
+      try {
+        out = Component(props);
+      } finally {
+        currentFiber = prev;
+      }
+      if (fiber.expectedTrace === null) {
+        fiber.expectedTrace = [...fiber.trace];
+      } else {
+        assert.deepEqual(
+          fiber.trace,
+          fiber.expectedTrace,
+          `Rendered different hooks in ${slotId}: ${fiber.expectedTrace.join(",")} -> ${fiber.trace.join(",")}`,
+        );
+      }
+      return out;
+    };
+    return { ReactMock, render };
+  }
+
+  const runner = createStrictHookRunner();
+  const sliderWrites = [];
+  const runtimeState = {
+    theme: {
+      colors: {
+        foreground: "#fff",
+        foregroundMuted: "#999",
+        border: "#333",
+        surface1: "#111",
+        surface2: "#222",
+        accent: "#fc0",
+        accentForeground: "#000",
+        statusSuccess: "#0f0",
+        statusWarning: "#fa0",
+        statusDanger: "#f00",
+      },
+    },
+    locale: "zh-CN",
+    compact: false,
+    ephemeral: true,
+    blockKey: null,
+    agentId: null,
+    run: async () => {},
+    setValue: (name, val) => sliderWrites.push({ name, val }),
+    openFile: undefined,
+    loadAudio: undefined,
+    playAudio: undefined,
+  };
+
+  const targetPaths = [
+    require.resolve("../client/genui/components/dev.tsx"),
+    require.resolve("../client/genui/components/widgets.tsx"),
+    require.resolve("../client/genui/components/project.tsx"),
+    require.resolve("../client/genui/components/inputs.tsx"),
+  ];
+  for (const p of targetPaths) delete require.cache[p];
+
+  const originalLoad = Module._load;
+  Module._load = function (id, parent, isMain) {
+    if (id === "react") return runner.ReactMock;
+    if (id === "react/jsx-runtime") {
+      return {
+        jsx: (t, p, k) => ({ type: t, props: p, key: k }),
+        jsxs: (t, p, k) => ({ type: t, props: p, key: k }),
+        Fragment: "Fragment",
+      };
+    }
+    if (id === "react-native") {
+      return {
+        View: "View",
+        Text: "Text",
+        Pressable: "Pressable",
+        TextInput: "TextInput",
+        StyleSheet: { hairlineWidth: 1, create: (s) => s },
+      };
+    }
+    if (id === "@getpaseo/plugin/client/ui") {
+      return { Icon: "Icon", ExternalLink: "ExternalLink", ScrollView: "ScrollView" };
+    }
+    if (id === "../runtime") {
+      return {
+        useUiRuntime: () => runtimeState,
+        propsKey: (v) => JSON.stringify(v ?? null),
+        toneColor: () => "#fff",
+        usePersistedState: (_id, init) => runner.ReactMock.useState(init),
+      };
+    }
+    if (id === "../loaders") return { useProjectRpc: () => ({}) };
+    if (id === "../node-renderer") {
+      return {
+        ErrorLine: ({ message }) => ({ type: "ErrorLine", props: { children: message } }),
+        RenderNode: () => null,
+        RenderNodes: () => null,
+      };
+    }
+    if (id === "../markdown") {
+      return {
+        InlineMarkdown: ({ text }) => ({ type: "InlineMarkdown", props: { children: text } }),
+        MarkdownText: ({ text }) => ({ type: "MarkdownText", props: { children: text } }),
+      };
+    }
+    if (id === "./feedback") {
+      return {
+        useItemFeedback: () => {
+          runner.ReactMock.useState({});
+          return { fields: (_i, orig) => orig, controls: () => null };
+        },
+      };
+    }
+    if (id === "./content") return { LoadedImageView: () => null };
+    if (id === "./data") return { Diff: () => null };
+    if (id === "../../app-active") return { useAppActive: () => true };
+    if (id === "../../tokens") return { withAlpha: (c) => c };
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let Logs, Decision, Status, Transcript, Slider;
+  try {
+    ({ Logs } = require(targetPaths[0]));
+    ({ Decision, Status } = require(targetPaths[1]));
+    ({ Transcript } = require(targetPaths[2]));
+    ({ Slider } = require(targetPaths[3]));
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  // P1-01: Logs invalid -> valid on same component instance must keep identical hook count
+  const logsErr = runner.render("logs-1", Logs, { props: { output: undefined } });
+  assert.equal(logsErr.type.name, "ErrorLine");
+  const logsOk = runner.render("logs-1", Logs, { props: { output: "INFO ready\nERROR boom" } });
+  assert.equal(logsOk.type, "View");
+
+  // P1-02: Decision invalid -> valid on same component instance must keep identical hook count & mount DecisionBody cleanly
+  const decErr = runner.render("decision-1", Decision, { props: { options: [], criteria: undefined } });
+  assert.equal(decErr.type.name, "ErrorLine");
+  const decOk = runner.render("decision-1", Decision, {
+    props: {
+      options: [{ name: "A", scores: [5, 3] }, { name: "B", scores: [3, 5] }],
+      criteria: ["性能", "成本"],
+    },
+  });
+  assert.equal(typeof decOk.type, "function");
+  const decBody = runner.render("decision-body-1", decOk.type, decOk.props);
+  assert.equal(decBody.type, "View");
+
+  // P1-03: Transcript invalid -> valid on same component instance must keep identical hook count
+  const trErr = runner.render("transcript-1", Transcript, { props: { tracks: undefined } });
+  assert.equal(trErr.type.name, "ErrorLine");
+  const trOk = runner.render("transcript-1", Transcript, {
+    props: { tracks: [{ name: "Ref", text: "hello world" }, { name: "Hyp", text: "hello word" }] },
+  });
+  assert.equal(trOk.type, "View");
+
+  // P1-04: Slider measures track width via onLayout instead of hardcoding / 200
+  const sliderTree = runner.render("slider-1", Slider, {
+    props: { value: { kind: "binding", name: "fps", value: 30 }, min: 0, max: 100, step: 10 },
+  });
+  const pressables = [];
+  (function walk(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (node.type === "Pressable") pressables.push(node);
+    if (node.props?.children) walk(node.props.children);
+  })(sliderTree);
+  const track = pressables.find((p) => typeof p.props?.onLayout === "function");
+  assert.ok(track, "Slider track must attach onLayout");
+  // Before layout, width is 0 -> press must not silently write bogus /200 value
+  track.props.onPress({ nativeEvent: { locationX: 100 }, currentTarget: null });
+  assert.equal(sliderWrites.length, 0, "Slider must not write bogus value before track width is measured");
+  // After layout reports 500px wide track: x=100 is 20%, x=400 is 80%
+  track.props.onLayout({ nativeEvent: { layout: { width: 500 } } });
+  track.props.onPress({ nativeEvent: { locationX: 100 }, currentTarget: null });
+  track.props.onPress({ nativeEvent: { locationX: 400 }, currentTarget: null });
+  assert.deepEqual(sliderWrites, [
+    { name: "fps", val: 20 },
+    { name: "fps", val: 80 },
+  ]);
+
+  // P2-01: Status localizes "not-started" (planned/todo alias) to Chinese "未开始"
+  const statusTree = runner.render("status-1", Status, {
+    props: { items: [{ name: "待办项", status: "planned" }] },
+  });
+  const texts = [];
+  (function collectText(node) {
+    if (node == null || typeof node === "boolean") return;
+    if (typeof node === "string" || typeof node === "number") { texts.push(String(node)); return; }
+    if (Array.isArray(node)) { node.forEach(collectText); return; }
+    if (typeof node === "object" && node.props?.children !== undefined) collectText(node.props.children);
+  })(statusTree);
+  assert.ok(texts.join(" ").includes("未开始"), `expected 未开始, got ${texts.join(" ")}`);
+  assert.ok(!texts.join(" ").includes("Not started"), `unexpected English fallback: ${texts.join(" ")}`);
+
+  for (const p of targetPaths) delete require.cache[p];
+  void execFileSync;
+});
+
+test("P1-05/06 & P2-07/08/09: project.ts includes branch uncommitted/untracked/unborn/renames, refuses fake demo fallback without cwd, reads paseo.parent-agent-id, counts all workspace threads", async () => {
+  const { execFileSync } = require("node:child_process");
+  const {
+    readProjectChanges,
+    readProjectCommits,
+    readProjectEnvironment,
+    readProjectEnvironments,
+    readProjectPullRequest,
+    readProjectThreads,
+  } = require("../server/genui/project.ts");
+
+  // P1-06: Missing cwd / unbound workspace must return failure("no-environment"), never demo data
+  const emptyPaseo = {
+    agents: {
+      list: async () => ({
+        entries: [{ agent: { id: "real-unbound", workspaceId: null, status: "idle", updatedAt: new Date().toISOString() } }],
+      }),
+    },
+    workspaces: {
+      list: async () => ({
+        entries: [
+          {
+            id: "ws-other",
+            projectId: "proj-other",
+            title: "Other Repo",
+            workspaceKind: "checkout",
+            workspaceDirectory: "/tmp",
+            projectKind: "git",
+          },
+        ],
+      }),
+    },
+  };
+  const chNoEnv = await readProjectChanges(emptyPaseo, "real-unbound", null, null);
+  assert.equal(chNoEnv.ok, false);
+  assert.equal(chNoEnv.reason, "no-environment");
+  const cmNoEnv = await readProjectCommits(emptyPaseo, "real-unbound");
+  assert.equal(cmNoEnv.ok, false);
+  assert.equal(cmNoEnv.reason, "no-environment");
+  const prNoEnv = await readProjectPullRequest(emptyPaseo, "real-unbound", { kind: "branch" });
+  assert.equal(prNoEnv.ok, false);
+  assert.equal(prNoEnv.reason, "no-environment");
+  const envNoEnv = await readProjectEnvironments(emptyPaseo, "real-unbound", false);
+  assert.equal(envNoEnv.ok, false);
+  assert.equal(envNoEnv.reason, "no-environment");
+  const fakeEnvDetail = await readProjectEnvironment(emptyPaseo, "real-unbound", "env_main");
+  assert.equal(fakeEnvDetail.ok, false);
+  assert.equal(fakeEnvDetail.reason, "not-found");
+
+  // P2-07 & P2-08: paseo.parent-agent-id subthreads filtering & full-set threadCounts with threadsTruncated
+  const nowIso = new Date().toISOString();
+  const manyAgents = [];
+  for (let i = 0; i < 7; i += 1) {
+    manyAgents.push({
+      agent: {
+        id: `a-${i}`,
+        title: `Agent ${i}`,
+        workspaceId: "ws-1",
+        status: i === 6 ? "running" : "idle",
+        requiresAttention: i === 5,
+        attentionReason: i === 5 ? "permission" : null,
+        archivedAt: null,
+        provider: "dsh",
+        updatedAt: new Date(Date.now() - i * 1000).toISOString(),
+        labels: i === 1 ? { "paseo.parent-agent-id": "a-0" } : {},
+      },
+    });
+  }
+  const multiPaseo = {
+    agents: {
+      list: async () => ({ entries: manyAgents }),
+      ref: () => ({ timeline: { refetch: async () => ({ entries: [] }) } }),
+    },
+    workspaces: {
+      list: async () => ({
+        entries: [
+          {
+            id: "ws-1",
+            projectId: "proj-1",
+            title: "Main WS",
+            workspaceKind: "checkout",
+            workspaceDirectory: null,
+            projectKind: "git",
+          },
+        ],
+      }),
+    },
+  };
+  const subthreads = await readProjectThreads(multiPaseo, "a-0", null);
+  assert.equal(subthreads.ok, true);
+  assert.deepEqual(
+    subthreads.threads.map((t) => t.id),
+    ["a-1"],
+    "Threads() with ids=null must return only true subthreads matching paseo.parent-agent-id",
+  );
+  const envs = await readProjectEnvironments(multiPaseo, "a-0", false);
+  assert.equal(envs.ok, true);
+  assert.equal(envs.threadsTruncated, true, "threadsTruncated must be true when >5 agents exist");
+  assert.equal(envs.environments[0].threads.length, 5);
+  assert.equal(envs.environments[0].threadCounts.total, 7);
+  assert.equal(envs.environments[0].threadCounts.live, 7);
+  assert.equal(envs.environments[0].threadCounts.running, 1, "running count must include agent beyond top-5 slice");
+  assert.equal(envs.environments[0].threadCounts.needsInput, 1, "needsInput count must include agent beyond top-5 slice");
+  assert.equal(
+    envs.environments[0].threads.find((t) => t.id === "a-1")?.subthread,
+    true,
+    "EnvironmentThread.subthread must detect paseo.parent-agent-id",
+  );
+
+  // P1-05 & P2-09: Real git repo verifying unborn, feature branch uncommitted + untracked + rename
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-genui-git-"));
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd: repoDir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      },
+    });
+  const repoPaseo = {
+    agents: {
+      list: async () => ({
+        entries: [{ agent: { id: "real-git-agent", workspaceId: "ws-git", status: "idle", updatedAt: nowIso } }],
+      }),
+      ref: () => ({
+        current: () => ({ cwd: repoDir }),
+        refetch: async () => ({ cwd: repoDir }),
+      }),
+    },
+    workspaces: {
+      list: async () => ({
+        entries: [
+          {
+            id: "ws-git",
+            projectId: "proj-git",
+            title: "Git Repo",
+            workspaceKind: "checkout",
+            workspaceDirectory: repoDir,
+            projectKind: "git",
+          },
+        ],
+      }),
+    },
+  };
+
+  try {
+    git("init", "-b", "main");
+    fs.writeFileSync(path.join(repoDir, "staged.txt"), "hello staged\n", "utf8");
+    git("add", "staged.txt");
+    fs.writeFileSync(path.join(repoDir, "brand-new.txt"), "untracked line 1\nuntracked line 2\n", "utf8");
+
+    // 1. Unborn repo: must succeed with scope.unborn=true and include both staged and untracked
+    const unbornChanges = await readProjectChanges(repoPaseo, "real-git-agent", null, null);
+    assert.equal(unbornChanges.ok, true, `unborn failed: ${JSON.stringify(unbornChanges)}`);
+    assert.equal(unbornChanges.scope.kind, "uncommitted");
+    assert.equal(unbornChanges.scope.unborn, true);
+    assert.ok(unbornChanges.files.some((f) => f.path === "staged.txt" && !f.untracked));
+    assert.ok(unbornChanges.files.some((f) => f.path === "brand-new.txt" && f.untracked && f.additions === 2));
+    assert.ok(unbornChanges.patches.some((p) => p.path === "brand-new.txt" && p.patch.includes("+untracked line 1")));
+
+    // 2. Initial commit on main, then branch feat/demo with rename + uncommitted tracked edit + untracked file
+    fs.writeFileSync(path.join(repoDir, "old name.txt"), "line one\nline two\nline three\nline four\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "tracked.txt"), "base line\n", "utf8");
+    git("add", ".");
+    git("commit", "-m", "initial commit");
+    git("checkout", "-b", "feat/demo");
+    git("mv", "old name.txt", "new name.txt");
+    fs.appendFileSync(path.join(repoDir, "new name.txt"), "line five\n", "utf8");
+    git("commit", "-am", "rename with edit");
+    fs.writeFileSync(path.join(repoDir, "tracked.txt"), "base line\nworking tree edit\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "untracked-feat.txt"), "fresh untracked\n", "utf8");
+
+    const branchChanges = await readProjectChanges(repoPaseo, "real-git-agent", null, null);
+    assert.equal(branchChanges.ok, true);
+    assert.equal(branchChanges.scope.kind, "branch");
+    assert.equal(branchChanges.scope.onBase, false);
+
+    const renamed = branchChanges.files.find((f) => f.path === "new name.txt");
+    assert.ok(renamed, `expected renamed file, got ${JSON.stringify(branchChanges.files)}`);
+    assert.equal(renamed.kind, "renamed");
+    assert.equal(renamed.previousPath, "old name.txt");
+    assert.ok(branchChanges.patches.some((p) => p.path === "new name.txt"), "renamed file must match its patch");
+
+    const dirtyTracked = branchChanges.files.find((f) => f.path === "tracked.txt");
+    assert.ok(dirtyTracked, "non-base branch Changes() must include uncommitted working-tree edits");
+    assert.equal(dirtyTracked.untracked, false);
+
+    const untrackedFeat = branchChanges.files.find((f) => f.path === "untracked-feat.txt");
+    assert.ok(untrackedFeat, "non-base branch Changes() must include untracked files");
+    assert.equal(untrackedFeat.untracked, true);
+    assert.equal(untrackedFeat.additions, 1);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("P2-10: contributeGenUiServer with registerLifecycleHooks=true also registers agent.turn.before", () => {
+  const fake = createFakeServer();
+  contributeGenUiServer(fake.server, { registerLifecycleHooks: true });
+  const hookNames = fake.hooks.map((h) => h.name);
+  assert.ok(hookNames.includes("agent.turn.before"), `expected agent.turn.before in ${hookNames.join(",")}`);
+  assert.ok(hookNames.includes("agent.turn.after"));
+  assert.ok(hookNames.includes("agent.permission.before"));
+});

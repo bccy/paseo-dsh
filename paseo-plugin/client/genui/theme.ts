@@ -393,21 +393,32 @@ export function shouldStreamCompileGenUi(complete: boolean, code: string): boole
  * (not just `$state` declarations or an empty `Card("Title", [])` shell).
  */
 export function hasRenderableGenUiContent(
-  program: { readonly roots: readonly { readonly type: string; readonly name?: string; readonly args?: readonly { readonly type: string; readonly items?: readonly unknown[] }[] }[] } | null,
+  program: {
+    readonly roots: readonly {
+      readonly type: string;
+      readonly name?: string;
+      readonly args?: readonly { readonly type: string; readonly items?: readonly unknown[] }[];
+      readonly named?: readonly {
+        readonly name: string;
+        readonly value: { readonly type: string; readonly items?: readonly unknown[] };
+      }[];
+    }[];
+  } | null,
 ): boolean {
   if (!program || program.roots.length === 0) return false;
   return program.roots.some((root) => {
     if (root.type !== "call") return true;
     const name = root.name;
     const args = root.args ?? [];
-    if (name === "Card" && args.length >= 2) {
-      const childrenArg = args[1];
+    const namedChildren = root.named?.find((entry) => entry.name === "children")?.value;
+    if (name === "Card") {
+      const childrenArg = args.length >= 2 ? args[1] : namedChildren;
       if (childrenArg && childrenArg.type === "list" && (childrenArg.items?.length ?? 0) === 0) {
         return false;
       }
     }
-    if ((name === "Row" || name === "Stack" || name === "Grid" || name === "Carousel") && args.length >= 1) {
-      const childrenArg = args[0];
+    if (name === "Row" || name === "Stack" || name === "Grid" || name === "Carousel") {
+      const childrenArg = args.length >= 1 ? args[0] : namedChildren;
       if (childrenArg && childrenArg.type === "list" && (childrenArg.items?.length ?? 0) === 0) {
         return false;
       }

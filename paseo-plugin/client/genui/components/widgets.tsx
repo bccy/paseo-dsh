@@ -23,6 +23,7 @@ import {
   round,
   weightMax,
   weightStep,
+  type DecisionModel,
 } from "../../../shared/genui/core/decisions";
 import {
   axisShare,
@@ -34,6 +35,7 @@ import {
   readRoadmap,
   readStatus,
   ROADMAP_STATUS_LABEL,
+  type Health,
 } from "../../../shared/genui/core/tracking";
 import { parseSteps } from "../../../shared/genui/logic/explain-logic";
 import { finiteNumber, optionalText, text, type Props } from "../../../shared/genui/logic/values";
@@ -93,13 +95,13 @@ const ROADMAP_STATUS_ZH: Readonly<Record<string, string>> = {
   milestone: "里程碑",
 };
 
-const HEALTH_LABEL_ZH: Readonly<Record<string, string>> = {
+const HEALTH_LABEL_ZH: Readonly<Record<Health, string>> = {
   "on-track": "正常推进",
   "at-risk": "有风险",
   "off-track": "已偏离",
   blocked: "已阻塞",
+  "not-started": "未开始",
   done: "已完成",
-  paused: "已暂停",
 };
 
 export function Timer({ props }: { props: Props }) {
@@ -505,17 +507,30 @@ export function Plan({ props }: { props: Props }) {
 }
 
 export function Decision({ props }: { props: Props }) {
-  const { theme, run, locale } = useUiRuntime();
-  const isZh = locale === "zh-CN";
   const feedback = useItemFeedback(`decision:${propsKey(props.options)}`, { comments: props.comments === true, editable: false });
   const parsed = readDecision(props.options, props.criteria);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
-  const { model } = parsed;
-  const [weights, setWeights] = usePersistedState<number[]>(
+  return <DecisionBody model={parsed.model} props={props} feedback={feedback} />;
+}
+
+function DecisionBody({
+  model,
+  props,
+  feedback,
+}: {
+  model: DecisionModel;
+  props: Props;
+  feedback: ReturnType<typeof useItemFeedback>;
+}) {
+  const { theme, run, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
+  const defaultWeights = model.criteria.map((c) => c.weight);
+  const [storedWeights, setWeights] = usePersistedState<number[]>(
     `decision:${propsKey(props)}`,
-    model.criteria.map((c) => c.weight),
+    defaultWeights,
     (v) => (Array.isArray(v) && v.length === model.criteria.length ? v.map((n) => Number(n) || 0) : null),
   );
+  const weights = storedWeights.length === model.criteria.length ? storedWeights : defaultWeights;
 
   const ranked = rankOptions(model, weights);
   const step = weightStep(weights);
@@ -548,9 +563,10 @@ export function Decision({ props }: { props: Props }) {
                 <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{c.name}</Text>
                 <Pressable
                   onPress={() =>
-                    setWeights((prev) =>
-                      prev.map((val, i) => (i === cIdx ? nudgeWeight(val, -1, step, maxW) : val)),
-                    )
+                    setWeights((prev) => {
+                      const base = prev.length === model.criteria.length ? prev : defaultWeights;
+                      return base.map((val, i) => (i === cIdx ? nudgeWeight(val, -1, step, maxW) : val));
+                    })
                   }
                 >
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, paddingHorizontal: 4 }}>−</Text>
@@ -560,9 +576,10 @@ export function Decision({ props }: { props: Props }) {
                 </Text>
                 <Pressable
                   onPress={() =>
-                    setWeights((prev) =>
-                      prev.map((val, i) => (i === cIdx ? nudgeWeight(val, 1, step, maxW) : val)),
-                    )
+                    setWeights((prev) => {
+                      const base = prev.length === model.criteria.length ? prev : defaultWeights;
+                      return base.map((val, i) => (i === cIdx ? nudgeWeight(val, 1, step, maxW) : val));
+                    })
                   }
                 >
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, paddingHorizontal: 4 }}>+</Text>

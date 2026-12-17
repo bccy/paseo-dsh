@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { lstat, readFile } from "node:fs/promises";
+import { resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type {
@@ -451,6 +453,170 @@ function demoEnvironments(): EnvironmentsResult {
   };
 }
 
+const EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const MAX_UNTRACKED_FILES = 200;
+const MAX_UNTRACKED_BYTES = 256 * 1024;
+
+async function resolveEmptyTreeSha(cwd: string): Promise<string> {
+  const res = await runGit(cwd, ["hash-object", "-t", "tree", "/dev/null"]);
+  const sha = res.ok ? res.stdout.trim() : "";
+  return /^[0-9a-f]{40,64}$/i.test(sha) ? sha : EMPTY_TREE_SHA1;
+}
+
+function parseNameStatusZ(
+  raw: string,
+): Map<string, { kind: ChangeKind; previousPath: string | null }> {
+  const result = new Map<string, { kind: ChangeKind; previousPath: string | null }>();
+  const tokens = raw.split("\0");
+  let index = 0;
+  while (index < tokens.length) {
+    const rawCode = tokens[index]?.replace(/^\n+/, "") ?? "";
+    if (!rawCode) {
+      index += 1;
+      continue;
+    }
+    if (rawCode.startsWith("R") || rawCode.startsWith("C")) {
+      const oldPath = tokens[index + 1];
+      const newPath = tokens[index + 2];
+      if (oldPath && newPath) {
+        result.set(newPath, { kind: mapStatusChar(rawCode), previousPath: oldPath });
+      }
+      index += 3;
+      continue;
+    }
+    const filePath = tokens[index + 1];
+    if (filePath) {
+      result.set(filePath, { kind: mapStatusChar(rawCode), previousPath: null });
+    }
+    index += 2;
+  }
+  return result;
+}
+
+interface NumstatEntry {
+  readonly path: string;
+  readonly previousPath: string | null;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly binary: boolean;
+}
+
+function parseNumstatZ(raw: string): NumstatEntry[] {
+  const entries: NumstatEntry[] = [];
+  const tokens = raw.split("\0");
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index]?.replace(/^\n+/, "") ?? "";
+    if (!token) {
+      index += 1;
+      continue;
+    }
+    const tab1 = token.indexOf("\t");
+    const tab2 = tab1 === -1 ? -1 : token.indexOf("\t", tab1 + 1);
+    if (tab1 === -1 || tab2 === -1) {
+      index += 1;
+      continue;
+    }
+    const addStr = token.slice(0, tab1);
+    const delStr = token.slice(tab1 + 1, tab2);
+    const rest = token.slice(tab2 + 1);
+    const binary = addStr === "-" || delStr === "-";
+    const additions = binary ? 0 : Number(addStr) || 0;
+    const deletions = binary ? 0 : Number(delStr) || 0;
+    if (rest === "") {
+      const oldPath = tokens[index + 1] ?? "";
+      const newPath = tokens[index + 2] ?? "";
+      if (newPath) {
+        entries.push({ path: newPath, previousPath: oldPath || null, additions, deletions, binary });
+      }
+      index += 3;
+      continue;
+    }
+    entries.push({ path: rest, previousPath: null, additions, deletions, binary });
+    index += 1;
+  }
+  return entries;
+}
+
+async function readUntrackedFiles(
+  cwd: string,
+  seenPaths: ReadonlySet<string>,
+): Promise<{ readonly files: ChangedFile[]; readonly patches: FilePatch[]; readonly truncated: boolean }> {
+  const lsRes = await runGit(cwd, [
+    "-c",
+    "core.quotepath=false",
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "-z",
+  ]);
+  if (!lsRes.ok || !lsRes.stdout) {
+    return { files: [], patches: [], truncated: false };
+  }
+  const rawPaths = lsRes.stdout
+    .split("\0")
+    .filter((entry) => entry !== "" && !seenPaths.has(entry));
+  const truncated = rawPaths.length > MAX_UNTRACKED_FILES;
+  const limited = rawPaths.slice(0, MAX_UNTRACKED_FILES);
+  const files: ChangedFile[] = [];
+  const patches: FilePatch[] = [];
+
+  for (const relPath of limited) {
+    const absPath = resolvePath(cwd, relPath);
+    let binary = false;
+    let tooLarge = false;
+    let additions = 0;
+    let patch: FilePatch | null = null;
+    try {
+      const stat = await lstat(absPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        files.push({
+          path: relPath,
+          previousPath: null,
+          kind: "added",
+          additions: 0,
+          deletions: 0,
+          untracked: true,
+          diff: "binary",
+        });
+        continue;
+      }
+      if (stat.size > MAX_UNTRACKED_BYTES) {
+        tooLarge = true;
+      } else {
+        const buf = await readFile(absPath);
+        if (buf.includes(0)) {
+          binary = true;
+        } else if (buf.length > 0) {
+          const text = buf.toString("utf8");
+          const rawLines = text.endsWith("\n") ? text.slice(0, -1).split("\n") : text.split("\n");
+          additions = rawLines.length;
+          const body = rawLines.map((line) => `+${line}`).join("\n");
+          patch = {
+            path: relPath,
+            patch: `@@ -0,0 +1,${additions} @@\n${body}`,
+            truncated: false,
+          };
+        }
+      }
+    } catch {
+      tooLarge = true;
+    }
+
+    files.push({
+      path: relPath,
+      previousPath: null,
+      kind: "added",
+      additions,
+      deletions: 0,
+      untracked: true,
+      diff: binary ? "binary" : tooLarge ? "too-large" : "inline",
+    });
+    if (patch) patches.push(patch);
+  }
+  return { files, patches, truncated };
+}
+
 export async function readProjectChanges(
   paseo: PaseoApi,
   agentId: string,
@@ -467,14 +633,16 @@ export async function readProjectChanges(
   if (isSyntheticGalleryAgent(agentId)) return demoChanges(target, filter);
 
   const cwd = await resolveAgentCwd(paseo, agentId);
-  if (!cwd) return demoChanges(target, filter);
+  if (!cwd) return failure("no-environment", "This agent has no workspace checkout to inspect changes from");
 
   const gitInfo = await detectGitBranches(cwd);
   if (!gitInfo.ok) return gitInfo;
 
   let diffArgs: string[];
   let numstatArgs: string[];
+  let nameStatusArgs: string[];
   let scope: ChangesScope;
+  let includeUntracked = false;
 
   if (target.kind === "commit") {
     const subj = await runGit(cwd, ["show", "-s", "--format=%s", target.sha]);
@@ -483,15 +651,34 @@ export async function readProjectChanges(
       sha: target.sha,
       subject: subj.ok ? subj.stdout.trim() || null : null,
     };
-    diffArgs = ["show", "--format=", "--unified=3", target.sha];
-    numstatArgs = ["show", "--format=", "--numstat", "--find-renames", target.sha];
-  } else if (target.kind === "uncommitted" || gitInfo.checkout === "unborn" || gitInfo.branch === gitInfo.base) {
+    diffArgs = ["-c", "core.quotepath=false", "show", "--format=", "--unified=3", "--find-renames", target.sha];
+    numstatArgs = ["-c", "core.quotepath=false", "show", "--format=", "--numstat", "-z", "--find-renames", target.sha];
+    nameStatusArgs = [
+      "-c",
+      "core.quotepath=false",
+      "show",
+      "--format=",
+      "--name-status",
+      "-z",
+      "--find-renames",
+      target.sha,
+    ];
+  } else if (gitInfo.checkout === "unborn") {
+    scope = { kind: "uncommitted", branch: gitInfo.branch, unborn: true };
+    const emptyTree = await resolveEmptyTreeSha(cwd);
+    diffArgs = ["-c", "core.quotepath=false", "diff", emptyTree, "--unified=3", "--find-renames"];
+    numstatArgs = ["-c", "core.quotepath=false", "diff", emptyTree, "--numstat", "-z", "--find-renames"];
+    nameStatusArgs = ["-c", "core.quotepath=false", "diff", emptyTree, "--name-status", "-z", "--find-renames"];
+    includeUntracked = true;
+  } else if (target.kind === "uncommitted" || gitInfo.branch === gitInfo.base) {
     scope =
-      target.kind === "uncommitted" || gitInfo.checkout === "unborn"
-        ? { kind: "uncommitted", branch: gitInfo.branch, unborn: gitInfo.checkout === "unborn" }
+      target.kind === "uncommitted"
+        ? { kind: "uncommitted", branch: gitInfo.branch, unborn: false }
         : { kind: "branch", branch: gitInfo.branch, head: gitInfo.head, base: gitInfo.base, onBase: true };
-    diffArgs = ["diff", "HEAD", "--unified=3"];
-    numstatArgs = ["diff", "HEAD", "--numstat", "--find-renames"];
+    diffArgs = ["-c", "core.quotepath=false", "diff", "HEAD", "--unified=3", "--find-renames"];
+    numstatArgs = ["-c", "core.quotepath=false", "diff", "HEAD", "--numstat", "-z", "--find-renames"];
+    nameStatusArgs = ["-c", "core.quotepath=false", "diff", "HEAD", "--name-status", "-z", "--find-renames"];
+    includeUntracked = true;
   } else {
     scope = {
       kind: "branch",
@@ -500,58 +687,60 @@ export async function readProjectChanges(
       base: gitInfo.base,
       onBase: false,
     };
-    diffArgs = ["diff", `${gitInfo.baseRef}...HEAD`, "--unified=3"];
-    numstatArgs = ["diff", `${gitInfo.baseRef}...HEAD`, "--numstat", "--find-renames"];
+    const mergeBaseRes = await runGit(cwd, ["merge-base", gitInfo.baseRef, "HEAD"]);
+    const diffBase = mergeBaseRes.ok && mergeBaseRes.stdout.trim() ? mergeBaseRes.stdout.trim() : gitInfo.baseRef;
+    diffArgs = ["-c", "core.quotepath=false", "diff", diffBase, "--unified=3", "--find-renames"];
+    numstatArgs = ["-c", "core.quotepath=false", "diff", diffBase, "--numstat", "-z", "--find-renames"];
+    nameStatusArgs = ["-c", "core.quotepath=false", "diff", diffBase, "--name-status", "-z", "--find-renames"];
+    includeUntracked = true;
   }
 
   const [numstatRes, nameStatusRes, patchRes] = await Promise.all([
     runGit(cwd, numstatArgs),
-    runGit(cwd, [numstatArgs[0]!, ...numstatArgs.slice(1).map((a) => (a === "--numstat" ? "--name-status" : a))]),
+    runGit(cwd, nameStatusArgs),
     runGit(cwd, diffArgs),
   ]);
 
   if (!numstatRes.ok) return failure("unavailable", numstatRes.error);
 
-  const kindByPath = new Map<string, { kind: ChangeKind; previousPath: string | null }>();
-  if (nameStatusRes.ok) {
-    for (const line of nameStatusRes.stdout.split("\n")) {
-      if (!line.trim()) continue;
-      const parts = line.split("\t");
-      const code = parts[0] ?? "M";
-      if ((code.startsWith("R") || code.startsWith("C")) && parts.length >= 3) {
-        kindByPath.set(parts[2]!, { kind: mapStatusChar(code), previousPath: parts[1]! });
-      } else if (parts[1]) {
-        kindByPath.set(parts[1], { kind: mapStatusChar(code), previousPath: null });
-      }
-    }
-  }
+  const kindByPath = nameStatusRes.ok ? parseNameStatusZ(nameStatusRes.stdout) : new Map();
 
   const allFiles: ChangedFile[] = [];
-  for (const line of numstatRes.stdout.split("\n")) {
-    if (!line.trim()) continue;
-    const [addStr, delStr, rawPath] = line.split("\t");
-    if (!rawPath) continue;
-    const binary = addStr === "-" || delStr === "-";
-    const additions = binary ? 0 : Number(addStr) || 0;
-    const deletions = binary ? 0 : Number(delStr) || 0;
-    const meta = kindByPath.get(rawPath) ?? { kind: "modified" as const, previousPath: null };
+  const seenPaths = new Set<string>();
+  for (const entry of parseNumstatZ(numstatRes.stdout)) {
+    const meta = kindByPath.get(entry.path) ?? {
+      kind: entry.previousPath !== null ? ("renamed" as const) : ("modified" as const),
+      previousPath: entry.previousPath,
+    };
+    seenPaths.add(entry.path);
     allFiles.push({
-      path: rawPath,
-      previousPath: meta.previousPath,
+      path: entry.path,
+      previousPath: meta.previousPath ?? entry.previousPath,
       kind: meta.kind,
-      additions,
-      deletions,
+      additions: entry.additions,
+      deletions: entry.deletions,
       untracked: false,
-      diff: binary ? "binary" : "inline",
+      diff: entry.binary ? "binary" : "inline",
     });
+  }
+
+  let listTruncated = false;
+  let untrackedPatches: FilePatch[] = [];
+  if (includeUntracked) {
+    const untracked = await readUntrackedFiles(cwd, seenPaths);
+    allFiles.push(...untracked.files);
+    untrackedPatches = untracked.patches;
+    listTruncated = untracked.truncated;
   }
 
   const files = allFiles.filter(
     (f) => matchesPathFilter(f.path, filter) || (f.previousPath !== null && matchesPathFilter(f.previousPath, filter)),
   );
-  const patches = parseUnifiedPatches(patchRes.ok ? patchRes.stdout : "").filter((p) =>
-    files.some((f) => f.path === p.path),
-  );
+  const keptPaths = new Set(files.map((f) => f.path));
+  const patches = [
+    ...parseUnifiedPatches(patchRes.ok ? patchRes.stdout : ""),
+    ...untrackedPatches,
+  ].filter((p) => keptPaths.has(p.path));
 
   return {
     ok: true,
@@ -559,7 +748,7 @@ export async function readProjectChanges(
     files,
     totalFiles: allFiles.length,
     filter,
-    listTruncated: false,
+    listTruncated,
     patches,
     livePatches: true,
     takenAt: Date.now(),
@@ -574,8 +763,15 @@ function parseUnifiedPatches(rawDiff: string): FilePatch[] {
     if (!chunk.trim()) continue;
     const lines = chunk.split("\n");
     const header = lines[0] ?? "";
-    const match = / b\/(.+)$/.exec(header);
-    const filePath = match?.[1]?.trim();
+    const renameToLine = lines.find((line) => line.startsWith("rename to "));
+    const plusLine = lines.find((line) => line.startsWith("+++ b/"));
+    const minusLine = lines.find((line) => line.startsWith("--- a/"));
+    const headerMatch = / b\/(.+)$/.exec(header);
+    const filePath =
+      renameToLine?.slice("rename to ".length).trim() ||
+      plusLine?.slice("+++ b/".length).trim() ||
+      minusLine?.slice("--- a/".length).trim() ||
+      headerMatch?.[1]?.trim();
     if (!filePath) continue;
     const hunkStart = lines.findIndex((line) => line.startsWith("@@ "));
     if (hunkStart === -1) continue;
@@ -602,7 +798,7 @@ export async function readProjectPatches(
 export async function readProjectCommits(paseo: PaseoApi, agentId: string): Promise<CommitsResult> {
   if (isSyntheticGalleryAgent(agentId)) return demoCommits();
   const cwd = await resolveAgentCwd(paseo, agentId);
-  if (!cwd) return demoCommits();
+  if (!cwd) return failure("no-environment", "This agent has no workspace checkout to read commits from");
 
   const gitInfo = await detectGitBranches(cwd);
   if (!gitInfo.ok) return gitInfo;
@@ -662,7 +858,9 @@ export async function readProjectPullRequest(
   const cwd = await resolveAgentCwd(paseo, agentId);
   // A target that names its repository needs no checkout: gh reads it from anywhere.
   const named = target.kind === "number" && target.repo !== null;
-  if (!cwd && target.kind === "branch") return demoPullRequest();
+  if (!cwd && target.kind === "branch") {
+    return failure("no-environment", "This agent has no workspace checkout to look up a branch pull request from");
+  }
   if (!cwd && target.kind === "number" && target.repo === null) {
     const number = target.number;
     return failure(
@@ -795,14 +993,17 @@ function mapAgentStatus(status: string): ThreadDisplayStatus {
   return "idle";
 }
 
+const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
+
 function parentAgentOf(agent: { runtimeInfo?: unknown; labels?: Record<string, string> }): string | null {
-  if (agent.labels && typeof agent.labels.parentAgentId === "string") {
-    return agent.labels.parentAgentId;
+  const labelParent = agent.labels?.[PARENT_AGENT_ID_LABEL] ?? agent.labels?.parentAgentId;
+  if (typeof labelParent === "string" && labelParent.trim() !== "") {
+    return labelParent;
   }
   const rt = agent.runtimeInfo;
   if (typeof rt === "object" && rt !== null && "parentAgentId" in rt) {
     const val = (rt as { parentAgentId?: unknown }).parentAgentId;
-    if (typeof val === "string") return val;
+    if (typeof val === "string" && val.trim() !== "") return val;
   }
   return null;
 }
@@ -816,16 +1017,11 @@ export async function readProjectThreads(
   try {
     const { entries } = await paseo.agents.list();
     const byId = new Map(entries.map((entry) => [entry.agent.id, entry.agent]));
-    const own = byId.get(agentId) ?? null;
     const targetAgents =
       ids === null
         ? entries
             .map((e) => e.agent)
-            .filter((a) => {
-              const p = parentAgentOf(a);
-              if (p === agentId) return true;
-              return own !== null && a.workspaceId === own.workspaceId && a.id !== agentId;
-            })
+            .filter((a) => parentAgentOf(a) === agentId)
         : ids.map((id) => byId.get(id) ?? null);
 
     const threads: (ThreadInfo | MissingThread)[] = await Promise.all(
@@ -877,6 +1073,8 @@ export async function readProjectThreads(
   }
 }
 
+const MAX_ENV_THREADS = 5;
+
 export async function readProjectEnvironments(
   paseo: PaseoApi,
   agentId: string,
@@ -889,30 +1087,35 @@ export async function readProjectEnvironments(
       paseo.agents.list(),
     ]);
     const ownAgent = agentsRes.entries.find((e) => e.agent.id === agentId)?.agent ?? null;
-    const ownWorkspace =
-      workspacesRes.entries.find((w) => w.id === ownAgent?.workspaceId) ??
-      workspacesRes.entries[0] ??
-      null;
-    if (!ownWorkspace) return demoEnvironments();
+    const ownWorkspace = ownAgent?.workspaceId
+      ? (workspacesRes.entries.find((w) => w.id === ownAgent.workspaceId) ?? null)
+      : null;
+    if (!ownWorkspace) {
+      return failure("no-environment", "This agent is not attached to a workspace");
+    }
 
     const projectWorkspaces = workspacesRes.entries.filter(
       (w) => w.projectId === ownWorkspace.projectId,
     );
+    let threadsTruncated = false;
     const environments: EnvironmentInfo[] = await Promise.all(
       projectWorkspaces.map(async (ws): Promise<EnvironmentInfo> => {
-        const wsAgents = agentsRes.entries
+        const wsThreads: EnvironmentThread[] = agentsRes.entries
           .map((e) => e.agent)
-          .filter((a) => a.workspaceId === ws.id);
-        const threads: EnvironmentThread[] = wsAgents.slice(0, 5).map((a) => ({
-          id: a.id,
-          title: a.title?.trim() || `Agent ${a.id.slice(0, 8)}`,
-          status: mapAgentStatus(a.status),
-          needsInput: Boolean(a.requiresAttention) && a.attentionReason === "permission",
-          archived: Boolean(a.archivedAt),
-          subthread: parentAgentOf(a) !== null,
-          activeAt: Date.parse(a.updatedAt) || Date.now(),
-        }));
-        const live = threads.filter((t) => !t.archived);
+          .filter((a) => a.workspaceId === ws.id)
+          .map((a) => ({
+            id: a.id,
+            title: a.title?.trim() || `Agent ${a.id.slice(0, 8)}`,
+            status: mapAgentStatus(a.status),
+            needsInput: Boolean(a.requiresAttention) && a.attentionReason === "permission",
+            archived: Boolean(a.archivedAt),
+            subthread: parentAgentOf(a) !== null,
+            activeAt: Date.parse(a.updatedAt) || Date.now(),
+          }))
+          .sort((a, b) => b.activeAt - a.activeAt);
+        if (wsThreads.length > MAX_ENV_THREADS) threadsTruncated = true;
+        const threads = wsThreads.slice(0, MAX_ENV_THREADS);
+        const live = wsThreads.filter((t) => !t.archived);
         const dir = ws.workspaceDirectory;
         const gitInfo = dir ? await detectGitBranches(dir) : null;
         const branch = gitInfo && gitInfo.ok ? gitInfo.branch : null;
@@ -932,12 +1135,12 @@ export async function readProjectEnvironments(
           current: ws.id === ownWorkspace.id,
           threads,
           threadCounts: {
-            total: wsAgents.length,
+            total: wsThreads.length,
             live: live.length,
             running: live.filter((t) => t.status === "active").length,
             needsInput: live.filter((t) => t.needsInput).length,
           },
-          activeAt: threads[0]?.activeAt ?? null,
+          activeAt: wsThreads[0]?.activeAt ?? null,
           updatedAt: Date.now(),
           detail,
         };
@@ -947,7 +1150,7 @@ export async function readProjectEnvironments(
     return {
       ok: true,
       environments,
-      threadsTruncated: false,
+      threadsTruncated,
       fetchedAt: Date.now(),
     };
   } catch (cause) {
@@ -1017,7 +1220,7 @@ export async function readProjectEnvironment(
   agentId: string,
   environmentId: string,
 ): Promise<EnvironmentDetailResult> {
-  if (isSyntheticGalleryAgent(agentId) || environmentId.startsWith("env_")) {
+  if (isSyntheticGalleryAgent(agentId)) {
     const demo = demoEnvironments();
     if (demo.ok) {
       const match = demo.environments.find((e) => e.id === environmentId) ?? demo.environments[0];

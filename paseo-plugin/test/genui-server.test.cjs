@@ -117,10 +117,11 @@ test("contributeGenUiServer never registers agent.open.before, agent.create.befo
     handle.dispose();
   }
 
-  // Opt-in lifecycle hook mode registers ONLY turn.after and permission.before via addHook
+  // Opt-in lifecycle hook mode registers turn.before (epoch guard), turn.after, and permission.before via addHook
   const fakeOptIn = createFakeServer();
   const optInHandle = contributeGenUiServer(fakeOptIn.server, { registerLifecycleHooks: true });
   assert.deepEqual(fakeOptIn.hooks.map((h) => h.name), [
+    "agent.turn.before",
     "agent.turn.after",
     "agent.permission.before",
   ]);

@@ -889,6 +889,18 @@ function useNativeSmoothMarquee(
     prevResetKeyRef.current !== resetKey || (!keepAlive && prevKeepAliveRef.current);
   const revisionRef = useRef(0);
   const previousPosition = useRef<ReturnType<typeof createMarqueePosition> | null>(null);
+  const estimateRevealedPx = (): number => {
+    const st = animStateRef.current;
+    if (!st.running) return st.toPx;
+    const elapsed = Math.max(0, nowMonotonicMs() - st.startedAt);
+    const frac = st.durationMs > 0 ? Math.min(1, elapsed / st.durationMs) : 1;
+    return st.fromPx + (st.toPx - st.fromPx) * frac;
+  };
+  const currentRevealedPositionPx = (fallbackPx: number): number => {
+    const st = animStateRef.current;
+    if (st.running || st.startedAt > 0) return estimateRevealedPx();
+    return fallbackPx;
+  };
   let retireState = savedRetireState;
   let restartAt = 0;
   if (needsReset) {
@@ -926,12 +938,23 @@ function useNativeSmoothMarquee(
         common += 1;
       }
       widths.length = common;
-      restartAt = Math.min(previousPosition.current?.current ?? 0, commonWidth);
+      restartAt = Math.min(currentRevealedPositionPx(previousPosition.current?.current ?? 0), commonWidth);
       const retiredCount = Math.min(common, retireState.retiredCount, Math.max(0, allChunks.length - 2));
       if (retiredCount < retireState.retiredCount) {
         const retiredWidth = widths.slice(0, retiredCount).reduce((sum, width) => sum + width, 0);
         retireState = { ...retireState, retiredCount, retiredWidth };
       }
+      runIdRef.current += 1;
+      animStateRef.current = {
+        runId: runIdRef.current,
+        fromPx: restartAt,
+        toPx: restartAt,
+        startedAt: 0,
+        durationMs: 0,
+        velocityPxPerSec: 0,
+        lastVelocityAt: 0,
+        running: false,
+      };
       revisionRef.current += 1;
       maxTargetWRef.current = 0;
     } else if (chunkWidthsRef.current.length > allChunks.length) {
@@ -1004,14 +1027,6 @@ function useNativeSmoothMarquee(
     clearHandoffTimer();
     kickScheduledRef.current = false;
     kickTokenRef.current += 1;
-  };
-
-  const estimateRevealedPx = (): number => {
-    const st = animStateRef.current;
-    if (!st.running) return st.toPx;
-    const elapsed = Math.max(0, nowMonotonicMs() - st.startedAt);
-    const frac = st.durationMs > 0 ? Math.min(1, elapsed / st.durationMs) : 1;
-    return st.fromPx + (st.toPx - st.fromPx) * frac;
   };
 
   const computeMeasuredTotalWidth = (): {
@@ -1507,7 +1522,9 @@ function useNativeSmoothMarquee(
   }, [canUseNative, revealed, lineWidth]);
 
   const edgeLimit = lineWidth + MARQUEE_LEFT_FADE_PX;
-  const fixedEdges = effectiveRetiredWidth >= edgeLimit && (revealed?.current ?? 0) >= edgeLimit;
+  const fixedEdges =
+    effectiveRetiredWidth >= edgeLimit &&
+    currentRevealedPositionPx(revealed?.current ?? 0) >= edgeLimit;
 
   // Stabilize the mounted window array reference so off-screen tail appends
   // never trigger reconciliation across the 25 mounted SweepNative marquee trees.
