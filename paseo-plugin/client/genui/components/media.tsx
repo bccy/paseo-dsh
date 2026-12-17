@@ -11,14 +11,15 @@ import { LoadedImageView } from "./content";
 import { ImageLightbox } from "./image-lightbox";
 
 export function ImageSearch({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const query = text(props.query);
   const alt = optionalText(props.alt) ?? query;
   const aspect = optionalText(props.aspect) ?? "wide";
   const found = useImageSearch(query);
   const height = aspect === "tall" ? 260 : aspect === "square" ? 220 : 180;
 
-  if (!query.trim()) return <ErrorLine message="ImageSearch query is empty" />;
+  if (!query.trim()) return <ErrorLine message={isZh ? "图片搜索关键词为空" : "ImageSearch query is empty"} />;
   if (found === null) {
     return (
       <View
@@ -31,7 +32,7 @@ export function ImageSearch({ props }: { props: Props }) {
         }}
       >
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          Searching photo for “{query}”…
+          {isZh ? `正在搜索图片「${query}」…` : `Searching photo for “${query}”…`}
         </Text>
       </View>
     );
@@ -78,7 +79,8 @@ function GalleryLightbox({
   item: { src?: string; query?: string; caption: string | null };
   onClose(): void;
 }) {
-  const { loadImage } = useUiRuntime();
+  const { loadImage, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const found = useImageSearch(item.query ?? "");
   const [loaded, setLoaded] = useState<ImageUrl | null>(null);
 
@@ -112,7 +114,7 @@ function GalleryLightbox({
       uri={result.url}
       width={result.width}
       height={result.height}
-      title={item.caption ?? item.query ?? item.src ?? "Image"}
+      title={item.caption ?? item.query ?? item.src ?? (isZh ? "图片" : "Image")}
       onClose={onClose}
     />
   );

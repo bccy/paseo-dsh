@@ -47,6 +47,7 @@ import {
   sizeText,
   visibleRows as visibleJsonRows,
 } from "../../../shared/genui/logic/json-logic";
+import type { Value } from "../../../shared/genui/core/types";
 import { finiteNumber, optionalText, text, type Props, type Tone } from "../../../shared/genui/logic/values";
 import { withAlpha } from "../../tokens";
 import { ErrorLine } from "../node-renderer";
@@ -1332,6 +1333,13 @@ export function Tests({ props }: { props: Props }) {
   );
 }
 
+function localizedJsonSizeText(value: Value): string {
+  if (typeof value !== "object" || value === null) return "";
+  const isArr = Array.isArray(value);
+  const count = isArr ? value.length : Object.keys(value).length;
+  return isArr ? `${count} 项` : `${count} 个键`;
+}
+
 export function Json({ props }: { props: Props }) {
   const { theme, locale } = useUiRuntime();
   const isZh = locale === "zh-CN";
@@ -1372,7 +1380,7 @@ export function Json({ props }: { props: Props }) {
         }}
       >
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-          {label ?? "JSON"} · {sizeText(root)}
+          {label ?? "JSON"} · {isZh ? localizedJsonSizeText(root) : sizeText(root)}
         </Text>
         <Pressable
           onPress={() => {
@@ -1397,7 +1405,7 @@ export function Json({ props }: { props: Props }) {
                   fontSize: 11.5,
                 }}
               >
-                … {row.remaining} more
+                {isZh ? `… 还有 ${row.remaining} 项` : `… ${row.remaining} more`}
               </Text>
             );
           }
@@ -1440,7 +1448,7 @@ export function Json({ props }: { props: Props }) {
                 numberOfLines={1}
                 style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, flex: 1 }}
               >
-                {expandable ? sizeText(row.value) : JSON.stringify(row.value)}
+                {expandable ? (isZh ? localizedJsonSizeText(row.value) : sizeText(row.value)) : JSON.stringify(row.value)}
               </Text>
             </Pressable>
           );

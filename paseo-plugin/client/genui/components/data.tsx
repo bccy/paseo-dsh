@@ -364,14 +364,15 @@ function parseChartSeries(raw: unknown): ParsedSeries[] {
 }
 
 export function Chart({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const chartType = text(props.type) || "bar";
   const labels = list(props.labels).map((l) => text(l));
   const series = useMemo(() => parseChartSeries(props.series), [props.series]);
   const unit = optionalText(props.unit) ?? "";
   const fmtVal = (v: number) => (unit ? `${formatNumber(v)} ${unit}`.trim() : formatNumber(v));
 
-  if (series.length === 0) return <ErrorLine message="Chart series is empty" />;
+  if (series.length === 0) return <ErrorLine message={isZh ? "Chart 数据序列为空" : "Chart series is empty"} />;
 
   if (chartType === "pie" || chartType === "funnel") {
     const first = series[0]!;
@@ -879,12 +880,15 @@ export function Calendar({ props }: { props: Props }) {
 }
 
 export function CalendarHeatmap({ props }: { props: Props }) {
-  const { theme } = useUiRuntime();
+  const { theme, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const { values } = useMemo(() => readDays(props.days), [props.days]);
   const label = optionalText(props.label);
   const stats = useMemo(() => calendarStats(values), [values]);
   const days = [...values.keys()].sort((a, b) => a - b);
-  if (days.length === 0) return <ErrorLine message="CalendarHeatmap has no valid dates" />;
+  if (days.length === 0) {
+    return <ErrorLine message={isZh ? "CalendarHeatmap 缺少有效日期数据" : "CalendarHeatmap has no valid dates"} />;
+  }
   const first = days[0]!;
   const last = Math.max(first + 28, days[days.length - 1]!);
   const layout = calendarLayout(first, last);
@@ -894,11 +898,12 @@ export function CalendarHeatmap({ props }: { props: Props }) {
     <View style={{ gap: 8 }}>
       <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
         <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>
-          {label ?? "Activity"}
+          {label ?? (isZh ? "活跃度" : "Activity")}
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-          {formatNumber(stats.total)} total · {stats.active} active days
-          {stats.peak ? ` · peak ${formatNumber(stats.peak.value)} (${dayLabel(stats.peak.day)})` : ""}
+          {isZh
+            ? `共 ${formatNumber(stats.total)} 次 · ${stats.active} 个活跃日${stats.peak ? ` · 峰值 ${formatNumber(stats.peak.value)}（${dayLabel(stats.peak.day)}）` : ""}`
+            : `${formatNumber(stats.total)} total · ${stats.active} active days${stats.peak ? ` · peak ${formatNumber(stats.peak.value)} (${dayLabel(stats.peak.day)})` : ""}`}
         </Text>
       </View>
       <ScrollView horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }}>

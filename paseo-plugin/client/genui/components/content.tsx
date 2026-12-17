@@ -6,7 +6,7 @@ import { acceptDraftEdit, draftScope, draftText, resolveDraftEdit, type SavedDra
 import { keyValuePairs } from "../../../shared/genui/logic/content-model";
 import { parseListRows } from "../../../shared/genui/logic/explain-logic";
 import { resolveIconName } from "../../../shared/genui/logic/icons";
-import { entityKind, imageRef, inlineFacts, sourceLinks } from "../../../shared/genui/logic/references-model";
+import { entityKind, imageRef, inlineFacts, sourceLinks, type EntityKind } from "../../../shared/genui/logic/references-model";
 import { finiteNumber, isNode, list, optionalText, text, tone, type Props } from "../../../shared/genui/logic/values";
 import { InlineMarkdown, MarkdownText } from "../markdown";
 import { ErrorLine, RenderNode } from "../node-renderer";
@@ -243,9 +243,16 @@ export function Icon({ props }: { props: Props }) {
 }
 
 export function KeyValue({ props }: { props: Props }) {
-  const { theme, compact } = useUiRuntime();
+  const { theme, compact, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const pairs = keyValuePairs(props.pairs);
-  if (pairs === null) return <ErrorLine message="KeyValue expects an object or [[key, value]] list" />;
+  if (pairs === null) {
+    return (
+      <ErrorLine
+        message={isZh ? "KeyValue 需要对象或 [[key, value]] 列表" : "KeyValue expects an object or [[key, value]] list"}
+      />
+    );
+  }
 
   const stackTextRows = shouldStackKeyValueTextRows(
     compact,
@@ -324,7 +331,8 @@ export function LoadedImageView({
   /** Tapping opens the image full size; off where the image sits inside another tap target. */
   zoomable?: boolean;
 }) {
-  const { theme, loadImage } = useUiRuntime();
+  const { theme, loadImage, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const [state, setState] = useState<ImageUrl | null>(null);
   const [zoomed, setZoomed] = useState(false);
 
@@ -339,7 +347,7 @@ export function LoadedImageView({
     };
   }, [loadImage, src]);
 
-  if (!src) return <ErrorLine message="Image src is empty" />;
+  if (!src) return <ErrorLine message={isZh ? "图片路径为空" : "Image src is empty"} />;
   if (state === null) {
     return (
       <View
@@ -351,7 +359,9 @@ export function LoadedImageView({
           justifyContent: "center",
         }}
       >
-        <RNText style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>Loading image…</RNText>
+        <RNText style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {isZh ? "正在加载图片…" : "Loading image…"}
+        </RNText>
       </View>
     );
   }
@@ -390,7 +400,11 @@ export function LoadedImageView({
   return (
     <View style={{ gap: 4 }}>
       {zoomable ? (
-        <Pressable accessibilityRole="imagebutton" accessibilityLabel={`View ${alt ?? src} full size`} onPress={() => setZoomed(true)}>
+        <Pressable
+          accessibilityRole="imagebutton"
+          accessibilityLabel={isZh ? `全屏查看 ${alt ?? src}` : `View ${alt ?? src} full size`}
+          onPress={() => setZoomed(true)}
+        >
           {picture(height)}
         </Pressable>
       ) : (
@@ -472,6 +486,15 @@ export function File({ props }: { props: Props }) {
   );
 }
 
+const ENTITY_KIND_ZH: Readonly<Record<EntityKind, string>> = {
+  product: "产品",
+  place: "地点",
+  person: "人物",
+  org: "组织",
+  link: "链接",
+  other: "其他",
+};
+
 export function Entity({ props }: { props: Props }) {
   const { theme, locale } = useUiRuntime();
   const isZh = locale === "zh-CN";
@@ -500,8 +523,14 @@ export function Entity({ props }: { props: Props }) {
         <RNText selectable style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600", flex: 1 }}>
           {name}
         </RNText>
-        <RNText style={{ color: theme.colors.foregroundMuted, fontSize: 11, textTransform: "uppercase" }}>
-          {kind}
+        <RNText
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: 11,
+            textTransform: isZh ? "none" : "uppercase",
+          }}
+        >
+          {isZh ? ENTITY_KIND_ZH[kind] : kind}
         </RNText>
       </View>
       {note ? <RNText style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>{note}</RNText> : null}

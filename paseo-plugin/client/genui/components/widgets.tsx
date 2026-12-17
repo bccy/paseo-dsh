@@ -158,7 +158,7 @@ export function Quiz({ props }: { props: Props }) {
     questions.map(() => null),
     (v) => (Array.isArray(v) ? v.map((x) => (typeof x === "number" ? x : null)) : null),
   );
-  if (questions.length === 0) return <ErrorLine message="Quiz has no valid questions" />;
+  if (questions.length === 0) return <ErrorLine message={isZh ? "测验缺少有效题目" : "Quiz has no valid questions"} />;
   const answered = picks.filter((p) => p !== null).length;
   const score = quizScore(questions, picks);
 
@@ -238,7 +238,7 @@ export function Flashcards({ props }: { props: Props }) {
   const cards = parseCards(props.cards);
   const [index, setIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
-  if (cards.length === 0) return <ErrorLine message="Flashcards has no valid cards" />;
+  if (cards.length === 0) return <ErrorLine message={isZh ? "闪卡缺少有效卡片" : "Flashcards has no valid cards"} />;
   const card = cards[Math.min(index, cards.length - 1)]!;
 
   return (
@@ -295,7 +295,7 @@ export function Walkthrough({ props }: { props: Props }) {
   const isZh = locale === "zh-CN";
   const { steps } = parseSteps(props.steps);
   const [stepIdx, setStepIdx] = useState(0);
-  if (steps.length === 0) return <ErrorLine message="Walkthrough has no steps" />;
+  if (steps.length === 0) return <ErrorLine message={isZh ? "分步讲解缺少步骤" : "Walkthrough has no steps"} />;
   const current = steps[Math.min(stepIdx, steps.length - 1)]!;
 
   return (
@@ -676,8 +676,25 @@ export function Estimate({ props }: { props: Props }) {
   );
 }
 
+const BOARD_STATUS_ZH: Readonly<Record<string, string>> = {
+  triage: "待分拣",
+  backlog: "待办池",
+  todo: "待开始",
+  draft: "草稿",
+  open: "待处理",
+  in_progress: "进行中",
+  in_review: "审核中",
+  blocked: "已阻塞",
+  done: "已完成",
+  merged: "已合并",
+  closed: "已关闭",
+  canceled: "已取消",
+  no_status: "无状态",
+};
+
 export function Board({ props }: { props: Props }) {
-  const { theme, compact } = useUiRuntime();
+  const { theme, compact, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const parsed = readBoard(props.items, props.columns);
   if (!parsed.ok) return <ErrorLine message={parsed.error} />;
   const board = parsed.value;
@@ -700,7 +717,7 @@ export function Board({ props }: { props: Props }) {
           >
             <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
               <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
-                {col.label}
+                {isZh && Object.hasOwn(BOARD_STATUS_ZH, col.status) ? BOARD_STATUS_ZH[col.status] : col.label}
               </Text>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
                 {col.cards.length}

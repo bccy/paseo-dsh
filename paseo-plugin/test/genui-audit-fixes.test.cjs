@@ -2669,3 +2669,208 @@ test("P2-1: explicit initialSection takes priority over stale pendingGenUiSectio
 
   delete require.cache[galleryPath];
 });
+
+test("zh-CN gallery completeness: CalendarHeatmap, Entity, ImageSearch, Json, Board, and ErrorLines render localized Chinese", () => {
+  const originalLoad = Module._load;
+  const paths = [
+    "../client/genui/components/data.tsx",
+    "../client/genui/components/content.tsx",
+    "../client/genui/components/media.tsx",
+    "../client/genui/components/dev.tsx",
+    "../client/genui/components/widgets.tsx",
+    "../client/genui/components/inputs.tsx",
+  ].map((p) => require.resolve(p));
+  for (const p of paths) delete require.cache[p];
+
+  const theme = {
+    colors: {
+      surface0: "#101011",
+      surface1: "#1c1c1f",
+      surface2: "#26262a",
+      border: "#2e2e33",
+      foreground: "#fafafa",
+      foregroundMuted: "#a1a1aa",
+      accent: "#8ba4ff",
+      accentForeground: "#101011",
+      statusSuccess: "#6cb17b",
+      statusWarning: "#d8b47b",
+      statusDanger: "#d8847b",
+    },
+  };
+
+  const zhRuntime = {
+    setValue() {},
+    async run() {},
+    openFile: null,
+    loadImage: null,
+    readText: null,
+    loadAudio: null,
+    playAudio: null,
+    answer: null,
+    dismiss() {},
+    queue: [],
+    setQueued() {},
+    queued: () => null,
+    superseded: false,
+    ephemeral: true,
+    locale: "zh-CN",
+    agentId: null,
+    blockKey: null,
+    theme,
+    compact: true,
+    platform: "ios",
+  };
+
+  const fakeReact = {
+    createContext: (d) => ({ _default: d }),
+    useContext: () => "",
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: () => {},
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useRef: (v) => ({ current: v }),
+    createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children } }),
+    Fragment: "Fragment",
+  };
+
+  Module._load = function load(id, parent, isMain) {
+    if (id === "react") return { default: fakeReact, ...fakeReact };
+    if (id === "react/jsx-runtime") {
+      return { jsx: (t, p) => ({ type: t, props: p ?? {} }), jsxs: (t, p) => ({ type: t, props: p ?? {} }), Fragment: "Fragment" };
+    }
+    if (id === "react-native") {
+      return {
+        Image: "Image",
+        Platform: { OS: "ios" },
+        Pressable: "Pressable",
+        ScrollView: "ScrollView",
+        StyleSheet: { hairlineWidth: 1, create: (s) => s },
+        Text: "Text",
+        View: "View",
+      };
+    }
+    if (id === "@getpaseo/plugin/client/ui") {
+      return {
+        CheckBox: "CheckBox",
+        ExternalLink: "ExternalLink",
+        Icon: "Icon",
+        Modal: Object.assign("Modal", { Content: "ModalContent" }),
+        ScrollView: "ScrollView",
+        TextInput: "TextInput",
+        copyText: async () => {},
+        useToast: () => ({ show() {}, error() {} }),
+      };
+    }
+    if (id === "../../use-locale") return { useCurrentLocale: () => "zh-CN" };
+    if (id === "../../use-app-active") return { useAppActive: () => false };
+    if (id === "../runtime") {
+      return {
+        NodeKeyContext: { _default: "" },
+        CardDepthContext: { _default: 0 },
+        InTableContext: { _default: false },
+        useUiRuntime: () => zhRuntime,
+        usePersistedState: (_id, init) => [init, () => {}],
+        propsKey: (v) => String(JSON.stringify(v)?.length ?? 0),
+        toneColor: () => "#fafafa",
+        toneMutedColor: () => "#a1a1aa",
+      };
+    }
+    if (id === "../loaders") {
+      return {
+        useGeocodePlace: () => null,
+        useImageSearch: () => null,
+        useMapTileLoader: () => async () => ({ ok: false }),
+      };
+    }
+    if (id === "../node-renderer") {
+      return {
+        ErrorLine: ({ message }) => ({ type: "ErrorLine", props: { children: message } }),
+        RenderNode: () => null,
+        RenderNodes: () => null,
+      };
+    }
+    if (id === "../markdown") {
+      return {
+        InlineMarkdown: ({ text }) => ({ type: "InlineMarkdown", props: { children: text } }),
+        MarkdownText: ({ text }) => ({ type: "MarkdownText", props: { children: text } }),
+      };
+    }
+    if (id === "./image-lightbox") return { ImageLightbox: () => null };
+    if (id === "./feedback") {
+      return { useItemFeedback: () => ({ fields: (_i, orig) => orig, controls: () => null }) };
+    }
+    return originalLoad.call(this, id, parent, isMain);
+  };
+
+  let CalendarHeatmap;
+  let Chart;
+  let Entity;
+  let KeyValue;
+  let ImageSearch;
+  let Json;
+  let Board;
+  let Slider;
+  try {
+    ({ CalendarHeatmap, Chart } = require(paths[0]));
+    ({ Entity, KeyValue } = require(paths[1]));
+    ({ ImageSearch } = require(paths[2]));
+    ({ Json } = require(paths[3]));
+    ({ Board } = require(paths[4]));
+    ({ Slider } = require(paths[5]));
+  } finally {
+    Module._load = originalLoad;
+  }
+
+  function textOf(node, out = []) {
+    if (node == null || typeof node === "boolean") return out;
+    if (typeof node === "string" || typeof node === "number") {
+      out.push(String(node));
+      return out;
+    }
+    if (Array.isArray(node)) {
+      for (const x of node) textOf(x, out);
+      return out;
+    }
+    if (typeof node === "object") {
+      if (typeof node.type === "function") {
+        textOf(node.type(node.props ?? {}), out);
+        return out;
+      }
+      if (node.props?.children !== undefined) textOf(node.props.children, out);
+    }
+    return out;
+  }
+
+  const heatmapTxt = textOf(CalendarHeatmap({ props: { days: { "2026-12-01": 3, "2026-12-02": 5 } } })).join(" | ");
+  assert.ok(heatmapTxt.includes("活跃度") && heatmapTxt.includes("共 8 次") && heatmapTxt.includes("2 个活跃日") && heatmapTxt.includes("峰值 5"), heatmapTxt);
+  assert.ok(!heatmapTxt.includes("Activity") && !heatmapTxt.includes("active days"), heatmapTxt);
+
+  const entityTxt = textOf(Entity({ props: { name: "Paseo", kind: "product" } })).join(" | ");
+  assert.ok(entityTxt.includes("产品") && !entityTxt.includes("product"), entityTxt);
+
+  const imgSearchTxt = textOf(ImageSearch({ props: { query: "东京铁塔" } })).join(" | ");
+  assert.ok(imgSearchTxt.includes("正在搜索图片「东京铁塔」…") && !imgSearchTxt.includes("Searching photo"), imgSearchTxt);
+
+  const jsonTxt = textOf(Json({ props: { value: { a: 1, b: [10, 20] } } })).join(" | ");
+  assert.ok(jsonTxt.includes("2 个键") && jsonTxt.includes("2 项") && !jsonTxt.includes("keys") && !jsonTxt.includes("items"), jsonTxt);
+
+  const boardTxt = textOf(
+    Board({
+      props: {
+        items: [
+          { title: "任务1", status: "todo" },
+          { title: "任务2", status: "in_progress" },
+          { title: "任务3", status: "done" },
+        ],
+      },
+    }),
+  ).join(" | ");
+  assert.ok(boardTxt.includes("待开始") && boardTxt.includes("进行中") && boardTxt.includes("已完成"), boardTxt);
+  assert.ok(!boardTxt.includes("Todo") && !boardTxt.includes("In progress") && !boardTxt.includes("Done"), boardTxt);
+
+  assert.ok(textOf(Slider({ props: {} })).join("").includes("需要绑定 $state"));
+  assert.ok(textOf(KeyValue({ props: { pairs: "bad" } })).join("").includes("需要对象或"));
+  assert.ok(textOf(Chart({ props: { series: {} } })).join("").includes("数据序列为空"));
+
+  for (const p of paths) delete require.cache[p];
+});

@@ -65,9 +65,10 @@ function FieldLabel({ label, value }: { label: string | null; value?: string }) 
 }
 
 export function Slider({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
-  if (!binding) return <ErrorLine message="Slider expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "Slider 需要绑定 $state 状态变量" : "Slider expects a $state binding"} />;
   const min = finiteNumber(props.min) ?? 0;
   const max = Math.max(min, finiteNumber(props.max) ?? 100);
   const step = Math.max(0.0001, finiteNumber(props.step) ?? 1);
@@ -160,9 +161,10 @@ export function Slider({ props }: { props: Props }) {
 }
 
 export function Stepper({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
-  if (!binding) return <ErrorLine message="Stepper expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "Stepper 需要绑定 $state 状态变量" : "Stepper expects a $state binding"} />;
   const range = stepRange(props.min, props.max, props.step);
   const current = stepperValue(binding.value, range);
   const label = optionalText(props.label);
@@ -225,9 +227,10 @@ export function Stepper({ props }: { props: Props }) {
 }
 
 export function Toggle({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
-  if (!binding) return <ErrorLine message="Toggle expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "Toggle 需要绑定 $state 状态变量" : "Toggle expects a $state binding"} />;
   const checked = Boolean(binding.value);
   const label = text(props.label);
 
@@ -271,9 +274,10 @@ export function Toggle({ props }: { props: Props }) {
 }
 
 export function Choice({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
-  if (!binding) return <ErrorLine message="Choice expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "Choice 需要绑定 $state 状态变量" : "Choice expects a $state binding"} />;
   const options = list(props.options).filter(isScalar);
   const label = optionalText(props.label);
 
@@ -325,9 +329,10 @@ export function Choice({ props }: { props: Props }) {
 }
 
 export function Radio({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
-  if (!binding) return <ErrorLine message="Radio expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "Radio 需要绑定 $state 状态变量" : "Radio expects a $state binding"} />;
   const options = radioOptions(props.options);
   const label = optionalText(props.label);
 
@@ -399,9 +404,10 @@ export function Select({ props }: { props: Props }) {
 }
 
 export function Checklist({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
-  if (!binding) return <ErrorLine message="Checklist expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "Checklist 需要绑定 $state 状态变量" : "Checklist expects a $state binding"} />;
   const picked = Array.isArray(binding.value) ? binding.value : [];
   const options = list(props.options).filter(isScalar);
   const label = optionalText(props.label);
@@ -444,7 +450,7 @@ export function ListEditor({ props }: { props: Props }) {
   const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
   const [draft, setDraft] = useState("");
-  if (!binding) return <ErrorLine message="ListEditor expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "ListEditor 需要绑定 $state 状态变量" : "ListEditor expects a $state binding"} />;
   const items = Array.isArray(binding.value) ? binding.value : [];
   const label = optionalText(props.label);
   const placeholder = optionalText(props.placeholder) ?? (isZh ? "添加条目…" : "Add item…");
@@ -522,9 +528,10 @@ export function ListEditor({ props }: { props: Props }) {
 }
 
 export function Input({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
-  if (!binding) return <ErrorLine message="Input expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "Input 需要绑定 $state 状态变量" : "Input expects a $state binding"} />;
   const label = optionalText(props.label);
   const placeholder = optionalText(props.placeholder) ?? "";
 
@@ -552,9 +559,10 @@ export function Input({ props }: { props: Props }) {
 }
 
 export function TextArea({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
-  if (!binding) return <ErrorLine message="TextArea expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "TextArea 需要绑定 $state 状态变量" : "TextArea expects a $state binding"} />;
   const label = optionalText(props.label);
   const placeholder = optionalText(props.placeholder) ?? "";
 
@@ -590,9 +598,10 @@ export function DateInput({ props }: { props: Props }) {
 }
 
 export function Rating({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
-  if (!binding) return <ErrorLine message="Rating expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "Rating 需要绑定 $state 状态变量" : "Rating expects a $state binding"} />;
   const max = Math.max(1, Math.min(10, Math.round(finiteNumber(props.max) ?? 5)));
   const current = Math.round(finiteNumber(binding.value) ?? 0);
   const label = optionalText(props.label);
@@ -621,12 +630,13 @@ export function Rating({ props }: { props: Props }) {
 }
 
 export function OptionCards({ props }: { props: Props }) {
-  const { theme, compact, setValue } = useUiRuntime();
+  const { theme, compact, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const feedback = useItemFeedback(`options:${propsKey(props.options)}`, { comments: props.comments === true, editable: false });
   const binding = isBinding(props.value) ? props.value : null;
-  if (!binding) return <ErrorLine message="OptionCards expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "OptionCards 需要绑定 $state 状态变量" : "OptionCards expects a $state binding"} />;
   const options = cardOptions(props.options);
-  if (!options) return <ErrorLine message="OptionCards expects a list of options" />;
+  if (!options) return <ErrorLine message={isZh ? "OptionCards 需要选项列表" : "OptionCards expects a list of options"} />;
   const label = optionalText(props.label);
   const isMulti = Array.isArray(binding.value);
   const pickedList = isMulti ? (binding.value as readonly Value[]) : [];
@@ -686,10 +696,11 @@ export function OptionCards({ props }: { props: Props }) {
 }
 
 export function Swatches({ props }: { props: Props }) {
-  const { theme, setValue } = useUiRuntime();
+  const { theme, setValue, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
   const parsed = swatchColors(props.colors, (c) => /^#([0-9a-f]{3,8})$|^(rgb|hsl|oklch|[a-z]+)$/i.test(c));
-  if (!parsed) return <ErrorLine message="Swatches expects a list of colors" />;
+  if (!parsed) return <ErrorLine message={isZh ? "Swatches 需要颜色列表" : "Swatches expects a list of colors"} />;
   const label = optionalText(props.label);
 
   return (
@@ -741,9 +752,9 @@ export function EditableTable({ props }: { props: Props }) {
   const { theme, setValue, locale } = useUiRuntime();
   const isZh = locale === "zh-CN";
   const binding = isBinding(props.value) ? props.value : null;
-  if (!binding) return <ErrorLine message="EditableTable expects a $state binding" />;
+  if (!binding) return <ErrorLine message={isZh ? "EditableTable 需要绑定 $state 状态变量" : "EditableTable expects a $state binding"} />;
   const rows = tableRows(binding.value);
-  if (rows === null) return <ErrorLine message="EditableTable state must be a list of objects" />;
+  if (rows === null) return <ErrorLine message={isZh ? "EditableTable 状态必须是对象列表" : "EditableTable state must be a list of objects"} />;
   const columns = tableColumns(props.columns, rows);
   const label = optionalText(props.label);
 
