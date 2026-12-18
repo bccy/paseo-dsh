@@ -56,6 +56,7 @@ export interface AccountPopoverOptions {
   readonly onSwitch: (account: AccountSummary, when: "now" | "after-turn", toast?: ToastApi, turnId?: string | null) => void;
   readonly onCancelPending?: (toast?: ToastApi) => void;
   readonly onManage: () => void;
+  readonly onOpen?: () => void;
   readonly speed?: SpeedPopoverOptions;
 }
 
@@ -262,6 +263,7 @@ export function makeAccountPopover(
 
     useEffect(() => {
       setSnapshot(options.read());
+      options.onOpen?.();
       return options.subscribe(() => setSnapshot(options.read()));
     }, []);
 

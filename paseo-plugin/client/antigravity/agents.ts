@@ -620,6 +620,9 @@ export function observeAgents(
               void cancelScheduledSwitch(agentId, toast);
             },
             onManage: openAntigravityConsole,
+            onOpen: () => {
+              void readAccounts();
+            },
             speed: {
               agentId,
               readBrief: () => speedBriefs.get(agentId) ?? null,
@@ -1195,9 +1198,10 @@ export function observeAgents(
       return;
     }
     startVisibilityTimers();
-    // Refresh once on resume: counts and orchestrator settings may be stale.
+    // Refresh once on resume: counts, accounts, and orchestrator settings may be stale.
     // `pollSubagents` merges a forced request into `pendingForceAll` when a
     // pre-background poll is still in flight, so the refresh is never dropped.
+    void readAccounts();
     void pollSubagents(true);
     void readOrchestrator(false, true);
   });

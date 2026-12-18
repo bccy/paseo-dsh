@@ -368,6 +368,19 @@ export interface SwitchOutcome {
   accountLabel: string;
 }
 
+/** Max cache age for post-switch background quota refreshes (2 min) to keep the pill fresh without over-probing. */
+const POST_SWITCH_QUOTA_MAX_AGE_MS = 2 * 60_000;
+
+function refreshAccountQuotaInBackground(
+  service: Pick<AccountService, "quotaFor">,
+  accountId: string | null | undefined,
+): void {
+  if (!accountId || accountId === AUTO_ACCOUNT_ID || typeof service.quotaFor !== "function") return;
+  void Promise.resolve(service.quotaFor(accountId, POST_SWITCH_QUOTA_MAX_AGE_MS, { skipPlan: true })).catch(
+    () => undefined,
+  );
+}
+
 /** Moves an agent to another account. The conversation stays because the store is shared. */
 export async function switchAgentAccount(
   paseo: PaseoApi,
@@ -399,9 +412,7 @@ export async function switchAgentAccount(
         const accountLabel = service.labelOf(input.accountId);
         if (target) {
           const known = typeof service.knownStatus === "function" ? service.knownStatus(input.accountId) : "unknown";
-          if (known === "signed-in") {
-            void Promise.resolve(service.quotaFor(input.accountId, 5 * 60_000)).catch(() => undefined);
-          } else {
+          if (known !== "signed-in") {
             const status = await service.quotaFor(input.accountId, 5 * 60_000);
             if (aborted()) return unchanged();
             if (status.status === "signed-out") {
@@ -563,6 +574,7 @@ export async function switchAgentAccount(
         } else if (isUserManual) {
           return unchanged(current);
         }
+        refreshAccountQuotaInBackground(service, input.accountId);
         return { result: "switched", accountLabel };
       } finally {
         pending.endSwitch(input.agentId);
@@ -1100,6 +1112,9 @@ export function registerHooks(
               if (next) accountId = next;
             }
           }
+        }
+        if (request.purpose !== "history" && accountId !== beforeRedirect) {
+          refreshAccountQuotaInBackground(service, accountId);
         }
         const account = accountId === SYSTEM_ACCOUNT_ID ? null : service.store.get(accountId);
         if (accountId !== SYSTEM_ACCOUNT_ID) {

@@ -1295,7 +1295,12 @@ export class FallbackController {
     // In inline (local hooks) mode this refresh happens in the background so a slow `agy /usage` can
     // never stall the failover switch or hit Paseo's hook timeout; upstream runs it on the async queue.
     const refreshFailedAccount = () =>
-      Promise.resolve(this.service.refreshOne(current, { skipPlan: true, timeoutMs: 10_000 })).catch(() => undefined);
+      Promise.resolve(
+        this.service.refreshOne(
+          current,
+          this.inlineFailureHandling ? { skipPlan: true } : { skipPlan: true, timeoutMs: 10_000 },
+        ),
+      ).catch(() => undefined);
     if (this.inlineFailureHandling) void refreshFailedAccount();
     else await refreshFailedAccount();
     const verified = await this.verifyFailureReason(current, model, initialReason, errorText);
@@ -2307,6 +2312,9 @@ export class FallbackController {
           }
           if (outcome === "written" && !obsolete()) {
             await this.noteOpen(paseo, agentId, accountId, next, reason);
+            if (typeof this.service.quotaFor === "function") {
+              void Promise.resolve(this.service.quotaFor(next, 2 * 60_000, { skipPlan: true })).catch(() => undefined);
+            }
           }
           finish();
         }).catch((error: unknown) => {

@@ -504,3 +504,58 @@ test("redirectForOpen accepts thinking-suffix model normalization but rejects re
   assert.deepEqual(writes, []);
   assert.deepEqual(notes, []);
 });
+
+test("auto-switch paths trigger non-blocking post-switch quota refreshes for both profile and system accounts", async (context) => {
+  const { agent, controller, pending, paseo, service, fail, redirect, tick } = fixture(context);
+  const quotaCalls = [];
+  const refreshCalls = [];
+  service.requireAccount = (id) => (id === "default" ? null : { id });
+  service.quotaFor = async (id, maxAgeMs, options) => {
+    quotaCalls.push({ id, maxAgeMs, options });
+    return { status: "signed-in" };
+  };
+  service.refreshOne = async (id, options) => {
+    refreshCalls.push({ id, options });
+  };
+  service.fallbackSettings = () => ({ enabled: true, retries: 0, strategy: "order" });
+  service.state = async () => ({
+    accounts: [
+      { id: "first", label: "first", kind: "profile", status: "signed-in", usable: true, fallbackEnabled: true },
+      { id: "default", label: "Ultra", kind: "system", status: "signed-in", usable: true, fallbackEnabled: true },
+      { id: "second", label: "second", kind: "profile", status: "signed-in", usable: true, fallbackEnabled: true },
+    ],
+  });
+
+  // 1. Failover to SYSTEM_ACCOUNT_ID ("default") refreshes both the failed account (without 10s cap in inline mode)
+  //    and the newly active system account via quotaFor(id, 120_000, { skipPlan: true }).
+  await fail("⚠ Individual quota reached. Resets in 30m.");
+  assert.equal(agent.metadata[ACCOUNT_METADATA_KEY], "default");
+  assert.deepEqual(refreshCalls, [{ id: "first", options: { skipPlan: true } }]);
+  assert.deepEqual(quotaCalls, [{ id: "default", maxAgeMs: 120_000, options: { skipPlan: true } }]);
+
+  // 2. redirectForOpen (low-quota) refreshes only the target account once metadata is committed.
+  quotaCalls.length = 0;
+  agent.metadata[ACCOUNT_METADATA_KEY] = "first";
+  assert.equal(await redirect("second"), "second");
+  await tick(1500);
+  assert.deepEqual(quotaCalls, [{ id: "second", maxAgeMs: 120_000, options: { skipPlan: true } }]);
+
+  // 3. redirectForOpen (auth / signed-out) also refreshes target only.
+  quotaCalls.length = 0;
+  agent.metadata[ACCOUNT_METADATA_KEY] = "first";
+  assert.equal(await controller.redirectForOpen(paseo, agent.id, "first", "auth", true, agent.model, "second"), "second");
+  await tick(1500);
+  assert.deepEqual(quotaCalls, [{ id: "second", maxAgeMs: 120_000, options: { skipPlan: true } }]);
+
+  // 4. Aborted / unchanged switchAgentAccount does not trigger a spurious post-switch refresh.
+  quotaCalls.length = 0;
+  agent.metadata[ACCOUNT_METADATA_KEY] = "second";
+  const unchanged = await switchAgentAccount(paseo, service, pending, {
+    agentId: agent.id,
+    accountId: "second",
+    when: "now",
+    manual: true,
+  });
+  assert.equal(unchanged.result, "unchanged");
+  assert.deepEqual(quotaCalls, []);
+});

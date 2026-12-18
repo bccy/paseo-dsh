@@ -1134,6 +1134,54 @@ test("auto initial routing applies preemptive lowQuotaTarget on create and open"
   assert.equal(createdNoFallback.metadata[ACCOUNT_METADATA_KEY], "first");
 });
 
+test("agent.open.before refreshes target quota on real redirect while agent.create.before and history opens stay probe-free", async (context) => {
+  const { agent, run, service, fallback } = runtime(context);
+  const quotaCalls = [];
+  service.quotaFor = async (id, maxAgeMs, options) => {
+    quotaCalls.push({ id, maxAgeMs, options });
+    return { status: "signed-in" };
+  };
+  service.state = async () => ({ defaultAccountId: AUTO_ACCOUNT_ID, resolvedDefaultAccountId: "first" });
+  fallback.pickBest = async () => "first";
+  fallback.lowQuotaTarget = async (id, model) => (id === "first" && model ? "second" : null);
+
+  // Ordinary session creation relies on cached state + post-turn refresh and must not add extra probes.
+  await run("agent.create.before", {
+    request: { config: { provider: "antigravity", model: "gemini-4-neon-high" }, metadata: {} },
+  });
+  assert.deepEqual(quotaCalls, []);
+
+  // Interactive open redirect on low-quota refreshes only the newly active target account with 2-minute dedup.
+  fallback.healthOf = async () => null;
+  fallback.redirectForOpen = async () => "second";
+  await run("agent.open.before", {
+    request: {
+      agentId: agent.id,
+      provider: "antigravity",
+      purpose: "interactive",
+      reason: "resume",
+      metadata: { [ACCOUNT_METADATA_KEY]: "first" },
+      env: {},
+    },
+  });
+  assert.deepEqual(quotaCalls, [{ id: "second", maxAgeMs: 120_000, options: { skipPlan: true } }]);
+
+  // History opens must not trigger background quota refreshes.
+  quotaCalls.length = 0;
+  fallback.healthOf = async () => "quota";
+  await run("agent.open.before", {
+    request: {
+      agentId: agent.id,
+      provider: "antigravity",
+      purpose: "history",
+      reason: "resume",
+      metadata: { [ACCOUNT_METADATA_KEY]: "first" },
+      env: {},
+    },
+  });
+  assert.deepEqual(quotaCalls, []);
+});
+
 test("readTranscriptHead skips leading hook-injected SYSTEM_MESSAGE rows before delegation or USER_INPUT", async (context) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-hook-head-"));
   context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
