@@ -386,7 +386,6 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   const originalLoad = Module._load;
   const modulesToReset = [
     "../client/timeline-style-store.ts",
-    "../client/todo-timeline.tsx",
     "../client/antigravity/compactTool.tsx",
     "../client/antigravity/timeline.tsx",
     "../client/antigravity/subagents.tsx",
@@ -519,7 +518,6 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   };
 
   let store;
-  let TodoTimelineRow;
   let CompactToolRow;
   let FallbackNote;
   let createSubagentViews;
@@ -530,7 +528,6 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
 
   try {
     store = require("../client/timeline-style-store.ts");
-    ({ TodoTimelineRow } = require("../client/todo-timeline.tsx"));
     ({ CompactToolRow } = require("../client/antigravity/compactTool.tsx"));
     ({ FallbackNote } = require("../client/antigravity/timeline.tsx"));
     ({ createSubagentViews, useSubagents } = require("../client/antigravity/subagents.tsx"));
@@ -562,7 +559,6 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   // internal sub-components remain directly memo-wrapped.
   for (const [name, comp] of [
     ["InlineToolCall", InlineToolCall],
-    ["TodoTimelineRow", TodoTimelineRow],
     ["CompactToolRow", CompactToolRow],
     ["SubagentCardRow", SubagentCardRow],
     ["SubagentCheckRow", SubagentCheckRow],
@@ -881,33 +877,6 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
     findAll(dshExpandedDivider[0], (n) => n.type === "View" && flatStyle(n.props.style).borderLeftWidth === 2).length,
     0,
     "expanded DSH SubagentCard does not duplicate 2px grey left rail inside card",
-  );
-
-  // Verify TodoTimelineRow honors timelineStyleSettings and expands with frameless 2px left rail.
-  const todoProps = {
-    agentId: "ag-1",
-    theme,
-    layout: { compact: false },
-    item: {
-      data: {
-        items: [
-          { title: "Step 1", status: "done" },
-          { title: "Step 2", status: "in_progress" },
-          { title: "Step 3", status: "skipped" },
-        ],
-      },
-    },
-  };
-  const todoCollapsed = rt.render("todo-row", { type: TodoTimelineRow, props: todoProps });
-  assert.equal(flatStyle(todoCollapsed.props.style).marginVertical, 4);
-  const todoHead = findAll(todoCollapsed, (n) => n.type === "Pressable")[0];
-  assert.equal(flatStyle(todoHead.props.style).minHeight, 30);
-  todoHead.props.onPress();
-  const todoExpanded = rt.render("todo-row", { type: TodoTimelineRow, props: todoProps });
-  assert.equal(findAll(todoExpanded, (n) => n.type === "AnimatedBodyParagraph").length, 1);
-  assert.ok(
-    findAll(todoExpanded, (n) => n.type === "View" && flatStyle(n.props.style).borderLeftWidth === 2).length >= 1,
-    "TodoTimelineRow expanded body uses 2px left rail",
   );
 
   // Verify native subagent card opens Paseo's official `paseo/subagent` panel via workspaceLayout

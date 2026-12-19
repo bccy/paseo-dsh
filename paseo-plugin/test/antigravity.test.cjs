@@ -666,7 +666,7 @@ test("Antigravity tool_call transforms handle invoke_subagent (sub_agent/plain_t
     "manage_subagents must fall through now that subagents are owned by Paseo",
   );
 
-  // 4c. update_steps falls through (Paseo 0.22.0+ maps it to native todo items, rendered by dsh-todo)
+  // 4c. update_steps falls through (Paseo 0.22.0+ maps it to native todo items rendered by Paseo)
   assert.equal(
     transforms.transformToolCall({
       type: "tool_call",
@@ -818,40 +818,16 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
     cleanup = clientEntry(fakeClient);
 
     const toolTx = transformers.get("dsh-inline-tool");
-    const todoTx = transformers.get("dsh-inline-todo");
     assert.ok(toolTx, "dsh-inline-tool transformer registered");
-    assert.ok(todoTx, "dsh-inline-todo transformer registered");
+    assert.equal(transformers.has("dsh-inline-todo"), false, "native todo items left to Paseo TodoListCard");
     assert.equal(transformers.has("antigravity-ask-question-echo"), false, "ask_question echo transformer removed");
     assert.ok(renderers.has("dsh-tool"));
-    assert.ok(renderers.has("dsh-todo"));
+    assert.equal(renderers.has("dsh-todo"), false, "custom dsh-todo renderer removed");
     assert.ok(renderers.has(agContracts.SUBAGENT_TIMELINE_KIND));
     assert.ok(renderers.has(agContracts.SUBAGENT_LIST_TIMELINE_KIND));
     assert.equal(renderers.has("antigravity-ask-question"), false, "custom ask_question renderer removed");
     assert.equal(renderers.has("antigravity-steps"), false, "custom steps renderer removed");
     assert.ok(renderers.has(agContracts.FALLBACK_TIMELINE_KIND));
-
-    // Native `todo` items map to compact `dsh-todo` card, restoring (skipped)/(failed) status badges
-    const todoResult = todoTx.transform({
-      phase: "complete",
-      item: {
-        type: "todo",
-        items: [
-          { text: "分析现状", completed: true, status: "completed" },
-          { text: "跳过旧步骤 (skipped)", completed: true, status: "completed" },
-          { text: "核对失败项 (failed)", completed: false, status: "pending" },
-          { text: "实现新功能", completed: false, status: "in_progress" },
-        ],
-      },
-    });
-    assert.equal(todoResult?.items[0].kind, "dsh-todo");
-    assert.deepEqual(todoResult.items[0].data.items, [
-      { title: "分析现状", status: "done" },
-      { title: "跳过旧步骤", status: "skipped" },
-      { title: "核对失败项", status: "failed" },
-      { title: "实现新功能", status: "in_progress" },
-    ]);
-    // Empty todo array returns undefined so host clears todo state
-    assert.equal(todoTx.transform({ phase: "complete", item: { type: "todo", items: [] } }), undefined);
 
     // Antigravity swarm tool call takes precedence over dsh-tool
     const agResult = toolTx.transform({

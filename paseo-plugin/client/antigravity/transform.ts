@@ -17,8 +17,8 @@ export interface AntigravityTimelineTransforms {
   /**
    * Transforms Antigravity-specific tool calls (`invoke_subagent`, `swarm`, `schedule`,
    * `run_workflow`, `send_message`) BEFORE `dsh-inline-tool` runs, returning `undefined`
-   * for every other tool (`manage_subagents`, `ask_question`, and DSH tools).
-   * Tasks (`type: "todo"`) are handled separately by `client/todo-timeline.tsx`.
+   * for every other tool (`manage_subagents`, `update_steps`, `ask_question`, and DSH tools).
+   * Native `todo` items are left to Paseo's built-in `TodoListCard` renderer.
    */
   transformToolCall(item: ToolCallTimelineItem): PluginTimelineTransformResult | undefined;
 }

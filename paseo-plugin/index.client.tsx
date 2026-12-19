@@ -70,12 +70,6 @@ import {
 } from "./client/settings-screen";
 import { contributeStreamStats } from "./client/stream-stats";
 import { contributeTeamPill } from "./client/team-pill";
-import { TodoTimelineRow } from "./client/todo-timeline";
-import {
-  TODO_TIMELINE_KIND,
-  normalizeTodoItems,
-  todoTimelineCardSchema,
-} from "./client/todo-timeline-data";
 import { useLocaleText } from "./client/use-locale";
 import { createWorkspaceStatusStore } from "./client/workspace-status";
 import { contributeWorkspaceBadges } from "./client/workspace-badges";
@@ -419,35 +413,6 @@ function buildContributions(client: PluginClientContext): () => void {
   });
 
   const disposeGenUi = contributeGenUiClient(client);
-
-  // Render Paseo's native `todo` items (from Antigravity `update_steps`, DSH
-  // `todo_write`, Claude/Codex todos, etc.) with our compact frameless checklist row.
-  // Empty todo arrays return `undefined` so the host clears any active todo state.
-  client.addTimelineTransformer({
-    id: "dsh-inline-todo",
-    query: { itemType: "todo" },
-    transform: ({ item }) => {
-      const normalized = normalizeTodoItems(item.items);
-      if (normalized.length === 0) return undefined;
-      return {
-        items: [
-          {
-            type: "plugin",
-            kind: TODO_TIMELINE_KIND,
-            version: 1,
-            data: { items: normalized },
-          },
-        ],
-      };
-    },
-  });
-
-  client.addTimelineRenderer({
-    kind: TODO_TIMELINE_KIND,
-    version: 1,
-    schema: todoTimelineCardSchema,
-    Component: TodoTimelineRow,
-  });
 
   client.addTimelineTransformer({
     id: "dsh-inline-tool",
