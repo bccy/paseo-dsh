@@ -799,7 +799,7 @@ export function createSubagentViews(
     );
   }
 
-  // ---- Timeline: the row of a `manage_subagents` / `swarm` control call ------------------------
+  // ---- Timeline: the row of a `swarm` control call -------------------------------------------
 
   function SubagentCheckRow({ agentId, item, theme }: PluginTimelineItemProps<SubagentCheck>) {
     const { colors } = theme;
@@ -808,10 +808,9 @@ export function createSubagentViews(
     const { style: timelineStyle, sync: styleSync } = useTimelineStyle();
     const spacing = resolveTimelineRowSpacing(timelineStyle);
     const check = item.data;
-    const killed = check.action === "kill" || check.action === "kill_all" || check.action === "swarm:kill";
-    const isSwarm = check.action.startsWith("swarm:");
+    const killed = check.action === "swarm:kill";
     const showNames = killed || check.action === "swarm:model";
-    const subagentsQuery = useSubagents(agentId, showNames && isSwarm);
+    const subagentsQuery = useSubagents(agentId, showNames);
     const swarmDisplayByKey = useMemo(() => {
       const map = new Map<string, string>();
       for (const s of subagentsQuery.data?.subagents ?? []) {
@@ -822,25 +821,19 @@ export function createSubagentViews(
       return map;
     }, [subagentsQuery.data?.subagents, t, locale]);
     const title =
-      check.action === "kill_all"
-        ? check.states.length > 0
-          ? t("subagents.check.killAllCount", { count: check.states.length })
-          : t("subagents.check.killAll")
-        : check.action === "kill"
-          ? t("subagents.check.kill", { count: check.states.length })
-          : check.action === "list"
-            ? t("subagents.check.list")
-            : check.action === "swarm:status"
-              ? t("subagents.check.swarmStatus")
-              : check.action === "swarm:kill"
-                ? t("subagents.check.swarmKill", { count: Math.max(1, check.states.length) })
-                : check.action === "swarm:title"
-                  ? t("subagents.check.swarmTitle")
-                  : check.action === "swarm:model"
-                    ? t("subagents.check.swarmModel")
-                    : isSwarm
-                      ? t("subagents.check.swarmOther", { action: check.action.slice("swarm:".length) })
-                      : t("subagents.check.other", { action: check.action });
+      check.action === "swarm:status"
+        ? t("subagents.check.swarmStatus")
+        : check.action === "swarm:kill"
+          ? t("subagents.check.swarmKill", { count: Math.max(1, check.states.length) })
+          : check.action === "swarm:title"
+            ? t("subagents.check.swarmTitle")
+            : check.action === "swarm:model"
+              ? t("subagents.check.swarmModel")
+              : t("subagents.check.swarmOther", {
+                  action: check.action.startsWith("swarm:")
+                    ? check.action.slice("swarm:".length)
+                    : check.action,
+                });
     const iconName = killed
       ? "OctagonX"
       : check.action === "swarm:title"
@@ -857,17 +850,13 @@ export function createSubagentViews(
     });
     const names = showNames
       ? check.states
-          .map((entry) => {
-            if (isSwarm) {
-              return (
-                swarmDisplayByKey.get(entry.id) ??
-                (entry.role ? swarmDisplayByKey.get(entry.role) : undefined) ??
-                localizeSwarmRosterName(entry.role, locale) ??
-                (entry.id.startsWith("#") ? "" : entry.id.slice(0, 8))
-              );
-            }
-            return entry.role ?? (entry.id.startsWith("#") ? "" : entry.id.slice(0, 8));
-          })
+          .map(
+            (entry) =>
+              swarmDisplayByKey.get(entry.id) ??
+              (entry.role ? swarmDisplayByKey.get(entry.role) : undefined) ??
+              localizeSwarmRosterName(entry.role, locale) ??
+              (entry.id.startsWith("#") ? "" : entry.id.slice(0, 8)),
+          )
           .filter(Boolean)
           .join(" · ")
       : "";
@@ -1730,9 +1719,7 @@ function PopoverSubagentRow({
               >
                 {title}
               </Text>
-              {isSwarm ? (
-                <PopoverPill theme={theme} label={t("subagents.swarmTag")} tone="neutral" compact />
-              ) : typeLabel && subagent.role ? (
+              {!isSwarm && typeLabel && subagent.role ? (
                 <Text
                   numberOfLines={1}
                   style={{
@@ -1900,9 +1887,7 @@ function ListRow({
           <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
             {displayName}
           </Text>
-          {isSwarm ? (
-            <Badge colors={colors} label={t("subagents.swarmTag")} tone="neutral" style={{ flexShrink: 0 }} />
-          ) : typeLabel && subagent.role ? (
+          {!isSwarm && typeLabel && subagent.role ? (
             <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
               {typeLabel}
             </Text>

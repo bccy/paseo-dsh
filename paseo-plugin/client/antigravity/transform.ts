@@ -2,15 +2,12 @@ import type { PluginTimelineTransformResult } from "@getpaseo/plugin";
 import type { PluginTimelineTransformerContribution } from "@getpaseo/plugin/client";
 import {
   COMPACT_TOOL_TIMELINE_KIND,
-  STEPS_TIMELINE_KIND,
   SUBAGENT_LIST_TIMELINE_KIND,
   SUBAGENT_TIMELINE_KIND,
   type CompactToolCard,
-  type StepsCard,
   type SubagentCard,
   type SubagentCheck,
 } from "../../shared/antigravity/contracts";
-import { parseUpdateSteps } from "./stepsModel";
 
 export type ToolCallTimelineItem = Parameters<
   PluginTimelineTransformerContribution<"tool_call">["transform"]
@@ -18,19 +15,16 @@ export type ToolCallTimelineItem = Parameters<
 
 export interface AntigravityTimelineTransforms {
   /**
-   * Transforms Antigravity-specific tool calls (`invoke_subagent`, `manage_subagents`,
-   * `swarm`, `update_steps`, `schedule`, `run_workflow`, `send_message`) BEFORE `dsh-inline-tool`
-   * runs, returning `undefined` for every other tool (including `ask_question`, which Paseo 0.18.2+
-   * handles via native ACP form elicitation question cards).
+   * Transforms Antigravity-specific tool calls (`swarm`, `schedule`, `run_workflow`,
+   * `send_message`) BEFORE `dsh-inline-tool` runs, returning `undefined` for every other tool
+   * (ordinary subagents `invoke_subagent` / `manage_subagents`, tasks `update_steps`, and
+   * `ask_question` are handled by Paseo's native Antigravity provider and UI).
    */
   transformToolCall(item: ToolCallTimelineItem): PluginTimelineTransformResult | undefined;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const UUID_ANYWHERE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const UUID_GLOBAL = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
-/** agy logs live under `<home>/.gemini/antigravity-cli/brain/<conversation>/`. */
-const AGY_LOG = /[/\\]brain[/\\][0-9a-f-]{36}[/\\]/i;
 
 function extractToolOutput(output: unknown): string | null {
   if (typeof output === "string") return output.trim() || null;
@@ -47,16 +41,6 @@ function cut(text: string, max: number): string {
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function extractChildId(output: unknown): string {
-  const text = extractToolOutput(output);
-  if (text) return UUID_ANYWHERE.exec(text)?.[0] ?? "";
-  if (output && typeof output === "object") {
-    const id = (output as { conversationId?: unknown }).conversationId;
-    if (typeof id === "string" && UUID.test(id)) return id;
-  }
-  return "";
 }
 
 function parseJsonOutput(output: unknown): unknown {
@@ -82,43 +66,6 @@ function parseJsonOutput(output: unknown): unknown {
   }
   if (output && typeof output === "object") return output;
   return null;
-}
-
-/** The JSON list `manage_subagents` prints after "You have N active subagent(s):". */
-function listedStates(output: unknown): SubagentCheck["states"] {
-  const text = extractToolOutput(output);
-  if (!text) return [];
-  const start = text.indexOf("[");
-  const end = text.lastIndexOf("]");
-  if (start < 0 || end <= start) return [];
-  try {
-    const parsed: unknown = JSON.parse(text.slice(start, end + 1));
-    if (!Array.isArray(parsed)) return [];
-    return parsed.flatMap((entry) => {
-      if (!entry || typeof entry !== "object") return [];
-      const record = entry as { conversationId?: unknown; role?: unknown; state?: unknown };
-      if (typeof record.conversationId !== "string") return [];
-      return [
-        {
-          id: record.conversationId,
-          role: typeof record.role === "string" ? record.role : null,
-          state: typeof record.state === "string" ? normalizeState(record.state) : "idle",
-        },
-      ];
-    });
-  } catch {
-    return [];
-  }
-}
-
-function normalizeState(state: string): string {
-  const value = state.toLowerCase();
-  if (value === "running" || value === "active") return "running";
-  // agy reports a subagent that ended its turn as `idle`: in a check, that is a finished one.
-  if (value === "completed" || value === "done" || value === "finished" || value === "idle") return "done";
-  if (value === "killed" || value === "canceled" || value === "cancelled" || value === "stopped") return "stopped";
-  if (value === "failed" || value === "error") return "failed";
-  return value;
 }
 
 function normalizeSwarmState(state: string): string {
@@ -267,35 +214,13 @@ function swarmKillStates(input: Record<string, unknown>, output: unknown): Subag
   return [{ id: convId ?? name, role: name, state: "stopped" }];
 }
 
-/** Ids and roles a `kill` or `kill_all` call names. */
-function killedStates(input: unknown, output: unknown): SubagentCheck["states"] {
-  const record = (input && typeof input === "object" ? input : {}) as { ConversationIds?: unknown };
-  const ids = Array.isArray(record.ConversationIds)
-    ? record.ConversationIds.filter((id): id is string => typeof id === "string")
-    : [];
-  const text = extractToolOutput(output);
-  const roles =
-    text ? (/Killed roles:\s*([^\n]+)/.exec(text)?.[1] ?? "").split(/,\s*/).filter(Boolean) : [];
-  const reportedCount =
-    text ? Number(/killed\s+(\d+)\s+subagent/i.exec(text)?.[1] ?? 0) : 0;
-  const count = Math.max(ids.length, roles.length, Number.isFinite(reportedCount) ? reportedCount : 0);
-  return Array.from({ length: count }, (_, index) => ({
-    id: ids[index] ?? `#${index + 1}`,
-    role: roles[index] ?? null,
-    state: "stopped",
-  }));
-}
-
 /**
  * Antigravity's own timeline transforms:
- * - `invoke_subagent` becomes a live card of the child it started;
- * - `manage_subagents` becomes a one-line summary;
  * - `swarm` (`add`, `kill`, `status`, `title`, `model`) becomes worker cards or status/check rows;
- * - `update_steps` becomes a collapsible task checklist row;
  * - `schedule` / `run_workflow` / `send_message` become compact tool rows.
  *
- * `ask_question` is intentionally left untouched so Paseo 0.18.2+'s native ACP form elicitation
- * question card owns the interaction while the tool call falls through to `dsh-inline-tool`.
+ * Ordinary subagents (`invoke_subagent` / `manage_subagents`), tasks (`update_steps`), and
+ * `ask_question` are intentionally left to Paseo 0.22.0+'s native Antigravity provider & UI.
  *
  * Exported as a factory so `index.client.tsx` can run `transformToolCall` deterministically
  * BEFORE `dsh-inline-tool` inside a single `tool_call` transformer.
@@ -303,47 +228,6 @@ function killedStates(input: unknown, output: unknown): SubagentCheck["states"] 
 export function createAntigravityTimelineTransforms(): AntigravityTimelineTransforms {
   function transformToolCall(item: ToolCallTimelineItem): PluginTimelineTransformResult | undefined {
     const status = item.status;
-    if (item.name === "invoke_subagent" && item.detail.type === "sub_agent") {
-      const detail = item.detail;
-      const childId = detail.childSessionId && UUID.test(detail.childSessionId) ? detail.childSessionId : "";
-      // Only agy's subagents: other providers have their own subagent views.
-      if (childId && detail.log && !AGY_LOG.test(detail.log)) return undefined;
-      const data: SubagentCard = {
-        id: childId,
-        type: detail.subAgentType ?? null,
-        task: cut((detail.description ?? "").trim(), 600),
-        status,
-      };
-      return { items: [{ type: "plugin", kind: SUBAGENT_TIMELINE_KIND, version: 1, data }] };
-    }
-    // Paseo 0.17+ runs Antigravity over generic ACP where `invoke_subagent` arrives as `unknown` with `{ Prompt, Role, TypeName }`.
-    if (item.name === "invoke_subagent" && item.detail.type === "unknown") {
-      const input = item.detail.input as { Prompt?: unknown; Role?: unknown; TypeName?: unknown } | null;
-      if (!input || typeof input !== "object") return undefined;
-      const prompt = typeof input.Prompt === "string" ? input.Prompt.trim() : "";
-      const role = typeof input.Role === "string" && input.Role.trim() ? input.Role.trim() : null;
-      const typeName = typeof input.TypeName === "string" && input.TypeName.trim() ? input.TypeName.trim() : null;
-      if (!prompt && !role && !typeName) return undefined;
-      const data: SubagentCard = {
-        id: extractChildId(item.detail.output),
-        role,
-        type: typeName,
-        task: cut(prompt, 600),
-        status,
-      };
-      return { items: [{ type: "plugin", kind: SUBAGENT_TIMELINE_KIND, version: 1, data }] };
-    }
-    if (item.name === "manage_subagents" && item.detail.type === "unknown") {
-      const input = item.detail.input as { Action?: unknown } | null;
-      const action = typeof input?.Action === "string" ? input.Action : "";
-      if (!action) return undefined;
-      const states =
-        action === "kill" || action === "kill_all"
-          ? killedStates(item.detail.input, item.detail.output)
-          : listedStates(item.detail.output);
-      const data: SubagentCheck = { action, states, status };
-      return { items: [{ type: "plugin", kind: SUBAGENT_LIST_TIMELINE_KIND, version: 1, data }] };
-    }
     if (item.name === "swarm" && item.detail.type === "unknown") {
       const input = (item.detail.input && typeof item.detail.input === "object"
         ? item.detail.input
@@ -428,16 +312,6 @@ export function createAntigravityTimelineTransforms(): AntigravityTimelineTransf
       }
 
       return undefined;
-    }
-    if (item.name === "update_steps" && item.detail.type === "unknown") {
-      const steps = parseUpdateSteps(item.detail.input);
-      if (!steps) return undefined;
-      const data: StepsCard = {
-        callId: item.callId,
-        steps,
-        status,
-      };
-      return { items: [{ type: "plugin", kind: STEPS_TIMELINE_KIND, version: 1, data }] };
     }
     if (
       (item.name === "schedule" || item.name === "run_workflow" || item.name === "send_message") &&

@@ -418,10 +418,9 @@ function buildContributions(client: PluginClientContext): () => void {
     id: "dsh-inline-tool",
     query: { itemType: "tool_call" },
     transform: ({ item, phase }) => {
-      // Deterministic `tool_call` precedence: Antigravity subagent, swarm,
-      // steps, and compact tool cards run FIRST; all other tool calls
-      // (including `ask_question`, rendered with a structured Q&A block) fall
-      // through to DSH's `dsh-tool` mapper below.
+      // Deterministic `tool_call` precedence: Antigravity swarm and compact
+      // tool cards run FIRST; ordinary subagents, tasks, and all other tool
+      // calls fall through to DSH's `dsh-tool` mapper below.
       const antigravityResult = antigravity.transformToolCall(item);
       if (antigravityResult !== undefined) return antigravityResult;
 

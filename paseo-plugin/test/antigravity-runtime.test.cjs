@@ -5,7 +5,6 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { createStepsStore } = require("../client/antigravity/stepsModel.ts");
 const { ContextReader } = require("../server/antigravity/context.ts");
 const { FallbackController } = require("../server/antigravity/fallback.ts");
 const { SubagentReader } = require("../server/antigravity/subagents.ts");
@@ -995,7 +994,10 @@ async function family(context) {
   const inbox = path.join(generated, "messages");
   const message = path.join(inbox, "report.json");
   for (const dir of [childDir, inbox, path.join(generated, "subagents")]) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(generated, "subagents", "child.json"), JSON.stringify({ conversationId: child }));
+  fs.writeFileSync(
+    path.join(generated, "subagents", "child.json"),
+    JSON.stringify({ conversationId: child, subagentDescriptor: { typeName: "worker", role: "Swarm Worker (worker-1)" } }),
+  );
   fs.writeFileSync(path.join(childDir, "sample.md"), "child content");
   const report = (content) => fs.writeFileSync(message, JSON.stringify({ sender: child, content }));
   report("first report");
@@ -1072,20 +1074,6 @@ test("AGRT-03 tool summaries do not outlive their parent conversation", async (c
   assert.equal((await reader.toolSummaries(paseo, agent.id)).byCommand.example, "old summary");
   agent.provider = "other";
   assert.deepEqual(await reader.toolSummaries(paseo, agent.id), { byCommand: {}, prefixes: [] });
-});
-
-test("AGRT-06 deleting steps clears latest and call history exactly once", () => {
-  const store = createStepsStore();
-  const events = [];
-  store.subscribe((id) => events.push(id));
-  store.observe("agent", "old", [{ title: "old", status: "done" }], 100);
-  store.deleteAgent("agent");
-  assert.equal(store.getLatest("agent"), null);
-  assert.equal(store.isLatestCall("agent", "old"), false);
-  store.deleteAgent("agent");
-  assert.equal(events.length, 2);
-  store.observe("agent", "new", [{ title: "new", status: "done" }], 1);
-  assert.equal(store.getLatest("agent").callId, "new");
 });
 
 test("AGRT-07 in-place edits and transient invalid JSON refresh without directory changes", async (context) => {

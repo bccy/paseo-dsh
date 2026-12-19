@@ -49,14 +49,8 @@ export const GOAL_SEEN_METADATA_KEY = "dsh.goalSeen";
 export const TEAM_SEEN_METADATA_KEY = "dsh.teamSeen";
 
 /**
- * The Antigravity tasks pill's key: the all-done checklist signature whose panel
- * the user opened and confirmed closed (`client/antigravity/stepsModel`).
- */
-export const STEPS_SEEN_METADATA_KEY = "dsh.agStepsSeen";
-
-/**
- * The Antigravity subagents archive key: comma-separated conversation IDs of
- * finished subagents and swarm workers manually archived by the user
+ * The Antigravity swarm archive key: comma-separated conversation IDs of
+ * finished swarm workers manually archived by the user
  * (`client/antigravity/subagentsArchive`).
  */
 export const SUBAGENTS_ARCHIVED_METADATA_KEY = "dsh.agArchivedSubagents";

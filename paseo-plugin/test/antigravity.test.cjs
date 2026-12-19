@@ -572,73 +572,77 @@ test("migrateLegacyDataDir copies files, preserves symlinks verbatim, leaves leg
 // 4. Deterministic `tool_call` transformer precedence
 // ============================================================================
 
-test("Antigravity tool_call transforms handle invoke_subagent, manage_subagents, and let ask_question and DSH tools fall through", () => {
+test("Antigravity tool_call transforms hand invoke_subagent, manage_subagents, update_steps, ask_question, and DSH tools through while keeping swarm", () => {
   const transforms = createAntigravityTimelineTransforms();
 
-  // 4a. invoke_subagent (sub_agent with agy brain log)
+  // 4a. invoke_subagent (native sub_agent and generic ACP unknown) falls through to Paseo / dsh-tool
   const childUuid = "12345678-1234-4123-8123-123456789abc";
-  const subagentNative = transforms.transformToolCall({
-    type: "tool_call",
-    callId: "call-1",
-    name: "invoke_subagent",
-    status: "running",
-    detail: {
-      type: "sub_agent",
-      childSessionId: childUuid,
-      subAgentType: "explorer",
-      description: "Inspect repository layout",
-      log: `/home/user/.gemini/antigravity-cli/brain/${childUuid}/trace.log`,
-    },
-  });
-  assert.equal(subagentNative?.items.length, 1);
-  assert.equal(subagentNative.items[0].kind, agContracts.SUBAGENT_TIMELINE_KIND);
-  assert.equal(subagentNative.items[0].data.id, childUuid);
-  assert.equal(subagentNative.items[0].data.task, "Inspect repository layout");
+  assert.equal(
+    transforms.transformToolCall({
+      type: "tool_call",
+      callId: "call-1",
+      name: "invoke_subagent",
+      status: "running",
+      detail: {
+        type: "sub_agent",
+        childSessionId: childUuid,
+        subAgentType: "explorer",
+        description: "Inspect repository layout",
+        log: `/home/user/.gemini/antigravity-cli/brain/${childUuid}/trace.log`,
+      },
+    }),
+    undefined,
+    "invoke_subagent (sub_agent) must be handed back to Paseo native subagent support",
+  );
+  assert.equal(
+    transforms.transformToolCall({
+      type: "tool_call",
+      callId: "call-2",
+      name: "invoke_subagent",
+      status: "completed",
+      detail: {
+        type: "unknown",
+        input: { Prompt: "Verify tests", Role: "verifier", TypeName: "worker" },
+        output: `Started child ${childUuid}`,
+      },
+    }),
+    undefined,
+    "invoke_subagent (unknown) must be handed back to Paseo native subagent support",
+  );
 
-  // Non-agy log path must NOT be hijacked by Antigravity
-  const foreignSubagent = transforms.transformToolCall({
-    type: "tool_call",
-    callId: "call-foreign",
-    name: "invoke_subagent",
-    status: "running",
-    detail: {
-      type: "sub_agent",
-      childSessionId: childUuid,
-      log: "/tmp/other-provider/subagent.log",
-    },
-  });
-  assert.equal(foreignSubagent, undefined);
+  // 4b. manage_subagents falls through
+  assert.equal(
+    transforms.transformToolCall({
+      type: "tool_call",
+      callId: "call-3",
+      name: "manage_subagents",
+      status: "completed",
+      detail: {
+        type: "unknown",
+        input: { Action: "list" },
+        output: `You have 1 active subagent(s): [{"conversationId":"${childUuid}","role":"verifier","state":"idle"}]`,
+      },
+    }),
+    undefined,
+    "manage_subagents must fall through now that subagents are owned by Paseo",
+  );
 
-  // 4b. invoke_subagent over generic ACP (`unknown` detail)
-  const subagentAcp = transforms.transformToolCall({
-    type: "tool_call",
-    callId: "call-2",
-    name: "invoke_subagent",
-    status: "completed",
-    detail: {
-      type: "unknown",
-      input: { Prompt: "Verify tests", Role: "verifier", TypeName: "worker" },
-      output: `Started child ${childUuid}`,
-    },
-  });
-  assert.equal(subagentAcp?.items[0].kind, agContracts.SUBAGENT_TIMELINE_KIND);
-  assert.equal(subagentAcp.items[0].data.id, childUuid);
-  assert.equal(subagentAcp.items[0].data.role, "verifier");
-
-  // 4c. manage_subagents
-  const manageList = transforms.transformToolCall({
-    type: "tool_call",
-    callId: "call-3",
-    name: "manage_subagents",
-    status: "completed",
-    detail: {
-      type: "unknown",
-      input: { Action: "list" },
-      output: `You have 1 active subagent(s): [{"conversationId":"${childUuid}","role":"verifier","state":"idle"}]`,
-    },
-  });
-  assert.equal(manageList?.items[0].kind, agContracts.SUBAGENT_LIST_TIMELINE_KIND);
-  assert.equal(manageList.items[0].data.states[0].state, "done");
+  // 4c. update_steps falls through (Paseo 0.22.0+ maps it to native todo items)
+  assert.equal(
+    transforms.transformToolCall({
+      type: "tool_call",
+      callId: "call-steps",
+      name: "update_steps",
+      status: "completed",
+      detail: {
+        type: "unknown",
+        input: { steps: [{ title: "Run checks", status: "in_progress" }] },
+        output: "OK",
+      },
+    }),
+    undefined,
+    "update_steps must fall through now that Paseo 0.22.0 owns native tasks",
+  );
 
   // 4d. ask_question falls through so Paseo 0.18.2+ handles it via native ACP question cards
   const askRes = transforms.transformToolCall({
@@ -781,25 +785,25 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
     assert.ok(renderers.has(agContracts.SUBAGENT_TIMELINE_KIND));
     assert.ok(renderers.has(agContracts.SUBAGENT_LIST_TIMELINE_KIND));
     assert.equal(renderers.has("antigravity-ask-question"), false, "custom ask_question renderer removed");
-    assert.ok(renderers.has(agContracts.STEPS_TIMELINE_KIND));
+    assert.equal(renderers.has("antigravity-steps"), false, "custom steps renderer removed");
     assert.ok(renderers.has(agContracts.FALLBACK_TIMELINE_KIND));
 
-    // Antigravity tool call takes precedence over dsh-tool
+    // Antigravity swarm tool call takes precedence over dsh-tool
     const agResult = toolTx.transform({
       phase: "complete",
       item: {
         type: "tool_call",
         callId: "ag-1",
-        name: "update_steps",
-        status: "running",
+        name: "swarm",
+        status: "completed",
         detail: {
           type: "unknown",
-          input: { steps: [{ title: "Run checks", status: "in_progress" }] },
-          output: null,
+          input: { action: "title", title: "蜂群演示" },
+          output: JSON.stringify({ status: "titled", title: "蜂群演示" }),
         },
       },
     });
-    assert.equal(agResult.items[0].kind, agContracts.STEPS_TIMELINE_KIND);
+    assert.equal(agResult.items[0].kind, agContracts.SUBAGENT_LIST_TIMELINE_KIND);
 
     // ask_question now falls through to dsh-tool while Paseo 0.18.2+ renders the native question card
     const askFallback = toolTx.transform({
@@ -1717,7 +1721,12 @@ test("SubagentReader discovers swarm workers + subagents from members.json, suba
   assert.ok(broken);
   assert.equal(broken.state, "failed");
 
-  const auditor = byId.get(registrySubagentId);
+  // Ordinary top-level subagents are excluded from default swarm-only list() (handed to Paseo official)
+  assert.equal(byId.has(registrySubagentId), false, "ordinary subagent must not appear in default swarm-only list()");
+
+  // Passing origin: "all" (used by ArtifactReader) still discovers ordinary subagents
+  const allList = await reader.list({}, "agent-1", { origin: "all", skipCost: true });
+  const auditor = allList.subagents.find((s) => s.id === registrySubagentId);
   assert.ok(auditor);
   assert.equal(auditor.origin, "subagent");
   assert.equal(auditor.role, "Repo Auditor");
@@ -1739,13 +1748,13 @@ test("SubagentReader discovers swarm workers + subagents from members.json, suba
   agContracts.subagentDetailSchema.parse(uiDetail);
   assert.equal(uiDetail.report, "@coordinator [done] Popover ready and tested");
 
-  // Counts include total, running, failed, settledIds, and failedIds
+  // Counts include swarm workers + their nested helpers (excluding top-level ordinary subagents)
   const counts = await reader.counts({}, ["agent-1"]);
   agContracts.subagentCountsRpc.output.parse({ counts });
-  assert.equal(counts["agent-1"].total, 9);
+  assert.equal(counts["agent-1"].total, 8);
   assert.equal(counts["agent-1"].running, 1);
   assert.equal(counts["agent-1"].failed, 1);
-  assert.equal(counts["agent-1"].settledIds.length, 8);
+  assert.equal(counts["agent-1"].settledIds.length, 7);
   assert.deepEqual(counts["agent-1"].failedIds, ["66666666-6666-4666-8666-666666666666"]);
 
   // Backward-compatibility check: counts schema defaults missing `failed` to 0
@@ -2050,15 +2059,15 @@ test("translateAntigravity syncs with setLanguageOverride, pluralizes _zero/_one
 
   // zh-CN override
   setLanguageOverride("zh-CN");
-  assert.equal(translateAntigravity("subagents.pill"), "智能体");
+  assert.equal(translateAntigravity("subagents.pill"), "蜂群");
   assert.equal(translateAntigravity("subagents.type.research"), "只读调研");
   assert.equal(translateAntigravity("subagents.type.self"), "通用");
   assert.equal(translateAntigravity("subagents.type.image-generator"), "图像生成");
   assert.equal(translateAntigravity("agents", { count: 0 }), "没有智能体");
   assert.equal(translateAntigravity("agents", { count: 1 }), "1 个智能体");
   assert.equal(translateAntigravity("agents", { count: 3 }), "3 个智能体");
-  assert.equal(translateAntigravity("subagents.workspaceBadgeA11y", { count: 1 }), "子智能体：1 个运行中");
-  assert.equal(translateAntigravity("subagents.workspaceBadgeA11y", { count: 4 }), "子智能体：4 个运行中");
+  assert.equal(translateAntigravity("subagents.workspaceBadgeA11y", { count: 1 }), "蜂群：1 个成员运行中");
+  assert.equal(translateAntigravity("subagents.workspaceBadgeA11y", { count: 4 }), "蜂群：4 个成员运行中");
   assert.equal(translateAntigravity("subagents.check.swarmKill", { count: 1 }), "停止了 1 个蜂群成员");
   assert.equal(translateAntigravity("subagents.check.swarmKill", { count: 2 }), "停止了 2 个蜂群成员");
   assert.equal(translateAntigravity("subagents.steps", { count: 1 }), "1 步");
@@ -2068,12 +2077,12 @@ test("translateAntigravity syncs with setLanguageOverride, pluralizes _zero/_one
 
   // en override
   setLanguageOverride("en");
-  assert.equal(translateAntigravity("subagents.pill"), "Subagents");
+  assert.equal(translateAntigravity("subagents.pill"), "Swarm");
   assert.equal(translateAntigravity("agents", { count: 0 }), "No agents");
   assert.equal(translateAntigravity("agents", { count: 1 }), "1 agent");
   assert.equal(translateAntigravity("agents", { count: 3 }), "3 agents");
-  assert.equal(translateAntigravity("subagents.workspaceBadgeA11y", { count: 1 }), "Subagents: 1 running");
-  assert.equal(translateAntigravity("subagents.workspaceBadgeA11y", { count: 4 }), "Subagents: 4 running");
+  assert.equal(translateAntigravity("subagents.workspaceBadgeA11y", { count: 1 }), "Swarm: 1 running");
+  assert.equal(translateAntigravity("subagents.workspaceBadgeA11y", { count: 4 }), "Swarm: 4 running");
   assert.equal(translateAntigravity("subagents.check.swarmKill", { count: 1 }), "Stopped 1 swarm worker");
   assert.equal(translateAntigravity("subagents.check.swarmKill", { count: 2 }), "Stopped 2 swarm workers");
   assert.equal(translateAntigravity("subagents.steps", { count: 1 }), "1 step");
@@ -2082,7 +2091,7 @@ test("translateAntigravity syncs with setLanguageOverride, pluralizes _zero/_one
   assert.equal(translateAntigravity("switchingNow", { label: "Work" }), "Switching to “Work”, reloading conversation…");
 
   // Explicit localeOverride parameter + missing param placeholder preservation + missing key fallback
-  assert.equal(translateAntigravity("subagents.pill", undefined, "zh-CN"), "智能体");
+  assert.equal(translateAntigravity("subagents.pill", undefined, "zh-CN"), "蜂群");
   assert.equal(translateAntigravity("subagents.nested", {}), "Started by {{role}}");
   assert.equal(translateAntigravity("nonexistent.nested.key"), "nonexistent.nested.key");
 
@@ -2234,8 +2243,8 @@ test("contributeAntigravityClient & observeAgents keep stable CornerRingIcon ide
     await handle.observation.refreshSubagents();
     const subagentPill = pills.find((p) => p.spec.id === "subagents");
     assert.ok(subagentPill, "subagents composer pill should be registered");
-    assert.equal(subagentPill.current.label, "智能体");
-    assert.equal(subagentPill.current.title, "智能体");
+    assert.equal(subagentPill.current.label, "蜂群");
+    assert.equal(subagentPill.current.title, "蜂群");
     assert.equal(subagentPill.spec.button.behavior.kind, "popover");
     assert.equal(typeof subagentPill.spec.button.behavior.Content, "function");
     const runningIcon = subagentPill.current.icon;
@@ -2276,22 +2285,22 @@ test("contributeAntigravityClient & observeAgents keep stable CornerRingIcon ide
     assert.equal(subagentPill.current.icon, runningIcon, "CornerRingIcon component identity must stay stable");
 
     // Initial zh-CN live titles
-    assert.equal(panels.at(-1).spec.title, "子智能体");
-    assert.equal(badges.at(-1).spec.title, "子智能体");
+    assert.equal(panels.at(-1).spec.title, "蜂群");
+    assert.equal(badges.at(-1).spec.title, "蜂群");
     assert.equal(commands.find((c) => c.spec.id === "refresh-quotas" && !c.removed).spec.title, "刷新所有 Antigravity 额度");
     assert.equal(commands.find((c) => c.spec.id === "open-artifacts" && !c.removed).spec.title, "打开 Antigravity 产物面板");
 
     // Switch locale to en -> pill and live titles update cleanly, removing old registrations
     setLanguageOverride("en");
     assert.equal(subagentPill.updates.length, 4);
-    assert.equal(subagentPill.current.label, "Subagents");
-    assert.equal(subagentPill.current.title, "Subagents");
+    assert.equal(subagentPill.current.label, "Swarm");
+    assert.equal(subagentPill.current.title, "Swarm");
     assert.equal(subagentPill.current.icon, runningIcon);
 
     const subagentPanels = panels.filter((p) => p.spec.id !== "artifacts");
     assert.equal(subagentPanels.length, 2);
     assert.equal(subagentPanels[0].removed, true);
-    assert.equal(subagentPanels[1].spec.title, "Subagents");
+    assert.equal(subagentPanels[1].spec.title, "Swarm");
     assert.equal(subagentPanels[1].removed, false);
 
     const artifactPanels = panels.filter((p) => p.spec.id === "artifacts");
@@ -2302,7 +2311,7 @@ test("contributeAntigravityClient & observeAgents keep stable CornerRingIcon ide
 
     assert.equal(badges.length, 2);
     assert.equal(badges[0].removed, true);
-    assert.equal(badges[1].spec.title, "Subagents");
+    assert.equal(badges[1].spec.title, "Swarm");
     assert.equal(badges[1].removed, false);
 
     const refreshCmds = commands.filter((c) => c.spec.id === "refresh-quotas");
@@ -3317,45 +3326,6 @@ process.stdin.once("data", (chunk) => {
   );
 });
 
-test("transformToolCall manage_subagents supports ACP { output: string } wrapper objects for both list and kill", () => {
-  const transforms = createAntigravityTimelineTransforms();
-  const childUuid = "12345678-1234-4123-8123-123456789abc";
-
-  const wrappedList = transforms.transformToolCall({
-    type: "tool_call",
-    callId: "wrap-list",
-    name: "manage_subagents",
-    status: "completed",
-    detail: {
-      type: "unknown",
-      input: { Action: "list" },
-      output: {
-        output: `You have 1 active subagent(s): [{"conversationId":"${childUuid}","role":"verifier","state":"running"}]`,
-      },
-    },
-  });
-  assert.equal(wrappedList?.items[0].kind, agContracts.SUBAGENT_LIST_TIMELINE_KIND);
-  assert.deepEqual(wrappedList.items[0].data.states, [
-    { id: childUuid, role: "verifier", state: "running" },
-  ]);
-
-  const wrappedKill = transforms.transformToolCall({
-    type: "tool_call",
-    callId: "wrap-kill",
-    name: "manage_subagents",
-    status: "completed",
-    detail: {
-      type: "unknown",
-      input: { Action: "kill", ConversationIds: [childUuid] },
-      output: { output: "Killed 1 subagent(s).\nKilled roles: verifier" },
-    },
-  });
-  assert.equal(wrappedKill?.items[0].kind, agContracts.SUBAGENT_LIST_TIMELINE_KIND);
-  assert.deepEqual(wrappedKill.items[0].data.states, [
-    { id: childUuid, role: "verifier", state: "stopped" },
-  ]);
-});
-
 test("tool-summaries client cache throttles fetches within STALE_MS and evicts idle entries even when oldest entry has active listeners", async (t) => {
   // Minimal isolated React hook harness for `useAntigravityCommandSummary`.
   function createReactStub() {
@@ -3760,142 +3730,6 @@ test("Antigravity UsageSource uses dedicated antigravity-icon.svg packaged at pl
 
   const pkg = JSON.parse(fs.readFileSync(path.join(pluginRoot, "package.json"), "utf8"));
   assert.equal(Array.isArray(pkg.files) && pkg.files.includes("antigravity-icon.svg"), true);
-});
-
-test("Antigravity update_steps model, chronological StepsStore, and tool_call transform", () => {
-  const {
-    parseUpdateSteps,
-    summarizeSteps,
-    windowSteps,
-    stepsAllDoneSignature,
-    extractStepsFromTimelineEntries,
-    createStepsStore,
-  } = require("../client/antigravity/stepsModel.ts");
-  const { createAntigravityTimelineTransforms } = require("../client/antigravity/transform.ts");
-
-  assert.equal(parseUpdateSteps(null), null);
-  assert.equal(parseUpdateSteps({ steps: [] }), null);
-  const parsed = parseUpdateSteps({
-    steps: [
-      { title: "预演合并并分析冲突", status: "done" },
-      { title: "跳过旧脚本", status: "skipped" },
-      { title: "检查失败项", status: "failed" },
-      { title: "运行测试", status: "in_progress" },
-      { title: "待推送", status: "pending" },
-      { title: "   ", status: "pending" },
-    ],
-  });
-  assert.equal(parsed?.length, 5);
-  const summary = summarizeSteps(parsed);
-  assert.equal(summary.total, 5);
-  assert.equal(summary.done, 1);
-  assert.equal(summary.skipped, 1);
-  assert.equal(summary.failed, 1);
-  assert.equal(summary.inProgress.length, 1);
-  assert.equal(summary.pending, 1);
-  assert.equal(summary.allDone, false);
-  assert.equal(summary.pillState, "failed");
-  assert.equal(stepsAllDoneSignature(parsed), undefined);
-
-  const allDoneSteps = parseUpdateSteps({
-    steps: [
-      { title: "任务 1", status: "done" },
-      { title: "任务 2", status: "skipped" },
-    ],
-  });
-  const doneSummary = summarizeSteps(allDoneSteps);
-  assert.equal(doneSummary.allDone, true);
-  assert.equal(doneSummary.pillState, "complete");
-  assert.equal(stepsAllDoneSignature(allDoneSteps), "done:任务 1\nskipped:任务 2");
-
-  // Windowing focuses around the active step with at most 7 visible items
-  const nineSteps = Array.from({ length: 9 }, (_, i) => ({
-    title: `任务 ${i + 1}`,
-    status: i < 5 ? "done" : i === 5 ? "in_progress" : "pending",
-  }));
-  const win = windowSteps(nineSteps, 7);
-  assert.equal(win.earlier, 2);
-  assert.equal(win.slice.length, 7);
-  assert.equal(win.more, 0);
-  assert.equal(win.slice[0].title, "任务 3");
-
-  // StepsStore keeps chronologically newest call even if an older row remounts during scroll-up
-  const store = createStepsStore();
-  const events = [];
-  const unsub = store.subscribe((agentId) => events.push(agentId));
-  store.observe("agent-1", "call-2", [{ title: "新任务", status: "in_progress" }], 2000);
-  assert.equal(store.getLatest("agent-1")?.callId, "call-2");
-  assert.equal(store.isLatestCall("agent-1", "call-2"), true);
-  assert.equal(events.length, 1);
-
-  // Scroll-up remounts older call-1 (timestamp 1000) -> must NOT overwrite call-2 or notify
-  store.observe("agent-1", "call-1", [{ title: "旧任务", status: "done" }], 1000);
-  assert.equal(store.getLatest("agent-1")?.callId, "call-2");
-  assert.equal(store.isLatestCall("agent-1", "call-1"), false);
-  assert.equal(events.length, 1);
-
-  // Updating call-2 in place publishes the new steps
-  store.observe("agent-1", "call-2", [{ title: "新任务", status: "done" }], 2000);
-  assert.equal(store.getLatest("agent-1")?.steps[0]?.status, "done");
-  assert.equal(events.length, 2);
-  unsub();
-
-  // transformToolCall maps update_steps to antigravity-steps and validates against stepsCardSchema
-  const transforms = createAntigravityTimelineTransforms();
-  const tx = transforms.transformToolCall({
-    type: "tool_call",
-    callId: "call-steps-1",
-    name: "update_steps",
-    status: "completed",
-    detail: {
-      type: "unknown",
-      input: {
-        steps: [
-          { title: "预演合并并分析冲突", status: "done" },
-          { title: "验证代码检查与相关测试", status: "in_progress" },
-        ],
-      },
-      output: "OK",
-    },
-  });
-  assert.equal(tx?.items.length, 1);
-  assert.equal(tx?.items[0].kind, agContracts.STEPS_TIMELINE_KIND);
-  const validated = agContracts.stepsCardSchema.parse(tx.items[0].data);
-  assert.equal(validated.steps.length, 2);
-  assert.equal(validated.steps[1].status, "in_progress");
-
-  // Authoritative daemon seq ordering + timeline entry extraction
-  const extracted = extractStepsFromTimelineEntries([
-    {
-      seq: 10,
-      timestamp: "2026-11-28T03:41:27.000Z",
-      item: {
-        type: "tool_call",
-        callId: "c-early",
-        name: "update_steps",
-        status: "completed",
-        detail: { type: "unknown", input: { steps: [{ title: "任务 1", status: "in_progress" }] } },
-      },
-    },
-    {
-      seq: 42,
-      timestamp: "2026-11-28T03:41:27.000Z",
-      item: {
-        type: "tool_call",
-        callId: "c-final",
-        name: "update_steps",
-        status: "completed",
-        detail: { type: "unknown", input: { steps: [{ title: "任务 1", status: "done" }] } },
-      },
-    },
-  ]);
-  assert.equal(extracted.length, 2);
-  const seqStore = createStepsStore();
-  // Even if c-final arrives first and c-early arrives later with identical timestamp, higher seq wins
-  seqStore.observe("agent-seq", extracted[1].callId, extracted[1].steps, extracted[1].timestampMs, extracted[1].seq);
-  seqStore.observe("agent-seq", extracted[0].callId, extracted[0].steps, extracted[0].timestampMs, extracted[0].seq);
-  assert.equal(seqStore.getLatest("agent-seq")?.callId, "c-final");
-  assert.equal(seqStore.getLatest("agent-seq")?.steps[0]?.status, "done");
 });
 
 test("extractGeminiQuota returns only Gemini 5h and weekly active buckets", () => {

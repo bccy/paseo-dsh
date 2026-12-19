@@ -8,13 +8,11 @@ import { createElement, useSyncExternalStore, type ComponentType } from "react";
 import {
   COMPACT_TOOL_TIMELINE_KIND,
   FALLBACK_TIMELINE_KIND,
-  STEPS_TIMELINE_KIND,
   SUBAGENT_LIST_TIMELINE_KIND,
   SUBAGENT_TIMELINE_KIND,
   compactToolCardSchema,
   fallbackEventSchema,
   refreshAccountsRpc,
-  stepsCardSchema,
   subagentCardSchema,
   subagentCheckSchema,
 } from "../../shared/antigravity/contracts";
@@ -27,8 +25,6 @@ import { CompactToolRow } from "./compactTool";
 import { ComposerAccount } from "./composer";
 import { errorMessage, translateAntigravity, useAntigravityTranslation } from "./messages";
 import { QuotaSidebarItem } from "./sidebar";
-import { createStepsViews } from "./steps";
-import { createStepsStore } from "./stepsModel";
 import { SUBAGENT_PANEL_ID, SUBAGENT_SCREEN_ID, createSubagentViews } from "./subagents";
 import { createSubagentsArchiveStore } from "./subagentsArchive";
 import { makeAccountSwitchingFooter } from "./switchingFooter";
@@ -78,10 +74,10 @@ export interface AntigravityClientHandle {
 /**
  * Registers Antigravity's client-side contributions inside `dsh-paseo`:
  * - Timeline renderers (`antigravity-fallback`, `antigravity-subagent`,
- *   `antigravity-subagents-check`, `antigravity-steps`, `antigravity-compact-tool`)
+ *   `antigravity-subagents-check`, `antigravity-compact-tool`)
  * - Draft/New-workspace composer account selector (`account`)
- * - Subagents agent panel (`subagents`)
- * - Running subagents workspace row badge (`running-subagents`)
+ * - Swarm screen & popover (`subagents`)
+ * - Running swarm workspace row badge (`running-subagents`)
  * - Refresh Antigravity quotas command center item (`refresh-quotas`)
  * - Conditional Sidebar Footer quota bar (hidden when `!visible`)
  *
@@ -155,8 +151,6 @@ export function contributeAntigravityClient(
   });
   const subagents = createSubagentViews(client, subagentsArchive);
   const artifacts = createArtifactsView(client);
-  const stepsStore = createStepsStore();
-  const stepsViews = createStepsViews(stepsStore);
   const observation = observeAgents(
     client,
     subagents.open,
@@ -165,10 +159,6 @@ export function contributeAntigravityClient(
       consoleScreenId: opts.consoleScreenId,
       onOpenAntigravityTab: onOpenAntigravity,
       onOpenUsageConversation: opts.onOpenUsageConversation,
-    },
-    {
-      store: stepsStore,
-      makePopover: stepsViews.makePopover,
     },
     subagentsArchive,
   );
@@ -274,12 +264,6 @@ export function contributeAntigravityClient(
       Component: subagents.SubagentCheckRow,
     }),
     client.addTimelineRenderer({
-      kind: STEPS_TIMELINE_KIND,
-      version: 1,
-      schema: stepsCardSchema,
-      Component: stepsViews.StepsTimelineRow,
-    }),
-    client.addTimelineRenderer({
       kind: COMPACT_TOOL_TIMELINE_KIND,
       version: 1,
       schema: compactToolCardSchema,
@@ -335,7 +319,6 @@ export function contributeAntigravityClient(
 
   function dispose() {
     observation.stop();
-    stepsStore.clear();
     visibilityListeners.clear();
     for (const remove of cleanups) {
       void remove();

@@ -1257,9 +1257,14 @@ export class SubagentReader {
     depth: number,
     parentClosed: boolean,
     skipCost = false,
+    originFilter: "swarm" | "all" = "swarm",
   ): Promise<{ summaries: SubagentSummary[]; swarmTitle: string | null }> {
     if (depth > MAX_DEPTH) return { summaries: [], swarmTitle: null };
-    const { children, swarmTitle } = await this.discoverChildren(conversationId);
+    const { children: rawChildren, swarmTitle } = await this.discoverChildren(conversationId);
+    const children =
+      originFilter === "swarm" && depth === 1
+        ? rawChildren.filter((child) => child.origin === "swarm")
+        : rawChildren;
     if (!children.length) return { summaries: [], swarmTitle };
     const hasSwarm = children.some((child) => child.origin === "swarm");
     const [inbox, boardPosts, planTasks] = await Promise.all([
@@ -1308,7 +1313,13 @@ export class SubagentReader {
         knownLog,
         skipCost,
       );
-      const nested = await this.collect(child.id, depth + 1, parentClosed || summary.state === "stopped", skipCost);
+      const nested = await this.collect(
+        child.id,
+        depth + 1,
+        parentClosed || summary.state === "stopped",
+        skipCost,
+        originFilter,
+      );
       nodes.push({ summary, descendants: nested.summaries, index });
     }
 
@@ -1338,16 +1349,23 @@ export class SubagentReader {
   async list(
     paseo: PaseoApi,
     agentId: string,
-    options?: ScanBudget | { budget?: ScanBudget; expectedConversationId?: string; skipCost?: boolean },
+    options?:
+      | ScanBudget
+      | { budget?: ScanBudget; expectedConversationId?: string; skipCost?: boolean; origin?: "swarm" | "all" },
   ): Promise<SubagentList> {
-    const { budget, expectedConversationId, skipCost = false } =
-      options && "dirsLeft" in options ? { budget: options } : options ?? {};
+    const {
+      budget,
+      expectedConversationId,
+      skipCost = false,
+      origin = "swarm",
+    } = options && "dirsLeft" in options ? { budget: options } : options ?? {};
     const info = await this.currentRoot(paseo, agentId);
     const conversationId = info?.conversationId ?? null;
     if (expectedConversationId && expectedConversationId !== conversationId) {
       return { conversationId, swarmTitle: null, subagents: [] };
     }
-    const cached = this.listCache.get(agentId);
+    const useCache = origin === "swarm";
+    const cached = useCache ? this.listCache.get(agentId) : undefined;
     if (
       cached &&
       cached.value.conversationId === conversationId &&
@@ -1359,7 +1377,7 @@ export class SubagentReader {
     }
     const value: SubagentList = { conversationId, swarmTitle: null, subagents: [] };
     if (conversationId) {
-      const collected = await this.collect(conversationId, 1, info?.closed ?? false, skipCost);
+      const collected = await this.collect(conversationId, 1, info?.closed ?? false, skipCost, origin);
       const latest = await this.currentRoot(paseo, agentId);
       if (latest?.conversationId !== conversationId) {
         return { conversationId: latest?.conversationId ?? null, swarmTitle: null, subagents: [] };
@@ -1367,7 +1385,7 @@ export class SubagentReader {
       value.subagents = collected.summaries;
       value.swarmTitle = collected.swarmTitle;
     }
-    if (!budget) {
+    if (useCache && !budget) {
       const currentCached = this.listCache.get(agentId);
       if (!skipCost || !currentCached?.hasCost || Date.now() - currentCached.at >= 2500) {
         this.rememberList(agentId, { at: Date.now(), hasCost: !skipCost, value });
@@ -1662,7 +1680,7 @@ export class SubagentReader {
     expectedConversationId?: string,
     prelisted?: SubagentList,
   ): Promise<boolean> {
-    const listed = prelisted ?? (await this.list(paseo, agentId));
+    const listed = prelisted ?? (await this.list(paseo, agentId, { origin: "all", skipCost: true }));
     if (!this.belongsToRoot(listed, childConversationId)) return false;
     const rootId = (await this.currentRoot(paseo, agentId))?.conversationId;
     if (!rootId || listed.conversationId?.toLowerCase() !== rootId.toLowerCase()) return false;

@@ -386,7 +386,6 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   const modulesToReset = [
     "../client/timeline-style-store.ts",
     "../client/antigravity/compactTool.tsx",
-    "../client/antigravity/steps.tsx",
     "../client/antigravity/timeline.tsx",
     "../client/antigravity/subagents.tsx",
     "../client/tool-call.tsx",
@@ -519,7 +518,6 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
 
   let store;
   let CompactToolRow;
-  let createStepsViews;
   let FallbackNote;
   let createSubagentViews;
   let useSubagents;
@@ -530,7 +528,6 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   try {
     store = require("../client/timeline-style-store.ts");
     ({ CompactToolRow } = require("../client/antigravity/compactTool.tsx"));
-    ({ createStepsViews } = require("../client/antigravity/steps.tsx"));
     ({ FallbackNote } = require("../client/antigravity/timeline.tsx"));
     ({ createSubagentViews, useSubagents } = require("../client/antigravity/subagents.tsx"));
     ({ InlineToolCall } = require("../client/tool-call.tsx"));
@@ -539,13 +536,6 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
     Module._load = originalLoad;
   }
 
-  const fakeStepsStore = {
-    observe() {},
-    isLatestCall: () => true,
-    subscribe: () => () => {},
-    getLatest: () => null,
-  };
-  const { StepsTimelineRow } = createStepsViews(fakeStepsStore);
   const { SubagentCardRow, SubagentCheckRow } = createSubagentViews({
     openScreen() {},
     composers: () => [],
@@ -558,7 +548,6 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   for (const [name, comp] of [
     ["InlineToolCall", InlineToolCall],
     ["CompactToolRow", CompactToolRow],
-    ["StepsTimelineRow", StepsTimelineRow],
     ["SubagentCardRow", SubagentCardRow],
     ["SubagentCheckRow", SubagentCheckRow],
     ["FallbackNote", FallbackNote],
@@ -631,35 +620,7 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   const compactScroll = findAll(compactExpanded, (n) => n.type === "ScrollView")[0];
   assert.equal(flatStyle(compactScroll.props.style).maxHeight, 340);
 
-  // 3. StepsTimelineRow: respects timelineStyleSettings + expands with 2px left rail + AnimatedBodyParagraph.
-  const stepsProps = {
-    agentId: "ag-1",
-    theme,
-    layout: { compact: false },
-    timestamp: new Date(1_700_000_000_000),
-    item: {
-      data: {
-        callId: "steps-1",
-        steps: [
-          { title: "Step 1", status: "done" },
-          { title: "Step 2", status: "in_progress" },
-        ],
-      },
-    },
-  };
-  const stepsCollapsed = rt.render("steps", { type: StepsTimelineRow, props: stepsProps });
-  assert.equal(flatStyle(stepsCollapsed.props.style).marginVertical, 4);
-  const stepsHead = findAll(stepsCollapsed, (n) => n.type === "Pressable")[0];
-  assert.equal(flatStyle(stepsHead.props.style).minHeight, 30);
-  stepsHead.props.onPress();
-  const stepsExpanded = rt.render("steps", { type: StepsTimelineRow, props: stepsProps });
-  assert.equal(findAll(stepsExpanded, (n) => n.type === "AnimatedBodyParagraph").length, 1);
-  assert.ok(
-    findAll(stepsExpanded, (n) => n.type === "View" && flatStyle(n.props.style).borderLeftWidth === 2).length >= 1,
-    "StepsTimelineRow expanded body uses 2px left rail",
-  );
-
-  // 4. FallbackNote: respects timelineStyleSettings + frameless warning rail + AnimatedBodyParagraph for decision.
+  // 3. FallbackNote: respects timelineStyleSettings + frameless warning rail + AnimatedBodyParagraph for decision.
   const fallbackProps = {
     theme,
     layout: { compact: false },

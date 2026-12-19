@@ -368,9 +368,9 @@ export class ArtifactReader {
     const info = await this.context.conversationOf(paseo, agentId, { fresh: true });
     const conversationId = info?.conversationId;
     if (!conversationId) return { conversationId: null, items: [] };
-    // Enumerate subagents with their own independent discovery cap so artifact lstat budgets never starve discovery.
+    // Enumerate subagents and swarm workers with their own independent discovery cap so artifact lstat budgets never starve discovery.
     const subList = await this.subagents
-      .list(paseo, agentId, { expectedConversationId: conversationId, skipCost: true })
+      .list(paseo, agentId, { expectedConversationId: conversationId, skipCost: true, origin: "all" })
       .catch(() => ({ conversationId, subagents: [] }));
     if (subList.conversationId !== conversationId) return { conversationId: subList.conversationId, items: [] };
 
