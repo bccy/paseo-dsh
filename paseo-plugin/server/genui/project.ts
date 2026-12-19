@@ -1094,9 +1094,9 @@ export async function readProjectEnvironments(
       return failure("no-environment", "This agent is not attached to a workspace");
     }
 
-    const projectWorkspaces = workspacesRes.entries.filter(
-      (w) => w.projectId === ownWorkspace.projectId,
-    );
+    const projectWorkspaces = ownWorkspace.projectId
+      ? workspacesRes.entries.filter((w) => w.projectId === ownWorkspace.projectId)
+      : [ownWorkspace];
     let threadsTruncated = false;
     const environments: EnvironmentInfo[] = await Promise.all(
       projectWorkspaces.map(async (ws): Promise<EnvironmentInfo> => {

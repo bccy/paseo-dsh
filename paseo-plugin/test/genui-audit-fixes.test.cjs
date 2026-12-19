@@ -3290,6 +3290,47 @@ test("P1-05/06 & P2-07/08/09: project.ts includes branch uncommitted/untracked/u
     "EnvironmentThread.subthread must detect paseo.parent-agent-id",
   );
 
+  // Paseo 0.22.0+: projectless workspaces (projectId: null) must not leak other projectless workspaces
+  const projectlessPaseo = {
+    agents: {
+      list: async () => ({
+        entries: [
+          { agent: { id: "a-solo", workspaceId: "ws-solo-1", status: "idle", updatedAt: nowIso } },
+        ],
+      }),
+    },
+    workspaces: {
+      list: async () => ({
+        entries: [
+          {
+            id: "ws-solo-1",
+            projectId: null,
+            title: "Managed Dir 1",
+            workspaceKind: "directory",
+            workspaceDirectory: null,
+            projectKind: null,
+          },
+          {
+            id: "ws-solo-2",
+            projectId: null,
+            title: "Managed Dir 2",
+            workspaceKind: "directory",
+            workspaceDirectory: null,
+            projectKind: null,
+          },
+        ],
+      }),
+    },
+  };
+  const projectlessEnvs = await readProjectEnvironments(projectlessPaseo, "a-solo", false);
+  assert.equal(projectlessEnvs.ok, true);
+  assert.deepEqual(
+    projectlessEnvs.environments.map((e) => e.id),
+    ["ws-solo-1"],
+    "projectless workspace (projectId=null) must only return itself",
+  );
+  assert.equal(projectlessEnvs.environments[0].git, false);
+
   // P1-05 & P2-09: Real git repo verifying unborn, feature branch uncommitted + untracked + rename
   const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-genui-git-"));
   const git = (...args) =>
