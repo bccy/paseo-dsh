@@ -413,6 +413,8 @@ const zhCN = {
   orchestrator: {
     planner: "规划模型",
     executor: "执行模型",
+    plannerEffort: "规划思考强度",
+    executorEffort: "执行思考强度",
     default: "agy 默认",
     inheritRole: "继承全局（{{model}}）",
     effectivePreview: "当前生效预览（{{scope}}）",

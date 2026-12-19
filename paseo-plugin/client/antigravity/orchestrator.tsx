@@ -71,12 +71,141 @@ export function resolvePresets(state: OrchestratorState): OrchestratorPreset[] {
   return presets;
 }
 
-function options(families: readonly ModelFamily[], defaultLabel: string, inheritLabel?: string) {
-  return [
+const PREFERRED_EFFORT_ORDER = ["high", "medium", "xhigh", "max", "low", "minimal"] as const;
+
+function variantEffortKey(variant: ModelFamily["variants"][number]): string {
+  const fromLabel = variant.effort.trim().toLowerCase();
+  if (fromLabel) return fromLabel;
+  const fromId = /-(minimal|low|medium|high|xhigh|max)$/i.exec(variant.id)?.[1]?.toLowerCase();
+  return fromId ?? "";
+}
+
+export function findFamilySelection(
+  families: readonly ModelFamily[],
+  value: string,
+): { family: ModelFamily; variant: ModelFamily["variants"][number] } | null {
+  if (value === DEFAULT_VALUE || value === INHERIT_VALUE) return null;
+  for (const family of families) {
+    const variant = family.variants.find((item) => item.label === value);
+    if (variant) return { family, variant };
+  }
+  return null;
+}
+
+export function pickVariantForFamily(family: ModelFamily, preferredEffort?: string | null): string {
+  if (family.variants.length <= 1) return family.variants[0]?.label ?? "";
+  const target = preferredEffort?.trim().toLowerCase();
+  if (target) {
+    const exact = family.variants.find((variant) => variantEffortKey(variant) === target);
+    if (exact) return exact.label;
+  }
+  for (const effort of PREFERRED_EFFORT_ORDER) {
+    const match = family.variants.find((variant) => variantEffortKey(variant) === effort);
+    if (match) return match.label;
+  }
+  return family.variants[family.variants.length - 1]!.label;
+}
+
+export function familyOptions(
+  families: readonly ModelFamily[],
+  currentValue: string,
+  defaultLabel: string,
+  inheritLabel?: string,
+): Array<{ value: string; label: string }> {
+  const items: Array<{ value: string; label: string }> = [
     ...(inheritLabel ? [{ value: INHERIT_VALUE, label: inheritLabel }] : []),
     { value: DEFAULT_VALUE, label: defaultLabel },
-    ...families.flatMap((family) => family.variants.map((variant) => ({ value: variant.label, label: variant.label }))),
+    ...families.map((family) => ({
+      value: family.id,
+      label: family.variants.length === 1 ? family.variants[0]!.label : family.label,
+    })),
   ];
+  if (
+    currentValue !== DEFAULT_VALUE &&
+    currentValue !== INHERIT_VALUE &&
+    !findFamilySelection(families, currentValue)
+  ) {
+    items.push({ value: currentValue, label: currentValue });
+  }
+  return items;
+}
+
+function OrchestratorRoleSelector({
+  colors,
+  label,
+  effortLabel,
+  hint,
+  value,
+  families,
+  defaultLabel,
+  inheritLabel,
+  disabled,
+  onChange,
+}: {
+  colors: Colors;
+  label: string;
+  effortLabel: string;
+  hint?: string;
+  value: string;
+  families: readonly ModelFamily[];
+  defaultLabel: string;
+  inheritLabel?: string;
+  disabled?: boolean;
+  onChange(value: string): void;
+}) {
+  const selection = findFamilySelection(families, value);
+  const selectedFamilyValue = selection ? selection.family.id : value;
+  const selectOptions = useMemo(
+    () => familyOptions(families, value, defaultLabel, inheritLabel),
+    [families, value, defaultLabel, inheritLabel],
+  );
+  const handleFamilyChange = (nextFamilyId: string) => {
+    if (nextFamilyId === DEFAULT_VALUE || nextFamilyId === INHERIT_VALUE) {
+      onChange(nextFamilyId);
+      return;
+    }
+    const family = families.find((entry) => entry.id === nextFamilyId);
+    if (!family) {
+      onChange(nextFamilyId);
+      return;
+    }
+    const previousEffort = selection ? variantEffortKey(selection.variant) : null;
+    const nextVariantLabel = pickVariantForFamily(family, previousEffort);
+    if (nextVariantLabel) onChange(nextVariantLabel);
+  };
+
+  return (
+    <>
+      <SettingsSelect
+        label={label}
+        hint={hint}
+        value={selectedFamilyValue}
+        options={selectOptions}
+        onValueChange={handleFamilyChange}
+        disabled={disabled}
+      />
+      {selection && selection.family.variants.length > 1 ? (
+        <SettingsRow label={effortLabel}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
+            {selection.family.variants.map((variant) => {
+              const active = variant.label === selection.variant.label;
+              return (
+                <Button
+                  key={variant.id}
+                  colors={colors}
+                  size="sm"
+                  variant={active ? "primary" : "secondary"}
+                  label={variant.effort || variant.label}
+                  disabled={disabled}
+                  onPress={() => onChange(variant.label)}
+                />
+              );
+            })}
+          </View>
+        </SettingsRow>
+      ) : null}
+    </>
+  );
 }
 
 function filterFamiliesForAccount(
@@ -201,29 +330,35 @@ export function OrchestratorRows({
   return (
     <>
       {state.planners.length ? (
-        <SettingsSelect
+        <OrchestratorRoleSelector
+          colors={colors}
           label={t("orchestrator.settingsPlanner")}
+          effortLabel={t("orchestrator.plannerEffort")}
           hint={
             plannerMissing.length
               ? t("orchestrator.missingOn", { accounts: joinList(plannerMissing, locale) })
               : undefined
           }
           value={state.planner ?? DEFAULT_VALUE}
-          options={options(state.planners, t("orchestrator.default"))}
-          onValueChange={(value) => change({ planner: value === DEFAULT_VALUE ? null : value })}
+          families={state.planners}
+          defaultLabel={t("orchestrator.default")}
+          onChange={(value) => change({ planner: value === DEFAULT_VALUE ? null : value })}
         />
       ) : null}
       {state.executors.length ? (
-        <SettingsSelect
+        <OrchestratorRoleSelector
+          colors={colors}
           label={t("orchestrator.settingsExecutor")}
+          effortLabel={t("orchestrator.executorEffort")}
           hint={
             executorMissing.length
               ? t("orchestrator.missingOn", { accounts: joinList(executorMissing, locale) })
               : undefined
           }
           value={state.executor ?? DEFAULT_VALUE}
-          options={options(state.executors, t("orchestrator.default"))}
-          onValueChange={(value) => change({ executor: value === DEFAULT_VALUE ? null : value })}
+          families={state.executors}
+          defaultLabel={t("orchestrator.default")}
+          onChange={(value) => change({ executor: value === DEFAULT_VALUE ? null : value })}
         />
       ) : null}
       {presets.length > 1 ? (
@@ -388,28 +523,28 @@ export function AccountOrchestratorDialog({
         {mode === "custom" && state ? (
           <View style={{ gap: space.sm }}>
             {plannerList.length ? (
-              <SettingsSelect
+              <OrchestratorRoleSelector
+                colors={colors}
                 label={t("orchestrator.planner")}
+                effortLabel={t("orchestrator.plannerEffort")}
                 value={planner}
-                options={options(
-                  plannerList,
-                  t("orchestrator.default"),
-                  t("orchestrator.inheritRole", { model: state.planner ?? t("orchestrator.default") }),
-                )}
-                onValueChange={setPlanner}
+                families={plannerList}
+                defaultLabel={t("orchestrator.default")}
+                inheritLabel={t("orchestrator.inheritRole", { model: state.planner ?? t("orchestrator.default") })}
+                onChange={setPlanner}
                 disabled={busy}
               />
             ) : null}
             {executorList.length ? (
-              <SettingsSelect
+              <OrchestratorRoleSelector
+                colors={colors}
                 label={t("orchestrator.executor")}
+                effortLabel={t("orchestrator.executorEffort")}
                 value={executor}
-                options={options(
-                  executorList,
-                  t("orchestrator.default"),
-                  t("orchestrator.inheritRole", { model: state.executor ?? t("orchestrator.default") }),
-                )}
-                onValueChange={setExecutor}
+                families={executorList}
+                defaultLabel={t("orchestrator.default")}
+                inheritLabel={t("orchestrator.inheritRole", { model: state.executor ?? t("orchestrator.default") })}
+                onChange={setExecutor}
                 disabled={busy}
               />
             ) : null}

@@ -9777,3 +9777,65 @@ test("OrchestratorSettings dynamically exposes non-orchestrator catalog models f
     /is not a planner model/,
   );
 });
+
+test("orchestrator client helpers group variants by family and preserve effort across switches", () => {
+  const {
+    familyOptions,
+    findFamilySelection,
+    pickVariantForFamily,
+  } = require("../client/antigravity/orchestrator.tsx");
+
+  const families = [
+    {
+      id: "gemini-4-neon",
+      label: "Gemini Neon",
+      accounts: ["default"],
+      variants: [
+        { id: "gemini-4-neon-low", label: "Gemini Neon (Low)", effort: "Low" },
+        { id: "gemini-4-neon-high", label: "Gemini Neon (High)", effort: "High" },
+        { id: "gemini-4-neon-xhigh", label: "Gemini Neon (XHigh)", effort: "XHigh" },
+      ],
+    },
+    {
+      id: "gemini-helium",
+      label: "Gemini Helium",
+      accounts: ["default"],
+      variants: [
+        { id: "gemini-helium-low", label: "Gemini Helium (Low)", effort: "Low" },
+        { id: "gemini-helium-medium", label: "Gemini Helium (Medium)", effort: "Medium" },
+        { id: "gemini-helium-high", label: "Gemini Helium (High)", effort: "High" },
+      ],
+    },
+    {
+      id: "future-model-alpha",
+      label: "Future Model (Preview)",
+      accounts: ["default"],
+      variants: [{ id: "future-model-alpha", label: "Future Model (Preview)", effort: "" }],
+    },
+  ];
+
+  assert.deepEqual(familyOptions(families, "__default__", "agy default"), [
+    { value: "__default__", label: "agy default" },
+    { value: "gemini-4-neon", label: "Gemini Neon" },
+    { value: "gemini-helium", label: "Gemini Helium" },
+    { value: "future-model-alpha", label: "Future Model (Preview)" },
+  ]);
+
+  // Unknown saved model stays visible instead of silently displaying as default
+  const withUnknown = familyOptions(families, "Removed Model (High)", "agy default", "Inherit global");
+  assert.equal(withUnknown[0].value, "__inherit__");
+  assert.deepEqual(withUnknown[withUnknown.length - 1], {
+    value: "Removed Model (High)",
+    label: "Removed Model (High)",
+  });
+
+  const found = findFamilySelection(families, "Gemini Neon (XHigh)");
+  assert.equal(found?.family.id, "gemini-4-neon");
+  assert.equal(found?.variant.effort, "XHigh");
+  assert.equal(findFamilySelection(families, "__default__"), null);
+
+  // Preserves matching effort when available, falls back to High when unavailable
+  assert.equal(pickVariantForFamily(families[1], "low"), "Gemini Helium (Low)");
+  assert.equal(pickVariantForFamily(families[1], "xhigh"), "Gemini Helium (High)");
+  assert.equal(pickVariantForFamily(families[2], "high"), "Future Model (Preview)");
+});

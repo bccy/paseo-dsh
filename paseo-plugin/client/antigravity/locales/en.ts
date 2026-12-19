@@ -431,6 +431,8 @@ const en = {
   orchestrator: {
     planner: "Planner",
     executor: "Executor",
+    plannerEffort: "Planner effort",
+    executorEffort: "Executor effort",
     default: "agy default",
     inheritRole: "Inherit global ({{model}})",
     effectivePreview: "Effective configuration ({{scope}})",
