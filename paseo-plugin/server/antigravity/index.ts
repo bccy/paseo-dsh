@@ -481,9 +481,9 @@ export function registerAntigravityServer(
       return migrateAccountAgents(ctx.paseo, service, pending, input);
     });
 
-    server.handle(listSubagentsRpc, async ({ agentId }, ctx) => {
+    server.handle(listSubagentsRpc, async ({ agentId, origin }, ctx) => {
       onContext?.(ctx);
-      return subagents.list(ctx.paseo, agentId);
+      return subagents.list(ctx.paseo, agentId, origin ? { origin } : undefined);
     });
 
     server.handle(subagentCountsRpc, async ({ agentIds }, ctx) => {
@@ -511,9 +511,9 @@ export function registerAntigravityServer(
       return telemetry.queryConversationDetail(stats, conversationId, activePricer);
     });
 
-    server.handle(subagentDetailRpc, async ({ agentId, subagentId, full }, ctx) => {
+    server.handle(subagentDetailRpc, async ({ agentId, subagentId, full, origin }, ctx) => {
       onContext?.(ctx);
-      return subagents.detail(ctx.paseo, agentId, subagentId, { full });
+      return subagents.detail(ctx.paseo, agentId, subagentId, { full, origin });
     });
 
     server.handle(subagentArtifactRpc, async ({ agentId, subagentId, path: artifactPath }, ctx) => {

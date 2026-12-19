@@ -1410,7 +1410,13 @@ export type SubagentList = z.infer<typeof subagentListSchema>;
 
 export const listSubagentsRpc = defineRpc({
   name: "subagents.list",
-  input: z.object({ agentId: z.string().min(1).max(200) }).strict(),
+  input: z
+    .object({
+      agentId: z.string().min(1).max(200),
+      /** Defaults to `"swarm"` for the Swarm pill/panel; `"all"` is used by timeline cards for native subagents. */
+      origin: z.enum(["swarm", "all"]).optional(),
+    })
+    .strict(),
   output: subagentListSchema,
 });
 
@@ -1483,6 +1489,7 @@ export const subagentDetailRpc = defineRpc({
       subagentId: z.string().regex(/^[0-9a-f-]{36}$/i),
       /** When true, returns the full transcript without the 300-entry preview cap for export. */
       full: z.boolean().optional(),
+      origin: z.enum(["swarm", "all"]).optional(),
     })
     .strict(),
   output: subagentDetailSchema,

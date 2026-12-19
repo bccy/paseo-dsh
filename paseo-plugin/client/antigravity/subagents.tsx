@@ -135,12 +135,16 @@ const MemoizedReportMarkdown = safeMemo(function MemoizedReportMarkdown({
   return <Markdown>{content}</Markdown>;
 });
 
-export function useSubagents(agentId: string, enabled = true) {
+export function useSubagents(
+  agentId: string,
+  enabled = true,
+  origin: "swarm" | "all" = "swarm",
+) {
   const list = useRpc(listSubagentsRpc);
   const appActive = useAppActive(enabled);
   return useQuery({
-    queryKey: ["antigravity-accounts", "subagents", agentId],
-    queryFn: () => list({ agentId }),
+    queryKey: ["antigravity-accounts", "subagents", agentId, origin],
+    queryFn: () => list(origin === "all" ? { agentId, origin } : { agentId }),
     enabled,
     staleTime: 1000,
     refetchInterval: (query) => {
@@ -490,11 +494,13 @@ export function createSubagentViews(
     const spacing = resolveTimelineRowSpacing(timelineStyle);
     const toast = useToast();
     const readDetail = useRpc(subagentDetailRpc);
-    const query = useSubagents(agentId);
+    const card = item.data;
+    const isNativeSubagent = card.origin === "subagent";
+    const listOrigin: "swarm" | "all" = isNativeSubagent ? "all" : "swarm";
+    const query = useSubagents(agentId, true, listOrigin);
     const pricing = useUnifiedPricing();
     const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
     const [expanded, setExpanded] = useState(false);
-    const card = item.data;
     const summary = useMemo(() => {
       const subagents = query.data?.subagents;
       if (!subagents?.length) return undefined;
@@ -527,13 +533,18 @@ export function createSubagentViews(
       ? displaySubagentName(summary, t, locale)
       : (isSwarm ? extractSwarmBriefLabel(card.task) ?? localizeSwarmRosterName(card.role, locale) : card.role) ??
         typeLabel ??
-        t("subagents.title");
+        (isNativeSubagent ? t("subagents.subagentFallback") : t("subagents.title"));
     const targetId = summary?.id || card.id || undefined;
     const detailPollActive = useAppActive(expanded && Boolean(targetId) && state === "running");
 
     const detailQuery = useQuery({
-      queryKey: ["antigravity-accounts", "subagent", agentId, targetId],
-      queryFn: () => readDetail({ agentId, subagentId: targetId! }),
+      queryKey: ["antigravity-accounts", "subagent", agentId, targetId, listOrigin],
+      queryFn: () =>
+        readDetail(
+          isNativeSubagent
+            ? { agentId, subagentId: targetId!, origin: "all" }
+            : { agentId, subagentId: targetId! },
+        ),
       enabled: expanded && Boolean(targetId),
       staleTime: 1000,
       refetchInterval: expanded && state === "running" && detailPollActive ? 3000 : false,
@@ -759,17 +770,30 @@ export function createSubagentViews(
                   </View>
                 ) : state === "running" || state === "starting" ? (
                   <Text style={{ ...font.caption, color: colors.foregroundMuted, fontStyle: "italic" }}>
-                    {t("subagents.runningNoReport")}
+                    {isNativeSubagent ? t("subagents.runningNoReportSubagent") : t("subagents.runningNoReport")}
                   </Text>
                 ) : null}
 
-                {workspaceId ? (
+                {workspaceId &&
+                (!isNativeSubagent || (Boolean(targetId) && typeof client.workspaceLayout === "function")) ? (
                   <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel={t("subagents.openInTab")}
                       onPress={(event) => {
                         (event as { stopPropagation?: () => void })?.stopPropagation?.();
+                        if (isNativeSubagent) {
+                          if (!targetId || typeof client.workspaceLayout !== "function") return;
+                          try {
+                            client.workspaceLayout(workspaceId).open({
+                              panelId: "paseo/subagent",
+                              params: { parentAgentId: agentId, subagentId: targetId },
+                            });
+                          } catch {
+                            /* workspace layout unavailable */
+                          }
+                          return;
+                        }
                         open(agentId, workspaceId, targetId);
                       }}
                       style={(pressState) => ({

@@ -177,11 +177,12 @@ function readKinds(source) {
     if (id === './client/newest') return { yieldRowPulse: noop };
     if (id === './client/app-active') return { isAppActiveNow: () => true, subscribeAppActive: () => noop };
     if (id === './client/row-entrance') return { retainRowEntranceObservers: () => noop, disposeRowEntranceObservers: noop };
-    if (/^\.\/client\/(assistant-stream|inline-thinking|rewind-notice|tool-call)$/.test(id)) {
+    if (/^\.\/client\/(assistant-stream|inline-thinking|rewind-notice|todo-timeline|tool-call)$/.test(id)) {
       return {
         StreamingAssistantMessage: () => null,
         InlineThinking: () => null,
         RewindNotice: () => null,
+        TodoTimelineRow: () => null,
         InlineToolCall: () => null,
       };
     }
@@ -196,6 +197,7 @@ assert.deepEqual(
   [
     'dsh-thinking',
     'dsh-assistant-stream',
+    'dsh-todo',
     'dsh-tool',
     'dsh-rewind-notice',
     'dsh-stream-stats',

@@ -316,6 +316,7 @@ const en = {
   },
   subagents: {
     title: "Swarm",
+    subagentFallback: "Subagent",
     pill: "Swarm",
     pillLabel: "{{running}}/{{total}}",
     pillLabelIdle: "{{total}}",
@@ -326,6 +327,7 @@ const en = {
     openInTab: "Full view",
     backToAgent: "Back to conversation",
     runningNoReport: "Swarm worker is running — waiting for final report…",
+    runningNoReportSubagent: "Subagent is running — waiting for final report…",
     runningSection: "Running",
     settledSection: "Finished",
     swarmTag: "Swarm",

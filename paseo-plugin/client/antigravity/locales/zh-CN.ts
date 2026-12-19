@@ -302,6 +302,7 @@ const zhCN = {
   },
   subagents: {
     title: "蜂群",
+    subagentFallback: "子智能体",
     pill: "蜂群",
     pillLabel: "{{running}}/{{total}}",
     pillLabelIdle: "{{total}}",
@@ -311,6 +312,7 @@ const zhCN = {
     openInTab: "完整视图",
     backToAgent: "回到主对话",
     runningNoReport: "蜂群成员正在运行，尚未产生最终报告…",
+    runningNoReportSubagent: "子智能体正在运行，尚未产生最终报告…",
     runningSection: "运行中",
     settledSection: "已结束",
     swarmTag: "蜂群",

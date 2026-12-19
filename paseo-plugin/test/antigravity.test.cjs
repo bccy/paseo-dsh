@@ -572,43 +572,82 @@ test("migrateLegacyDataDir copies files, preserves symlinks verbatim, leaves leg
 // 4. Deterministic `tool_call` transformer precedence
 // ============================================================================
 
-test("Antigravity tool_call transforms hand invoke_subagent, manage_subagents, update_steps, ask_question, and DSH tools through while keeping swarm", () => {
+test("Antigravity tool_call transforms handle invoke_subagent (sub_agent/plain_text/unknown) + swarm while letting manage_subagents, update_steps, ask_question, and DSH tools fall through", () => {
   const transforms = createAntigravityTimelineTransforms();
 
-  // 4a. invoke_subagent (native sub_agent and generic ACP unknown) falls through to Paseo / dsh-tool
+  // 4a. invoke_subagent (native Paseo 0.22.0 sub_agent with empty log or agy brain log -> origin: "subagent")
   const childUuid = "12345678-1234-4123-8123-123456789abc";
+  const subagentNative = transforms.transformToolCall({
+    type: "tool_call",
+    callId: "call-1",
+    name: "invoke_subagent",
+    status: "completed",
+    detail: {
+      type: "sub_agent",
+      childSessionId: childUuid,
+      subAgentType: "只读检查员",
+      description: "Inspect repository layout",
+      log: "",
+    },
+  });
+  assert.equal(subagentNative?.items.length, 1);
+  assert.equal(subagentNative.items[0].kind, agContracts.SUBAGENT_TIMELINE_KIND);
+  assert.equal(subagentNative.items[0].data.id, childUuid);
+  assert.equal(subagentNative.items[0].data.role, "只读检查员");
+  assert.equal(subagentNative.items[0].data.origin, "subagent");
+  assert.equal(subagentNative.items[0].data.task, "Inspect repository layout");
+
+  // Non-agy log path must NOT be hijacked by Antigravity
   assert.equal(
     transforms.transformToolCall({
       type: "tool_call",
-      callId: "call-1",
+      callId: "call-foreign",
       name: "invoke_subagent",
       status: "running",
       detail: {
         type: "sub_agent",
         childSessionId: childUuid,
-        subAgentType: "explorer",
-        description: "Inspect repository layout",
-        log: `/home/user/.gemini/antigravity-cli/brain/${childUuid}/trace.log`,
+        log: "/tmp/other-provider/subagent.log",
       },
     }),
     undefined,
-    "invoke_subagent (sub_agent) must be handed back to Paseo native subagent support",
   );
-  assert.equal(
-    transforms.transformToolCall({
-      type: "tool_call",
-      callId: "call-2",
-      name: "invoke_subagent",
-      status: "completed",
-      detail: {
-        type: "unknown",
-        input: { Prompt: "Verify tests", Role: "verifier", TypeName: "worker" },
-        output: `Started child ${childUuid}`,
-      },
-    }),
-    undefined,
-    "invoke_subagent (unknown) must be handed back to Paseo native subagent support",
-  );
+
+  // 4a-2. invoke_subagent plain_text shape emitted by Paseo 0.22.0 before child session links
+  const subagentPlain = transforms.transformToolCall({
+    type: "tool_call",
+    callId: "call-1b",
+    name: "invoke_subagent",
+    status: "running",
+    detail: {
+      type: "plain_text",
+      icon: "bot",
+      label: "版本核对只读员 (pro)",
+      text: "Role: 版本核对只读员\nType: research\nModel: pro\n\n请读取 package.json 汇报版本号",
+    },
+  });
+  assert.equal(subagentPlain?.items[0].kind, agContracts.SUBAGENT_TIMELINE_KIND);
+  assert.equal(subagentPlain.items[0].data.role, "版本核对只读员");
+  assert.equal(subagentPlain.items[0].data.type, "research");
+  assert.equal(subagentPlain.items[0].data.origin, "subagent");
+  assert.equal(subagentPlain.items[0].data.task, "请读取 package.json 汇报版本号");
+
+  // 4a-3. invoke_subagent generic ACP unknown fallback
+  const subagentUnknown = transforms.transformToolCall({
+    type: "tool_call",
+    callId: "call-2",
+    name: "invoke_subagent",
+    status: "completed",
+    detail: {
+      type: "unknown",
+      input: { Prompt: "Verify tests", Role: "verifier", TypeName: "research" },
+      output: `Started child ${childUuid}`,
+    },
+  });
+  assert.equal(subagentUnknown?.items[0].kind, agContracts.SUBAGENT_TIMELINE_KIND);
+  assert.equal(subagentUnknown.items[0].data.id, childUuid);
+  assert.equal(subagentUnknown.items[0].data.role, "verifier");
+  assert.equal(subagentUnknown.items[0].data.origin, "subagent");
 
   // 4b. manage_subagents falls through
   assert.equal(
@@ -627,7 +666,7 @@ test("Antigravity tool_call transforms hand invoke_subagent, manage_subagents, u
     "manage_subagents must fall through now that subagents are owned by Paseo",
   );
 
-  // 4c. update_steps falls through (Paseo 0.22.0+ maps it to native todo items)
+  // 4c. update_steps falls through (Paseo 0.22.0+ maps it to native todo items, rendered by dsh-todo)
   assert.equal(
     transforms.transformToolCall({
       type: "tool_call",
@@ -641,7 +680,7 @@ test("Antigravity tool_call transforms hand invoke_subagent, manage_subagents, u
       },
     }),
     undefined,
-    "update_steps must fall through now that Paseo 0.22.0 owns native tasks",
+    "update_steps must fall through now that Paseo 0.22.0 maps it to native todo items",
   );
 
   // 4d. ask_question falls through so Paseo 0.18.2+ handles it via native ACP question cards
@@ -779,14 +818,40 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
     cleanup = clientEntry(fakeClient);
 
     const toolTx = transformers.get("dsh-inline-tool");
+    const todoTx = transformers.get("dsh-inline-todo");
     assert.ok(toolTx, "dsh-inline-tool transformer registered");
+    assert.ok(todoTx, "dsh-inline-todo transformer registered");
     assert.equal(transformers.has("antigravity-ask-question-echo"), false, "ask_question echo transformer removed");
     assert.ok(renderers.has("dsh-tool"));
+    assert.ok(renderers.has("dsh-todo"));
     assert.ok(renderers.has(agContracts.SUBAGENT_TIMELINE_KIND));
     assert.ok(renderers.has(agContracts.SUBAGENT_LIST_TIMELINE_KIND));
     assert.equal(renderers.has("antigravity-ask-question"), false, "custom ask_question renderer removed");
     assert.equal(renderers.has("antigravity-steps"), false, "custom steps renderer removed");
     assert.ok(renderers.has(agContracts.FALLBACK_TIMELINE_KIND));
+
+    // Native `todo` items map to compact `dsh-todo` card, restoring (skipped)/(failed) status badges
+    const todoResult = todoTx.transform({
+      phase: "complete",
+      item: {
+        type: "todo",
+        items: [
+          { text: "分析现状", completed: true, status: "completed" },
+          { text: "跳过旧步骤 (skipped)", completed: true, status: "completed" },
+          { text: "核对失败项 (failed)", completed: false, status: "pending" },
+          { text: "实现新功能", completed: false, status: "in_progress" },
+        ],
+      },
+    });
+    assert.equal(todoResult?.items[0].kind, "dsh-todo");
+    assert.deepEqual(todoResult.items[0].data.items, [
+      { title: "分析现状", status: "done" },
+      { title: "跳过旧步骤", status: "skipped" },
+      { title: "核对失败项", status: "failed" },
+      { title: "实现新功能", status: "in_progress" },
+    ]);
+    // Empty todo array returns undefined so host clears todo state
+    assert.equal(todoTx.transform({ phase: "complete", item: { type: "todo", items: [] } }), undefined);
 
     // Antigravity swarm tool call takes precedence over dsh-tool
     const agResult = toolTx.transform({
@@ -1724,13 +1789,19 @@ test("SubagentReader discovers swarm workers + subagents from members.json, suba
   // Ordinary top-level subagents are excluded from default swarm-only list() (handed to Paseo official)
   assert.equal(byId.has(registrySubagentId), false, "ordinary subagent must not appear in default swarm-only list()");
 
-  // Passing origin: "all" (used by ArtifactReader) still discovers ordinary subagents
+  // Passing origin: "all" (used by ArtifactReader and native subagent timeline cards) discovers ordinary subagents and their detail
   const allList = await reader.list({}, "agent-1", { origin: "all", skipCost: true });
   const auditor = allList.subagents.find((s) => s.id === registrySubagentId);
   assert.ok(auditor);
   assert.equal(auditor.origin, "subagent");
   assert.equal(auditor.role, "Repo Auditor");
   assert.equal(auditor.state, "done");
+
+  const auditorDetailDefault = await reader.detail({}, "agent-1", registrySubagentId);
+  assert.equal(auditorDetailDefault.summary, null, "default swarm-only detail() must exclude ordinary subagent");
+  const auditorDetailAll = await reader.detail({}, "agent-1", registrySubagentId, { origin: "all" });
+  assert.equal(auditorDetailAll.summary?.id, registrySubagentId);
+  assert.equal(auditorDetailAll.report, "Repository audit passed.");
 
   // Sorting: running worker first, its nested child immediately after it, then non-running reverse-chronological
   assert.equal(list.subagents[0].id, workingId);

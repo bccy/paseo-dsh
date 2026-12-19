@@ -1341,8 +1341,14 @@ export class SubagentReader {
 
   private async currentRoot(paseo: PaseoApi, agentId: string) {
     const info = await this.agents.conversationOf(paseo, agentId, { fresh: true });
-    const cached = this.listCache.get(agentId);
-    if (cached && cached.value.conversationId !== (info?.conversationId ?? null)) this.forget(agentId);
+    const nextConvId = info?.conversationId ?? null;
+    for (const cacheKey of [`${agentId}:swarm`, `${agentId}:all`]) {
+      const cached = this.listCache.get(cacheKey);
+      if (cached && cached.value.conversationId !== nextConvId) {
+        this.forget(agentId);
+        break;
+      }
+    }
     return info;
   }
 
@@ -1364,15 +1370,15 @@ export class SubagentReader {
     if (expectedConversationId && expectedConversationId !== conversationId) {
       return { conversationId, swarmTitle: null, subagents: [] };
     }
-    const useCache = origin === "swarm";
-    const cached = useCache ? this.listCache.get(agentId) : undefined;
+    const cacheKey = `${agentId}:${origin}`;
+    const cached = this.listCache.get(cacheKey);
     if (
       cached &&
       cached.value.conversationId === conversationId &&
       Date.now() - cached.at < 2500 &&
       (skipCost || cached.hasCost)
     ) {
-      this.rememberList(agentId, cached);
+      this.rememberList(cacheKey, cached);
       return cached.value;
     }
     const value: SubagentList = { conversationId, swarmTitle: null, subagents: [] };
@@ -1385,10 +1391,10 @@ export class SubagentReader {
       value.subagents = collected.summaries;
       value.swarmTitle = collected.swarmTitle;
     }
-    if (useCache && !budget) {
-      const currentCached = this.listCache.get(agentId);
+    if (!budget) {
+      const currentCached = this.listCache.get(cacheKey);
       if (!skipCost || !currentCached?.hasCost || Date.now() - currentCached.at >= 2500) {
-        this.rememberList(agentId, { at: Date.now(), hasCost: !skipCost, value });
+        this.rememberList(cacheKey, { at: Date.now(), hasCost: !skipCost, value });
       }
     }
     return value;
@@ -1429,9 +1435,9 @@ export class SubagentReader {
     paseo: PaseoApi,
     agentId: string,
     subagentId: string,
-    options?: { full?: boolean },
+    options?: { full?: boolean; origin?: "swarm" | "all" },
   ): Promise<SubagentDetail> {
-    const list = await this.list(paseo, agentId);
+    const list = await this.list(paseo, agentId, options?.origin ? { origin: options.origin } : undefined);
     const summary = list.subagents.find((subagent) => subagent.id === subagentId) ?? null;
     const empty: SubagentDetail = { summary: null, entries: [], report: null, artifacts: [], truncated: false, totalEntries: 0 };
     // Only conversations this agent created can be read through it.
@@ -1705,21 +1711,23 @@ export class SubagentReader {
   }
 
   forget(agentId: string): void {
-    const cached = this.listCache.get(agentId);
-    if (cached) {
-      if (cached.value.conversationId) {
-        this.logs.delete(logPath(this.cliDir, cached.value.conversationId));
-        this.toolSummariesCache.delete(cached.value.conversationId);
-        this.inboxCache.delete(cached.value.conversationId);
+    for (const cacheKey of [`${agentId}:swarm`, `${agentId}:all`]) {
+      const cached = this.listCache.get(cacheKey);
+      if (cached) {
+        if (cached.value.conversationId) {
+          this.logs.delete(logPath(this.cliDir, cached.value.conversationId));
+          this.toolSummariesCache.delete(cached.value.conversationId);
+          this.inboxCache.delete(cached.value.conversationId);
+        }
+        for (const subagent of cached.value.subagents) {
+          this.logs.delete(logPath(this.cliDir, subagent.id));
+          this.toolSummariesCache.delete(subagent.id);
+          this.inboxCache.delete(subagent.id);
+          this.firstSeenDescriptor.delete(subagent.id.toLowerCase());
+        }
       }
-      for (const subagent of cached.value.subagents) {
-        this.logs.delete(logPath(this.cliDir, subagent.id));
-        this.toolSummariesCache.delete(subagent.id);
-        this.inboxCache.delete(subagent.id);
-        this.firstSeenDescriptor.delete(subagent.id.toLowerCase());
-      }
+      this.listCache.delete(cacheKey);
     }
-    this.listCache.delete(agentId);
   }
 }
 
