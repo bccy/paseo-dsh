@@ -9697,3 +9697,83 @@ test("FallbackController.pickBest keeps rejecting known-unsupported model on sta
     coldController.dispose();
   }
 });
+
+test("OrchestratorSettings dynamically exposes non-orchestrator catalog models for planner and executor", async (t) => {
+  const { OrchestratorSettings } = require("../server/antigravity/orchestrator.ts");
+  const { SYSTEM_ACCOUNT_ID } = require("../shared/antigravity/contracts.ts");
+
+  const tmp = makeTempDir(t, "paseo-ag-dynamic-orch-");
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = tmp;
+  t.after(() => {
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+  });
+
+  const savedOverrides = [];
+  const fakeService = {
+    init: async () => {},
+    backgroundRefreshMode: () => "all",
+    state: async () => ({
+      resolvedDefaultAccountId: "a11111111",
+      accounts: [
+        { id: SYSTEM_ACCOUNT_ID, kind: "system", usable: true, status: "signed-in", email: "sys@example.com", orchestratorOverride: null },
+        { id: "a11111111", kind: "profile", usable: true, status: "signed-in", email: "a1@example.com", orchestratorOverride: null },
+      ],
+    }),
+    store: {
+      load: async () => {},
+      assertWritable: () => {},
+      readonlyData: () => ({ systemEmail: "sys@example.com", accounts: [{ id: "a11111111", email: "a1@example.com" }] }),
+      get: () => null,
+    },
+    patchAccountOrchestrator: async (accountId, patch) => {
+      savedOverrides.push({ accountId, patch });
+    },
+  };
+
+  const orch = new OrchestratorSettings(fakeService);
+  orch.catalog = async () => [
+    { id: "gemini-helium-high", label: "Gemini Helium (High)" },
+    { id: "gemini-helium-minimal", label: "Gemini Helium (Minimal)" },
+    { id: "gemini-helium-low", label: "Gemini Helium (Low)" },
+    { id: "gemini-4-neon-high", label: "Gemini Neon (High)" },
+    { id: "gemini-4-hydrogen-medium", label: "Gemini Hydrogen (Medium)" },
+    { id: "future-model-alpha", label: "Future Model (Preview)" },
+    { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+    { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
+  ];
+
+  const state = await orch.state();
+  const plannerIds = state.planners.map((f) => f.id);
+  const executorIds = state.executors.map((f) => f.id);
+
+  assert.deepEqual(plannerIds, ["gemini-4-neon", "gemini-helium", "gemini-4-hydrogen", "future-model-alpha"]);
+  assert.deepEqual(executorIds, ["gemini-4-hydrogen", "gemini-4-neon", "gemini-helium", "future-model-alpha"]);
+
+  const helium = state.planners.find((f) => f.id === "gemini-helium");
+  assert.deepEqual(
+    helium.variants.map((v) => v.id),
+    ["gemini-helium-minimal", "gemini-helium-low", "gemini-helium-high"],
+  );
+  const plain = state.planners.find((f) => f.id === "future-model-alpha");
+  assert.equal(plain.label, "Future Model (Preview)");
+  assert.deepEqual(plain.variants, [{ id: "future-model-alpha", label: "Future Model (Preview)", effort: "" }]);
+
+  await orch.save({
+    accountId: "a11111111",
+    planner: "Gemini Helium (High)",
+    executor: "Future Model (Preview)",
+    replaceOverride: true,
+  });
+  assert.equal(savedOverrides.length, 1);
+  assert.deepEqual(savedOverrides[0], {
+    accountId: "a11111111",
+    patch: { planner: "Gemini Helium (High)", executor: "Future Model (Preview)", replaceOverride: true },
+  });
+
+  await assert.rejects(
+    () => orch.save({ accountId: "a11111111", planner: "Orchestrator (Neon)" }),
+    /is not a planner model/,
+  );
+});

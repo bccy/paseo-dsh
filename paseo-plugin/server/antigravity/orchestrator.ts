@@ -5,6 +5,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import {
   SYSTEM_ACCOUNT_ID,
   isAntigravityProvider,
+  isOrchestratorModel,
   type ModelFamily,
   type OrchestratorChoice,
   type OrchestratorState,
@@ -22,12 +23,12 @@ import type { PaseoApi } from "./types";
  */
 const SETTINGS_FILE = REAL_SETTINGS_FILE;
 
-/** Model families agy accepts in each role (agy's built-in `orchestrator-model-roles`). */
+/** Preferred display order for known model families in each role; unknown catalog families remain selectable dynamically. */
 export const PLANNER_FAMILIES = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5"];
 export const EXECUTOR_FAMILIES = ["gemini-4-hydrogen", "gemini-4-neon", "claude-sonnet-5-5"];
 
-const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/;
 const MODEL_EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/;
+const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const LABEL_EFFORT = /^(.*?)\s*\(([^()]+)\)\s*$/;
 const CATALOG_TTL_MS = 60 * 60_000;
 const CATALOG_CONCURRENCY = 3;
@@ -117,17 +118,26 @@ function parseCatalog(output: string): CatalogModel[] {
   return models;
 }
 
+function isOrchestratorCatalogModel(model: CatalogModel): boolean {
+  return (
+    isOrchestratorModel(model.id) ||
+    /(^|[-_/])orchestrator($|[-_/])/i.test(model.id) ||
+    /^orchestrator\b/i.test(model.label)
+  );
+}
+
 function familiesFor(
-  allowed: readonly string[],
+  preferredOrder: readonly string[],
   catalogs: ReadonlyMap<string, CatalogModel[]>,
   curated: ReadonlySet<string> | null,
 ): ModelFamily[] {
   const families = new Map<string, ModelFamily>();
   for (const [accountId, models] of catalogs) {
     for (const model of models) {
-      const familyId = model.id.replace(EFFORT_SUFFIX, "");
-      if (familyId === model.id || !allowed.includes(familyId)) continue;
-      const match = LABEL_EFFORT.exec(model.label);
+      if (isOrchestratorCatalogModel(model)) continue;
+      const familyId = model.id.replace(MODEL_EFFORT_SUFFIX, "");
+      const hasEffortSuffix = familyId !== model.id;
+      const match = hasEffortSuffix ? LABEL_EFFORT.exec(model.label) : null;
       const familyLabel = match?.[1] ?? model.label;
       const effort = match?.[2] ?? "";
       let family = families.get(familyId);
@@ -141,15 +151,22 @@ function familiesFor(
       }
     }
   }
-  const order = ["low", "medium", "high", "xhigh", "max"];
-  const rank = (id: string) => order.indexOf(EFFORT_SUFFIX.exec(id)?.[1] ?? "");
-  const available = allowed
-    .map((id) => families.get(id))
-    .filter((family): family is ModelFamily => Boolean(family))
-    .map((family) => ({ ...family, variants: family.variants.sort((a, b) => rank(a.id) - rank(b.id)) }));
+  const rank = (id: string) => EFFORT_ORDER.indexOf(MODEL_EFFORT_SUFFIX.exec(id)?.[1] ?? "");
+  const preferredRank = (id: string) => {
+    const idx = preferredOrder.indexOf(id);
+    return idx === -1 ? preferredOrder.length : idx;
+  };
+  const available = [...families.values()]
+    .sort((a, b) => preferredRank(a.id) - preferredRank(b.id))
+    .map((family) => ({
+      ...family,
+      variants: [...family.variants].sort((a, b) => rank(a.id) - rank(b.id)),
+    }));
   // A family the user removed from Paseo's model list stays out of these choices too, unless that
   // list names none of them (then it says nothing about planners and executors).
-  const kept = curated ? available.filter((family) => family.variants.some((variant) => curated.has(variant.id))) : available;
+  const kept = curated
+    ? available.filter((family) => curated.has(family.id) || family.variants.some((variant) => curated.has(variant.id)))
+    : available;
   return kept.length ? kept : available;
 }
 
@@ -437,7 +454,7 @@ export class OrchestratorSettings {
     }
     const accountVariants: Record<string, string[]> = {};
     for (const [id, models] of ordered) {
-      accountVariants[id] = [...new Set(models.map((m) => m.label))];
+      accountVariants[id] = [...new Set(models.filter((m) => !isOrchestratorCatalogModel(m)).map((m) => m.label))];
     }
     return {
       planner: savedRole(settings, "planner"),
