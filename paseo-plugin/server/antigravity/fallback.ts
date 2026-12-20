@@ -4,10 +4,13 @@ import {
   FALLBACK_TIMELINE_KIND,
   SYSTEM_ACCOUNT_ID,
   accountIdFromMetadata,
+  compareResetPriority,
   groupForPool,
   isOrchestratorModel,
   isProbeTimedOut,
+  mergeResetPriorities,
   pendingSwitchFromMetadata,
+  poolResetPriority,
   runtimeAccountFromMetadata,
   isAntigravityProvider,
   quotaPoolForModel,
@@ -18,6 +21,7 @@ import {
   type ModelQuotaPool,
   type QuotaGroup,
   type QuotaPool,
+  type ResetPriority,
   type RoutingCandidate,
   type RoutingDecision,
   type RoutingExclusionReason,
@@ -372,24 +376,6 @@ function poolRemainingScore(
   }
   if (!fractions.length) return -1;
   return Math.min(...fractions);
-}
-
-/** Earliest future reset timestamp among active buckets of `pool` (or all pools when null), or Infinity when unknown. */
-function poolSoonestReset(
-  groups: readonly QuotaGroup[] | null,
-  pool: ModelQuotaPool | null,
-  now = Date.now(),
-): number {
-  const targetGroups = pool ? (groupForPool(groups, pool) ? [groupForPool(groups, pool)!] : []) : (groups ?? []);
-  let soonest = Infinity;
-  for (const group of targetGroups) {
-    for (const bucket of group.buckets) {
-      if (bucket.disabled || !bucket.resetTime) continue;
-      const at = Date.parse(bucket.resetTime);
-      if (Number.isFinite(at) && at > now && at < soonest) soonest = at;
-    }
-  }
-  return soonest;
 }
 
 export class FallbackController {
@@ -1071,9 +1057,9 @@ export class FallbackController {
     return Math.max(...targetPools.map((pool) => poolRemainingScore(quota, pool)));
   }
 
-  private soonestResetForSpec(accountId: string, quota: readonly QuotaGroup[] | null, spec: ResolvedPoolSpec): number {
-    if (!spec.pools.length) return poolSoonestReset(quota, null);
-    if (!spec.isOrchestrator) return poolSoonestReset(quota, spec.pools[0]!);
+  private resetPriorityForSpec(accountId: string, quota: readonly QuotaGroup[] | null, spec: ResolvedPoolSpec): ResetPriority {
+    if (!spec.pools.length) return poolResetPriority(quota, null);
+    if (!spec.isOrchestrator) return poolResetPriority(quota, spec.pools[0]!);
     const targetPools =
       spec.explicitPools.length > 0
         ? spec.explicitPools
@@ -1081,7 +1067,7 @@ export class FallbackController {
             const usable = spec.pools.filter((pool) => this.activeCooldown(accountId, pool) === null);
             return usable.length > 0 ? usable : spec.pools;
           })();
-    return Math.min(...targetPools.map((pool) => poolSoonestReset(quota, pool)));
+    return mergeResetPriorities(targetPools.map((pool) => poolResetPriority(quota, pool)));
   }
 
   private displayPoolForSpec(spec: ResolvedPoolSpec): QuotaPool {
@@ -1495,7 +1481,7 @@ export class FallbackController {
       signedIn: boolean;
       isProfile: boolean;
       score: number;
-      soonestReset: number;
+      resetPriority: ResetPriority;
     }> = [];
     for (let index = 0; index < accounts.length; index += 1) {
       const account = accounts[index]!;
@@ -1519,7 +1505,7 @@ export class FallbackController {
         signedIn: account.status === "signed-in",
         isProfile: account.kind === "profile",
         score: this.scoreForSpec(account.id, account.quota, spec),
-        soonestReset: this.soonestResetForSpec(account.id, account.quota, spec),
+        resetPriority: this.resetPriorityForSpec(account.id, account.quota, spec),
       });
     }
     if (!candidates.length) return null;
@@ -1535,7 +1521,9 @@ export class FallbackController {
     if (strategy === "quota") {
       ranked.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
     } else if (strategy === "reset") {
-      ranked.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
+      ranked.sort(
+        (a, b) => compareResetPriority(a.resetPriority, b.resetPriority) || b.score - a.score || a.orderIndex - b.orderIndex,
+      );
     }
     return ranked[0]!.id;
   }
@@ -1555,7 +1543,7 @@ export class FallbackController {
     const orderedById = new Map(ordered.map((account) => [account.id, account]));
     const spec = this.poolSpec(model);
     const candidates: RoutingCandidate[] = [];
-    const eligible: Array<{ id: string; orderIndex: number; score: number; soonestReset: number }> = [];
+    const eligible: Array<{ id: string; orderIndex: number; score: number; resetPriority: ResetPriority }> = [];
 
     for (let index = 0; index < ordered.length; index += 1) {
       const account = ordered[index]!;
@@ -1584,7 +1572,7 @@ export class FallbackController {
           id: account.id,
           orderIndex: index,
           score: rawScore,
-          soonestReset: this.soonestResetForSpec(account.id, known, spec),
+          resetPriority: this.resetPriorityForSpec(account.id, known, spec),
         });
       }
     }
@@ -1619,7 +1607,9 @@ export class FallbackController {
       if (strategy === "quota") {
         eligible.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
       } else if (strategy === "reset") {
-        eligible.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
+        eligible.sort(
+          (a, b) => compareResetPriority(a.resetPriority, b.resetPriority) || b.score - a.score || a.orderIndex - b.orderIndex,
+        );
       }
       chosenId = eligible[0]!.id;
     }
@@ -1837,7 +1827,7 @@ export class FallbackController {
         id: account.id,
         orderIndex,
         score,
-        soonestReset: this.soonestResetForSpec(account.id, known, spec),
+        resetPriority: this.resetPriorityForSpec(account.id, known, spec),
       };
     };
 
@@ -1981,7 +1971,7 @@ export class FallbackController {
 
     const accounts = await freshAccounts();
     const freshById = new Map(accounts.map((entry) => [entry.id, entry]));
-    const candidates: Array<{ id: string; orderIndex: number; score: number; soonestReset: number }> = [];
+    const candidates: Array<{ id: string; orderIndex: number; score: number; resetPriority: ResetPriority }> = [];
     for (let index = 0; index < eligibleBeforeProbe.length; index += 1) {
       const fresh = freshById.get(eligibleBeforeProbe[index]!.id);
       if (!fresh) continue;
@@ -2006,7 +1996,9 @@ export class FallbackController {
     if (strategy === "quota") {
       rankedCandidates.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
     } else if (strategy === "reset") {
-      rankedCandidates.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
+      rankedCandidates.sort(
+        (a, b) => compareResetPriority(a.resetPriority, b.resetPriority) || b.score - a.score || a.orderIndex - b.orderIndex,
+      );
     }
     for (const candidate of rankedCandidates) {
       if (await verifyCandidate(candidate.id)) {

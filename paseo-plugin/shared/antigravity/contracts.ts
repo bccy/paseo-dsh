@@ -218,6 +218,66 @@ export function groupForPool(
 }
 
 /**
+ * Reset-time ranking tuple for the "reset" (soonest reset) routing strategy.
+ * Ranks weekly quota resets first; when tied (or absent), ranks active shorter-window
+ * resets (e.g. 5h buckets that have started counting down, `remainingFraction < 1` or null),
+ * and finally unstarted full (`1.0`) shorter buckets whose `resetTime` drifts with `checkedAt + window`.
+ */
+export interface ResetPriority {
+  readonly weeklyReset: number;
+  readonly shortReset: number;
+  readonly unstartedShortReset: number;
+}
+
+/** Computes the reset-priority tuple for active buckets in `pool` (or all groups when `pool` is null). */
+export function poolResetPriority(
+  groups: readonly QuotaGroup[] | null | undefined,
+  pool: ModelQuotaPool | null,
+  now = Date.now(),
+): ResetPriority {
+  const targetGroups = pool ? (groupForPool(groups, pool) ? [groupForPool(groups, pool)!] : []) : (groups ?? []);
+  let weeklyReset = Infinity;
+  let shortReset = Infinity;
+  let unstartedShortReset = Infinity;
+  for (const group of targetGroups) {
+    for (const bucket of group.buckets) {
+      if (bucket.disabled || !bucket.resetTime) continue;
+      const at = Date.parse(bucket.resetTime);
+      if (!Number.isFinite(at) || at <= now) continue;
+      if (isWeeklyQuotaBucket(bucket.window, bucket.id)) {
+        if (at < weeklyReset) weeklyReset = at;
+      } else if (bucket.remainingFraction !== null && bucket.remainingFraction >= 1) {
+        if (at < unstartedShortReset) unstartedShortReset = at;
+      } else {
+        if (at < shortReset) shortReset = at;
+      }
+    }
+  }
+  return { weeklyReset, shortReset, unstartedShortReset };
+}
+
+/** Merges multiple ResetPriority tuples (e.g. across Orchestrator candidate pools) by taking earliest per tier. */
+export function mergeResetPriorities(priorities: readonly ResetPriority[]): ResetPriority {
+  let weeklyReset = Infinity;
+  let shortReset = Infinity;
+  let unstartedShortReset = Infinity;
+  for (const p of priorities) {
+    if (p.weeklyReset < weeklyReset) weeklyReset = p.weeklyReset;
+    if (p.shortReset < shortReset) shortReset = p.shortReset;
+    if (p.unstartedShortReset < unstartedShortReset) unstartedShortReset = p.unstartedShortReset;
+  }
+  return { weeklyReset, shortReset, unstartedShortReset };
+}
+
+/** Compares two ResetPriority tuples ascending (earlier reset first; Infinity sorts last). */
+export function compareResetPriority(a: ResetPriority, b: ResetPriority): number {
+  if (a.weeklyReset !== b.weeklyReset) return a.weeklyReset - b.weeklyReset;
+  if (a.shortReset !== b.shortReset) return a.shortReset - b.shortReset;
+  if (a.unstartedShortReset !== b.unstartedShortReset) return a.unstartedShortReset - b.unstartedShortReset;
+  return 0;
+}
+
+/**
  * Whether `account` supports `model` based on its cached `agy models` list.
  * Returns `null` when unknown (no model specified or catalog not yet loaded).
  */

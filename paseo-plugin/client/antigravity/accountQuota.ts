@@ -1,7 +1,9 @@
 import {
   accountSupportsModel,
+  compareResetPriority,
   groupForPool,
   isProbeTimedOut,
+  poolResetPriority,
   quotaPoolForModel,
   type AccountCooldown,
   type AccountSummary,
@@ -9,6 +11,7 @@ import {
   type ModelQuotaPool,
   type QuotaBucket,
   type QuotaGroup,
+  type ResetPriority,
 } from "../../shared/antigravity/contracts";
 import { percent, safeLocale } from "./format";
 
@@ -115,23 +118,6 @@ export function poolRemainingFraction(
   return min === Infinity ? -1 : min;
 }
 
-function poolSoonestReset(
-  groups: readonly QuotaGroup[] | null | undefined,
-  pool: ModelQuotaPool | null,
-  now = Date.now(),
-): number {
-  if (!pool) return Math.min(poolSoonestReset(groups, "gemini", now), poolSoonestReset(groups, "third-party", now));
-  const group = groupForPool(groups, pool);
-  if (!group) return Infinity;
-  let earliest = Infinity;
-  for (const bucket of group.buckets) {
-    if (bucket.disabled || !bucket.resetTime) continue;
-    const at = Date.parse(bucket.resetTime);
-    if (Number.isFinite(at) && at > now && at < earliest) earliest = at;
-  }
-  return earliest;
-}
-
 export function activeCooldownForModel(
   account: AccountSummary,
   model: string | null | undefined,
@@ -214,7 +200,7 @@ export function pickBestLocal(
 ): AccountSummary | null {
   const hasModel = Boolean(model && model.trim());
   const pool = hasModel ? quotaPoolForModel(model) : null;
-  const candidates: Array<{ account: AccountSummary; orderIndex: number; score: number; soonestReset: number }> = [];
+  const candidates: Array<{ account: AccountSummary; orderIndex: number; score: number; resetPriority: ResetPriority }> = [];
   for (let index = 0; index < accounts.length; index += 1) {
     const account = accounts[index]!;
     if (!account.usable || !account.fallbackEnabled || account.status === "signed-out" || isProbeTimedOut(account)) continue;
@@ -226,7 +212,7 @@ export function pickBestLocal(
       account,
       orderIndex: index,
       score,
-      soonestReset: poolSoonestReset(account.quota, pool, now),
+      resetPriority: poolResetPriority(account.quota, pool, now),
     });
   }
   if (!candidates.length) return null;
@@ -235,7 +221,11 @@ export function pickBestLocal(
     const bSigned = b.account.status === "signed-in" ? 1 : 0;
     if (bSigned !== aSigned) return bSigned - aSigned;
     if (strategy === "quota" && b.score !== a.score) return b.score - a.score;
-    if (strategy === "reset" && a.soonestReset !== b.soonestReset) return a.soonestReset - b.soonestReset;
+    if (strategy === "reset") {
+      const resetCmp = compareResetPriority(a.resetPriority, b.resetPriority);
+      if (resetCmp !== 0) return resetCmp;
+      if (b.score !== a.score) return b.score - a.score;
+    }
     return a.orderIndex - b.orderIndex;
   });
   return candidates[0]?.account ?? null;

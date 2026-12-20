@@ -9815,3 +9815,161 @@ test("orchestrator client helpers group variants by family and preserve effort a
   assert.equal(pickVariantForFamily(families[1], "xhigh"), "Gemini Helium (High)");
   assert.equal(pickVariantForFamily(families[2], "high"), "Future Model (Preview)");
 });
+
+test("reset strategy prioritizes weekly quota reset, then active 5h reset, then score across server and client", async () => {
+  const { FallbackController } = require("../server/antigravity/fallback.ts");
+  const { PendingSwitches } = require("../server/antigravity/hooks.ts");
+  const { pickBestLocal } = require("../client/antigravity/accountQuota.ts");
+  const { poolResetPriority, compareResetPriority } = require("../shared/antigravity/contracts.ts");
+
+  const now = Date.now();
+  const iso = (offsetMs) => new Date(now + offsetMs).toISOString();
+  const hour = 3_600_000;
+  const day = 24 * hour;
+
+  const makeAccount = (id, label, geminiBuckets, claudeBuckets = []) => ({
+    id,
+    label,
+    kind: id === "default" ? "system" : "profile",
+    isDefaultForNewAgents: false,
+    usable: true,
+    fallbackEnabled: true,
+    status: "signed-in",
+    email: `${id}@example.com`,
+    plan: "Google AI Pro",
+    statusDetail: null,
+    checkedAt: iso(-60_000),
+    createdAt: null,
+    cooldowns: [],
+    orchestratorOverride: null,
+    note: null,
+    supportedModels: null,
+    quota: [
+      { name: "Gemini Models", buckets: geminiBuckets },
+      ...(claudeBuckets.length ? [{ name: "Claude and GPT models", buckets: claudeBuckets }] : []),
+    ],
+  });
+
+  // Scenario 1: Weekly reset wins over earlier 5h reset (including full 100% drifting 5h resetTime).
+  const mon = makeAccount("a11111111", "MON", [
+    { id: "g-week", name: "weekly", window: "weekly", remainingFraction: 0.99, resetTime: iso(6 * day), disabled: false },
+    { id: "g-5h", name: "5h", window: "5h", remainingFraction: 1, resetTime: iso(3.5 * hour), disabled: false },
+  ]);
+  const mm = makeAccount("a22222222", "MM", [
+    { id: "g-week", name: "weekly", window: "weekly", remainingFraction: 0.31, resetTime: iso(17 * hour), disabled: false },
+    { id: "g-5h", name: "5h", window: "5h", remainingFraction: 1, resetTime: iso(3.5 * hour), disabled: false },
+  ]);
+  const ultra = makeAccount("default", "Ultra", [
+    { id: "g-week", name: "weekly", window: "weekly", remainingFraction: 0.16, resetTime: iso(15 * hour), disabled: false },
+    { id: "g-5h", name: "5h", window: "5h", remainingFraction: 1, resetTime: iso(4.9 * hour), disabled: false },
+  ]);
+
+  // Verify shared pure helper ordering directly
+  assert.ok(
+    compareResetPriority(
+      poolResetPriority(ultra.quota, "gemini", now),
+      poolResetPriority(mon.quota, "gemini", now),
+    ) < 0,
+    "earlier weekly reset must beat earlier drifting 5h reset",
+  );
+
+  const accounts = [mon, mm, ultra];
+  const makeService = (list) => ({
+    init: async () => {},
+    setCooldownProvider: () => {},
+    setDefaultResolver: () => {},
+    onStatusUpdated: () => () => {},
+    notifyChange: () => {},
+    fallbackSettings: () => ({ enabled: true, retries: 0, strategy: "reset", preemptiveThreshold: 0 }),
+    state: async () => ({
+      defaultAccountId: "auto",
+      fallback: { enabled: true, retries: 0, strategy: "reset", preemptiveThreshold: 0 },
+      accounts: list,
+      revision: 1,
+    }),
+    knownQuota: (id) => list.find((a) => a.id === id)?.quota ?? null,
+    knownStatus: (id) => list.find((a) => a.id === id)?.status ?? "unknown",
+    hasSignInFile: async () => true,
+    refreshOne: async () => {},
+    labelOf: (id) => list.find((a) => a.id === id)?.label ?? id,
+  });
+
+  const controller = new FallbackController(makeService(accounts), new PendingSwitches());
+  try {
+    assert.equal(controller.pickBestSync(accounts, "gemini-4-neon-high", "reset"), "default");
+    assert.equal(await controller.pickBest("gemini-4-neon-high", "reset"), "default");
+    assert.equal((await controller.previewRouting("gemini-4-neon-high")).chosenId, "default");
+    assert.equal(pickBestLocal(accounts, "gemini-4-neon-high", "reset", now)?.id, "default");
+  } finally {
+    controller.dispose();
+  }
+
+  // Scenario 2: Same weekly reset -> active (started, rem < 1) 5h reset beats drifting full (rem = 1) 5h reset,
+  // and among active 5h resets, soonest 5h wins.
+  const sameWeekly = iso(3 * day);
+  const fullDrift5h = makeAccount("a33333333", "Drift5h", [
+    { id: "g-week", name: "weekly", window: "weekly", remainingFraction: 0.9, resetTime: sameWeekly, disabled: false },
+    { id: "g-5h", name: "5h", window: "5h", remainingFraction: 1, resetTime: iso(2 * hour), disabled: false },
+  ]);
+  const activeLater5h = makeAccount("a44444444", "ActiveLater5h", [
+    { id: "g-week", name: "weekly", window: "weekly", remainingFraction: 0.9, resetTime: sameWeekly, disabled: false },
+    { id: "g-5h", name: "5h", window: "5h", remainingFraction: 0.85, resetTime: iso(4 * hour), disabled: false },
+  ]);
+  const activeSooner5h = makeAccount("a55555555", "ActiveSooner5h", [
+    { id: "g-week", name: "weekly", window: "weekly", remainingFraction: 0.6, resetTime: sameWeekly, disabled: false },
+    { id: "g-5h", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: iso(3 * hour), disabled: false },
+  ]);
+
+  const tiedWeeklyAccounts = [fullDrift5h, activeLater5h, activeSooner5h];
+  const tiedController = new FallbackController(makeService(tiedWeeklyAccounts), new PendingSwitches());
+  try {
+    assert.equal(tiedController.pickBestSync(tiedWeeklyAccounts, "gemini-4-neon-high", "reset"), "a55555555");
+    assert.equal(await tiedController.pickBest("gemini-4-neon-high", "reset"), "a55555555");
+    assert.equal((await tiedController.previewRouting("gemini-4-neon-high")).chosenId, "a55555555");
+    assert.equal(pickBestLocal(tiedWeeklyAccounts, "gemini-4-neon-high", "reset", now)?.id, "a55555555");
+
+    // Without activeSooner5h, activeLater5h still beats fullDrift5h despite later clock time.
+    const driftVsActive = [fullDrift5h, activeLater5h];
+    assert.equal(tiedController.pickBestSync(driftVsActive, "gemini-4-neon-high", "reset"), "a44444444");
+    assert.equal(pickBestLocal(driftVsActive, "gemini-4-neon-high", "reset", now)?.id, "a44444444");
+  } finally {
+    tiedController.dispose();
+  }
+
+  // Scenario 3: Both weekly and 5h resets tied -> higher remaining score wins on both server and client.
+  const same5h = iso(3 * hour);
+  const lowScore = makeAccount("a66666666", "LowScore", [
+    { id: "g-week", name: "weekly", window: "weekly", remainingFraction: 0.4, resetTime: sameWeekly, disabled: false },
+    { id: "g-5h", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: same5h, disabled: false },
+  ]);
+  const highScore = makeAccount("a77777777", "HighScore", [
+    { id: "g-week", name: "weekly", window: "weekly", remainingFraction: 0.75, resetTime: sameWeekly, disabled: false },
+    { id: "g-5h", name: "5h", window: "5h", remainingFraction: 0.8, resetTime: same5h, disabled: false },
+  ]);
+  const scoreAccounts = [lowScore, highScore];
+  const scoreController = new FallbackController(makeService(scoreAccounts), new PendingSwitches());
+  try {
+    assert.equal(scoreController.pickBestSync(scoreAccounts, "gemini-4-neon-high", "reset"), "a77777777");
+    assert.equal(pickBestLocal(scoreAccounts, "gemini-4-neon-high", "reset", now)?.id, "a77777777");
+  } finally {
+    scoreController.dispose();
+  }
+
+  // Scenario 4: Account with unstarted weekly (resetTime: null) ranks after account with active weekly countdown.
+  const unstartedWeekly = makeAccount("a88888888", "UnstartedWeekly", [
+    { id: "g-week", name: "weekly", window: "weekly", remainingFraction: 1, resetTime: null, disabled: false },
+    { id: "g-5h", name: "5h", window: "5h", remainingFraction: 1, resetTime: iso(2 * hour), disabled: false },
+  ]);
+  const activeWeekly = makeAccount("a99999999", "ActiveWeekly", [
+    { id: "g-week", name: "weekly", window: "weekly", remainingFraction: 0.5, resetTime: iso(5 * day), disabled: false },
+    { id: "g-5h", name: "5h", window: "5h", remainingFraction: 1, resetTime: iso(4.5 * hour), disabled: false },
+  ]);
+  const unstartedPair = [unstartedWeekly, activeWeekly];
+  const unstartedController = new FallbackController(makeService(unstartedPair), new PendingSwitches());
+  try {
+    assert.equal(unstartedController.pickBestSync(unstartedPair, "gemini-4-neon-high", "reset"), "a99999999");
+    assert.equal(pickBestLocal(unstartedPair, "gemini-4-neon-high", "reset", now)?.id, "a99999999");
+  } finally {
+    unstartedController.dispose();
+  }
+});
