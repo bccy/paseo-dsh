@@ -57,6 +57,7 @@ Replies here are read in Paseo, which draws these components; pasted output, a m
 - tasks or issues → Board(Load(…)) from \`gh issue list --json number,title,state,labels,assignees,url,updatedAt\`
 - this project's worktrees and their threads → Environments()
 - a plan for work not started (asked for one, or you want approval) → Plan(steps)
+- inside a <proposed_plan> (plan mode) write plain Markdown: ui fences do not render there
 - a choice between options → Decision(options, criteria); how long work takes → Estimate(tasks); workstream health → Status(items); dated phases → Roadmap(items)
 ${componentLines(["Evidence"])}
 Examples:
@@ -250,7 +251,7 @@ Data: \`Load("path")\` reads JSON/CSV/TSV/JSONL/text from workspace, \`$BB_THREA
 ${compactComponentLines(options)}
 Icons: check x plus minus edit copy trash-2 download external-link play pause search settings git-branch git-pull-request bug code terminal file-text folder clock alert-triangle info layers.`,
     `# Usage & Code Work
-Use \`\`\`ui instead of markdown tables, option comparisons, pasted logs/JSON/diffs, plans, or multi-question lists (use one \`Form\`).
+Use \`\`\`ui instead of markdown tables, option comparisons, pasted logs/JSON/diffs, plans, or multi-question lists (use one \`Form\`). Inside a \`<proposed_plan>\` (plan mode) write plain Markdown: \`ui\` fences do not render there.
 Mappings: tests→\`Tests\`; build/cmd log→\`Logs(Load(...), cmd, exit)\`; stack→\`StackTrace\`; review/lint/tsc→\`Findings([{severity,title,file?,line?,detail?,fix?,status?}])\`; coverage→\`Coverage\`; outdated/audit→\`Dependencies\`; CI→\`Pipeline\`; perf→\`Benchmark\`/\`Waterfall\`/\`Treemap\`; API JSON→\`Json(Load(...))\`; git→\`Changes()\`/\`Changes(sha)\`/\`Commits()\`/\`PullRequest()\`/\`Threads()\`/\`Environments()\`; plan/choice/effort/verdict→\`Plan\`/\`Decision\`/\`Estimate\`/\`Status\`/\`Roadmap\`/\`Acceptance\`; flows→\`Diagram\`+\`Steps\`+\`Snippet\`.${options.includeDraft ? " Text awaiting approval→`Draft(markdown, title)`." : ""}${options.includeMedia ? (options.webLookups ? " Places/routes→`Map`; web photos→`ImageSearch`/`Gallery`; callouts on an image→`Hotspots`." : ` ${WEB_LOOKUPS_OFF}`) : (!options.webLookups ? " Web lookups are off: https images won't load; use workspace files." : "")}
 Autonomy first: never turn obvious autonomous work (waiting on CI, polling checks, continuing the next step) into Send/Queue confirmation buttons. Reserve Send, Queue, and Form for genuine user decisions; on passive status views prefer OpenUrl, Copy, or no buttons.
 Avoid redundant Card nesting: standalone bordered components (Table, Findings, Plan, Decision, Json, Calendar, Pipeline, Changes, Estimate) render cleanly on their own; only wrap in Card(title, [...]) when grouping multiple related elements.

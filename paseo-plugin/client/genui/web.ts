@@ -1,5 +1,38 @@
 import type { PluginTheme } from "@getpaseo/plugin";
+import { createElement as h } from "react";
 import { Platform } from "react-native";
+import type { Mark } from "../../shared/genui/logic/plot";
+
+// Only geometry and theme colors reach SVG. Labels stay in React Native Text.
+export function webPlot(marks: Mark[], width: number, height: number) {
+  if (Platform.OS !== "web") return null;
+  return h(
+    "svg",
+    { width, height, "aria-hidden": true, style: { overflow: "visible", pointerEvents: "none" } },
+    marks.map(({ points, color, fill, stroke, dots }, key) => {
+      const path = points.map(([x, y]) => `${x},${y}`).join(" ");
+      return h(
+        "g",
+        { key },
+        fill ? h("polygon", { points: path, fill: color, fillOpacity: fill, fillRule: "evenodd" }) : null,
+        stroke
+          ? h("polyline", { points: path, stroke: color, strokeWidth: stroke, strokeLinejoin: "round", fill: "none" })
+          : null,
+        dots
+          ? h("path", {
+              fill: color,
+              d: points
+                .map(
+                  ([x, y]) =>
+                    `M${x - dots},${y}a${dots},${dots} 0 1,0 ${dots * 2},0a${dots},${dots} 0 1,0 ${-dots * 2},0`,
+                )
+                .join(" "),
+            })
+          : null,
+      );
+    }),
+  );
+}
 
 interface WebStorage {
   getItem(key: string): string | null;
@@ -49,6 +82,9 @@ interface WebGlobal {
 }
 
 const memoryStore = new Map<string, string>();
+// Keys whose last localStorage write failed (quota): their newest value lives
+// only in memoryStore, so reads must take it from there, not the stale copy.
+const unsavedKeys = new Set<string>();
 
 function getWeb(): WebGlobal | null {
   if (Platform.OS !== "web") return null;
@@ -57,7 +93,7 @@ function getWeb(): WebGlobal | null {
 
 export function readStorage(key: string): string | null {
   const web = getWeb();
-  if (web?.localStorage) {
+  if (web?.localStorage && !unsavedKeys.has(key)) {
     try {
       return web.localStorage.getItem(key);
     } catch {
@@ -73,8 +109,10 @@ export function writeStorage(key: string, value: string): void {
   if (web?.localStorage) {
     try {
       web.localStorage.setItem(key, value);
+      unsavedKeys.delete(key);
     } catch {
-      // Ignore quota errors
+      // Quota errors: keep the value in memory and read it from there
+      unsavedKeys.add(key);
     }
   }
 }

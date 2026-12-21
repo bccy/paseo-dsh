@@ -415,6 +415,8 @@ export function LoadedImageView({
       ) : null}
       {zoomed ? (
         <ImageLightbox
+          // Every bit of viewer state (size, zoom, pan, drag) belongs to one image: a new URL starts fresh.
+          key={state.url}
           uri={state.url}
           width={state.width}
           height={state.height}

@@ -3138,26 +3138,37 @@ test("P1-01/02/03/04 & P2-01/11: Logs/Decision/Transcript survive invalid->valid
   });
   assert.equal(trOk.type, "View");
 
-  // P1-04: Slider measures track width via onLayout instead of hardcoding / 200
+  // P1-04: Slider measures track width via onLayout instead of hardcoding / 200 (and supports drag via responder)
   const sliderTree = runner.render("slider-1", Slider, {
     props: { value: { kind: "binding", name: "fps", value: 30 }, min: 0, max: 100, step: 10 },
   });
-  const pressables = [];
+  const candidates = [];
   (function walk(node) {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) { node.forEach(walk); return; }
-    if (node.type === "Pressable") pressables.push(node);
+    if (node.type === "View" || node.type === "Pressable") candidates.push(node);
     if (node.props?.children) walk(node.props.children);
   })(sliderTree);
-  const track = pressables.find((p) => typeof p.props?.onLayout === "function");
+  const track = candidates.find((n) => typeof n.props?.onLayout === "function");
   assert.ok(track, "Slider track must attach onLayout");
-  // Before layout, width is 0 -> press must not silently write bogus /200 value
-  track.props.onPress({ nativeEvent: { locationX: 100 }, currentTarget: null });
+  const triggerTouch = (x) => {
+    if (typeof track.props.onResponderGrant === "function") {
+      track.props.onResponderGrant({ nativeEvent: { locationX: x } });
+    } else {
+      track.props.onPress({ nativeEvent: { locationX: x }, currentTarget: null });
+    }
+  };
+  // Before layout, width is 0 -> touch must not silently write bogus /200 value
+  triggerTouch(100);
   assert.equal(sliderWrites.length, 0, "Slider must not write bogus value before track width is measured");
-  // After layout reports 500px wide track: x=100 is 20%, x=400 is 80%
+  // After layout reports 500px wide track: x=100 is 20%, drag x=400 is 80%
   track.props.onLayout({ nativeEvent: { layout: { width: 500 } } });
-  track.props.onPress({ nativeEvent: { locationX: 100 }, currentTarget: null });
-  track.props.onPress({ nativeEvent: { locationX: 400 }, currentTarget: null });
+  triggerTouch(100);
+  if (typeof track.props.onResponderMove === "function") {
+    track.props.onResponderMove({ nativeEvent: { locationX: 400 } });
+  } else {
+    triggerTouch(400);
+  }
   assert.deepEqual(sliderWrites, [
     { name: "fps", val: 20 },
     { name: "fps", val: 80 },

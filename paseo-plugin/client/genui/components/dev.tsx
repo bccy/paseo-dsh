@@ -844,8 +844,8 @@ export function Dependencies({ props }: { props: Props }) {
                 gap: 2,
               }}
             >
-              <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                <Text style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, fontWeight: "600" }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 8 }}>
+                <Text style={{ color: theme.colors.foreground, fontFamily: "monospace", fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
                   {v.name}
                 </Text>
                 <Text style={{ color: theme.colors.statusDanger, fontSize: 11, fontWeight: "700" }}>
@@ -1082,6 +1082,7 @@ export function Benchmark({ props }: { props: Props }) {
                 style={{
                   flexDirection: "row",
                   justifyContent: "space-between",
+                  gap: 8,
                   paddingHorizontal: 10,
                   paddingVertical: 8,
                   borderTopWidth: rIdx === 0 ? 0 : StyleSheet.hairlineWidth,

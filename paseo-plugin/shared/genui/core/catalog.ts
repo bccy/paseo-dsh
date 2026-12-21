@@ -324,9 +324,10 @@ export const COMPONENTS = {
         values: ["primary", "secondary", "destructive"],
       },
       { name: "icon", kind: "string", optional: true },
+      { name: "note", kind: "boolean", optional: true },
     ],
     summary:
-      "no action sends its label as the user's reply; primary for the one main action, destructive for deleting or discarding; icon: lucide name",
+      "no action sends its label as the user's reply; primary for the one main action, destructive for deleting or discarding; icon: lucide name; note: true on a Send/Queue button shows a note field under its button group, and the text rides along with the pressed button",
   },
   Form: {
     group: "Inputs",
@@ -470,8 +471,8 @@ export const COMPONENTS = {
   },
   FollowUps: {
     group: "Inputs",
-    params: [{ name: "prompts", kind: "list" }],
-    summary: "suggested next questions; a tap sends one",
+    params: [{ name: "prompts", kind: "list" }, { name: "note", kind: "boolean", optional: true }],
+    summary: "suggested next questions; a tap sends one; note: true adds a note field whose text rides along",
   },
   Walkthrough: {
     group: "Widgets",

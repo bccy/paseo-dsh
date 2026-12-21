@@ -176,7 +176,7 @@ export function Tabs({ props }: { props: Props }) {
       </ScrollView>
       {activeChild ? (
         <View style={{ minWidth: 0 }}>
-          <RenderNode node={activeChild} instanceKey={`${activeChild.key}:${activeIdx}`} />
+          <RenderNode key={activeIdx} node={activeChild} instanceKey={`${activeChild.key}:${activeIdx}`} />
         </View>
       ) : null}
     </View>

@@ -48,6 +48,16 @@ export function useUiRuntime(): UiRuntime {
   return runtime;
 }
 
+/** The free-text note shown under a button group, shared with its Buttons. */
+export interface ButtonNote {
+  readonly groupId: string;
+  readonly draft: string;
+  setDraft(text: string): void;
+  clearDraft(): void;
+}
+
+export const ButtonNoteContext = createContext<ButtonNote | null>(null);
+
 export const CardDepthContext = createContext(0);
 export const InTableContext = createContext(false);
 export const NodeKeyContext = createContext("");
@@ -89,9 +99,9 @@ export function usePersistedState<T>(
 ): [T, (next: T | ((previous: T) => T)) => void] {
   const { blockKey, ephemeral = false } = useUiRuntime();
   const key = blockKey === null ? `genui:mem:${id}` : `${blockKey}:local:${id}`;
-  const [value, setValue] = useState<T>(() => {
+  const read = (from: string): T => {
     if (ephemeral) return initial;
-    const raw = readStorage(key);
+    const raw = readStorage(from);
     if (raw === null) return initial;
     try {
       const parsed: unknown = JSON.parse(raw);
@@ -99,18 +109,27 @@ export function usePersistedState<T>(
     } catch {
       return initial;
     }
-  });
+  };
+  // The value belongs to the key it was read under: when the key changes, the
+  // value is read again rather than carried over and written under the new key.
+  const [state, setState] = useState<{ key: string; value: T }>(() => ({ key, value: read(key) }));
+  let current = state;
+  if (state.key !== key) {
+    current = { key, value: read(key) };
+    setState(current);
+  }
 
   const update = useCallback(
     (next: T | ((previous: T) => T)) => {
-      setValue((previous) => {
-        const resolved = typeof next === "function" ? (next as (prev: T) => T)(previous) : next;
+      setState((previous) => {
+        const base = previous.key === key ? previous.value : read(key);
+        const resolved = typeof next === "function" ? (next as (prev: T) => T)(base) : next;
         if (!ephemeral) writeStorage(key, JSON.stringify(resolved));
-        return resolved;
+        return { key, value: resolved };
       });
     },
     [ephemeral, key],
   );
 
-  return [value, update];
+  return [current.value, update];
 }

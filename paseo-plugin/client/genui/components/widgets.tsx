@@ -475,7 +475,7 @@ export function Plan({ props }: { props: Props }) {
           </View>
         );
       })}
-      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
           {total.total
             ? (isZh ? `预计总耗时：${localizedQuantity(total.total)}` : `Estimated total: ${formatQuantity(total.total)}`)
@@ -562,6 +562,7 @@ function DecisionBody({
               >
                 <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{c.name}</Text>
                 <Pressable
+                  hitSlop={10}
                   onPress={() =>
                     setWeights((prev) => {
                       const base = prev.length === model.criteria.length ? prev : defaultWeights;
@@ -575,6 +576,7 @@ function DecisionBody({
                   {round(w, 2)}
                 </Text>
                 <Pressable
+                  hitSlop={10}
                   onPress={() =>
                     setWeights((prev) => {
                       const base = prev.length === model.criteria.length ? prev : defaultWeights;
@@ -667,20 +669,20 @@ export function Estimate({ props }: { props: Props }) {
 
   return (
     <View style={{ gap: 10 }}>
-      <View style={{ flexDirection: "row", gap: 8 }}>
-        <View style={{ flex: 1, padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        <View style={{ flex: 1, minWidth: 96, padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{isZh ? "P50（预期）" : "P50 (Expected)"}</Text>
           <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "700" }}>
             {formatWithUnit(totals.p50, unit)}
           </Text>
         </View>
-        <View style={{ flex: 1, padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
+        <View style={{ flex: 1, minWidth: 96, padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>P80</Text>
           <Text style={{ color: theme.colors.accent, fontSize: 16, fontWeight: "700" }}>
             {formatWithUnit(totals.p80, unit)}
           </Text>
         </View>
-        <View style={{ flex: 1, padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
+        <View style={{ flex: 1, minWidth: 96, padding: 10, borderRadius: 8, backgroundColor: theme.colors.surface2 }}>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{isZh ? "P90（稳妥）" : "P90 (Safe)"}</Text>
           <Text style={{ color: theme.colors.statusWarning, fontSize: 16, fontWeight: "700" }}>
             {formatWithUnit(totals.p90, unit)}
@@ -921,8 +923,8 @@ export function Status({ props }: { props: Props }) {
               gap: 3,
             }}
           >
-            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}>
                 {item.name}
               </Text>
               <Text style={{ color, fontSize: 11.5, fontWeight: "600" }}>

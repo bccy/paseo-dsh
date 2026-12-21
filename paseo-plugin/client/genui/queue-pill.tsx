@@ -2,7 +2,7 @@
 // queued parts, then send them or clear them.
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { PluginButtonContentProps, PluginButtonRegistration } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { composeReply } from "../../shared/genui/logic/reply";
@@ -91,14 +91,21 @@ function QueuePopover({
 
   return (
     <View style={{ gap: 8, padding: 12, maxWidth: 420 }}>
-      {queue.map((item) => (
-        <View key={item.id} style={{ flexDirection: "row", gap: 8, alignItems: "flex-start" }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1 }}>{item.text}</Text>
-          <Pressable accessibilityRole="button" accessibilityLabel="Remove" onPress={() => setQueued(agentId, item.id, null)}>
-            <Icon name="Trash2" size={13} color={theme.colors.foregroundMuted} />
-          </Pressable>
-        </View>
-      ))}
+      <ScrollView style={{ maxHeight: 240 }} contentContainerStyle={{ gap: 8 }}>
+        {queue.map((item) => (
+          <View key={item.id} style={{ flexDirection: "row", gap: 8, alignItems: "flex-start" }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1 }}>{item.text}</Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Remove"
+              hitSlop={10}
+              onPress={() => setQueued(agentId, item.id, null)}
+            >
+              <Icon name="Trash2" size={13} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+        ))}
+      </ScrollView>
       <View style={{ flexDirection: "row", gap: 8, paddingTop: 4 }}>
         <Pressable
           accessibilityRole="button"

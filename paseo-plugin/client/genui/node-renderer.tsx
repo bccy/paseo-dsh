@@ -8,6 +8,7 @@ import { NodeKeyContext, useUiRuntime } from "./runtime";
 
 export interface GroupedButton {
   readonly key: string;
+  readonly type: UiNode["type"];
   readonly props: Props;
   readonly element: ReactNode;
 }
@@ -123,11 +124,11 @@ export function RenderNodes({
       run = null;
       out.push(element);
     } else if (run === null) {
-      const buttons: GroupedButton[] = [{ key, props: node.props, element }];
+      const buttons: GroupedButton[] = [{ key, type: node.type, props: node.props, element }];
       run = buttons;
       out.push(<Group key={`buttons:${key}`} buttons={buttons} />);
     } else {
-      run.push({ key, props: node.props, element });
+      run.push({ key, type: node.type, props: node.props, element });
     }
   });
 

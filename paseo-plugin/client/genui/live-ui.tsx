@@ -26,6 +26,7 @@ import {
 } from "../../shared/genui/core";
 import type { Action, Diagnostic, Value } from "../../shared/genui/core/types";
 import { answerThenDeliver, DISMISSED_ANSWER } from "../../shared/genui/logic/answer";
+import { appTitle } from "../../shared/genui/logic/app-title";
 import { composeReply } from "../../shared/genui/logic/reply";
 import type { GenUiBlockData, GenUiTextData } from "../../shared/genui/rpc";
 import type { GenUiLanguage, GenUiMessagePhase } from "../../shared/genui/segment";
@@ -895,20 +896,12 @@ export function AppBlockView({
           {webSupported ? (
             <View ref={containerRef} style={{ width: "100%", minHeight: height }} />
           ) : (
-            <View style={{ gap: 6 }}>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                {isZh ? "交互式 HTML 应用（请在桌面端或网页端打开运行）：" : "Interactive HTML app (open on desktop or web to run):"}
+            <View style={{ gap: 4 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
+                {appTitle(html)}
               </Text>
-              <Text
-                selectable
-                style={{
-                  color: theme.colors.foreground,
-                  fontFamily: "monospace",
-                  fontSize: GENUI_CODE_FONT_SIZE,
-                  lineHeight: GENUI_CODE_LINE_HEIGHT,
-                }}
-              >
-                {html}
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                {isZh ? "请在桌面端或网页端打开运行此交互式应用。" : "Open on desktop to run this app."}
               </Text>
             </View>
           )}

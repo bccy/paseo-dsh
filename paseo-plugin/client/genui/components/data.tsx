@@ -3,7 +3,9 @@ import { InlineMarkdown } from "../markdown";
 import React, { useContext, useMemo, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { calendarLayout, calendarStats, dayLabel, readDays } from "../../../shared/genui/logic/calendarMath";
-import { percentages, pieSlices } from "../../../shared/genui/logic/chartMath";
+import { percentages, funnelStages, formatShare } from "../../../shared/genui/logic/chartMath";
+import { numberLabel } from "../../../shared/genui/logic/plot";
+import { Cartesian, Radar, Pie } from "./plots";
 import { buildTree, defaultExpanded, timelineEntries, visibleRows } from "../../../shared/genui/logic/content-model";
 import {
   addMonths,
@@ -363,7 +365,7 @@ function parseChartSeries(raw: unknown): ParsedSeries[] {
         return {
           name,
           values: entry.values.map((v) => finiteNumber(v)),
-          tone: tone(entry.tone as never),
+          tone: entry.tone == null ? tones[idx % tones.length]! : tone(entry.tone as never),
         };
       }
       return { name, values: [], tone: tones[idx % tones.length]! };
@@ -376,50 +378,55 @@ export function Chart({ props }: { props: Props }) {
   const { theme, locale } = useUiRuntime();
   const isZh = locale === "zh-CN";
   const chartType = text(props.type) || "bar";
-  const labels = list(props.labels).map((l) => text(l));
+  const labels = useMemo(() => list(props.labels).map((l) => text(l)), [props.labels]);
   const series = useMemo(() => parseChartSeries(props.series), [props.series]);
   const unit = optionalText(props.unit) ?? "";
-  const fmtVal = (v: number) => (unit ? `${formatNumber(v)} ${unit}`.trim() : formatNumber(v));
+  const fmtVal = (v: number) => `${numberLabel(v)} ${unit}`.trim();
 
   if (series.length === 0) return <ErrorLine message={isZh ? "Chart 数据序列为空" : "Chart series is empty"} />;
 
-  if (chartType === "pie" || chartType === "funnel") {
-    const first = series[0]!;
-    const slices = pieSlices(labels, first.values, 8);
-    const shares = percentages(slices.map((s) => s.value));
-    const maxVal = Math.max(1, ...slices.map((s) => s.value));
+  const config = { series, labels, unit };
+  if (
+    chartType === "line" ||
+    chartType === "area" ||
+    chartType === "scatter" ||
+    (chartType === "bar" && (props.stacked === true || series.some((s) => s.values.some((v) => v != null && v < 0))))
+  ) {
+    return <Cartesian key={`${chartType}:${labels.length}`} {...config} kind={chartType} stacked={props.stacked === true} />;
+  }
+  if (chartType === "pie") return <Pie {...config} />;
+  if (chartType === "radar") return <Radar {...config} />;
+  if (chartType === "funnel") {
+    const stages = funnelStages(labels, series[0]!.values);
+    if (stages.length === 0) {
+      return (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {isZh ? "无正值数据" : "No positive values"}
+        </Text>
+      );
+    }
     return (
       <View style={{ gap: 8 }}>
-        {slices.map((slice, idx) => {
-          const pct = chartType === "funnel" ? Math.round((slice.value / maxVal) * 100) : shares[idx] ?? 0;
-          return (
-            <View key={`${slice.label}:${idx}`} style={{ gap: 4 }}>
-              <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 12.5 }}>{slice.label}</Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  {fmtVal(slice.value)} ({pct}%)
-                </Text>
-              </View>
-              <View
-                style={{
-                  height: 10,
-                  borderRadius: 5,
-                  backgroundColor: theme.colors.surface2,
-                  overflow: "hidden",
-                }}
-              >
-                <View
-                  style={{
-                    width: `${Math.max(2, Math.min(100, pct))}%`,
-                    height: "100%",
-                    backgroundColor: toneColor(theme, first.tone),
-                    borderRadius: 5,
-                  }}
-                />
-              </View>
+        {stages.map((s, i) => (
+          <View key={i} style={{ gap: 4 }}>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12.5, flexShrink: 1 }}>{s.label}</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                {fmtVal(s.value)}
+                {s.ofFirst == null ? "" : ` · ${formatShare(s.ofFirst)}`}
+              </Text>
             </View>
-          );
-        })}
+            <View
+              style={{
+                height: 16,
+                borderRadius: 3,
+                alignSelf: "center",
+                width: `${s.width * 100}%`,
+                backgroundColor: toneColor(theme, series[0]!.tone),
+              }}
+            />
+          </View>
+        ))}
       </View>
     );
   }
@@ -842,12 +849,14 @@ export function Calendar({ props }: { props: Props }) {
         </Text>
         <View style={{ flexDirection: "row", gap: 6 }}>
           <Pressable
+            hitSlop={10}
             onPress={() => setMonth((m) => addMonths(m, -1))}
             style={{ padding: 4, borderRadius: 4, backgroundColor: theme.colors.surface1 }}
           >
             <Icon name="ChevronLeft" size={14} color={theme.colors.foreground} />
           </Pressable>
           <Pressable
+            hitSlop={10}
             onPress={() => setMonth((m) => addMonths(m, 1))}
             style={{ padding: 4, borderRadius: 4, backgroundColor: theme.colors.surface1 }}
           >
@@ -1100,10 +1109,13 @@ export function Code({ props }: { props: Props }) {
 }
 
 export function Snippet({ props }: { props: Props }) {
-  const { theme, openFile } = useUiRuntime();
+  const { theme, openFile, locale } = useUiRuntime();
+  const isZh = locale === "zh-CN";
   const filePath = text(props.path);
   const from = finiteNumber(props.from) ?? 1;
   const code = text(props.code);
+  const error = typeof props.error === "string" && props.error !== "" ? props.error : null;
+  const pending = error === null && (props.code === null || props.code === undefined);
   const lines = code.split("\n");
 
   return (
@@ -1136,7 +1148,18 @@ export function Snippet({ props }: { props: Props }) {
       </Pressable>
       <ScrollView horizontal nestedScrollEnabled style={{ width: "100%", minWidth: 0 }}>
         <View style={{ padding: 10, gap: 1 }}>
-          {lines.map((line, idx) => (
+          {error !== null || pending ? (
+            <Text
+              style={{
+                color: error !== null ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+                fontFamily: "monospace",
+                fontSize: 12,
+              }}
+            >
+              {error ?? (isZh ? "正在加载…" : "Loading…")}
+            </Text>
+          ) : null}
+          {(error !== null || pending ? [] : lines).map((line, idx) => (
             <View key={idx} style={{ flexDirection: "row", gap: 10 }}>
               <Text
                 style={{

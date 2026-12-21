@@ -30,11 +30,14 @@ const LINK = /^\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)$/;
 
 const WORD_CHAR = /[A-Za-z0-9]/;
 
-/** `_x_` inside a word, as in review_gate_per_project, is not emphasis (CommonMark's rule). */
+/**
+ * `_x_` and `__x__` need a non-word character before the opener and after the closer (CommonMark's rule), so
+ * review_gate_per_project is not emphasis. A closer followed by ".name" is a file name, so __init__.py stays text.
+ */
 function intraword(pieces: readonly string[], index: number): boolean {
   const before = pieces[index - 1] ?? "";
   const after = pieces[index + 1] ?? "";
-  return WORD_CHAR.test(before.slice(-1)) || WORD_CHAR.test(after.slice(0, 1));
+  return WORD_CHAR.test(before.slice(-1)) || WORD_CHAR.test(after.slice(0, 1)) || /^\.[A-Za-z0-9]/.test(after);
 }
 
 export function parseInline(text: string): Inline[] {

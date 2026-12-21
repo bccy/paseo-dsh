@@ -111,6 +111,8 @@ function GalleryLightbox({
   if (result === null || !result.ok) return null;
   return (
     <ImageLightbox
+      // Every bit of viewer state (size, zoom, pan, drag) belongs to one image: a new URL starts fresh.
+      key={result.url}
       uri={result.url}
       width={result.width}
       height={result.height}
