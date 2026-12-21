@@ -4,11 +4,11 @@ import React, { useMemo } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { parseInline, parseMarkdown, type Block, type Inline } from "../../shared/genui/diagram/markdown";
 import {
-  GENUI_CODE_FONT_SIZE,
-  GENUI_CODE_LINE_HEIGHT,
   GENUI_INNER_RADIUS,
   genUiMarkdownBodyStyle,
   genUiMarkdownCodeStyle,
+  resolveGenUiTypography,
+  scaleGenUiFontSize,
 } from "./theme";
 
 export function MarkdownText({
@@ -47,7 +47,8 @@ function BlockView({
   theme: PluginTheme;
   color?: string;
 }) {
-  const body = genUiMarkdownBodyStyle(theme.colors, color);
+  const typography = resolveGenUiTypography(theme);
+  const body = genUiMarkdownBodyStyle(theme.colors, color, theme);
 
   if (block.kind === "rule") {
     return (
@@ -72,7 +73,7 @@ function BlockView({
           padding: 10,
         }}
       >
-        <Text selectable style={genUiMarkdownCodeStyle(theme.colors)}>
+        <Text selectable style={genUiMarkdownCodeStyle(theme.colors, theme)}>
           {block.text}
         </Text>
       </View>
@@ -80,7 +81,7 @@ function BlockView({
   }
 
   if (block.kind === "heading") {
-    const headingSize = Math.max(15, 22 - block.level);
+    const headingSize = scaleGenUiFontSize(Math.max(15, 22 - block.level), typography.contentScale);
     return (
       <Text
         selectable
@@ -131,6 +132,7 @@ function BlockView({
 }
 
 function Spans({ content, theme }: { content: Inline[]; theme: PluginTheme }) {
+  const typography = resolveGenUiTypography(theme);
   return (
     <>
       {content.map((span, index) => {
@@ -154,8 +156,8 @@ function Spans({ content, theme }: { content: Inline[]; theme: PluginTheme }) {
               key={index}
               style={{
                 fontFamily: "monospace",
-                fontSize: GENUI_CODE_FONT_SIZE,
-                lineHeight: GENUI_CODE_LINE_HEIGHT,
+                fontSize: typography.codeFontSize,
+                lineHeight: typography.codeLineHeight,
                 color: theme.colors.accent,
                 backgroundColor: theme.colors.surface2,
               }}

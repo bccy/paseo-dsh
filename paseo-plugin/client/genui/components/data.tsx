@@ -1,7 +1,8 @@
 import { Icon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { InlineMarkdown } from "../markdown";
 import React, { useContext, useMemo, useState } from "react";
-import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, View } from "react-native";
+import { Text } from "../typography";
 import { calendarLayout, calendarStats, dayLabel, readDays } from "../../../shared/genui/logic/calendarMath";
 import { percentages, funnelStages, formatShare } from "../../../shared/genui/logic/chartMath";
 import { numberLabel } from "../../../shared/genui/logic/plot";

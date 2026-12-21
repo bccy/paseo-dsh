@@ -3,6 +3,7 @@ import { createContext, useCallback, useContext, useState } from "react";
 import type { Action, Value } from "../../shared/genui/core/types";
 import type { Tone } from "../../shared/genui/logic/values";
 import type { QueuedReply } from "./reply-queue";
+import { resolveGenUiTypography, type GenUiTypography } from "./theme";
 import { readStorage, writeStorage } from "./web";
 
 export type ImageUrl =
@@ -36,6 +37,7 @@ export interface UiRuntime {
   agentId: string | null;
   blockKey: string | null;
   theme: PluginTheme;
+  typography?: GenUiTypography;
   compact: boolean;
   platform: "ios" | "android" | "web";
 }
@@ -46,6 +48,11 @@ export function useUiRuntime(): UiRuntime {
   const runtime = useContext(UiRuntimeContext);
   if (runtime === null) throw new Error("useUiRuntime used outside a rendered UI");
   return runtime;
+}
+
+export function useRuntimeTypography(): GenUiTypography {
+  const { theme, typography } = useUiRuntime();
+  return typography ?? resolveGenUiTypography(theme);
 }
 
 /** The free-text note shown under a button group, shared with its Buttons. */

@@ -1,8 +1,9 @@
 // Comments, inline edits and "Other…" boxes. None of them sends anything: each
 // writes one entry into the chat's reply queue, which the next Send carries.
-import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import React, { useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Text, TextInput } from "../typography";
 import { commentText, editText } from "../../../shared/genui/logic/reply";
 import { optionalText, type Props } from "../../../shared/genui/logic/values";
 import { usePersistedState, useUiRuntime } from "../runtime";

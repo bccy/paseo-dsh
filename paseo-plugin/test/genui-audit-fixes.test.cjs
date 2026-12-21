@@ -1971,11 +1971,15 @@ test("P1-3: zh-CN runtime renders localized Chinese controls across interactive 
         CardDepthContext: { _default: 0 },
         InTableContext: { _default: false },
         useUiRuntime: () => zhRuntime,
+        useRuntimeTypography: () => ({ contentFontSize: 15, contentLineHeight: 21, codeFontSize: 12, codeLineHeight: 19, uiScale: 1, contentScale: 1, codeScale: 1 }),
         usePersistedState: (_id, init) => [init, () => {}],
         propsKey: (v) => String(JSON.stringify(v)?.length ?? 0),
         toneColor: () => "#fafafa",
         toneMutedColor: () => "#a1a1aa",
       };
+    }
+    if (id === "../typography") {
+      return { Text: "Text", TextInput: "TextInput", TypographyProvider: "TypographyProvider" };
     }
     if (id === "../node-renderer") {
       return { ErrorLine: ({ message }) => ({ type: "ErrorLine", props: { children: message } }), RenderNodes: () => null };
@@ -2155,6 +2159,9 @@ test("P1-2 dual-instance: ephemeral LiveUi uses mount-private queue, never touch
       return {
         UiRuntimeContext: { Provider: { _isRuntimeProvider: true } },
       };
+    }
+    if (id === "./typography") {
+      return { Text: "Text", TextInput: "TextInput", TypographyProvider: "TypographyProvider" };
     }
     if (id === "./web") {
       return {
@@ -2348,10 +2355,14 @@ test("P1-3 deep semantic check: Acceptance preserves needs/failed/by semantics a
       return {
         NodeKeyContext: { _default: "" },
         useUiRuntime: () => zhRuntime,
+        useRuntimeTypography: () => ({ contentFontSize: 15, contentLineHeight: 21, codeFontSize: 12, codeLineHeight: 19, uiScale: 1, contentScale: 1, codeScale: 1 }),
         usePersistedState: (_id, init) => [init, () => {}],
         propsKey: (v) => String(JSON.stringify(v)?.length ?? 0),
         toneColor: () => "#fafafa",
       };
+    }
+    if (id === "../typography") {
+      return { Text: "Text", TextInput: "TextInput", TypographyProvider: "TypographyProvider" };
     }
     if (id === "../node-renderer") {
       return { ErrorLine: ({ message }) => ({ type: "ErrorLine", props: { children: message } }) };
@@ -2775,11 +2786,15 @@ test("zh-CN gallery completeness: CalendarHeatmap, Entity, ImageSearch, Json, Bo
         CardDepthContext: { _default: 0 },
         InTableContext: { _default: false },
         useUiRuntime: () => zhRuntime,
+        useRuntimeTypography: () => ({ contentFontSize: 15, contentLineHeight: 21, codeFontSize: 12, codeLineHeight: 19, uiScale: 1, contentScale: 1, codeScale: 1 }),
         usePersistedState: (_id, init) => [init, () => {}],
         propsKey: (v) => String(JSON.stringify(v)?.length ?? 0),
         toneColor: () => "#fafafa",
         toneMutedColor: () => "#a1a1aa",
       };
+    }
+    if (id === "../typography") {
+      return { Text: "Text", TextInput: "TextInput", TypographyProvider: "TypographyProvider" };
     }
     if (id === "../loaders") {
       return {
@@ -3067,10 +3082,14 @@ test("P1-01/02/03/04 & P2-01/11: Logs/Decision/Transcript survive invalid->valid
     if (id === "../runtime") {
       return {
         useUiRuntime: () => runtimeState,
+        useRuntimeTypography: () => ({ contentFontSize: 15, contentLineHeight: 21, codeFontSize: 12, codeLineHeight: 19, uiScale: 1, contentScale: 1, codeScale: 1 }),
         propsKey: (v) => JSON.stringify(v ?? null),
         toneColor: () => "#fff",
         usePersistedState: (_id, init) => runner.ReactMock.useState(init),
       };
+    }
+    if (id === "../typography") {
+      return { Text: "Text", TextInput: "TextInput", TypographyProvider: "TypographyProvider" };
     }
     if (id === "../loaders") return { useProjectRpc: () => ({}) };
     if (id === "../node-renderer") {

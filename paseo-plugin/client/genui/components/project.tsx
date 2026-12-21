@@ -1,7 +1,8 @@
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { ExternalLink } from "@getpaseo/plugin/client/ui";
 import React, { useEffect, useMemo, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Text } from "../typography";
 import { acceptanceVerdict, checkLabel, readAcceptance, verdictLine, type Check } from "../../../shared/genui/core/acceptance";
 import { readCompare } from "../../../shared/genui/core/compare";
 import type { EnvironmentKind } from "../../../shared/genui/core/environments";

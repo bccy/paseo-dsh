@@ -1,10 +1,11 @@
 import React, { Component, useContext, type ComponentClass, type ComponentType, type ReactNode } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { StyleSheet, View } from "react-native";
 import type { ComponentName } from "../../shared/genui/core/catalog";
 import { defineClass } from "../../shared/genui/core/define-class";
 import type { UiNode } from "../../shared/genui/core/types";
 import { text, type Props } from "../../shared/genui/logic/values";
 import { NodeKeyContext, useUiRuntime } from "./runtime";
+import { Text } from "./typography";
 
 export interface GroupedButton {
   readonly key: string;

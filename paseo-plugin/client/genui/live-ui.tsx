@@ -2,7 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl, useAgent, usePaseo, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import React, { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Animated, Easing, PixelRatio, Platform, Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from "react-native";
+import { Animated, Easing, PixelRatio, Platform, Pressable, StyleSheet, View, type LayoutChangeEvent } from "react-native";
 import { useAppActive } from "../app-active";
 import {
   quantizeNativeScrollHeight,
@@ -41,10 +41,9 @@ import {
   type QueuedReply,
 } from "./reply-queue";
 import { UiRuntimeContext, type UiRuntime } from "./runtime";
+import { Text, TypographyProvider } from "./typography";
 import {
   GENUI_CARD_RADIUS,
-  GENUI_CODE_FONT_SIZE,
-  GENUI_CODE_LINE_HEIGHT,
   GENUI_FADE_IN_DURATION_MS,
   GENUI_INNER_RADIUS,
   GENUI_STATUS_ROW_HEIGHT,
@@ -56,6 +55,7 @@ import {
   genUiCardSurfaceColor,
   hasRenderableGenUiContent,
   latchGenUiFadeInWrapper,
+  resolveGenUiTypography,
   shouldAnimateGenUiFadeIn,
   shouldAnimateGenUiReveal,
   shouldCompileGenUiBlock,
@@ -608,6 +608,7 @@ export function LiveUi({
     [answer, ephemeral, storeAnswer, queueAgent, queuePrefix, send, setQueued, setValue, toast, isZh],
   );
 
+  const typography = useMemo(() => resolveGenUiTypography(theme), [theme]);
   const runtime = useMemo<UiRuntime>(
     () => ({
       setValue,
@@ -627,6 +628,7 @@ export function LiveUi({
       agentId,
       blockKey,
       theme,
+      typography,
       compact,
       platform,
       async run(actions) {
@@ -655,6 +657,7 @@ export function LiveUi({
       agentId,
       blockKey,
       theme,
+      typography,
       compact,
       platform,
       runAction,
@@ -673,22 +676,24 @@ export function LiveUi({
   const files = useMemo(() => collectLoads(program), [program]);
 
   return (
-    <UiRuntimeContext.Provider value={runtime}>
-      <View style={{ ...genUiBlockWrapperStyle(), minWidth: 0, maxWidth: "100%" }}>
-        <View style={{ gap: compact ? 6 : 10, minWidth: 0 }}>
-          <RenderNodes nodes={roots} isolate />
+    <TypographyProvider value={typography}>
+      <UiRuntimeContext.Provider value={runtime}>
+        <View style={{ ...genUiBlockWrapperStyle(), minWidth: 0, maxWidth: "100%" }}>
+          <View style={{ gap: compact ? 6 : 10, minWidth: 0 }}>
+            <RenderNodes nodes={roots} isolate />
+          </View>
+          {showFooter ? (
+            <SourceFooter
+              source={source}
+              diagnostics={allDiagnostics}
+              fileCount={files.length}
+              theme={theme}
+              label={footerLabel}
+            />
+          ) : null}
         </View>
-        {showFooter ? (
-          <SourceFooter
-            source={source}
-            diagnostics={allDiagnostics}
-            fileCount={files.length}
-            theme={theme}
-            label={footerLabel}
-          />
-        ) : null}
-      </View>
-    </UiRuntimeContext.Provider>
+      </UiRuntimeContext.Provider>
+    </TypographyProvider>
   );
 }
 
@@ -775,8 +780,8 @@ function SourceFooter({
             style={{
               color: theme.colors.foreground,
               fontFamily: "monospace",
-              fontSize: GENUI_CODE_FONT_SIZE,
-              lineHeight: GENUI_CODE_LINE_HEIGHT,
+              fontSize: 12,
+              lineHeight: 19,
             }}
           >
             {source}
@@ -819,6 +824,7 @@ export function AppBlockView({
 }) {
   const locale = useCurrentLocale();
   const isZh = locale === "zh-CN";
+  const typography = useMemo(() => resolveGenUiTypography(theme), [theme]);
   const containerRef = useRef<View | null>(null);
   const wasIncompleteRef = useRef(!complete);
   if (!complete) wasIncompleteRef.current = true;
@@ -843,34 +849,36 @@ export function AppBlockView({
       return <GenUiBuildingRow language="app" theme={theme} />;
     }
     return (
-      <View style={genUiBlockWrapperStyle()}>
-        <View
-          style={{
-            borderRadius: GENUI_CARD_RADIUS,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: theme.colors.border,
-            backgroundColor: genUiCardSurfaceColor(theme.colors, 0),
-            padding: 10,
-            gap: 6,
-          }}
-        >
-          <Text style={{ color: theme.colors.statusWarning, fontSize: 12.5, fontWeight: "600" }}>
-            {isZh ? "HTML 应用代码块未闭合，无法运行" : "Incomplete HTML app block (unclosed fence)"}
-          </Text>
-          <Text
-            selectable
+      <TypographyProvider value={typography}>
+        <View style={genUiBlockWrapperStyle()}>
+          <View
             style={{
-              color: theme.colors.foregroundMuted,
-              fontFamily: "monospace",
-              fontSize: GENUI_CODE_FONT_SIZE,
-              lineHeight: GENUI_CODE_LINE_HEIGHT,
+              borderRadius: GENUI_CARD_RADIUS,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: theme.colors.border,
+              backgroundColor: genUiCardSurfaceColor(theme.colors, 0),
+              padding: 10,
+              gap: 6,
             }}
           >
-            {html}
-          </Text>
+            <Text style={{ color: theme.colors.statusWarning, fontSize: 12.5, fontWeight: "600" }}>
+              {isZh ? "HTML 应用代码块未闭合，无法运行" : "Incomplete HTML app block (unclosed fence)"}
+            </Text>
+            <Text
+              selectable
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontFamily: "monospace",
+                fontSize: 12,
+                lineHeight: 19,
+              }}
+            >
+              {html}
+            </Text>
+          </View>
+          <SourceFooter source={html} diagnostics={[]} fileCount={0} theme={theme} />
         </View>
-        <SourceFooter source={html} diagnostics={[]} fileCount={0} theme={theme} />
-      </View>
+      </TypographyProvider>
     );
   }
 
@@ -881,37 +889,39 @@ export function AppBlockView({
   });
 
   return (
-    <GenUiSmoothReveal live={animateReveal} complete={complete}>
-      <View style={genUiBlockWrapperStyle()}>
-        <View
-          style={{
-            borderRadius: GENUI_CARD_RADIUS,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: theme.colors.border,
-            backgroundColor: genUiCardSurfaceColor(theme.colors, 0),
-            padding: 10,
-            gap: 6,
-          }}
-        >
-          {webSupported ? (
-            <View ref={containerRef} style={{ width: "100%", minHeight: height }} />
-          ) : (
-            <View style={{ gap: 4 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
-                {appTitle(html)}
-              </Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                {isZh ? "请在桌面端或网页端打开运行此交互式应用。" : "Open on desktop to run this app."}
-              </Text>
-            </View>
-          )}
-          {error ? (
-            <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{error}</Text>
-          ) : null}
+    <TypographyProvider value={typography}>
+      <GenUiSmoothReveal live={animateReveal} complete={complete}>
+        <View style={genUiBlockWrapperStyle()}>
+          <View
+            style={{
+              borderRadius: GENUI_CARD_RADIUS,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: theme.colors.border,
+              backgroundColor: genUiCardSurfaceColor(theme.colors, 0),
+              padding: 10,
+              gap: 6,
+            }}
+          >
+            {webSupported ? (
+              <View ref={containerRef} style={{ width: "100%", minHeight: height }} />
+            ) : (
+              <View style={{ gap: 4 }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
+                  {appTitle(html)}
+                </Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  {isZh ? "请在桌面端或网页端打开运行此交互式应用。" : "Open on desktop to run this app."}
+                </Text>
+              </View>
+            )}
+            {error ? (
+              <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{error}</Text>
+            ) : null}
+          </View>
+          <SourceFooter source={html} diagnostics={[]} fileCount={0} theme={theme} />
         </View>
-        <SourceFooter source={html} diagnostics={[]} fileCount={0} theme={theme} />
-      </View>
-    </GenUiSmoothReveal>
+      </GenUiSmoothReveal>
+    </TypographyProvider>
   );
 }
 
@@ -1095,8 +1105,8 @@ export function SpecBlockView({
               style={{
                 color: theme.colors.foregroundMuted,
                 fontFamily: "monospace",
-                fontSize: GENUI_CODE_FONT_SIZE,
-                lineHeight: GENUI_CODE_LINE_HEIGHT,
+                fontSize: 12,
+                lineHeight: 19,
               }}
             >
               {d.line}:{d.column} {d.severity}: {d.message}

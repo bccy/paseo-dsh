@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const {
+  DEFAULT_GENUI_TYPOGRAPHY,
   GENUI_BADGE_DOT_SIZE,
   GENUI_BADGE_RADIUS,
   GENUI_BLOCK_MARGIN_VERTICAL,
@@ -12,6 +13,7 @@ const {
   GENUI_CARD_RADIUS,
   GENUI_CODE_FONT_SIZE,
   GENUI_CODE_LINE_HEIGHT,
+  GENUI_DEFAULT_UI_FONT_SIZE,
   GENUI_FADE_IN_DURATION_MS,
   GENUI_INNER_RADIUS,
   GENUI_STATUS_FONT_SIZE,
@@ -27,17 +29,19 @@ const {
   genUiBuildStatusTextStyle,
   genUiCardContainerStyle,
   genUiCardSurfaceColor,
-  genUiCompactRowItemFlexBasis,
   genUiMarkdownBodyStyle,
   genUiMarkdownCodeStyle,
   hasRenderableGenUiContent,
   latchGenUiFadeInWrapper,
+  resolveGenUiTypography,
+  resolveGridColumns,
+  resolveKeyValueRowStacked,
+  resolveRowItemLayout,
+  scaleGenUiFontSize,
+  scaleGenUiLineHeight,
   shouldAnimateGenUiFadeIn,
   shouldAnimateGenUiReveal,
-  shouldCompactRowStayHorizontal,
   shouldCompileGenUiBlock,
-  shouldStackKeyValuePair,
-  shouldStackKeyValueTextRows,
   shouldStreamCompileGenUi,
   shouldTableDefaultToCards,
 } = require("../client/genui/theme.ts");
@@ -69,9 +73,10 @@ const LIGHT_ZAYNE_THEME = {
   statusDanger: "#c62828",
 };
 
-test("GenUI typography and noise-reduced card tokens align with dsh-assistant-stream", () => {
+test("GenUI host-driven typography and container-width adaptive layout tokens", () => {
   assert.equal(GENUI_BODY_FONT_SIZE, 15);
   assert.equal(GENUI_BODY_LINE_HEIGHT, 21);
+  assert.equal(GENUI_DEFAULT_UI_FONT_SIZE, 14);
   assert.equal(GENUI_CODE_FONT_SIZE, 12);
   assert.equal(GENUI_CODE_LINE_HEIGHT, 19);
   assert.equal(GENUI_CARD_RADIUS, 10);
@@ -80,9 +85,31 @@ test("GenUI typography and noise-reduced card tokens align with dsh-assistant-st
   assert.equal(GENUI_FADE_IN_DURATION_MS, 280);
   assert.equal(GENUI_STREAM_COMPILE_THROTTLE_MS, 200);
 
+  // Default host fontSize (15/14/12) resolves to scale=1 without double-scaling
+  assert.deepEqual(resolveGenUiTypography(null), DEFAULT_GENUI_TYPOGRAPHY);
+  assert.deepEqual(
+    resolveGenUiTypography({ fontSize: { base: 14, content: 15, code: 12 } }),
+    DEFAULT_GENUI_TYPOGRAPHY,
+  );
+
+  // Host Settings > Appearance > Interface / Content / Code size scales dynamically
+  const enlarged = resolveGenUiTypography({ fontSize: { base: 18, content: 20, code: 16 } });
+  assert.equal(enlarged.contentFontSize, 20);
+  assert.equal(enlarged.contentLineHeight, 28);
+  assert.equal(enlarged.codeFontSize, 16);
+  assert.equal(enlarged.codeLineHeight, 25);
+  assert.ok(Math.abs(enlarged.uiScale - 18 / 14) < 1e-6);
+  assert.ok(Math.abs(enlarged.contentScale - 20 / 15) < 1e-6);
+  assert.ok(Math.abs(enlarged.codeScale - 16 / 12) < 1e-6);
+  assert.equal(scaleGenUiFontSize(12, enlarged.uiScale), 15.5);
+  assert.equal(scaleGenUiLineHeight(18, enlarged.uiScale, 15.5), 23);
+
   for (const colors of [DARK_THEME, LIGHT_ZAYNE_THEME]) {
     const body = genUiMarkdownBodyStyle(colors);
     assert.deepEqual(body, { color: colors.foreground, fontSize: 15, lineHeight: 21 });
+
+    const scaledBody = genUiMarkdownBodyStyle(colors, undefined, { fontSize: { content: 20 } });
+    assert.deepEqual(scaledBody, { color: colors.foreground, fontSize: 20, lineHeight: 28 });
 
     const code = genUiMarkdownCodeStyle(colors);
     assert.deepEqual(code, {
@@ -90,6 +117,14 @@ test("GenUI typography and noise-reduced card tokens align with dsh-assistant-st
       fontFamily: "monospace",
       fontSize: 12,
       lineHeight: 19,
+    });
+
+    const scaledCode = genUiMarkdownCodeStyle(colors, { fontSize: { code: 16 } });
+    assert.deepEqual(scaledCode, {
+      color: colors.foreground,
+      fontFamily: "monospace",
+      fontSize: 16,
+      lineHeight: 25,
     });
 
     const outer = genUiCardContainerStyle(colors, { depth: 0, compact: false, hairline: 0.5 });
@@ -110,34 +145,99 @@ test("GenUI typography and noise-reduced card tokens align with dsh-assistant-st
 
   assert.deepEqual(genUiBlockWrapperStyle(), { gap: 6, marginVertical: 6 });
 
-  // Compact mobile Row heuristic keeps Metric/Badge/Choice tiles side-by-side while stacking wide blocks.
-  assert.equal(shouldCompactRowStayHorizontal(["Metric", "Metric", "Metric"]), true);
-  assert.equal(shouldCompactRowStayHorizontal(["Choice", "Slider"]), true);
-  assert.equal(shouldCompactRowStayHorizontal(["Metric"]), false);
-  assert.equal(shouldCompactRowStayHorizontal(["Table", "Chart"]), false);
-  assert.equal(shouldCompactRowStayHorizontal(["Card", "Card"]), false);
-  assert.equal(genUiCompactRowItemFlexBasis(2), "47%");
-  assert.equal(genUiCompactRowItemFlexBasis(3), "30%");
-  assert.equal(genUiCompactRowItemFlexBasis(4), "47%");
+  // Row adapts smoothly by measured container width + live uiScale (no fixed compact percentages)
+  const metricTile = resolveRowItemLayout({
+    containerWidth: 360,
+    childType: "Metric",
+    childCount: 3,
+    compact: true,
+    uiScale: 1,
+  });
+  assert.equal(metricTile.minWidth, 112);
+  assert.equal(metricTile.flexBasis, 112);
+  const metricLargeFont = resolveRowItemLayout({
+    containerWidth: 360,
+    childType: "Metric",
+    childCount: 3,
+    compact: true,
+    uiScale: 1.35,
+  });
+  assert.ok(metricLargeFont.minWidth > metricTile.minWidth, "tile minWidth grows with host font scale");
+  const wideBlockPhone = resolveRowItemLayout({
+    containerWidth: 340,
+    childType: "Card",
+    childCount: 2,
+    compact: true,
+    uiScale: 1,
+  });
+  assert.equal(wideBlockPhone.minWidth, 240);
+  const narrowClamp = resolveRowItemLayout({
+    containerWidth: 200,
+    childType: "Card",
+    childCount: 2,
+    compact: true,
+    uiScale: 1,
+  });
+  assert.equal(narrowClamp.minWidth, 200, "minWidth never overflows measured containerWidth");
 
-  // Compact KeyValue stacks long text entries vertically for clean left-alignment while keeping short pairs side-by-side.
-  assert.equal(shouldStackKeyValuePair(false, "行内 Markdown (#50)", "支持 **加粗**、`行内代码` 与链接"), false);
-  assert.equal(shouldStackKeyValuePair(true, "行内 Markdown (#50)", "支持 **加粗**、`行内代码` 与链接"), true);
-  assert.equal(shouldStackKeyValuePair(true, "版本", "0.21.5"), false);
-  assert.equal(shouldStackKeyValuePair(true, "状态", null), false);
+  // Grid flows by real container width rather than hard-locking compact to 1 column
+  assert.equal(resolveGridColumns(320, 2, true, 1), 1);
+  assert.equal(resolveGridColumns(400, 2, true, 1), 2);
+  assert.equal(resolveGridColumns(400, 2, true, 1.35), 1);
+  assert.equal(resolveGridColumns(760, 4, false, 1), 4);
+  assert.equal(resolveGridColumns(0, 3, true, 1), 1);
+  assert.equal(resolveGridColumns(0, 3, false, 1), 3);
+
+  // KeyValue stacks per row from actual pixel width and scaled font size (no 22/32 char hard limits)
   assert.equal(
-    shouldStackKeyValueTextRows(true, [
-      { key: "版本", valueText: "0.21.5" },
-      { key: "状态", valueText: null },
-    ]),
+    resolveKeyValueRowStacked({
+      containerWidth: 320,
+      compact: true,
+      key: "版本",
+      valueText: "0.22.2",
+      fontSize: 12.5,
+    }),
     false,
   );
   assert.equal(
-    shouldStackKeyValueTextRows(true, [
-      { key: "当前基线", valueText: "main @ dcb27bc · 33/33 单测" },
-      { key: "版本", valueText: "0.21.5" },
-    ]),
+    resolveKeyValueRowStacked({
+      containerWidth: 320,
+      compact: true,
+      key: "行内 Markdown",
+      valueText: "支持 **加粗**、`行内代码` 与超长自适应说明文本",
+      fontSize: 12.5,
+    }),
     true,
+  );
+  assert.equal(
+    resolveKeyValueRowStacked({
+      containerWidth: 680,
+      compact: false,
+      key: "行内 Markdown",
+      valueText: "支持 **加粗**、`行内代码` 与链接",
+      fontSize: 12.5,
+    }),
+    false,
+  );
+  assert.equal(
+    resolveKeyValueRowStacked({
+      containerWidth: 280,
+      compact: false,
+      key: "长路径配置项",
+      valueText: "/home/yywl/apps/paseo-dsh/paseo-plugin/client/genui/theme.ts",
+      fontSize: 12.5,
+    }),
+    true,
+  );
+  assert.equal(
+    resolveKeyValueRowStacked({
+      containerWidth: 320,
+      compact: true,
+      key: "状态",
+      valueText: null,
+      fontSize: 12.5,
+    }),
+    false,
   );
 
   // Compact wide tables default to "table" view and expose an inline 表格 | 卡片 toggle; badges use borderless soft tint.
@@ -360,6 +460,7 @@ function loadGenUiFadeInWithStubs(rnStub) {
       request === "./render" ||
       request === "./reply-queue" ||
       request === "./runtime" ||
+      request === "./typography" ||
       request === "./web"
     ) {
       return new Proxy({}, { get: () => () => null });
@@ -600,6 +701,7 @@ test("GenUiSmoothReveal unfolds live cards monotonically at <=60Hz, releases hei
         request === "./render" ||
         request === "./reply-queue" ||
         request === "./runtime" ||
+        request === "./typography" ||
         request === "./web"
       ) {
         return new Proxy({}, { get: () => () => null });

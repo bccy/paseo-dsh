@@ -3,9 +3,11 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { PluginButtonContentProps, PluginButtonRegistration } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import React from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import React, { useMemo } from "react";
+import { Pressable, StyleSheet, View } from "react-native";
 import { composeReply } from "../../shared/genui/logic/reply";
+import { resolveGenUiTypography } from "./theme";
+import { Text, TypographyProvider } from "./typography";
 import {
   clearQueue,
   knownQueueAgents,
@@ -87,71 +89,74 @@ function QueuePopover({
   const queue = useReplyQueue(agentId);
   const sending = useQueueSending(agentId);
   const toast = useToast();
+  const typography = useMemo(() => resolveGenUiTypography(theme), [theme]);
   if (agentId === null) return null;
 
   return (
-    <View style={{ gap: 8, padding: 12, maxWidth: 420 }}>
-      <ScrollView style={{ maxHeight: 240 }} contentContainerStyle={{ gap: 8 }}>
-        {queue.map((item) => (
-          <View key={item.id} style={{ flexDirection: "row", gap: 8, alignItems: "flex-start" }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1 }}>{item.text}</Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Remove"
-              hitSlop={10}
-              onPress={() => setQueued(agentId, item.id, null)}
-            >
-              <Icon name="Trash2" size={13} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          </View>
-        ))}
-      </ScrollView>
-      <View style={{ flexDirection: "row", gap: 8, paddingTop: 4 }}>
-        <Pressable
-          accessibilityRole="button"
-          disabled={sending}
-          onPress={() => {
-            void runExclusiveQueueSend(agentId, async () => {
-              const snapshot = queueOf(agentId);
-              const text = composeReply(snapshot.map((item) => item.text), null);
-              if (text === "") return;
-              await send(text);
-              removeQueuedSnapshot(agentId, snapshot);
+    <TypographyProvider value={typography}>
+      <View style={{ gap: 8, padding: 12, maxWidth: 420 }}>
+        <ScrollView style={{ maxHeight: 240 }} contentContainerStyle={{ gap: 8 }}>
+          {queue.map((item) => (
+            <View key={item.id} style={{ flexDirection: "row", gap: 8, alignItems: "flex-start" }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12.5, flex: 1 }}>{item.text}</Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Remove"
+                hitSlop={10}
+                onPress={() => setQueued(agentId, item.id, null)}
+              >
+                <Icon name="Trash2" size={13} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            </View>
+          ))}
+        </ScrollView>
+        <View style={{ flexDirection: "row", gap: 8, paddingTop: 4 }}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={sending}
+            onPress={() => {
+              void runExclusiveQueueSend(agentId, async () => {
+                const snapshot = queueOf(agentId);
+                const text = composeReply(snapshot.map((item) => item.text), null);
+                if (text === "") return;
+                await send(text);
+                removeQueuedSnapshot(agentId, snapshot);
+                close();
+              }).catch((cause: unknown) => {
+                toast.error(cause instanceof Error ? cause.message : String(cause));
+              });
+            }}
+            style={{
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: theme.colors.accent,
+              opacity: sending ? 0.55 : 1,
+            }}
+          >
+            <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
+              {sending ? "Sending…" : "Send now"}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => {
+              clearQueue(agentId);
               close();
-            }).catch((cause: unknown) => {
-              toast.error(cause instanceof Error ? cause.message : String(cause));
-            });
-          }}
-          style={{
-            paddingHorizontal: 12,
-            paddingVertical: 6,
-            borderRadius: 8,
-            backgroundColor: theme.colors.accent,
-            opacity: sending ? 0.55 : 1,
-          }}
-        >
-          <Text style={{ color: theme.colors.accentForeground, fontSize: 12.5, fontWeight: "600" }}>
-            {sending ? "Sending…" : "Send now"}
-          </Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => {
-            clearQueue(agentId);
-            close();
-          }}
-          style={{
-            paddingHorizontal: 12,
-            paddingVertical: 6,
-            borderRadius: 8,
-            backgroundColor: theme.colors.surface2,
-            borderWidth: StyleSheet.hairlineWidth,
-            borderColor: theme.colors.border,
-          }}
-        >
-          <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>Clear</Text>
-        </Pressable>
+            }}
+            style={{
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface2,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: theme.colors.border,
+            }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>Clear</Text>
+          </Pressable>
+        </View>
       </View>
-    </View>
+    </TypographyProvider>
   );
 }

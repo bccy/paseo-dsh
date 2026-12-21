@@ -1,16 +1,17 @@
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import React, { useContext, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
 import { finiteNumber, list, nodes, optionalText, text, type Props } from "../../../shared/genui/logic/values";
 import { isButtonLike, RenderNode, RenderNodes } from "../node-renderer";
-import { CardDepthContext, propsKey, usePersistedState, useUiRuntime } from "../runtime";
+import { CardDepthContext, propsKey, usePersistedState, useRuntimeTypography, useUiRuntime } from "../runtime";
 import {
   GENUI_BODY_FONT_SIZE,
   GENUI_BODY_LINE_HEIGHT,
   genUiCardContainerStyle,
-  genUiCompactRowItemFlexBasis,
-  shouldCompactRowStayHorizontal,
+  resolveGridColumns,
+  resolveRowItemLayout,
 } from "../theme";
+import { Text } from "../typography";
 
 export function Card({ props }: { props: Props }) {
   const { theme, compact } = useUiRuntime();
@@ -49,17 +50,22 @@ export function Card({ props }: { props: Props }) {
 
 export function Row({ props }: { props: Props }) {
   const { compact } = useUiRuntime();
+  const typography = useRuntimeTypography();
+  const [containerWidth, setContainerWidth] = useState(0);
   const children = nodes(props.children);
   // Equal columns suit content; a row of buttons reads as one group instead.
   if (children.length > 0 && children.every(isButtonLike)) return <RenderNodes nodes={children} />;
-  const horizontalCompact =
-    compact && shouldCompactRowStayHorizontal(children.map((child) => child.type));
-  const flexBasis = horizontalCompact ? genUiCompactRowItemFlexBasis(children.length) : undefined;
 
   return (
     <View
+      onLayout={(e) => {
+        const w = e.nativeEvent?.layout?.width;
+        if (typeof w === "number" && Number.isFinite(w) && w > 0 && Math.abs(w - containerWidth) >= 2) {
+          setContainerWidth(w);
+        }
+      }}
       style={{
-        flexDirection: compact && !horizontalCompact ? "column" : "row",
+        flexDirection: "row",
         flexWrap: "wrap",
         gap: compact ? 6 : 12,
         alignItems: "stretch",
@@ -70,13 +76,13 @@ export function Row({ props }: { props: Props }) {
       {children.map((child, idx) => (
         <View
           key={`${child.key}:${idx}`}
-          style={
-            horizontalCompact
-              ? { flexGrow: 1, flexShrink: 1, flexBasis, minWidth: 92, maxWidth: "100%" }
-              : compact
-                ? { width: "100%", minWidth: 0 }
-                : { flex: 1, minWidth: 160, maxWidth: "100%" }
-          }
+          style={resolveRowItemLayout({
+            containerWidth,
+            childType: child.type,
+            childCount: children.length,
+            compact,
+            uiScale: typography.uiScale,
+          })}
         >
           <RenderNode node={child} instanceKey={`${child.key}:${idx}`} />
         </View>
@@ -97,17 +103,28 @@ export function Stack({ props }: { props: Props }) {
 
 export function Grid({ props }: { props: Props }) {
   const { compact } = useUiRuntime();
+  const typography = useRuntimeTypography();
+  const [containerWidth, setContainerWidth] = useState(0);
   const children = nodes(props.children);
   const requestedCols = finiteNumber(props.columns);
-  const cols = compact ? 1 : Math.max(1, Math.min(4, requestedCols ? Math.round(requestedCols) : 2));
+  const gap = compact ? 8 : 10;
+  const cols = resolveGridColumns(containerWidth, requestedCols, compact, typography.uiScale, gap);
   const rows: typeof children[] = [];
   for (let i = 0; i < children.length; i += cols) {
     rows.push(children.slice(i, i + cols));
   }
   return (
-    <View style={{ gap: compact ? 8 : 10, minWidth: 0, maxWidth: "100%" }}>
+    <View
+      onLayout={(e) => {
+        const w = e.nativeEvent?.layout?.width;
+        if (typeof w === "number" && Number.isFinite(w) && w > 0 && Math.abs(w - containerWidth) >= 2) {
+          setContainerWidth(w);
+        }
+      }}
+      style={{ gap, minWidth: 0, maxWidth: "100%" }}
+    >
       {rows.map((row, rIdx) => (
-        <View key={rIdx} style={{ flexDirection: compact ? "column" : "row", gap: compact ? 8 : 10, minWidth: 0 }}>
+        <View key={rIdx} style={{ flexDirection: cols === 1 ? "column" : "row", gap, minWidth: 0 }}>
           {row.map((child, cIdx) => {
             const idx = rIdx * cols + cIdx;
             return (

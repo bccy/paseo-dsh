@@ -20,13 +20,113 @@ import {
 import type { GenUiLanguage, GenUiMessagePhase } from "../../shared/genui/segment";
 import type { Tone } from "../../shared/genui/logic/values";
 
-/** Prose baseline aligned 1:1 with `dsh-assistant-stream` (`15px / 21px`). */
+/** Default prose baseline aligned with Paseo host `FONT_SIZE.content` (`15px / 21px`). */
 export const GENUI_BODY_FONT_SIZE = 15;
 export const GENUI_BODY_LINE_HEIGHT = 21;
 
-/** Monospace code baseline aligned 1:1 with `dsh-assistant-stream` (`12px / 19px`). */
+/** Default UI baseline aligned with Paseo host `FONT_SIZE.base` (`14px`). */
+export const GENUI_DEFAULT_UI_FONT_SIZE = 14;
+
+/** Default monospace code baseline aligned with Paseo host `FONT_SIZE.code` (`12px / 19px`). */
 export const GENUI_CODE_FONT_SIZE = 12;
 export const GENUI_CODE_LINE_HEIGHT = 19;
+
+const CONTENT_FONT_MIN = 10;
+const CONTENT_FONT_MAX = 28;
+const UI_FONT_MIN = 10;
+const UI_FONT_MAX = 26;
+const CODE_FONT_MIN = 9;
+const CODE_FONT_MAX = 24;
+const MIN_SCALED_FONT_SIZE = 8;
+
+export interface HostFontSizeTokens {
+  readonly sm?: number;
+  readonly base?: number;
+  readonly lg?: number;
+  readonly xl?: number;
+  readonly content?: number;
+  readonly code?: number;
+}
+
+export interface GenUiTypography {
+  readonly contentFontSize: number;
+  readonly contentLineHeight: number;
+  readonly codeFontSize: number;
+  readonly codeLineHeight: number;
+  readonly uiScale: number;
+  readonly contentScale: number;
+  readonly codeScale: number;
+}
+
+export const DEFAULT_GENUI_TYPOGRAPHY: GenUiTypography = {
+  contentFontSize: GENUI_BODY_FONT_SIZE,
+  contentLineHeight: GENUI_BODY_LINE_HEIGHT,
+  codeFontSize: GENUI_CODE_FONT_SIZE,
+  codeLineHeight: GENUI_CODE_LINE_HEIGHT,
+  uiScale: 1,
+  contentScale: 1,
+  codeScale: 1,
+};
+
+function clampFiniteFontSize(value: unknown, min: number, max: number): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Resolves live typography metrics from Paseo's public `PluginTheme.fontSize`
+ * (`Settings > Appearance > Interface / Content / Code size`), defaulting to
+ * Paseo's standard 15/14/12 baseline when an older host omits `fontSize`.
+ */
+export function resolveGenUiTypography(
+  theme?: { readonly fontSize?: HostFontSizeTokens | null } | null,
+): GenUiTypography {
+  const sizes = theme?.fontSize;
+  if (!sizes) return DEFAULT_GENUI_TYPOGRAPHY;
+
+  const contentFontSize =
+    clampFiniteFontSize(sizes.content, CONTENT_FONT_MIN, CONTENT_FONT_MAX) ?? GENUI_BODY_FONT_SIZE;
+  const contentScale = contentFontSize / GENUI_BODY_FONT_SIZE;
+  const contentLineHeight =
+    contentFontSize === GENUI_BODY_FONT_SIZE
+      ? GENUI_BODY_LINE_HEIGHT
+      : Math.round(contentFontSize * (GENUI_BODY_LINE_HEIGHT / GENUI_BODY_FONT_SIZE));
+
+  const codeFontSize =
+    clampFiniteFontSize(sizes.code, CODE_FONT_MIN, CODE_FONT_MAX) ?? GENUI_CODE_FONT_SIZE;
+  const codeScale = codeFontSize / GENUI_CODE_FONT_SIZE;
+  const codeLineHeight =
+    codeFontSize === GENUI_CODE_FONT_SIZE
+      ? GENUI_CODE_LINE_HEIGHT
+      : Math.round(codeFontSize * (GENUI_CODE_LINE_HEIGHT / GENUI_CODE_FONT_SIZE));
+
+  const uiBase = clampFiniteFontSize(sizes.base, UI_FONT_MIN, UI_FONT_MAX);
+  const uiScale = uiBase !== null ? uiBase / GENUI_DEFAULT_UI_FONT_SIZE : contentScale;
+
+  return {
+    contentFontSize,
+    contentLineHeight,
+    codeFontSize,
+    codeLineHeight,
+    uiScale,
+    contentScale,
+    codeScale,
+  };
+}
+
+/** Quantizes scaled font sizes to 0.5pt increments with an 8pt readability floor. */
+export function scaleGenUiFontSize(size: number, scale: number): number {
+  if (!Number.isFinite(size) || size <= 0) return size;
+  if (!Number.isFinite(scale) || scale <= 0 || scale === 1) return size;
+  return Math.max(MIN_SCALED_FONT_SIZE, Math.round(size * scale * 2) / 2);
+}
+
+/** Scales line height proportionally while preserving a >= 1.2x leading floor. */
+export function scaleGenUiLineHeight(lineHeight: number, scale: number, scaledFontSize: number): number {
+  if (!Number.isFinite(lineHeight) || lineHeight <= 0) return lineHeight;
+  if (!Number.isFinite(scale) || scale <= 0 || scale === 1) return lineHeight;
+  return Math.max(Math.ceil(scaledFontSize * 1.2), Math.round(lineHeight * scale));
+}
 
 /** Noise-reduced card radii: 10px outer frame, 8px nested surfaces, 6px badges. */
 export const GENUI_CARD_RADIUS = 10;
@@ -50,8 +150,8 @@ export const GENUI_FADE_IN_DURATION_MS = 280;
  */
 export const GENUI_STREAM_COMPILE_THROTTLE_MS = 200;
 
-/** Compact tile/control components that stay in a wrapping horizontal row on mobile. */
-const COMPACT_ROW_HORIZONTAL_TYPES = new Set([
+/** Intrinsic small tile/control types that fit comfortably in narrower wrapping flex tracks. */
+const COMPACT_TILE_TYPES = new Set([
   "Metric",
   "Badge",
   "Icon",
@@ -70,57 +170,9 @@ const COMPACT_ROW_HORIZONTAL_TYPES = new Set([
   "File",
 ]);
 
-/** Wide block components that should stack vertically on narrow mobile viewports. */
-const COMPACT_ROW_WIDE_TYPES = new Set([
-  "Table",
-  "Chart",
-  "Form",
-  "Code",
-  "Snippet",
-  "Diff",
-  "Logs",
-  "StackTrace",
-  "Diagram",
-  "Map",
-  "Waterfall",
-  "Timeline",
-  "Board",
-  "Roadmap",
-  "Plan",
-  "Decision",
-  "Findings",
-  "Coverage",
-  "Dependencies",
-  "Pipeline",
-  "Benchmark",
-  "Treemap",
-  "EditableTable",
-  "Calendar",
-  "CalendarHeatmap",
-  "Carousel",
-  "Card",
-  "Details",
-  "Tabs",
-  "Draft",
-  "List",
-  "KeyValue",
-  "Steps",
-  "Sources",
-  "Walkthrough",
-  "Quiz",
-  "Flashcards",
-  "Changes",
-  "Commits",
-  "PullRequest",
-  "Threads",
-  "Tests",
-  "Json",
-  "Environments",
-  "Acceptance",
-  "Compare",
-  "Transcript",
-  "Provenance",
-]);
+const ROW_TILE_MIN_WIDTH = 112;
+const ROW_BLOCK_MIN_WIDTH = 240;
+const GRID_CELL_MIN_WIDTH = 168;
 
 /** Single-line streaming build status row metrics aligned with thinking/tool rows. */
 export const GENUI_STATUS_ROW_HEIGHT = ROW_HEIGHT;
@@ -166,25 +218,62 @@ export function genUiCardContainerStyle(
   };
 }
 
-/**
- * Decides whether a `Row` on a compact (mobile) viewport should stay as a
- * wrapping horizontal row instead of collapsing into a tall vertical column.
- * Keeps `Metric` / `Badge` / `Choice` / `Slider` tiles side-by-side while
- * stacking wide blocks (`Table`, `Chart`, `Card`, `Form`, etc.) vertically.
- */
-export function shouldCompactRowStayHorizontal(childTypes: readonly string[]): boolean {
-  if (childTypes.length < 2) return false;
-  if (childTypes.every((type) => COMPACT_ROW_HORIZONTAL_TYPES.has(type))) return true;
-  if (childTypes.length <= 3 && childTypes.every((type) => !COMPACT_ROW_WIDE_TYPES.has(type))) {
-    return true;
-  }
-  return false;
+export interface GenUiRowItemLayout {
+  readonly flexGrow: number;
+  readonly flexShrink: number;
+  readonly flexBasis: number;
+  readonly minWidth: number;
+  readonly maxWidth: "100%";
 }
 
-/** Responsive wrapping flexBasis for compact horizontal `Row` items. */
-export function genUiCompactRowItemFlexBasis(count: number): `${number}%` {
-  if (count === 3) return "30%";
-  return "47%";
+/**
+ * Computes responsive wrapping flex item geometry for `Row` from real container
+ * width and live font scale instead of hard-coding compact percentages or
+ * forcing vertical stacks by viewport flag.
+ */
+export function resolveRowItemLayout(options: {
+  readonly containerWidth: number;
+  readonly childType: string;
+  readonly childCount: number;
+  readonly compact: boolean;
+  readonly uiScale?: number;
+}): GenUiRowItemLayout {
+  const scale = Math.max(0.85, options.uiScale ?? 1);
+  const rawMin = COMPACT_TILE_TYPES.has(options.childType)
+    ? Math.round(ROW_TILE_MIN_WIDTH * scale)
+    : Math.round(ROW_BLOCK_MIN_WIDTH * scale);
+  const fallbackWidth = options.compact ? 340 : 640;
+  const effectiveWidth = options.containerWidth > 0 ? options.containerWidth : fallbackWidth;
+  const minWidth = options.childCount <= 1 ? effectiveWidth : Math.min(effectiveWidth, rawMin);
+  return {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: minWidth,
+    minWidth,
+    maxWidth: "100%",
+  };
+}
+
+/**
+ * Computes responsive column count for `Grid` from real measured container width
+ * and live font scale, allowing wide phones, landscape, and split-screen tablets
+ * to flow into multiple columns naturally instead of hard-locking to 1 column.
+ */
+export function resolveGridColumns(
+  containerWidth: number,
+  requestedColumns: number | null,
+  compact: boolean,
+  uiScale = 1,
+  gap?: number,
+): number {
+  const target = Math.max(1, Math.min(4, requestedColumns ? Math.round(requestedColumns) : 2));
+  if (!(containerWidth > 0)) {
+    return compact ? 1 : target;
+  }
+  const effectiveGap = gap ?? (compact ? 8 : 10);
+  const minCellWidth = Math.round(GRID_CELL_MIN_WIDTH * Math.max(0.85, uiScale));
+  const maxFit = Math.max(1, Math.floor((containerWidth + effectiveGap) / (minCellWidth + effectiveGap)));
+  return Math.min(target, maxFit);
 }
 
 /** Estimates monospace-equivalent visual width (CJK/full-width chars count as 2). */
@@ -198,33 +287,33 @@ function estimateVisualWidth(value: string): number {
 }
 
 /**
- * Decides whether a single `KeyValue` text pair is too wide for side-by-side
- * mobile layout and should stack vertically (`label` on top, left-aligned value
- * below) to prevent vertical-center misalignment and ragged right-aligned wraps.
+ * Decides whether a `KeyValue` row should stack vertically (`label` on top,
+ * left-aligned value below) based on actual measured container pixel width and
+ * scaled font size rather than fixed character counts or a compact boolean.
  */
-export function shouldStackKeyValuePair(
-  compact: boolean,
-  key: string,
-  valueText: string | null,
-): boolean {
-  if (!compact || valueText === null) return false;
+export function resolveKeyValueRowStacked(options: {
+  readonly containerWidth: number;
+  readonly compact: boolean;
+  readonly key: string;
+  readonly valueText: string | null;
+  readonly fontSize?: number;
+  readonly paddingHorizontal?: number;
+  readonly gap?: number;
+}): boolean {
+  const { valueText } = options;
+  if (valueText === null) return false;
   if (valueText.includes("\n")) return true;
-  const valWidth = estimateVisualWidth(valueText.trim());
-  if (valWidth > 22) return true;
-  const keyWidth = estimateVisualWidth(key.trim());
-  return keyWidth + valWidth > 32;
-}
 
-/**
- * Returns `true` when any text entry in a compact `KeyValue` list needs
- * stacked layout, so sibling text rows in the same block align consistently.
- */
-export function shouldStackKeyValueTextRows(
-  compact: boolean,
-  entries: readonly { readonly key: string; readonly valueText: string | null }[],
-): boolean {
-  if (!compact) return false;
-  return entries.some((entry) => shouldStackKeyValuePair(compact, entry.key, entry.valueText));
+  const effectiveWidth = options.containerWidth > 0 ? options.containerWidth : options.compact ? 320 : 560;
+  const paddingHorizontal = options.paddingHorizontal ?? (options.compact ? 10 : 12);
+  const gap = options.gap ?? 12;
+  const available = Math.max(80, effectiveWidth - paddingHorizontal * 2 - gap);
+  const fontSize = Math.max(10, options.fontSize ?? 12.5);
+  const charPx = fontSize * 0.58;
+  const keyPx = estimateVisualWidth(options.key.trim()) * charPx;
+  const valPx = estimateVisualWidth(valueText.trim()) * charPx;
+
+  return keyPx + valPx > available || valPx > available * 0.72;
 }
 
 /**
@@ -302,36 +391,40 @@ export function genUiBlockWrapperStyle(): {
   };
 }
 
-/** Prose typography style inside GenUI `Text` / `MarkdownText` blocks. */
+/** Prose typography style inside GenUI `Text` / `MarkdownText` blocks, following host `theme.fontSize`. */
 export function genUiMarkdownBodyStyle(
   colors: Pick<TokenColors, "foreground">,
   colorOverride?: string,
+  theme?: { readonly fontSize?: HostFontSizeTokens | null } | null,
 ): {
   color: string;
   fontSize: number;
   lineHeight: number;
 } {
+  const typography = resolveGenUiTypography(theme);
   return {
     color: colorOverride ?? colors.foreground,
-    fontSize: GENUI_BODY_FONT_SIZE,
-    lineHeight: GENUI_BODY_LINE_HEIGHT,
+    fontSize: typography.contentFontSize,
+    lineHeight: typography.contentLineHeight,
   };
 }
 
-/** Code block typography style inside GenUI `MarkdownText`. */
+/** Code block typography style inside GenUI `MarkdownText`, following host `theme.fontSize`. */
 export function genUiMarkdownCodeStyle(
   colors: Pick<TokenColors, "foreground">,
+  theme?: { readonly fontSize?: HostFontSizeTokens | null } | null,
 ): {
   color: string;
   fontFamily: "monospace";
   fontSize: number;
   lineHeight: number;
 } {
+  const typography = resolveGenUiTypography(theme);
   return {
     color: colors.foreground,
     fontFamily: "monospace",
-    fontSize: GENUI_CODE_FONT_SIZE,
-    lineHeight: GENUI_CODE_LINE_HEIGHT,
+    fontSize: typography.codeFontSize,
+    lineHeight: typography.codeLineHeight,
   };
 }
 

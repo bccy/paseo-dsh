@@ -1,6 +1,7 @@
 import { ExternalLink, ScrollView } from "@getpaseo/plugin/client/ui";
 import React, { useEffect, useMemo, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Text } from "../typography";
 import { useAppActive } from "../../app-active";
 import { hasOwnNumber } from "../../../shared/genui/logic/reply";
 import { useItemFeedback } from "./feedback";

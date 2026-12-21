@@ -1,8 +1,9 @@
-import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { InlineMarkdown } from "../markdown";
 import { useCurrentLocale } from "../../use-locale";
 import React, { useContext, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Text, TextInput } from "../typography";
 import { formMessage } from "../../../shared/genui/core/form";
 import type { Action, Scalar, UiNode, Value } from "../../../shared/genui/core/types";
 import {

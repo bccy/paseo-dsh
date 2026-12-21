@@ -1,7 +1,8 @@
-import { ExternalLink, Icon as PaseoIcon, Modal, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { ExternalLink, Icon as PaseoIcon, Modal, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { ImageLightbox } from "./image-lightbox";
 import React, { useContext, useEffect, useRef, useState } from "react";
-import { Image as RNImage, Platform, Pressable, StyleSheet, Text as RNText, View } from "react-native";
+import { Image as RNImage, Platform, Pressable, StyleSheet, View } from "react-native";
+import { Text as RNText, TextInput } from "../typography";
 import { acceptDraftEdit, draftScope, draftText, resolveDraftEdit, type SavedDraftEdit } from "../../../shared/genui/logic/reply";
 import { keyValuePairs } from "../../../shared/genui/logic/content-model";
 import { parseListRows } from "../../../shared/genui/logic/explain-logic";
@@ -10,8 +11,8 @@ import { entityKind, imageRef, inlineFacts, sourceLinks, type EntityKind } from 
 import { finiteNumber, isNode, list, optionalText, text, tone, type Props } from "../../../shared/genui/logic/values";
 import { InlineMarkdown, MarkdownText } from "../markdown";
 import { ErrorLine, RenderNode } from "../node-renderer";
-import { InTableContext, NodeKeyContext, propsKey, toneColor, toneMutedColor, usePersistedState, useUiRuntime, type ImageUrl } from "../runtime";
-import { genUiBadgeStyle, shouldStackKeyValueTextRows } from "../theme";
+import { InTableContext, NodeKeyContext, propsKey, toneColor, toneMutedColor, usePersistedState, useRuntimeTypography, useUiRuntime, type ImageUrl } from "../runtime";
+import { genUiBadgeStyle, resolveKeyValueRowStacked, scaleGenUiFontSize } from "../theme";
 import { useItemFeedback } from "./feedback";
 
 export function Text({ props }: { props: Props }) {
@@ -190,22 +191,19 @@ export function Metric({ props }: { props: Props }) {
         gap: compact ? 1 : 2,
       }}
     >
-      <RNText numberOfLines={1} selectable style={{ color: theme.colors.foregroundMuted, fontSize: compact ? 11 : 11.5 }}>{label}</RNText>
+      <RNText numberOfLines={2} selectable style={{ color: theme.colors.foregroundMuted, fontSize: compact ? 11.5 : 12 }}>{label}</RNText>
       <RNText
         selectable
-        numberOfLines={compact ? 1 : undefined}
-        adjustsFontSizeToFit={compact}
-        minimumFontScale={compact ? 0.78 : undefined}
         style={{
           color: toneColor(theme, t),
-          fontSize: compact ? 17 : 20,
+          fontSize: compact ? 18 : 20,
           fontWeight: "700",
         }}
       >
         {value}
       </RNText>
       {note ? (
-        <RNText numberOfLines={compact ? 2 : undefined} selectable style={{ color: toneMutedColor(theme, t), fontSize: compact ? 11 : 11.5 }}>{note}</RNText>
+        <RNText selectable style={{ color: toneMutedColor(theme, t), fontSize: compact ? 11.5 : 12 }}>{note}</RNText>
       ) : null}
     </View>
   );
@@ -244,7 +242,9 @@ export function Icon({ props }: { props: Props }) {
 
 export function KeyValue({ props }: { props: Props }) {
   const { theme, compact, locale } = useUiRuntime();
+  const typography = useRuntimeTypography();
   const isZh = locale === "zh-CN";
+  const [containerWidth, setContainerWidth] = useState(0);
   const pairs = keyValuePairs(props.pairs);
   if (pairs === null) {
     return (
@@ -254,13 +254,17 @@ export function KeyValue({ props }: { props: Props }) {
     );
   }
 
-  const stackTextRows = shouldStackKeyValueTextRows(
-    compact,
-    pairs.map(([k, v]) => ({ key: k, valueText: isNode(v) ? null : text(v) })),
-  );
+  const paddingHorizontal = compact ? 10 : 12;
+  const scaledRowFontSize = scaleGenUiFontSize(12.5, typography.uiScale);
 
   return (
     <View
+      onLayout={(e) => {
+        const w = e.nativeEvent?.layout?.width;
+        if (typeof w === "number" && Number.isFinite(w) && w > 0 && Math.abs(w - containerWidth) >= 2) {
+          setContainerWidth(w);
+        }
+      }}
       style={{
         borderRadius: 8,
         borderWidth: StyleSheet.hairlineWidth,
@@ -270,16 +274,28 @@ export function KeyValue({ props }: { props: Props }) {
     >
       {pairs.map(([k, v], idx) => {
         const nodeValue = isNode(v);
-        const stacked = !nodeValue && stackTextRows;
+        const stacked =
+          !nodeValue &&
+          resolveKeyValueRowStacked({
+            containerWidth,
+            compact,
+            key: k,
+            valueText: text(v),
+            fontSize: scaledRowFontSize,
+            paddingHorizontal,
+            gap: 12,
+          });
         return (
           <View
             key={`${k}:${idx}`}
             style={{
               flexDirection: stacked ? "column" : "row",
+              flexWrap: stacked ? "nowrap" : "wrap",
               justifyContent: stacked ? "flex-start" : "space-between",
               alignItems: stacked ? "stretch" : nodeValue ? "center" : "flex-start",
-              gap: stacked ? 3 : 12,
-              paddingHorizontal: compact ? 10 : 12,
+              columnGap: 12,
+              rowGap: 3,
+              paddingHorizontal,
               paddingVertical: compact ? 7 : 8,
               borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
               borderTopColor: theme.colors.border,

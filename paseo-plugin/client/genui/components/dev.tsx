@@ -1,7 +1,8 @@
-import { ExternalLink, Icon, ScrollView, TextInput, copyText as copyToClipboard, useToast } from "@getpaseo/plugin/client/ui";
+import { ExternalLink, Icon, ScrollView, copyText as copyToClipboard, useToast } from "@getpaseo/plugin/client/ui";
 import { InlineMarkdown } from "../markdown";
 import React, { useMemo, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Text, TextInput } from "../typography";
 import { formatRatio, readBenchmark } from "../../../shared/genui/core/benchmark";
 import {
   coverageTone,
