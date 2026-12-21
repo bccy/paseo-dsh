@@ -9131,6 +9131,7 @@ function createObserveAgentsHarness(t, agentRows) {
   const noop = () => {};
   const clientState = {
     countCalls: [],
+    orchestratorGetCalls: 0,
     counts: new Map(),
     countsMode: "resolve",
     deferredCounts: [],
@@ -9169,6 +9170,7 @@ function createObserveAgentsHarness(t, agentRows) {
         return { counts };
       }
       if (def.name === "orchestrator.get") {
+        clientState.orchestratorGetCalls += 1;
         return { planner: null, executor: null, overrides: {}, planners: [], executors: [], error: null };
       }
       if (def.name === "accounts.list") {
@@ -9435,6 +9437,29 @@ test("agents.ts drops stale-generation successes and failures without poisoning 
   await clock.advance(4_200);
   assert.ok(clientState.countCalls.length >= 4, "the new-generation retry uses the 5s first backoff step");
   assert.equal(harness.subagentPills().length, 1, "the current-generation response renders the subagents pill");
+});
+
+test("agents.ts does not register an orchestrator composer pill or background-poll orchestrator.get", async (t) => {
+  const clock = installFakeTimerHarness(t);
+  const orchestratorAgent = { ...agentsRow("ag-orch"), model: "gemini-pro-orchestrator-neon" };
+  const harness = createObserveAgentsHarness(t, [orchestratorAgent]);
+  const { clientState } = harness;
+  await clock.flush();
+  await clock.advance(10 * 60_000 + 1_000);
+  harness.setAppActive(false);
+  harness.setAppActive(true);
+  await clock.flush();
+
+  assert.equal(
+    clientState.pillEntries.some((entry) => entry.spec.id === "orchestrator"),
+    false,
+    "orchestrator composer pill must not be registered",
+  );
+  assert.equal(
+    clientState.orchestratorGetCalls,
+    0,
+    "orchestrator.get must not be polled in the background without the pill",
+  );
 });
 
 test(

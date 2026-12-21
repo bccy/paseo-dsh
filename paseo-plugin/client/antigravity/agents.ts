@@ -2,7 +2,6 @@ import type {
   PluginButton,
   PluginButtonContentProps,
   PluginButtonIconProps,
-  PluginButtonMenuEntry,
   PluginButtonRegistration,
   PluginClientContext,
   PluginText,
@@ -18,7 +17,6 @@ import {
   cancelPendingSwitchRpc,
   getOrchestratorRpc,
   isAntigravityProvider,
-  isOrchestratorModel,
   listAccountsRpc,
   pendingAccountIdFromMetadata,
   setOrchestratorRpc,
@@ -173,11 +171,6 @@ const SUBAGENT_PILL_ICONS: Record<SubagentPillIconState, ComponentType<PluginBut
   idle: SubagentIdleIcon,
 };
 
-/** An empty icon that keeps menu labels aligned with the checked one. */
-const BLANK_ICON = {
-  svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M0 0h24v24H0z" fill="none"/></svg>',
-};
-
 type Counts = ReadonlyMap<string, number>;
 type WorkspaceSubagents = ReadonlyMap<string, number>;
 type Timer = ReturnType<typeof setTimeout>;
@@ -207,7 +200,6 @@ export function observeAgents(
   const agents = new Map<string, ObservedAgent>();
   const accountPills = new Map<string, AccountPillEntry>();
   const subagentPills = new Map<string, SubagentPillEntry>();
-  const orchestratorPills = new Map<string, PluginButtonRegistration<PluginText>>();
   const subagentCounts = new Map<string, SubagentCount>();
   const speedBriefs = new Map<string, AgentSpeedBrief>();
   const speedFlashUntil = new Map<string, number>();
@@ -242,9 +234,7 @@ export function observeAgents(
         console.warn(`[dsh-paseo:antigravity] ${message}: ${error instanceof Error ? error.message : String(error)}`);
       },
     });
-  let orchestrator: OrchestratorState | undefined;
   // Polling timers are created/cleared by the foreground gate below.
-  let orchestratorTimer: ReturnType<typeof setInterval> | null = null;
   let subagentTimer: ReturnType<typeof setTimeout> | null = null;
   let subagentTimerDueAt = 0;
   let subagentPollFailures = 0;
@@ -259,8 +249,6 @@ export function observeAgents(
   let memberSnapshot: readonly ObservedAgent[] = [];
   let workspaceSubagents: WorkspaceSubagents = new Map();
   let accounts: AccountsState | undefined;
-  let accountSignature = "";
-  let modelCatalogSignature = "";
 
   const openAntigravityConsole = () => {
     navigation?.onOpenAntigravityTab?.();
@@ -596,19 +584,7 @@ export function observeAgents(
     subagentPills.set(agent.id, { registration, iconState, label, title });
   }
 
-  // ---- Orchestrator pill --------------------------------------------------------------------
-
-  function accountCatalogKnown(accountId: string, state: OrchestratorState): boolean {
-    if (state.accountVariants?.[accountId]) return true;
-    if (
-      state.planners.some((family) => family.accounts.includes(accountId)) ||
-      state.executors.some((family) => family.accounts.includes(accountId))
-    ) {
-      return true;
-    }
-    const summary = accounts?.accounts.find((entry) => entry.id === accountId);
-    return Boolean(summary && summary.supportedModels !== null);
-  }
+  // ---- Orchestrator slash helpers -----------------------------------------------------------
 
   function effectiveOrchestrator(agent: ObservedAgent, state: OrchestratorState) {
     const override = agent.account !== SYSTEM_ACCOUNT_ID ? state.overrides[agent.account] : undefined;
@@ -616,23 +592,10 @@ export function observeAgents(
       override && override.planner !== undefined ? override.planner : state.planner;
     const savedExecutor: string | null =
       override && override.executor !== undefined ? override.executor : state.executor;
-    const catalogKnown = accountCatalogKnown(agent.account, state);
-    const exactVariants = state.accountVariants?.[agent.account];
-    const supportsLabel = (label: string | null, families: readonly ModelFamily[]) => {
-      if (!label) return false;
-      if (!catalogKnown) return true;
-      if (exactVariants) return exactVariants.includes(label);
-      const family = families.find((entry) => entry.variants.some((variant) => variant.label === label));
-      return Boolean(family?.accounts.includes(agent.account));
-    };
     return {
       isOverride: Boolean(override),
-      catalogKnown,
-      exactVariants,
       savedPlanner,
       savedExecutor,
-      effectivePlanner: supportsLabel(savedPlanner, state.planners) ? savedPlanner : null,
-      effectiveExecutor: supportsLabel(savedExecutor, state.executors) ? savedExecutor : null,
     };
   }
 
@@ -641,165 +604,12 @@ export function observeAgents(
     patch: { planner?: string | null; executor?: string | null; accountId?: string; inheritGlobal?: boolean },
   ) {
     try {
-      const { state, applied } = await client.rpc(setOrchestratorRpc, { ...patch, applyTo: agent.id });
-      orchestrator = state;
-      agents.forEach(renderOrchestratorPill);
+      const { applied } = await client.rpc(setOrchestratorRpc, { ...patch, applyTo: agent.id });
       notify(translateAntigravity(`orchestrator.applied.${applied}`));
     } catch (error) {
       notify(errorMessage(error));
     }
   }
-
-  function roleMenu(
-    agent: ObservedAgent,
-    role: "planner" | "executor",
-    families: readonly ModelFamily[],
-    saved: string | null,
-    catalogKnown: boolean,
-    exactVariants: readonly string[] | undefined,
-    overrideAccountId?: string,
-  ): PluginButtonMenuEntry<PluginText>[] {
-    const scope = overrideAccountId ? { accountId: overrideAccountId } : {};
-    const entries: PluginButtonMenuEntry<PluginText>[] = families.map((family) => {
-      const choose = (label: string) => ({
-        kind: "action" as const,
-        onPress: () => chooseOrchestrator(agent, { ...scope, [role]: label }),
-      });
-      const chosen = family.variants.some((variant) => variant.label === saved);
-      const allowedVariants = exactVariants
-        ? family.variants.filter((variant) => exactVariants.includes(variant.label))
-        : family.variants;
-      const missing = catalogKnown && (!family.accounts.includes(agent.account) || allowedVariants.length === 0);
-      if (family.variants.length === 1) {
-        const only = family.variants[0]!;
-        return {
-          kind: "item",
-          id: family.id,
-          title: only.label,
-          icon: chosen ? "Check" : BLANK_ICON,
-          disabled: missing,
-          behavior: choose(only.label),
-        };
-      }
-      return {
-        kind: "item",
-        id: family.id,
-        title: family.label,
-        icon: chosen ? "Check" : BLANK_ICON,
-        disabled: missing,
-        behavior: {
-          kind: "menu",
-          items: (allowedVariants.length ? allowedVariants : family.variants).map((variant) => ({
-            kind: "item" as const,
-            id: variant.id,
-            title: variant.effort || variant.label,
-            icon: variant.label === saved ? "Check" : BLANK_ICON,
-            disabled: Boolean(exactVariants && !exactVariants.includes(variant.label)),
-            behavior: choose(variant.label),
-          })),
-        },
-      };
-    });
-    entries.push({ kind: "separator", id: `${role}-separator` });
-    entries.push({
-      kind: "item",
-      id: `${role}-default`,
-      title: translateAntigravity("orchestrator.default"),
-      icon: saved ? BLANK_ICON : "Check",
-      behavior: { kind: "action", onPress: () => chooseOrchestrator(agent, { ...scope, [role]: null }) },
-    });
-    return entries;
-  }
-
-  function renderOrchestratorPill(agent: ObservedAgent) {
-    if (!agent.workspace || !isOrchestratorModel(agent.model) || !orchestrator) {
-      orchestratorPills.get(agent.id)?.remove();
-      orchestratorPills.delete(agent.id);
-      return;
-    }
-    const state = orchestrator;
-    const { isOverride, catalogKnown, exactVariants, savedPlanner, savedExecutor, effectivePlanner, effectiveExecutor } =
-      effectiveOrchestrator(agent, state);
-    const overrideAccountId = isOverride ? agent.account : undefined;
-    let label: PluginText;
-    if (effectivePlanner && effectiveExecutor) {
-      label = `${shortModelLabel(effectivePlanner)} / ${shortModelLabel(effectiveExecutor)}`;
-    } else if (effectivePlanner) {
-      label = shortModelLabel(effectivePlanner);
-    } else if (effectiveExecutor) {
-      label = `${translateAntigravity("orchestrator.pillDefault")} / ${shortModelLabel(effectiveExecutor)}`;
-    } else {
-      label = translateAntigravity("orchestrator.pillDefault");
-    }
-
-    const menuItems: PluginButtonMenuEntry<PluginText>[] = [
-      {
-        kind: "item",
-        id: "planner",
-        title: translateAntigravity("orchestrator.planner"),
-        icon: "Sparkles",
-        behavior: {
-          kind: "menu",
-          items: roleMenu(agent, "planner", state.planners, savedPlanner, catalogKnown, exactVariants, overrideAccountId),
-        },
-      },
-      {
-        kind: "item",
-        id: "executor",
-        title: translateAntigravity("orchestrator.executor"),
-        icon: "Cpu",
-        behavior: {
-          kind: "menu",
-          items: roleMenu(agent, "executor", state.executors, savedExecutor, catalogKnown, exactVariants, overrideAccountId),
-        },
-      },
-      { kind: "separator", id: "separator" },
-      {
-        kind: "item",
-        id: "manage",
-        title: translateAntigravity("orchestrator.manage"),
-        icon: "Settings2",
-        behavior: { kind: "action", onPress: openAntigravityConsole },
-      },
-    ];
-
-    const button: PluginButton<PluginText> = {
-      icon: "Workflow",
-      title: isOverride ? translateAntigravity("orchestrator.pillOverride") : translateAntigravity("orchestrator.pillTitle"),
-      label,
-      behavior: { kind: "menu", items: menuItems },
-    };
-    const pill = orchestratorPills.get(agent.id);
-    if (pill) pill.update(button);
-    else {
-      orchestratorPills.set(
-        agent.id,
-        client.addComposerPill({ id: "orchestrator", agentId: agent.id, workspaceId: agent.workspace, button }),
-      );
-    }
-  }
-
-  async function readOrchestrator(refresh = false, background = false) {
-    const generation = visibilityGeneration;
-    try {
-      const next = await client.rpc(getOrchestratorRpc, { refresh, background });
-      // A response that started before the app went to the background must not
-      // overwrite state when it lands after the resume refresh.
-      if (generation !== visibilityGeneration || lifetime.signal.aborted) return;
-      orchestrator = next;
-      agents.forEach(renderOrchestratorPill);
-    } catch (error) {
-      if (!lifetime.signal.aborted) console.warn("[dsh-paseo:antigravity] orchestrator settings unavailable", error);
-    }
-  }
-  void readOrchestrator(false, true);
-  const startOrchestratorTimer = () => {
-    if (orchestratorTimer !== null) return;
-    orchestratorTimer = setInterval(() => void readOrchestrator(false, true), 10 * 60_000);
-  };
-  // A cold start while already backgrounded must not arm the 10-minute poll
-  // until the foreground gate below starts the timers.
-  if (isAppActiveNow()) startOrchestratorTimer();
 
   function computeNextSubagentPollDelayMs(now: number): number | null {
     let minDelay: number | null = null;
@@ -987,10 +797,6 @@ export function observeAgents(
   // immediately, and the generation counter drops responses that were started
   // before backgrounding.
   const stopVisibilityTimers = () => {
-    if (orchestratorTimer !== null) {
-      clearInterval(orchestratorTimer);
-      orchestratorTimer = null;
-    }
     clearSubagentTimer();
     if (soon !== undefined) {
       clearTimeout(soon);
@@ -998,7 +804,6 @@ export function observeAgents(
     }
   };
   const startVisibilityTimers = () => {
-    startOrchestratorTimer();
     startSubagentTimer();
   };
   const unsubscribeAppActive = subscribeAppActive((active) => {
@@ -1009,12 +814,11 @@ export function observeAgents(
       return;
     }
     startVisibilityTimers();
-    // Refresh once on resume: counts, accounts, and orchestrator settings may be stale.
+    // Refresh once on resume: counts and accounts may be stale.
     // `pollSubagents` merges a forced request into `pendingForceAll` when a
     // pre-background poll is still in flight, so the refresh is never dropped.
     void readAccounts();
     void pollSubagents(true);
-    void readOrchestrator(false, true);
   });
 
   // ---- Accounts -----------------------------------------------------------------------------
@@ -1051,22 +855,7 @@ export function observeAgents(
       }
     }
     agents.forEach(renderAccountPill);
-    agents.forEach(renderOrchestratorPill);
     emit();
-    // Refresh Orchestrator model lists whenever account membership, sign-in state, or overrides change.
-    const nextSignature = next.accounts
-      .map((a) => `${a.id}:${a.status}:${a.email ?? ""}:${JSON.stringify(a.orchestratorOverride)}`)
-      .join("|");
-    const nextModelCatalogSig = next.accounts
-      .map((a) => `${a.id}:${a.supportedModels ? a.supportedModels.length : "null"}`)
-      .join("|");
-    if (accountSignature && nextSignature !== accountSignature) {
-      void readOrchestrator(true, true);
-    } else if (modelCatalogSignature && nextModelCatalogSig !== modelCatalogSignature) {
-      void readOrchestrator(false, true);
-    }
-    accountSignature = nextSignature;
-    modelCatalogSignature = nextModelCatalogSig;
   }
 
   let retry: Timer | undefined;
@@ -1118,8 +907,6 @@ export function observeAgents(
     accountPills.delete(id);
     subagentPills.get(id)?.registration.remove();
     subagentPills.delete(id);
-    orchestratorPills.get(id)?.remove();
-    orchestratorPills.delete(id);
     subagentCounts.delete(id);
     speedBriefs.delete(id);
     clearSpeedFlash(id);
@@ -1176,7 +963,6 @@ export function observeAgents(
     agents.set(row.id, member);
     renderAccountPill(member);
     renderSubagentPill(member);
-    renderOrchestratorPill(member);
   }
 
   let reconnect: Timer | undefined;
@@ -1270,8 +1056,6 @@ export function observeAgents(
             title: agent.title ?? null,
           };
           const state = await client.rpc(getOrchestratorRpc, { accountId: member.account });
-          orchestrator = state;
-          agents.forEach(renderOrchestratorPill);
           const eff = effectiveOrchestrator(member, state);
           const scope = eff.isOverride ? { accountId: member.account } : {};
           const input = args.trim();
@@ -1347,7 +1131,6 @@ export function observeAgents(
     agents.forEach((agent) => {
       renderAccountPill(agent);
       renderSubagentPill(agent);
-      renderOrchestratorPill(agent);
     });
     const prevAccount = slashAccount;
     const prevOrchestrator = slashOrchestrator;
@@ -1378,11 +1161,6 @@ export function observeAgents(
       };
     },
     refreshSubagents: () => pollSubagents(true),
-    /** Settings changed elsewhere (the console screen): redraw the Orchestrator pills. */
-    setOrchestrator(state: OrchestratorState) {
-      orchestrator = state;
-      agents.forEach(renderOrchestratorPill);
-    },
     stop() {
       lifetime.abort();
       unsubscribeLocale();
@@ -1395,10 +1173,8 @@ export function observeAgents(
       void slashOrchestrator();
       accountPills.forEach((entry) => entry.registration.remove());
       subagentPills.forEach((entry) => entry.registration.remove());
-      orchestratorPills.forEach((pill) => pill.remove());
       accountPills.clear();
       subagentPills.clear();
-      orchestratorPills.clear();
       subagentCounts.clear();
       speedBriefs.clear();
       speedFlashTimers.forEach((timer) => clearTimeout(timer));

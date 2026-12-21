@@ -251,11 +251,9 @@ function missingOn(
 export function OrchestratorRows({
   colors,
   accounts,
-  onChange,
 }: {
   colors: Colors;
   accounts: readonly AccountSummary[];
-  onChange(state: OrchestratorState): void;
 }) {
   const { t, locale } = useAntigravityTranslation();
   const toast = useToast();
@@ -300,7 +298,6 @@ export function OrchestratorRows({
                   queryKey: ORCHESTRATOR_QUERY_KEY,
                   predicate: (entry) => entry.queryKey.length > ORCHESTRATOR_QUERY_KEY.length,
                 });
-                onChange(next);
               })
               .catch((reason: unknown) => toast.error(errorMessage(reason)))
               .finally(() => setRetrying(false));
@@ -318,7 +315,6 @@ export function OrchestratorRows({
           queryKey: ORCHESTRATOR_QUERY_KEY,
           predicate: (entry) => entry.queryKey.length > ORCHESTRATOR_QUERY_KEY.length,
         });
-        onChange(next);
         toast.show(t("orchestrator.applied.none"), { durationMs: 2500 });
       })
       .catch((reason: unknown) => toast.error(errorMessage(reason)));
@@ -399,7 +395,7 @@ export function AccountOrchestratorDialog({
 }: {
   colors: Colors;
   account: AccountSummary;
-  onSaved(state: OrchestratorState): void;
+  onSaved(): void;
   onClose(): void;
 }) {
   const { t } = useAntigravityTranslation();
@@ -489,7 +485,7 @@ export function AccountOrchestratorDialog({
       const result = await save(payload);
       cache.setQueryData(accountQueryKey, result.state);
       void cache.invalidateQueries({ queryKey: ORCHESTRATOR_QUERY_KEY, exact: true });
-      onSaved(result.state);
+      onSaved();
       toast.show(t("dialog.overrideSaved", { label }), { variant: "success" });
       onClose();
     } catch (reason) {

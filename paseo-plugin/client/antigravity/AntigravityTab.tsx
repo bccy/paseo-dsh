@@ -755,7 +755,7 @@ export function AntigravityTabContent({
                 onPress={() => setDialog({ kind: "routingPreview" })}
               />
             </SettingsRow>
-            <OrchestratorRows colors={colors} accounts={data.accounts} onChange={(state) => observation.setOrchestrator(state)} />
+            <OrchestratorRows colors={colors} accounts={data.accounts} />
             <SettingsRow label={t("overview.cli")} hint={data.agyPath ?? undefined}>
               <Text style={{ ...font.small, color: data.agyPath ? colors.foreground : colors.statusWarning }}>
                 {data.agyPath ? t("overview.cliValue", { version: data.agyVersion ?? "?" }) : t("overview.cliMissing")}
@@ -888,8 +888,7 @@ export function AntigravityTabContent({
         <AccountOrchestratorDialog
           colors={colors}
           account={dialog.account}
-          onSaved={(state) => {
-            observation.setOrchestrator(state);
+          onSaved={() => {
             void refetch();
           }}
           onClose={() => setDialog(null)}
