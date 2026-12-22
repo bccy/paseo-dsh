@@ -48,7 +48,7 @@ export interface SplitAssistantGenUiOptions {
   readonly textVersion?: number;
 }
 
-const GENUI_FENCE_CANDIDATE_RE = /(?:^|\n) {0,3}(?:`{3,}|~{3,})\s*(?:ui|app)(?:\s|$)/i;
+const GENUI_FENCE_CANDIDATE_RE = /(?:^|\r?\n)[ \t]*(?:`{3,}|~{3,})\s*(?:ui|app)(?:\s|$)/i;
 
 /**
  * O(1)-fast negative precheck so pure-text assistant messages pay zero line-split

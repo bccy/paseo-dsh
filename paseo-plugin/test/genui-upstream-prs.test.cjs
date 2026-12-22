@@ -186,9 +186,9 @@ test("PR #58: Sources accepts http and https URLs in references-model, markdown 
 
   const rejected = sourceLinks(["javascript:alert(1)", "ftp://example.com/file"]);
   assert.equal(rejected[0].ok, false);
-  assert.equal(rejected[0].error, "Not an http(s) link: javascript:alert(1)");
+  assert.equal(rejected[0].error, "Not an http(s) or paseo link: javascript:alert(1)");
   assert.equal(rejected[1].ok, false);
-  assert.equal(rejected[1].error, "Not an http(s) link: ftp://example.com/file");
+  assert.equal(rejected[1].error, "Not an http(s) or paseo link: ftp://example.com/file");
 
   assert.deepEqual(sourceLinks([{ title: "Still writing" }]), []);
 
@@ -199,12 +199,13 @@ test("PR #58: Sources accepts http and https URLs in references-model, markdown 
   assert.ok(md.includes("http://git.example.com/group/project/-/merge_requests/2"));
   assert.equal(md.includes("not an https link"), false);
   assert.equal(md.includes("not an http(s) link"), false);
+  assert.equal(md.includes("not an http(s) or paseo link"), false);
 
   const badMd = await renderReplyMarkdown(
     ["```ui", 'Sources(["ftp://example.com/file"])', "```"].join("\n"),
     noLoad,
   );
-  assert.ok(badMd.includes("_(not an http(s) link)_"));
+  assert.ok(badMd.includes("_(not an http(s) or paseo link)_"));
 });
 
 test("PR #61: flowchart bypass lane stays outside nodes and inside canvas for all directions", () => {

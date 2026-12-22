@@ -53,9 +53,9 @@
     }
   },
   "devDependencies": {
-    "@getpaseo/client": "0.22.2",
-    "@getpaseo/plugin": "0.22.2",
-    "@getpaseo/protocol": "0.22.2",
+    "@getpaseo/client": "0.22.3",
+    "@getpaseo/plugin": "0.22.3",
+    "@getpaseo/protocol": "0.22.3",
     "@tanstack/react-query": "^5.108.4",
     "@types/node": "^22.10.2",
     "@types/react": "^19.3.0",

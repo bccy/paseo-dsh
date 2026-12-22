@@ -734,6 +734,7 @@ function SourceFooter({
             </Text>
           ) : null}
           <Pressable
+            hitSlop={12}
             onPress={() => setOpen((o) => !o)}
             style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
           >
@@ -765,6 +766,7 @@ function SourceFooter({
               {isZh ? "组件源码" : "Spec source"}
             </Text>
             <Pressable
+              hitSlop={12}
               onPress={() => {
                 void copyText(source).then(
                   () => toast.show(isZh ? "已复制源码" : "Source copied", { variant: "success" }),

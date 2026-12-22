@@ -344,8 +344,8 @@ export function MapView({ props }: { props: Props }) {
             <Pressable
               onPress={() => setZoomDelta((d) => d + 1)}
               style={{
-                width: 26,
-                height: 26,
+                width: 44,
+                height: 44,
                 borderRadius: 6,
                 backgroundColor: theme.colors.surface0,
                 alignItems: "center",
@@ -357,8 +357,8 @@ export function MapView({ props }: { props: Props }) {
             <Pressable
               onPress={() => setZoomDelta((d) => d - 1)}
               style={{
-                width: 26,
-                height: 26,
+                width: 44,
+                height: 44,
                 borderRadius: 6,
                 backgroundColor: theme.colors.surface0,
                 alignItems: "center",

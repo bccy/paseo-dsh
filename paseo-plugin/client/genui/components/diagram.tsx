@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import React, { useMemo, useState } from "react";
-import { LayoutChangeEvent, Modal, Pressable, SafeAreaView, StyleSheet, Text, View } from "react-native";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { LayoutChangeEvent, Modal, Platform, Pressable, SafeAreaView, StyleSheet, Text, View } from "react-native";
 import { arrowheadStyle } from "../../../shared/genui/diagram/arrowhead";
 import { parseFlowchart, type Flowchart, type NodeShape } from "../../../shared/genui/diagram/flowchart";
 import {
@@ -17,7 +17,8 @@ import {
   type SequenceLayout,
 } from "../../../shared/genui/diagram/layout";
 import { parseSequence, type ArrowHead } from "../../../shared/genui/diagram/sequence";
-import { drawingHeight, fitRowZoom, popOutScale, zoomIn, zoomOut } from "../../../shared/genui/diagram/zoom";
+import { clampZoom, drawingHeight, fitRowZoom, popOutScale, zoomIn, zoomOut } from "../../../shared/genui/diagram/zoom";
+import { wheelFactor } from "../../../shared/genui/logic/lightbox";
 import { detailFor, parseDetails, type DiagramDetail } from "../../../shared/genui/logic/explain-logic";
 import { isNode, text, type Props } from "../../../shared/genui/logic/values";
 import { MarkdownText } from "../markdown";
@@ -279,6 +280,12 @@ function DetailPanel({
 
 const POP_PADDING = 16;
 
+type WheelLike = { ctrlKey: boolean; metaKey: boolean; deltaY: number; deltaMode: number; preventDefault(): void };
+type DomTarget = {
+  addEventListener(type: string, listener: (event: never) => void, options?: { passive: boolean }): void;
+  removeEventListener(type: string, listener: (event: never) => void): void;
+};
+
 /**
  * A window-sized view, like ImageLightbox: React Native's Modal covers the whole
  * window, where the host's Modal keeps a scrolling dialog at its content size.
@@ -310,6 +317,31 @@ function PopOut({
 }) {
   const [stage, setStage] = useState({ width: 0, height: 0 });
   const [zoom, setZoom] = useState(1);
+  const stageRef = useRef<View>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  // Web only: Escape closes and the wheel (or trackpad pinch) zooms, as in the
+  // image lightbox. Ported from #87 by @alfred0zhu.
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const win = (globalThis as { window?: DomTarget }).window;
+    const node = stageRef.current as unknown as DomTarget | null;
+    if (!win || !node) return;
+    const onKey = (e: { key?: string }) => {
+      if (e.key === "Escape") onCloseRef.current();
+    };
+    const onWheel = (w: WheelLike) => {
+      if (!w.ctrlKey && !w.metaKey) return;
+      w.preventDefault();
+      setZoom((z) => clampZoom(z * wheelFactor(w.deltaY, w.ctrlKey, w.deltaMode)));
+    };
+    win.addEventListener("keydown", onKey);
+    node.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      win.removeEventListener("keydown", onKey);
+      node.removeEventListener("wheel", onWheel);
+    };
+  }, []);
   const natural = { width: parsed.layout.width, height };
   const scale = popOutScale(natural, stage, zoom, POP_PADDING);
   const button = {
@@ -359,6 +391,7 @@ function PopOut({
             </Pressable>
           </View>
           <View
+            ref={stageRef}
             style={{ flex: 1, minHeight: 0 }}
             onLayout={(e) => setStage({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}
           >
