@@ -114,6 +114,8 @@ const rows = new Map<string, AgentRows>();
  * absent when unobserved — e.g. headless tests or before the first snapshot).
  */
 const agentRunningStates = new Map<string, boolean>();
+/** Lightweight listeners notified when `agentRunningStates` changes (no timeline subscription overhead). */
+const agentRunningListeners = new Map<string, Set<() => void>>();
 /** Active newest-row listeners per agent so a newer commit or status change immediately updates the shimmer. */
 const pulseListeners = new Map<string, Set<() => void>>();
 /** Observers notified when an agent's active pulse-listener count crosses 0 <-> 1. */
@@ -182,6 +184,7 @@ export function setAgentRunningState(agentId: string, running: boolean): void {
   }
   agentRunningStates.set(agentId, running);
   notifyPulseListeners(agentId);
+  notifyAgentRunningListeners(agentId);
 }
 
 /** Drop the observed running state for one removed agent, waking active listeners if it was tracked. */
@@ -189,6 +192,26 @@ export function clearAgentRunningState(agentId: string): void {
   if (agentId === "" || !agentRunningStates.has(agentId)) return;
   agentRunningStates.delete(agentId);
   notifyPulseListeners(agentId);
+  notifyAgentRunningListeners(agentId);
+}
+
+/** Subscribe to real-time `agentRunningStates` flips for `agentId` without triggering timeline subscriptions. */
+export function subscribeAgentRunningState(agentId: string, listener: () => void): () => void {
+  if (agentId === "") return () => {};
+  let listeners = agentRunningListeners.get(agentId);
+  if (listeners === undefined) {
+    listeners = new Set();
+    agentRunningListeners.set(agentId, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = agentRunningListeners.get(agentId);
+    if (current === undefined) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      agentRunningListeners.delete(agentId);
+    }
+  };
 }
 
 /** Replace all observed agent running states from a directory snapshot. */
@@ -215,6 +238,7 @@ export function clearAllAgentRunningStates(): void {
   agentRunningStates.clear();
   for (const agentId of previousIds) {
     notifyPulseListeners(agentId);
+    notifyAgentRunningListeners(agentId);
   }
 }
 
@@ -378,6 +402,14 @@ export function noteRender(
 
 function notifyPulseListeners(agentId: string): void {
   const listeners = pulseListeners.get(agentId);
+  if (listeners === undefined || listeners.size === 0) return;
+  for (const listener of Array.from(listeners)) {
+    listener();
+  }
+}
+
+function notifyAgentRunningListeners(agentId: string): void {
+  const listeners = agentRunningListeners.get(agentId);
   if (listeners === undefined || listeners.size === 0) return;
   for (const listener of Array.from(listeners)) {
     listener();
@@ -851,6 +883,7 @@ export function resetNewestForTests(agentId?: string): void {
   if (agentId === undefined) {
     rows.clear();
     agentRunningStates.clear();
+    agentRunningListeners.clear();
     pulseListeners.clear();
     pulseDemandListeners.clear();
     pending.clear();
@@ -863,6 +896,7 @@ export function resetNewestForTests(agentId?: string): void {
   const hadListeners = pulseListeners.has(agentId);
   rows.delete(agentId);
   agentRunningStates.delete(agentId);
+  agentRunningListeners.delete(agentId);
   pulseListeners.delete(agentId);
   if (hadListeners) notifyPulseDemand(agentId, false);
   pending.delete(agentId);

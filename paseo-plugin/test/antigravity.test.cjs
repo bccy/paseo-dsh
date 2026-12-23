@@ -666,7 +666,7 @@ test("Antigravity tool_call transforms handle invoke_subagent (sub_agent/plain_t
     "manage_subagents must fall through now that subagents are owned by Paseo",
   );
 
-  // 4c. update_steps falls through (Paseo 0.22.0+ maps it to native todo items rendered by Paseo)
+  // 4c. update_steps falls through (Paseo 0.22.0+ maps it to native todo items, rendered by dsh-todo)
   assert.equal(
     transforms.transformToolCall({
       type: "tool_call",
@@ -719,7 +719,7 @@ test("Antigravity tool_call transforms handle invoke_subagent (sub_agent/plain_t
   }
 });
 
-test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE dsh-tool fallback", () => {
+test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE dsh-tool fallback", async () => {
   const originalLoad = Module._load;
   Module._load = function patchedLoad(id, parent, isMain) {
     if (id === "react-native") {
@@ -808,7 +808,7 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
       i18n: { locale: "en", t: (_m, key) => key },
       paseo: {
         agents: {
-          list: () => Promise.resolve({ entries: [], subscription: { subscribe: () => noop, release: noop } }),
+          list: () => Promise.resolve({ entries: [], subscription: { subscribe: () => noop, release: () => Promise.resolve() } }),
           subscribe: () => noop,
         },
         subscribe: () => noop,
@@ -818,16 +818,85 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
     cleanup = clientEntry(fakeClient);
 
     const toolTx = transformers.get("dsh-inline-tool");
+    const todoTx = transformers.get("dsh-inline-todo");
+    const thinkingTx = transformers.get("dsh-inline-thinking");
     assert.ok(toolTx, "dsh-inline-tool transformer registered");
-    assert.equal(transformers.has("dsh-inline-todo"), false, "native todo items left to Paseo TodoListCard");
+    assert.ok(todoTx, "dsh-inline-todo transformer registered");
     assert.equal(transformers.has("antigravity-ask-question-echo"), false, "ask_question echo transformer removed");
     assert.ok(renderers.has("dsh-tool"));
-    assert.equal(renderers.has("dsh-todo"), false, "custom dsh-todo renderer removed");
+    assert.ok(renderers.has("dsh-todo"));
     assert.ok(renderers.has(agContracts.SUBAGENT_TIMELINE_KIND));
     assert.ok(renderers.has(agContracts.SUBAGENT_LIST_TIMELINE_KIND));
     assert.equal(renderers.has("antigravity-ask-question"), false, "custom ask_question renderer removed");
     assert.equal(renderers.has("antigravity-steps"), false, "custom steps renderer removed");
     assert.ok(renderers.has(agContracts.FALLBACK_TIMELINE_KIND));
+
+    // Native `todo` items map to compact `dsh-todo` card, restoring (skipped)/(failed) status badges
+    const batchSnapshot = [
+      { text: "分析现状", completed: true, status: "completed" },
+      { text: "跳过旧步骤 (skipped)", completed: true, status: "completed" },
+      { text: "核对失败项 (failed)", completed: false, status: "pending" },
+      { text: "实现新功能", completed: false, status: "in_progress" },
+    ];
+    const todoResult = todoTx.transform({
+      phase: "complete",
+      item: { type: "todo", items: batchSnapshot },
+    });
+    assert.equal(todoResult?.items[0].kind, "dsh-todo");
+    assert.deepEqual(todoResult.items[0].data.items, [
+      { title: "分析现状", status: "done" },
+      { title: "跳过旧步骤", status: "skipped" },
+      { title: "核对失败项", status: "failed" },
+      { title: "实现新功能", status: "in_progress" },
+    ]);
+
+    // Adjacent identical snapshots split by Paseo's appendTodoList in the same pass collapse to empty
+    const dup1 = todoTx.transform({
+      phase: "complete",
+      item: { type: "todo", items: batchSnapshot.map((entry) => ({ ...entry })) },
+    });
+    const dup2 = todoTx.transform({
+      phase: "complete",
+      item: { type: "todo", items: batchSnapshot.map((entry) => ({ ...entry })) },
+    });
+    assert.deepEqual(dup1, { items: [] }, "second split todo entry in same batch must be hidden");
+    assert.deepEqual(dup2, { items: [] }, "third split todo entry in same batch must be hidden");
+
+    // Different snapshot in the same pass renders normally
+    const nextSnapshot = [
+      { text: "分析现状", completed: true, status: "completed" },
+      { text: "实现新功能", completed: true, status: "completed" },
+    ];
+    const nextTodo = todoTx.transform({
+      phase: "complete",
+      item: { type: "todo", items: nextSnapshot },
+    });
+    assert.equal(nextTodo?.items.length, 1);
+    assert.equal(nextTodo?.items[0].kind, "dsh-todo");
+
+    // Non-todo timeline items reset batch deduplication
+    thinkingTx.transform({ phase: "complete", item: { type: "reasoning", text: "思考中" } });
+    const afterThinking = todoTx.transform({
+      phase: "complete",
+      item: { type: "todo", items: nextSnapshot },
+    });
+    assert.equal(afterThinking?.items.length, 1, "intervening non-todo item resets batch deduplication");
+
+    // Empty todo array resets batch deduplication and returns undefined so host clears todo state
+    assert.equal(todoTx.transform({ phase: "complete", item: { type: "todo", items: [] } }), undefined);
+    const afterClear = todoTx.transform({
+      phase: "complete",
+      item: { type: "todo", items: nextSnapshot },
+    });
+    assert.equal(afterClear?.items.length, 1, "empty todo list resets batch deduplication");
+
+    // Microtask boundary resets deduplication so a later in-place refresh is never dropped
+    await new Promise((resolve) => queueMicrotask(resolve));
+    const afterMicrotask = todoTx.transform({
+      phase: "complete",
+      item: { type: "todo", items: nextSnapshot },
+    });
+    assert.equal(afterMicrotask?.items.length, 1, "new render tick after microtask keeps snapshot");
 
     // Antigravity swarm tool call takes precedence over dsh-tool
     const agResult = toolTx.transform({

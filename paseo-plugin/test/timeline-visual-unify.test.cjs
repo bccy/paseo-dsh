@@ -386,6 +386,9 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   const originalLoad = Module._load;
   const modulesToReset = [
     "../client/timeline-style-store.ts",
+    "../client/newest.ts",
+    "../client/todo-timeline-data.ts",
+    "../client/todo-timeline.tsx",
     "../client/antigravity/compactTool.tsx",
     "../client/antigravity/timeline.tsx",
     "../client/antigravity/subagents.tsx",
@@ -518,6 +521,9 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   };
 
   let store;
+  let newestMod;
+  let todoDataMod;
+  let TodoTimelineRow;
   let CompactToolRow;
   let FallbackNote;
   let createSubagentViews;
@@ -528,6 +534,9 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
 
   try {
     store = require("../client/timeline-style-store.ts");
+    newestMod = require("../client/newest.ts");
+    todoDataMod = require("../client/todo-timeline-data.ts");
+    ({ TodoTimelineRow } = require("../client/todo-timeline.tsx"));
     ({ CompactToolRow } = require("../client/antigravity/compactTool.tsx"));
     ({ FallbackNote } = require("../client/antigravity/timeline.tsx"));
     ({ createSubagentViews, useSubagents } = require("../client/antigravity/subagents.tsx"));
@@ -559,6 +568,7 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   // internal sub-components remain directly memo-wrapped.
   for (const [name, comp] of [
     ["InlineToolCall", InlineToolCall],
+    ["TodoTimelineRow", TodoTimelineRow],
     ["CompactToolRow", CompactToolRow],
     ["SubagentCardRow", SubagentCardRow],
     ["SubagentCheckRow", SubagentCheckRow],
@@ -878,6 +888,129 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
     0,
     "expanded DSH SubagentCard does not duplicate 2px grey left rail inside card",
   );
+
+  // Verify TodoTimelineRow honors timelineStyleSettings, expands with frameless 2px left rail,
+  // and only animates StatusRingMark on the latest snapshot while the agent is actively running.
+  newestMod.resetNewestForTests("ag-todo");
+  todoDataMod.resetLatestTodoStateForTests("ag-todo");
+  newestMod.setAgentRunningState("ag-todo", true);
+  const todoRow1Props = {
+    agentId: "ag-todo",
+    theme,
+    layout: { compact: false },
+    timestamp: new Date(1000),
+    item: {
+      data: {
+        items: [
+          { title: "Step 1", status: "in_progress" },
+          { title: "Step 2", status: "pending" },
+        ],
+      },
+    },
+  };
+  const countTodoIcons = (tree, predicate) => {
+    const head = findAll(tree, (n) => n.type === "Pressable")[0];
+    const headTree =
+      head && typeof head.props?.children === "function"
+        ? head.props.children({ hovered: false, pressed: false })
+        : null;
+    return findAll(tree, predicate).length + (headTree ? findAll(headTree, predicate).length : 0);
+  };
+  const todoRow1Live = rt.render("todo-row-1", { type: TodoTimelineRow, props: todoRow1Props });
+  assert.equal(flatStyle(todoRow1Live.props.style).marginVertical, 4);
+  const todoHead = findAll(todoRow1Live, (n) => n.type === "Pressable")[0];
+  assert.equal(flatStyle(todoHead.props.style).minHeight, 30);
+  assert.equal(
+    countTodoIcons(todoRow1Live, (n) => n.type === "StatusRingMark"),
+    1,
+    "latest in-progress todo row spins StatusRingMark while agent is running",
+  );
+  todoHead.props.onPress();
+  const todoExpanded = rt.render("todo-row-1", { type: TodoTimelineRow, props: todoRow1Props });
+  assert.equal(findAll(todoExpanded, (n) => n.type === "AnimatedBodyParagraph").length, 1);
+  assert.ok(
+    findAll(todoExpanded, (n) => n.type === "View" && flatStyle(n.props.style).borderLeftWidth === 2).length >= 1,
+    "TodoTimelineRow expanded body uses 2px left rail",
+  );
+  assert.equal(
+    countTodoIcons(todoExpanded, (n) => n.type === "StatusRingMark"),
+    2,
+    "expanded active todo row spins head + active step while running",
+  );
+
+  // Newer in-progress todo row supersedes row 1 -> row 1 stops spinning immediately
+  const todoRow2Props = {
+    agentId: "ag-todo",
+    theme,
+    layout: { compact: false },
+    timestamp: new Date(2000),
+    item: {
+      data: {
+        items: [
+          { title: "Step 1", status: "done" },
+          { title: "Step 2", status: "in_progress" },
+          { title: "Step 3", status: "skipped" },
+        ],
+      },
+    },
+  };
+  const todoRow2Live = rt.render("todo-row-2", { type: TodoTimelineRow, props: todoRow2Props });
+  assert.equal(countTodoIcons(todoRow2Live, (n) => n.type === "StatusRingMark"), 1);
+  const todoRow1Superseded = rt.render("todo-row-1", { type: TodoTimelineRow, props: todoRow1Props });
+  assert.equal(
+    countTodoIcons(todoRow1Superseded, (n) => n.type === "StatusRingMark"),
+    0,
+    "superseded historical todo row stops all StatusRingMark animations",
+  );
+  assert.equal(
+    countTodoIcons(todoRow1Superseded, (n) => n.type === "Icon" && n.props?.name === "CircleDot"),
+    2,
+    "superseded historical todo row falls back to static CircleDot icons",
+  );
+
+  // Agent goes idle -> even the latest in-progress todo row stops spinning
+  newestMod.setAgentRunningState("ag-todo", false);
+  const todoRow2Idle = rt.render("todo-row-2", { type: TodoTimelineRow, props: todoRow2Props });
+  assert.equal(
+    countTodoIcons(todoRow2Idle, (n) => n.type === "StatusRingMark"),
+    0,
+    "latest todo row stops spinning once agent becomes idle",
+  );
+
+  // Agent starts running again + a newer completed todo row arrives -> row 2 stays stopped,
+  // and remounting an older row (t=1000 < t=3000) never steals ownership or spins
+  newestMod.setAgentRunningState("ag-todo", true);
+  const todoRow3Props = {
+    agentId: "ag-todo",
+    theme,
+    layout: { compact: false },
+    timestamp: new Date(3000),
+    item: {
+      data: {
+        items: [
+          { title: "Step 1", status: "done" },
+          { title: "Step 2", status: "done" },
+          { title: "Step 3", status: "skipped" },
+        ],
+      },
+    },
+  };
+  const todoRow3Done = rt.render("todo-row-3", { type: TodoTimelineRow, props: todoRow3Props });
+  assert.equal(countTodoIcons(todoRow3Done, (n) => n.type === "StatusRingMark"), 0);
+  const todoRow2AfterDone = rt.render("todo-row-2", { type: TodoTimelineRow, props: todoRow2Props });
+  assert.equal(
+    countTodoIcons(todoRow2AfterDone, (n) => n.type === "StatusRingMark"),
+    0,
+    "earlier in-progress todo row stays static after completed todo arrives",
+  );
+  const todoRow1Remounted = rt.render("todo-row-1-remount", { type: TodoTimelineRow, props: todoRow1Props });
+  assert.equal(
+    countTodoIcons(todoRow1Remounted, (n) => n.type === "StatusRingMark"),
+    0,
+    "remounted older todo row (scroll-up) never revives StatusRingMark",
+  );
+  newestMod.resetNewestForTests("ag-todo");
+  todoDataMod.resetLatestTodoStateForTests("ag-todo");
 
   // Verify native subagent card opens Paseo's official `paseo/subagent` panel via workspaceLayout
   const nativeSubProps = {
