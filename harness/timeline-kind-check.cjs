@@ -72,6 +72,7 @@ function readKinds(source) {
         if (name === 'react-native') return {};
         if (name === './AntigravityTab') return { AntigravityTabContent: () => null };
         if (name === './artifacts') return { ARTIFACTS_PANEL_ID: 'artifacts', artifactsAttachmentSource: {}, createArtifactsView: () => ({ ArtifactsPanel: () => null }) };
+        if (name === './backgroundTasksFooter') return { BackgroundTasksFooter: () => null };
         if (name === './compactTool') return { CompactToolRow: () => null };
         if (name === './agents') return { observeAgents: () => ({ stop: noop, useNotifications: noop, subscribe: () => noop, workspaceRunningSubagents: () => new Map(), notify: noop }) };
         if (name === './composer') return { ComposerAccount: () => null };

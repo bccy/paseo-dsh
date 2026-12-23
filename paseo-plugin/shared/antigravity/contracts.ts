@@ -1608,6 +1608,52 @@ export const toolSummariesRpc = defineRpc({
   output: toolSummariesSchema,
 });
 
+export const backgroundTaskProgressSchema = z.object({
+  passed: z.number().int().nonnegative().optional(),
+  failed: z.number().int().nonnegative().optional(),
+  total: z.number().int().nonnegative().optional(),
+  percent: z.number().min(0).max(100).optional(),
+  label: z.string().optional(),
+});
+export type BackgroundTaskProgress = z.infer<typeof backgroundTaskProgressSchema>;
+
+export const backgroundTaskItemSchema = z.object({
+  taskId: z.string(),
+  command: z.string(),
+  summary: z.string().nullable(),
+  startedAt: z.string().nullable(),
+  updatedAtMs: z.number().nonnegative().nullable(),
+  logBytes: z.number().int().nonnegative(),
+  latestLine: z.string().nullable(),
+  tail: z.string(),
+  progress: backgroundTaskProgressSchema.nullable(),
+});
+export type BackgroundTaskItem = z.infer<typeof backgroundTaskItemSchema>;
+
+export const backgroundTaskOutcomeSchema = z.object({
+  taskId: z.string(),
+  outcome: z.enum(["completed", "failed", "canceled"]),
+  finishedAt: z.string().nullable(),
+});
+export type BackgroundTaskOutcome = z.infer<typeof backgroundTaskOutcomeSchema>;
+
+export const backgroundTasksSnapshotSchema = z.object({
+  conversationId: z.string().nullable(),
+  tasks: z.array(backgroundTaskItemSchema),
+  recentOutcomes: z.array(backgroundTaskOutcomeSchema).optional(),
+});
+export type BackgroundTasksSnapshot = z.infer<typeof backgroundTasksSnapshotSchema>;
+
+export const backgroundTasksRpc = defineRpc({
+  name: "antigravity.background_tasks",
+  input: z
+    .object({
+      agentId: z.string().min(1).max(200),
+    })
+    .strict(),
+  output: backgroundTasksSnapshotSchema,
+});
+
 /** Collapses whitespace so transcript CommandLine and ACP detail.command match reliably. */
 export function normalizeCommandKey(command: string): string {
   return command.replace(/\s+/g, " ").trim();

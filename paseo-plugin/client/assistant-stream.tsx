@@ -22,6 +22,7 @@ import {
   type ViewStyle,
 } from "react-native";
 import { useAppActive } from "./app-active";
+import { notifyAntigravityReplyActivity } from "./antigravity/background-tasks";
 import { normalizeRowTimestamp, yieldRowPulse } from "./newest";
 import { claimCascadeDelay } from "./row-cascade";
 import { advanceFrameBudget, type FrameBudgetState } from "./stream-reveal";
@@ -1151,6 +1152,7 @@ function useStreamingProseElement({
   useEffect(() => {
     if (!isComplete && typeof agentId === "string" && agentId !== "") {
       yieldRowPulse(agentId, rowAt);
+      notifyAntigravityReplyActivity(agentId);
     }
   }, [isComplete, agentId, rowAt, rowKey]);
 

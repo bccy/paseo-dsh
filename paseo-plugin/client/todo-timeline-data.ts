@@ -250,3 +250,115 @@ export function resetLatestTodoStateForTests(agentId?: string): void {
   }
   latestTodoByAgent.delete(agentId);
 }
+
+/* -------------------------------------------------------------------------- */
+/* Per-(agentId, timestamp, snapshot) split-batch render deduplication        */
+/* -------------------------------------------------------------------------- */
+
+interface TodoRenderSlotEntry {
+  owners: symbol[];
+  listeners: Set<() => void>;
+}
+
+const MAX_TODO_RENDER_SLOTS = 512;
+const todoRenderSlots = new Map<string, TodoRenderSlotEntry>();
+
+function notifyTodoRenderSlot(entry: TodoRenderSlotEntry): void {
+  if (entry.listeners.size === 0) return;
+  for (const listener of Array.from(entry.listeners)) listener();
+}
+
+/**
+ * Builds an agent+timestamp+snapshot dedup key so duplicate `todo_list` rows
+ * split from a single Paseo `appendTodoList` call collapse strictly within the
+ * same agent and exact millisecond timestamp — never across split-pane agents,
+ * different turns, or Paseo's projection cache.
+ */
+export function todoRenderSlotKey(
+  agentId: string | undefined,
+  at: number,
+  steps: readonly TodoStep[],
+): string {
+  if (!agentId || !Number.isFinite(at) || at <= 0 || steps.length === 0) return "";
+  return `${agentId}\0${at}\0${JSON.stringify(steps)}`;
+}
+
+/** Pure render-phase read: true when no earlier sibling owns `slotKey` (or `ownerId` owns it). */
+export function canRenderTodoSlot(slotKey: string, ownerId: symbol): boolean {
+  if (!slotKey) return true;
+  const entry = todoRenderSlots.get(slotKey);
+  if (!entry || entry.owners.length === 0) return true;
+  return entry.owners[0] === ownerId;
+}
+
+/** Registers `ownerId` in `slotKey`'s mounted owner queue; returns true when it is the primary owner. */
+export function claimTodoRenderSlot(slotKey: string, ownerId: symbol): boolean {
+  if (!slotKey) return true;
+  let entry = todoRenderSlots.get(slotKey);
+  if (!entry) {
+    if (todoRenderSlots.size >= MAX_TODO_RENDER_SLOTS) {
+      for (const [candidateKey, candidate] of todoRenderSlots) {
+        if (todoRenderSlots.size < MAX_TODO_RENDER_SLOTS) break;
+        if (candidate.owners.length === 0 && candidate.listeners.size === 0) {
+          todoRenderSlots.delete(candidateKey);
+        }
+      }
+      if (todoRenderSlots.size >= MAX_TODO_RENDER_SLOTS) {
+        const oldest = todoRenderSlots.keys().next().value;
+        if (oldest !== undefined) todoRenderSlots.delete(oldest);
+      }
+    }
+    entry = { owners: [ownerId], listeners: new Set() };
+    todoRenderSlots.set(slotKey, entry);
+    return true;
+  }
+  if (!entry.owners.includes(ownerId)) {
+    entry.owners.push(ownerId);
+    if (entry.owners.length > 1) {
+      notifyTodoRenderSlot(entry);
+    }
+  }
+  return entry.owners[0] === ownerId;
+}
+
+/** Releases `ownerId` on unmount/key-change, promoting the next sibling if the primary owner left. */
+export function releaseTodoRenderSlot(slotKey: string, ownerId: symbol): void {
+  if (!slotKey) return;
+  const entry = todoRenderSlots.get(slotKey);
+  if (!entry) return;
+  const idx = entry.owners.indexOf(ownerId);
+  if (idx < 0) return;
+  const wasPrimary = idx === 0;
+  entry.owners.splice(idx, 1);
+  if (entry.owners.length === 0 && entry.listeners.size === 0) {
+    todoRenderSlots.delete(slotKey);
+    return;
+  }
+  if (wasPrimary) {
+    notifyTodoRenderSlot(entry);
+  }
+}
+
+/** Subscribes to primary-owner promotion changes for `slotKey`. */
+export function subscribeTodoRenderSlot(slotKey: string, listener: () => void): () => void {
+  if (!slotKey) return () => {};
+  let entry = todoRenderSlots.get(slotKey);
+  if (!entry) {
+    entry = { owners: [], listeners: new Set() };
+    todoRenderSlots.set(slotKey, entry);
+  }
+  entry.listeners.add(listener);
+  return () => {
+    const current = todoRenderSlots.get(slotKey);
+    if (!current) return;
+    current.listeners.delete(listener);
+    if (current.owners.length === 0 && current.listeners.size === 0) {
+      todoRenderSlots.delete(slotKey);
+    }
+  };
+}
+
+/** Clear split-batch render slot state (for unit tests). */
+export function resetTodoRenderSlotsForTests(): void {
+  todoRenderSlots.clear();
+}

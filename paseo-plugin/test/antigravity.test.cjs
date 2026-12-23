@@ -850,53 +850,48 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
       { title: "实现新功能", status: "in_progress" },
     ]);
 
-    // Adjacent identical snapshots split by Paseo's appendTodoList in the same pass collapse to empty
+    // Transformer stays pure & stateless so Paseo's projectionCache never poisons
+    // split panes or cross-agent views with cached empty arrays.
     const dup1 = todoTx.transform({
       phase: "complete",
       item: { type: "todo", items: batchSnapshot.map((entry) => ({ ...entry })) },
     });
-    const dup2 = todoTx.transform({
-      phase: "complete",
-      item: { type: "todo", items: batchSnapshot.map((entry) => ({ ...entry })) },
-    });
-    assert.deepEqual(dup1, { items: [] }, "second split todo entry in same batch must be hidden");
-    assert.deepEqual(dup2, { items: [] }, "third split todo entry in same batch must be hidden");
+    assert.equal(dup1?.items.length, 1, "transformer must remain stateless for valid todo snapshots");
+    assert.equal(dup1?.items[0].kind, "dsh-todo");
 
-    // Different snapshot in the same pass renders normally
-    const nextSnapshot = [
-      { text: "分析现状", completed: true, status: "completed" },
-      { text: "实现新功能", completed: true, status: "completed" },
-    ];
-    const nextTodo = todoTx.transform({
-      phase: "complete",
-      item: { type: "todo", items: nextSnapshot },
-    });
-    assert.equal(nextTodo?.items.length, 1);
-    assert.equal(nextTodo?.items[0].kind, "dsh-todo");
-
-    // Non-todo timeline items reset batch deduplication
-    thinkingTx.transform({ phase: "complete", item: { type: "reasoning", text: "思考中" } });
-    const afterThinking = todoTx.transform({
-      phase: "complete",
-      item: { type: "todo", items: nextSnapshot },
-    });
-    assert.equal(afterThinking?.items.length, 1, "intervening non-todo item resets batch deduplication");
-
-    // Empty todo array resets batch deduplication and returns undefined so host clears todo state
+    // Empty todo array returns undefined so host clears todo state
     assert.equal(todoTx.transform({ phase: "complete", item: { type: "todo", items: [] } }), undefined);
-    const afterClear = todoTx.transform({
-      phase: "complete",
-      item: { type: "todo", items: nextSnapshot },
-    });
-    assert.equal(afterClear?.items.length, 1, "empty todo list resets batch deduplication");
 
-    // Microtask boundary resets deduplication so a later in-place refresh is never dropped
-    await new Promise((resolve) => queueMicrotask(resolve));
-    const afterMicrotask = todoTx.transform({
-      phase: "complete",
-      item: { type: "todo", items: nextSnapshot },
-    });
-    assert.equal(afterMicrotask?.items.length, 1, "new render tick after microtask keeps snapshot");
+    // Per-(agentId, timestamp, steps) render-slot deduplication collapses split entries
+    // from Paseo's appendTodoList without affecting other agents or turns
+    const todoData = require("../client/todo-timeline-data.ts");
+    todoData.resetTodoRenderSlotsForTests();
+    const stepsA = todoData.normalizeTodoItems(batchSnapshot);
+    const ts1 = 1_798_022_400_000;
+    const ts2 = ts1 + 5000;
+    const keyAgent1Ts1 = todoData.todoRenderSlotKey("agent-1", ts1, stepsA);
+    const keyAgent2Ts1 = todoData.todoRenderSlotKey("agent-2", ts1, stepsA);
+    const keyAgent1Ts2 = todoData.todoRenderSlotKey("agent-1", ts2, stepsA);
+    const row1 = Symbol("row-1");
+    const row2 = Symbol("row-2");
+    const otherAgentRow = Symbol("other-agent-row");
+    const laterTurnRow = Symbol("later-turn-row");
+
+    assert.equal(todoData.claimTodoRenderSlot(keyAgent1Ts1, row1), true);
+    assert.equal(todoData.claimTodoRenderSlot(keyAgent1Ts1, row2), false, "split duplicate in same agent+timestamp collapses");
+    assert.equal(todoData.canRenderTodoSlot(keyAgent1Ts1, row1), true);
+    assert.equal(todoData.canRenderTodoSlot(keyAgent1Ts1, row2), false);
+    assert.equal(todoData.claimTodoRenderSlot(keyAgent2Ts1, otherAgentRow), true, "split-pane other agent renders independently");
+    assert.equal(todoData.claimTodoRenderSlot(keyAgent1Ts2, laterTurnRow), true, "later turn with identical steps renders independently");
+
+    // Unmounting primary row promotes remaining sibling cleanly
+    let promoted = 0;
+    const unsubPromote = todoData.subscribeTodoRenderSlot(keyAgent1Ts1, () => { promoted += 1; });
+    todoData.releaseTodoRenderSlot(keyAgent1Ts1, row1);
+    assert.equal(promoted, 1);
+    assert.equal(todoData.canRenderTodoSlot(keyAgent1Ts1, row2), true);
+    unsubPromote();
+    todoData.resetTodoRenderSlotsForTests();
 
     // Antigravity swarm tool call takes precedence over dsh-tool
     const agResult = toolTx.transform({

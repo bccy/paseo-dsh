@@ -21,6 +21,7 @@ import { subscribeLocale } from "../locale";
 import { AntigravityTabContent, type AntigravityTabProps } from "./AntigravityTab";
 import { observeAgents, type AgentObservation } from "./agents";
 import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource, createArtifactsView } from "./artifacts";
+import { BackgroundTasksFooter } from "./backgroundTasksFooter";
 import { CompactToolRow } from "./compactTool";
 import { ComposerAccount } from "./composer";
 import { errorMessage, translateAntigravity, useAntigravityTranslation } from "./messages";
@@ -243,7 +244,10 @@ export function contributeAntigravityClient(
     ),
     client.addComposerItem({ id: "account", Component: Composer }),
     ...(typeof client.addChatFooterItem === "function"
-      ? [client.addChatFooterItem({ id: "account-switching", Component: AccountSwitchingFooter })]
+      ? [
+          client.addChatFooterItem({ id: "account-switching", Component: AccountSwitchingFooter }),
+          client.addChatFooterItem({ id: "background-tasks", Component: BackgroundTasksFooter }),
+        ]
       : []),
     client.addTimelineRenderer({
       kind: FALLBACK_TIMELINE_KIND,

@@ -33,6 +33,10 @@ import {
   yieldRowPulse,
 } from "./newest";
 import { markAgentLiveActivity } from "./row-cascade";
+import {
+  notifyAntigravityReplyActivity,
+  notifyAntigravityToolActivity,
+} from "./antigravity/background-tasks";
 import { observeAgentDirectory } from "./agent-directory";
 
 /** Cap on concurrent live timeline watches for visible running agents. */
@@ -88,6 +92,9 @@ function handleLiveTimelineEvent(agentId: string, message: PaseoAgentTimelineEve
   const item = event.item;
   if (item.type === "tool_call" || item.type === "reasoning") {
     markAgentLiveActivity(agentId);
+    if (item.type === "tool_call" && item.status === "running") {
+      notifyAntigravityToolActivity(agentId, item.callId);
+    }
     return;
   }
   if (item.type === "plugin" && (item.kind === "dsh-tool" || item.kind === "dsh-thinking")) {
@@ -96,6 +103,7 @@ function handleLiveTimelineEvent(agentId: string, message: PaseoAgentTimelineEve
   }
   if (item.type === "assistant_message") {
     markAgentLiveActivity(agentId);
+    notifyAntigravityReplyActivity(agentId);
   }
   yieldRowPulse(agentId);
 }

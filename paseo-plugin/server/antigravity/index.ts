@@ -8,6 +8,7 @@ import {
   accountRemovalPreviewRpc,
   agentSpeedBriefsRpc,
   agentTelemetryRpc,
+  backgroundTasksRpc,
   cancelPendingSwitchRpc,
   cancelSignInRpc,
   clearCooldownRpc,
@@ -52,6 +53,7 @@ import {
 import { AccountHistory } from "./accountHistory";
 import { AccountService } from "./accounts";
 import { ArtifactReader } from "./artifacts";
+import { BackgroundTaskReader } from "./backgroundTasks";
 import { ContextReader } from "./context";
 import { ConversationDbCache } from "./conversationDb";
 import { FallbackController } from "./fallback";
@@ -144,6 +146,7 @@ export function registerAntigravityServer(
     return state;
   };
   const subagents = new SubagentReader(context);
+  const backgroundTasks = new BackgroundTaskReader(context);
   const artifacts = new ArtifactReader(context, subagents);
   const telemetry = new TelemetryReader({ dbCache: conversationDb });
   let activePricer: AntigravityPricerCallback | undefined;
@@ -526,6 +529,11 @@ export function registerAntigravityServer(
       return subagents.toolSummaries(ctx.paseo, agentId);
     });
 
+    server.handle(backgroundTasksRpc, async ({ agentId }, ctx) => {
+      onContext?.(ctx);
+      return backgroundTasks.list(ctx.paseo, agentId);
+    });
+
     server.handle(listAgentArtifactsRpc, async ({ agentId }, ctx) => {
       onContext?.(ctx);
       return artifacts.list(ctx.paseo, agentId);
@@ -691,5 +699,6 @@ export {
   type SyncOpenVikingHookOptions,
   type SyncOpenVikingHookResult,
 } from "./openviking-hook";
+export { BackgroundTaskReader } from "./backgroundTasks";
 export { SubagentReader } from "./subagents";
 export { createUsageSource, quotaWindows } from "./usage";

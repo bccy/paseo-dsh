@@ -20,10 +20,15 @@ import { StatusRingMark } from "./status-ring";
 import { memoHostComponent, resolveTimelineRowSpacing, useTimelineStyle } from "./timeline-style-store";
 import {
   canClaimLatestTodoRow,
+  canRenderTodoSlot,
   claimLatestTodoRow,
+  claimTodoRenderSlot,
   isLatestTodoRow,
+  releaseTodoRenderSlot,
   subscribeLatestTodoRow,
+  subscribeTodoRenderSlot,
   summarizeTodoSteps,
+  todoRenderSlotKey,
   type TodoStep,
   type TodoTimelineCard,
 } from "./todo-timeline-data";
@@ -194,6 +199,40 @@ function TodoStepRow({
 }
 
 /**
+ * Collapses duplicate `todo_list` entries split from one Paseo `appendTodoList`
+ * call strictly within the same `(agentId, timestamp, steps)` identity, without
+ * polluting Paseo's stateless `projectionCache` or affecting other agents/panes.
+ */
+function useIsPrimaryTodoBatchRow(
+  agentId: string | undefined,
+  timestamp: Date | undefined,
+  steps: readonly TodoStep[],
+): boolean {
+  const ownerIdRef = useRef<symbol | null>(null);
+  if (ownerIdRef.current === null) {
+    ownerIdRef.current = Symbol("dsh-todo-slot");
+  }
+  const ownerId = ownerIdRef.current;
+  const [, setTick] = useState(0);
+  const at = normalizeRowTimestamp(timestamp);
+  const slotKey = todoRenderSlotKey(agentId, at, steps);
+
+  useCommitEffect(() => {
+    if (!slotKey) return undefined;
+    claimTodoRenderSlot(slotKey, ownerId);
+    const bump = () => setTick((n) => (n + 1) & 0x7fffffff);
+    const unsub = subscribeTodoRenderSlot(slotKey, bump);
+    return () => {
+      unsub();
+      releaseTodoRenderSlot(slotKey, ownerId);
+    };
+  }, [slotKey, ownerId]);
+
+  if (!slotKey) return true;
+  return canRenderTodoSlot(slotKey, ownerId);
+}
+
+/**
  * Compact frameless timeline renderer for Paseo's native `todo` items:
  * single-line progress summary + 2px left-rail expandable checklist.
  */
@@ -206,9 +245,12 @@ function TodoTimelineRowInner({ agentId, item, theme, timestamp }: PluginTimelin
   const { colors } = theme;
   const tokenColors = colors as unknown as TokenColors;
   const steps = item.data.items;
+  const isPrimaryBatchRow = useIsPrimaryTodoBatchRow(agentId, timestamp, steps);
   const summary = summarizeTodoSteps(steps);
-  const hasInProgress = summary.inProgress.length > 0 && !summary.allDone && summary.failed === 0;
+  const hasInProgress = isPrimaryBatchRow && summary.inProgress.length > 0 && !summary.allDone && summary.failed === 0;
   const isLiveRunning = useIsTodoRowLiveRunning(agentId, timestamp, hasInProgress);
+
+  if (!isPrimaryBatchRow) return null;
 
   let headline: string;
   if (summary.allDone) {

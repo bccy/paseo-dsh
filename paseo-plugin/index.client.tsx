@@ -56,10 +56,11 @@ import { contributeGoalPill } from "./client/goal-pill";
 import { InlineThinking } from "./client/inline-thinking";
 import { yieldRowPulse } from "./client/newest";
 import { markAgentLiveActivity } from "./client/row-cascade";
+import { registerAntigravityBackgroundTasksReader } from "./client/antigravity/background-tasks";
 import { registerAntigravityToolSummariesReader } from "./client/antigravity/tool-summaries";
 import { registerMcpLabelTranslator } from "./client/mcp-label-translate";
 import { registerThinkingTranslator } from "./client/thinking-translate";
-import { toolSummariesRpc } from "./shared/antigravity/contracts";
+import { backgroundTasksRpc, toolSummariesRpc } from "./shared/antigravity/contracts";
 import { translateThinkingRpc, translateToolLabelRpc } from "./shared/translate";
 import { contributeJobsPill } from "./client/jobs-pill";
 import {
@@ -73,7 +74,6 @@ import { contributeTeamPill } from "./client/team-pill";
 import { TodoTimelineRow } from "./client/todo-timeline";
 import {
   TODO_TIMELINE_KIND,
-  createTodoBatchDeduplicator,
   normalizeTodoItems,
   todoTimelineCardSchema,
 } from "./client/todo-timeline-data";
@@ -191,6 +191,7 @@ function buildContributions(client: PluginClientContext): () => void {
   let capabilitiesFetchInflight: Promise<void> | null = null;
   let capabilitiesRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let unregisterAgToolSummaries: (() => void) | null = null;
+  let unregisterAgBackgroundTasks: (() => void) | null = null;
   const capabilitiesListeners = new Set<() => void>();
   const getCapabilities = () => capabilities;
   const subscribeCapabilities = (listener: () => void) => {
@@ -210,11 +211,22 @@ function buildContributions(client: PluginClientContext): () => void {
           { isAppActiveNow, subscribeAppActive },
         );
       }
+      if (unregisterAgBackgroundTasks === null) {
+        unregisterAgBackgroundTasks = registerAntigravityBackgroundTasksReader(
+          (agentId) => client.rpc(backgroundTasksRpc, { agentId }),
+          { isAppActiveNow, subscribeAppActive },
+        );
+      }
       return;
     }
     if (unregisterAgToolSummaries !== null) {
       const cleanup = unregisterAgToolSummaries;
       unregisterAgToolSummaries = null;
+      cleanup();
+    }
+    if (unregisterAgBackgroundTasks !== null) {
+      const cleanup = unregisterAgBackgroundTasks;
+      unregisterAgBackgroundTasks = null;
       cleanup();
     }
   };
@@ -283,24 +295,19 @@ function buildContributions(client: PluginClientContext): () => void {
     refreshCapabilities(0);
   };
 
-  const todoBatchDedup = createTodoBatchDeduplicator();
-
   client.addTimelineTransformer({
     id: "dsh-inline-thinking",
     query: { itemType: "reasoning" },
-    transform: ({ item, phase }) => {
-      todoBatchDedup.reset();
-      return {
-        items: [
-          {
-            type: "plugin",
-            kind: "dsh-thinking",
-            version: 1,
-            data: { text: item.text, phase },
-          },
-        ],
-      };
-    },
+    transform: ({ item, phase }) => ({
+      items: [
+        {
+          type: "plugin",
+          kind: "dsh-thinking",
+          version: 1,
+          data: { text: item.text, phase },
+        },
+      ],
+    }),
   });
 
   client.addTimelineRenderer({
@@ -316,7 +323,6 @@ function buildContributions(client: PluginClientContext): () => void {
     id: "dsh-assistant-activity",
     query: { itemType: "assistant_message" },
     transform: (ctx) => {
-      todoBatchDedup.reset();
       if (ctx.phase === "streaming") {
         const rawCtxAgent = (ctx as { agentId?: unknown }).agentId;
         const rawItemAgent = (ctx.item as { agentId?: unknown }).agentId;
@@ -430,21 +436,16 @@ function buildContributions(client: PluginClientContext): () => void {
   // Render Paseo's native `todo` items (from Antigravity `update_steps`, DSH
   // `todo_write`, Claude/Codex todos, etc.) with our compact frameless checklist row,
   // while leaving Paseo's native composer task pill untouched.
-  // - Empty todo arrays reset the batch dedup key and return `undefined` so the host
-  //   clears active todo state.
-  // - Multi-step updates split by Paseo's `appendTodoList` into N adjacent identical
-  //   snapshots are collapsed in-pass so only one compact checklist row renders.
+  // Keep the transformer pure & stateless so Paseo's `projectionCache` never caches
+  // an empty array across split panes or concurrent views; same-(agent, timestamp, steps)
+  // split rows from Paseo's `appendTodoList` collapse safely inside `TodoTimelineRow`.
   client.addTimelineTransformer({
     id: "dsh-inline-todo",
     query: { itemType: "todo" },
     transform: ({ item }) => {
       const normalized = normalizeTodoItems(item.items);
       if (normalized.length === 0) {
-        todoBatchDedup.reset();
         return undefined;
-      }
-      if (todoBatchDedup.isDuplicateInBatch(normalized)) {
-        return { items: [] };
       }
       return {
         items: [
@@ -470,7 +471,6 @@ function buildContributions(client: PluginClientContext): () => void {
     id: "dsh-inline-tool",
     query: { itemType: "tool_call" },
     transform: ({ item, phase }) => {
-      todoBatchDedup.reset();
       // Deterministic `tool_call` precedence: Antigravity swarm and compact
       // tool cards run FIRST; ordinary subagents, tasks, and all other tool
       // calls fall through to DSH's `dsh-tool` mapper below.
@@ -987,7 +987,6 @@ function buildContributions(client: PluginClientContext): () => void {
   // cleanup is the one that actually does work today; running them in order
   // keeps the renderer teardown ahead of it if that ever starts to matter.
   return () => {
-    todoBatchDedup.reset();
     for (const cleanup of cleanups) cleanup();
   };
 }

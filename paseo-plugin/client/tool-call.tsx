@@ -43,6 +43,10 @@ import {
   resolveCommandMaxHeight,
   type TimelineStyleValues,
 } from "../shared/settings";
+import {
+  notifyAntigravityToolActivity,
+  useAntigravityBackgroundTaskForRow,
+} from "./antigravity/background-tasks";
 import { useAntigravityCommandSummary } from "./antigravity/tool-summaries";
 import { highlightModeFor, tokenizeCodeLines, type CodeToken, type HighlightMode } from "./code-highlight";
 import { HighlightedCode, HighlightedLine } from "./highlighted-code";
@@ -1631,9 +1635,6 @@ function InlineToolCall({
             ? data.headline.trim()
             : null)
       : null;
-  // Expanding is only worth offering when the block below actually has
-  // something in it — `hasDetail` is computed in the data layer.
-  const canExpand = data.hasDetail || candidateImagePath !== null;
   // A failure's reason, in the head's second half: DSH shows it there
   // (`.errorSummary`) instead of the normal summary, because the block below
   // may carry what was *requested* rather than what went wrong.
@@ -1654,9 +1655,37 @@ function InlineToolCall({
     rowKey,
     needsAgSummary,
   );
+  const needsAgBackgroundTask =
+    !silenced &&
+    normalizedName === "run_command" &&
+    data.status === "running" &&
+    typeof agentId === "string" &&
+    agentId !== "";
+  const agBgTask = useAntigravityBackgroundTaskForRow(
+    agentId,
+    data.headline,
+    data.body,
+    data.status,
+    needsAgBackgroundTask,
+  );
+  useEffect(() => {
+    if (data.status === "running" && typeof agentId === "string" && agentId !== "") {
+      notifyAntigravityToolActivity(agentId, data.callId || rowKey);
+    }
+  }, [agentId, data.status, data.callId, rowKey]);
+  const effectiveTerminalBody =
+    agBgTask !== null && agBgTask.tail !== "" ? agBgTask.tail : data.body;
+  const hasTerminalBody = effectiveTerminalBody !== "";
+  // Expanding is only worth offering when the block below actually has
+  // something in it — `hasDetail` is computed in the data layer.
+  const canExpand =
+    data.hasDetail ||
+    candidateImagePath !== null ||
+    (data.kind === "terminal" && hasTerminalBody);
 
-  const effectiveSummary = agSummary !== "" ? agSummary : data.summary;
-  const effectiveTitled = data.titled || agSummary !== "";
+  const effectiveSummary =
+    agSummary !== "" ? agSummary : (agBgTask?.summary ?? "") !== "" ? (agBgTask?.summary ?? "") : data.summary;
+  const effectiveTitled = data.titled || agSummary !== "" || (agBgTask?.summary ?? "") !== "";
   const headSummary = errorHeadline ? (data.errorShort !== "" ? data.errorShort : errorLine) : effectiveSummary;
   // Once expanded the block carries the subject in full, so a row whose title
   // *is* that subject does not repeat a compact copy of it above.
@@ -1666,7 +1695,7 @@ function InlineToolCall({
   const isRunning = data.status === "running" || data.subagent?.status === "running";
   const liveArrivalHint = isRunning || (agentId !== "" && hasRecentLiveActivity(agentId));
   const running = shouldPulse(data.status, useRowPulse(agentId, timestamp, rowKey, isRunning));
-  const iconStatus = resolveRowIconStatus(data.status, running);
+  const iconStatus = resolveRowIconStatus(data.status, running || agBgTask !== null);
   const stat = useMemo(() => diffStat(data), [data.diff, data.body, data.status]);
   const terminal = data.kind === "terminal";
   const errorBlock = data.error !== "" && !data.body.includes(data.error) ? data.error : "";
@@ -1977,8 +2006,8 @@ function InlineToolCall({
                         <CopyControl text={data.headline} style={styles.cardHeadAction} />
                       ) : null}
                     </View>
-                    {hasBody ? <View style={styles.divider} /> : null}
-                    {hasBody ? (
+                    {hasTerminalBody ? <View style={styles.divider} /> : null}
+                    {hasTerminalBody ? (
                       <View style={styles.commandRow}>
                         <ScrollView
                           style={[styles.terminalOutput, { flex: 1, minWidth: 0 }]}
@@ -1988,12 +2017,15 @@ function InlineToolCall({
                         >
                           <Pressable onPress={collapseBody}>
                             <Text style={styles.outputText} selectable>
-                              {data.body}
+                              {effectiveTerminalBody}
                             </Text>
                           </Pressable>
                         </ScrollView>
-                        {data.status !== "running" && data.body.trim() !== "" ? (
-                          <CopyControl text={data.body} style={styles.cardHeadAction} />
+                        {(data.status !== "running" || agBgTask !== null) && effectiveTerminalBody.trim() !== "" ? (
+                          <CopyControl
+                            text={agBgTask !== null && agBgTask.tail !== "" ? agBgTask.tail : data.body}
+                            style={styles.cardHeadAction}
+                          />
                         ) : null}
                       </View>
                     ) : null}
