@@ -33,3 +33,50 @@ export const DiagnosticList = defineClass(
   },
 );
 export type DiagnosticList = InstanceType<typeof DiagnosticList>;
+
+const UNEXPECTED_CHAR_PREFIX = "unexpected character ";
+const COLLAPSE_UNEXPECTED_CHAR_MIN = 4;
+
+export interface DisplayDiagnosticsSummary {
+  readonly visible: readonly Diagnostic[];
+  readonly collapsedUnexpected: number;
+  readonly likelyUnmatchedQuote: boolean;
+}
+
+/**
+ * Collapses noisy per-character lexer cascades (typically caused by an
+ * unmatched quote exposing non-ASCII text outside strings) while keeping the
+ * first location and all non-cascade diagnostics intact.
+ */
+export function summarizeDisplayDiagnostics(
+  diagnostics: readonly Diagnostic[],
+): DisplayDiagnosticsSummary {
+  let unexpectedCount = 0;
+  for (const d of diagnostics) {
+    if (d.message.startsWith(UNEXPECTED_CHAR_PREFIX)) unexpectedCount++;
+  }
+  if (unexpectedCount < COLLAPSE_UNEXPECTED_CHAR_MIN) {
+    return {
+      visible: diagnostics,
+      collapsedUnexpected: 0,
+      likelyUnmatchedQuote: false,
+    };
+  }
+  const visible: Diagnostic[] = [];
+  let keptUnexpected = false;
+  for (const d of diagnostics) {
+    if (d.message.startsWith(UNEXPECTED_CHAR_PREFIX)) {
+      if (!keptUnexpected) {
+        visible.push(d);
+        keptUnexpected = true;
+      }
+      continue;
+    }
+    visible.push(d);
+  }
+  return {
+    visible,
+    collapsedUnexpected: unexpectedCount - 1,
+    likelyUnmatchedQuote: true,
+  };
+}

@@ -21,6 +21,7 @@ import {
   compileStreaming,
   evaluate,
   initialState,
+  summarizeDisplayDiagnostics,
   type LoadedData,
   type Program,
 } from "../../shared/genui/core";
@@ -714,6 +715,7 @@ function SourceFooter({
   const isZh = locale === "zh-CN";
   const [open, setOpen] = useState(false);
   const toast = useToast();
+  const displayDiagnostics = useMemo(() => summarizeDisplayDiagnostics(diagnostics), [diagnostics]);
 
   return (
     <View style={{ gap: 4 }}>
@@ -790,7 +792,7 @@ function SourceFooter({
           </Text>
           {diagnostics.length > 0 ? (
             <View style={{ gap: 2 }}>
-              {diagnostics.map((d, i) => (
+              {displayDiagnostics.visible.map((d, i) => (
                 <Text
                   key={i}
                   style={{
@@ -805,6 +807,18 @@ function SourceFooter({
                   {d.line}:{d.column} {d.severity}: {d.message}
                 </Text>
               ))}
+              {displayDiagnostics.collapsedUnexpected > 0 ? (
+                <Text
+                  style={{
+                    color: theme.colors.foregroundMuted,
+                    fontSize: 11,
+                  }}
+                >
+                  {isZh
+                    ? `可能存在引号未配对，已折叠其余 ${displayDiagnostics.collapsedUnexpected} 条同类报错`
+                    : `Likely unmatched quote — ${displayDiagnostics.collapsedUnexpected} more unexpected-character errors collapsed`}
+                </Text>
+              ) : null}
             </View>
           ) : null}
         </View>
@@ -1086,6 +1100,7 @@ export function SpecBlockView({
     });
 
   if (activeCompiled.program === null) {
+    const displayDiagnostics = summarizeDisplayDiagnostics(activeCompiled.diagnostics);
     return (
       <GenUiSmoothReveal live={animateReveal} complete={complete}>
         <View
@@ -1101,7 +1116,7 @@ export function SpecBlockView({
           <Text style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "600" }}>
             {isZh ? "该界面卡片无法渲染" : "This UI couldn't be rendered"}
           </Text>
-          {activeCompiled.diagnostics.map((d, idx) => (
+          {displayDiagnostics.visible.map((d, idx) => (
             <Text
               key={idx}
               style={{
@@ -1114,6 +1129,19 @@ export function SpecBlockView({
               {d.line}:{d.column} {d.severity}: {d.message}
             </Text>
           ))}
+          {displayDiagnostics.collapsedUnexpected > 0 ? (
+            <Text
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: 12,
+                lineHeight: 19,
+              }}
+            >
+              {isZh
+                ? `可能存在引号未配对，已折叠其余 ${displayDiagnostics.collapsedUnexpected} 条同类报错`
+                : `Likely unmatched quote — ${displayDiagnostics.collapsedUnexpected} more unexpected-character errors collapsed`}
+            </Text>
+          ) : null}
           <SourceFooter source={code} diagnostics={activeCompiled.diagnostics} fileCount={0} theme={theme} />
         </View>
       </GenUiSmoothReveal>
