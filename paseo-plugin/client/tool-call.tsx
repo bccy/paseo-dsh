@@ -48,6 +48,7 @@ import {
   useAntigravityBackgroundTaskForRow,
 } from "./antigravity/background-tasks";
 import { useAntigravityCommandSummary } from "./antigravity/tool-summaries";
+import { useClaudeCommandSummary } from "./claude-tool-summaries";
 import { highlightModeFor, tokenizeCodeLines, type CodeToken, type HighlightMode } from "./code-highlight";
 import { HighlightedCode, HighlightedLine } from "./highlighted-code";
 import { ringColorFor } from "./jobs-popover-layout";
@@ -71,9 +72,16 @@ import { useAppActive } from "./app-active";
 import { getCachedMcpToolLabel, useMcpToolLabelTranslation } from "./mcp-label-translate";
 import {
   blockCopy,
+  contentLines,
+  fallbackDiffBlock,
+  fallbackReadBlock,
+  inferShellCommandSummary,
+  isWriteToolName,
   resolveMcpTranslationTarget,
   resolveRowDisplayIcon,
   resolveRowDisplayLabel,
+  resolveRowErrorHint,
+  resolveRowErrorShort,
   shouldSilenceToolRow,
   type GoalBlockData,
   type ReadBlockData,
@@ -496,7 +504,14 @@ function ReadBlockView({
     [data.lines, lang],
   );
   // DSH says so when the tool returned a window of a longer file.
-  const windowed = data.lines.length < data.totalLines;
+  const windowed = data.totalLines > 0 && data.lines.length < data.totalLines;
+  const firstLineNumber = data.lines[0]?.number ?? 1;
+  const lastLineNumber = data.lines[data.lines.length - 1]?.number ?? firstLineNumber;
+  const windowStatus = windowed
+    ? copy.window(data.lines.length, data.totalLines)
+    : data.totalLines === 0 && firstLineNumber > 1
+      ? `L${firstLineNumber}–L${lastLineNumber}`
+      : undefined;
   const renderLine = (line: { number: number; text: string }, index: number) => (
     <View key={line.number} style={styles.readLine}>
       {/* `aria-hidden` mirrors DSH's `user-select: none` gutter: the number is
@@ -520,7 +535,7 @@ function ReadBlockView({
       <CardHead
         lang={data.lang}
         title={data.path}
-        status={windowed ? copy.window(data.lines.length, data.totalLines) : undefined}
+        status={windowStatus}
         text={data.text}
         styles={styles}
       />
@@ -793,7 +808,7 @@ function DiffBlockView({
         lang="diff"
         title={data.path}
         status={status}
-        text={data.rows.map(diffRowText).join("\n")}
+        text={data.copyText ?? data.rows.map(diffRowText).join("\n")}
         styles={styles}
       />
       <ScrollView
@@ -825,8 +840,12 @@ function WebBlockView({
 }) {
   const copy = blockCopy();
   if (data.shape === "fetch") {
+    const fetchBody = data.answer;
     return (
       <View style={styles.block}>
+        {fetchBody === "" ? null : (
+          <CardHead lang="" title="" text={fetchBody} styles={styles} />
+        )}
         <View style={styles.webBody}>
           <View style={styles.webFetch}>
             <Link href={data.url} style={styles.webUrl}>
@@ -841,12 +860,37 @@ function WebBlockView({
               ) : null}
             </View>
           </View>
+          {fetchBody === "" ? null : (
+            <ScrollView
+              style={styles.expandedScroll}
+              nestedScrollEnabled
+              testID={SCROLL_BOX_TEST_ID}
+            >
+              <Pressable onPress={onCollapse}>
+                <Text style={styles.webSnippet} selectable>
+                  {fetchBody}
+                </Text>
+              </Pressable>
+            </ScrollView>
+          )}
         </View>
       </View>
     );
   }
+  const copyLines = [
+    data.answer,
+    ...data.sources.flatMap((source) => [
+      source.label,
+      source.label === source.url ? "" : source.url,
+      source.snippet,
+    ]),
+  ].filter((part) => part !== "");
+  const webCopyText = copyLines.join("\n");
   return (
     <View style={styles.block}>
+      {webCopyText === "" ? null : (
+        <CardHead lang="" title="" text={webCopyText} styles={styles} />
+      )}
       <View style={styles.webBody}>
         {data.answer === "" && data.sources.length === 0 ? (
           <Text style={styles.webMeta}>{copy.webNoResults}</Text>
@@ -869,6 +913,11 @@ function WebBlockView({
                     <Link href={source.url} style={styles.webSourceLink}>
                       {source.label}
                     </Link>
+                    {source.label === source.url ? null : (
+                      <Text style={styles.webPublished} selectable>
+                        {source.url}
+                      </Text>
+                    )}
                     {source.snippet === "" ? null : (
                       <Text style={styles.webSnippet} selectable>
                         {source.snippet}
@@ -1655,6 +1704,21 @@ function InlineToolCall({
     rowKey,
     needsAgSummary,
   );
+  const needsClaudeSummary =
+    !silenced &&
+    (data.name === "Bash" || normalizedName === "bash") &&
+    !data.titled &&
+    !errorHeadline &&
+    typeof agentId === "string" &&
+    agentId !== "" &&
+    data.callId !== "";
+  const claudeSummary = useClaudeCommandSummary(
+    agentId,
+    data.callId,
+    data.status,
+    rowKey,
+    needsClaudeSummary,
+  );
   const needsAgBackgroundTask =
     !silenced &&
     normalizedName === "run_command" &&
@@ -1683,10 +1747,52 @@ function InlineToolCall({
     candidateImagePath !== null ||
     (data.kind === "terminal" && hasTerminalBody);
 
+  // Subscribe via `useLocaleText()` early so locale-dependent shell fallback
+  // summaries, error headlines, and labels re-render immediately on language changes.
+  const text = useLocaleText();
+  const activeLocale = text.bodyLabels.result === "结果" ? "zh-CN" : "en";
+  const isExternalShellRow =
+    data.kind === "terminal" &&
+    (normalizedName === "shell" ||
+      normalizedName === "shell_command" ||
+      normalizedName === "exec_command" ||
+      normalizedName === "exec" ||
+      normalizedName === "command" ||
+      normalizedName === "powershell" ||
+      normalizedName === "power_shell" ||
+      data.name === "Bash" ||
+      normalizedName === "bash");
+  const ruleShellSummary =
+    !silenced &&
+    isExternalShellRow &&
+    !data.titled &&
+    !errorHeadline &&
+    agSummary === "" &&
+    claudeSummary === "" &&
+    (agBgTask?.summary ?? "") === "" &&
+    data.headline !== ""
+      ? inferShellCommandSummary(data.headline, activeLocale)
+      : "";
+
   const effectiveSummary =
-    agSummary !== "" ? agSummary : (agBgTask?.summary ?? "") !== "" ? (agBgTask?.summary ?? "") : data.summary;
-  const effectiveTitled = data.titled || agSummary !== "" || (agBgTask?.summary ?? "") !== "";
-  const headSummary = errorHeadline ? (data.errorShort !== "" ? data.errorShort : errorLine) : effectiveSummary;
+    agSummary !== ""
+      ? agSummary
+      : claudeSummary !== ""
+        ? claudeSummary
+        : (agBgTask?.summary ?? "") !== ""
+          ? (agBgTask?.summary ?? "")
+          : ruleShellSummary !== ""
+            ? ruleShellSummary
+            : data.summary;
+  const effectiveTitled =
+    data.titled ||
+    agSummary !== "" ||
+    claudeSummary !== "" ||
+    (agBgTask?.summary ?? "") !== "" ||
+    ruleShellSummary !== "";
+  const liveErrorShort = resolveRowErrorShort(data, activeLocale);
+  const liveErrorHint = resolveRowErrorHint(data, activeLocale);
+  const headSummary = errorHeadline ? (liveErrorShort !== "" ? liveErrorShort : errorLine) : effectiveSummary;
   // Once expanded the block carries the subject in full, so a row whose title
   // *is* that subject does not repeat a compact copy of it above.
   const showSummary = headSummary !== "" && !(expanded && !effectiveTitled && data.headline !== "");
@@ -1696,7 +1802,14 @@ function InlineToolCall({
   const liveArrivalHint = isRunning || (agentId !== "" && hasRecentLiveActivity(agentId));
   const running = shouldPulse(data.status, useRowPulse(agentId, timestamp, rowKey, isRunning));
   const iconStatus = resolveRowIconStatus(data.status, running || agBgTask !== null);
-  const stat = useMemo(() => diffStat(data), [data.diff, data.body, data.status]);
+  const stat = useMemo(() => {
+    if (data.diffBlock === null && data.diff && isWriteToolName(data.name)) {
+      if (data.status === "failed" || data.status === "canceled") return null;
+      const lines = contentLines(data.body);
+      return lines.length > 0 ? { added: lines.length, removed: 0 } : null;
+    }
+    return diffStat(data);
+  }, [data.diff, data.diffBlock, data.name, data.body, data.status]);
   const terminal = data.kind === "terminal";
   const errorBlock = data.error !== "" && !data.body.includes(data.error) ? data.error : "";
   const colors = theme.colors;
@@ -1707,9 +1820,6 @@ function InlineToolCall({
   const { style, windowHeight, sync: styleSync } = useTimelineStyleAndWindow();
   const commandMaxHeight = resolveCommandMaxHeight(style, windowHeight);
   const expandedMaxHeight = style.expandedMaxHeight ?? EXPANDED_MAX_HEIGHT_DEFAULT;
-  // Subscribe via `useLocaleText()` so language changes immediately re-render
-  // this row (including tool labels and all nested block views reading `blockCopy()`).
-  const text = useLocaleText();
   const displayLabel = resolveRowDisplayLabel(data);
   const mcpTranslationTarget = silenced ? undefined : resolveMcpTranslationTarget(data);
   // Only subscribe to AppState/visibility changes while this row actually needs
@@ -1745,11 +1855,19 @@ function InlineToolCall({
     [colors, style, commandMaxHeight, expandedMaxHeight],
   );
 
-  const plainDiffLang = expanded && canExpand && data.diff ? extensionOf(data.headline) : undefined;
-  const plainDiffMode = expanded && canExpand && data.diff ? highlightModeFor(plainDiffLang) : "plain";
+  const effectiveRead = useMemo(
+    () => (expanded && canExpand ? (data.read ?? fallbackReadBlock(data)) : data.read),
+    [expanded, canExpand, data.read, data.kind, data.headline, data.summary, data.body],
+  );
+  const effectiveDiffBlock = useMemo(
+    () => (expanded && canExpand ? (data.diffBlock ?? fallbackDiffBlock(data)) : data.diffBlock),
+    [expanded, canExpand, data.diffBlock, data.kind, data.diff, data.headline, data.summary, data.body, data.name],
+  );
+  const plainDiffLang = expanded && canExpand && data.diff && effectiveDiffBlock === null ? extensionOf(data.headline) : undefined;
+  const plainDiffMode = expanded && canExpand && data.diff && effectiveDiffBlock === null ? highlightModeFor(plainDiffLang) : "plain";
   const plainDiffRows = useMemo(
     () =>
-      expanded && canExpand && data.diff && hasBody
+      expanded && canExpand && data.diff && effectiveDiffBlock === null && hasBody
         ? data.body.split("\n").map((line) => {
             const added = line.startsWith("+");
             const removed = line.startsWith("-");
@@ -1759,7 +1877,7 @@ function InlineToolCall({
             };
           })
         : [],
-    [expanded, canExpand, data.diff, hasBody, data.body],
+    [expanded, canExpand, data.diff, effectiveDiffBlock, hasBody, data.body],
   );
   const genericLang = useMemo(
     () =>
@@ -1825,6 +1943,7 @@ function InlineToolCall({
             errorCode={data.errorCode}
             errorName={data.errorName}
             fallbackBody={data.body}
+            enableLive={data.name === "subagent" || data.name === "subagent_fork"}
           />
         </View>
       ) : (
@@ -1922,13 +2041,13 @@ function InlineToolCall({
               <AnimatedBodyParagraph animate durationMs={260}>
                 <Pressable style={styles.bodyInner} onPress={collapseBody}>
                 {/* The whole failure reason first, selectable. */}
-                {data.errorHint !== "" ? (
+                {liveErrorHint !== "" ? (
                   <Text style={styles.hintText} selectable>
-                    {data.errorHint}
+                    {liveErrorHint}
                     <Text style={styles.hintCode}>{`  ${data.errorCode}${data.errorName === undefined ? "" : `（${data.errorName}）`}`}</Text>
                   </Text>
                 ) : null}
-                {data.errorHint === "" && data.errorCode !== "" && data.errorName !== undefined ? (
+                {liveErrorHint === "" && data.errorCode !== "" && data.errorName !== undefined ? (
                   <Text style={styles.hintText} selectable>
                     <Text style={styles.hintCode}>{`${data.errorCode}（${data.errorName}）`}</Text>
                   </Text>
@@ -2032,10 +2151,10 @@ function InlineToolCall({
                   </View>
                 ) : data.search !== null ? (
                   <SearchBlockView data={data.search} styles={styles} onCollapse={collapseBody} />
-                ) : data.read !== null ? (
-                  <ReadBlockView data={data.read} styles={styles} colors={colors} onCollapse={collapseBody} />
-                ) : data.diffBlock !== null ? (
-                  <DiffBlockView data={data.diffBlock} styles={styles} colors={colors} onCollapse={collapseBody} />
+                ) : effectiveRead !== null ? (
+                  <ReadBlockView data={effectiveRead} styles={styles} colors={colors} onCollapse={collapseBody} />
+                ) : effectiveDiffBlock !== null ? (
+                  <DiffBlockView data={effectiveDiffBlock} styles={styles} colors={colors} onCollapse={collapseBody} />
                 ) : data.web !== null ? (
                   <WebBlockView data={data.web} styles={styles} onCollapse={collapseBody} />
                 ) : data.diff ? (

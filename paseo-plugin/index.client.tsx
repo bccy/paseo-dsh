@@ -58,9 +58,11 @@ import { yieldRowPulse } from "./client/newest";
 import { markAgentLiveActivity } from "./client/row-cascade";
 import { registerAntigravityBackgroundTasksReader } from "./client/antigravity/background-tasks";
 import { registerAntigravityToolSummariesReader } from "./client/antigravity/tool-summaries";
+import { registerClaudeToolSummariesReader } from "./client/claude-tool-summaries";
 import { registerMcpLabelTranslator } from "./client/mcp-label-translate";
 import { registerThinkingTranslator } from "./client/thinking-translate";
 import { backgroundTasksRpc, toolSummariesRpc } from "./shared/antigravity/contracts";
+import { claudeToolSummariesRpc } from "./shared/claude-tool-summaries";
 import { translateThinkingRpc, translateToolLabelRpc } from "./shared/translate";
 import { contributeJobsPill } from "./client/jobs-pill";
 import {
@@ -583,6 +585,7 @@ function buildContributions(client: PluginClientContext): () => void {
             }),
           ),
           body: z.string(),
+          copyText: z.string().optional(),
           operation: z.enum(["create", "update", ""]),
           path: z.string(),
         })
@@ -866,6 +869,10 @@ function buildContributions(client: PluginClientContext): () => void {
     const res = await client.rpc(translateToolLabelRpc, request);
     return res.translated;
   });
+  const unregisterClaudeToolSummaries = registerClaudeToolSummariesReader(
+    (agentId) => client.rpc(claudeToolSummariesRpc, { agentId }),
+    { isAppActiveNow, subscribeAppActive },
+  );
 
   const cleanups = [
     unregisterReplyActivity,
@@ -875,6 +882,7 @@ function buildContributions(client: PluginClientContext): () => void {
     () => liveAssistantStreams.clear(),
     unregisterThinkingTranslator,
     unregisterMcpLabelTranslator,
+    unregisterClaudeToolSummaries,
     () => {
       disposed = true;
       clearCapabilitiesRetryTimer();

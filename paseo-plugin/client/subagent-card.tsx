@@ -52,7 +52,12 @@ import {
   withAlpha,
   type TokenColors,
 } from "./tokens";
-import type { SubagentCardData, SubagentStatusChipsData } from "./tool-call-data";
+import {
+  resolveRowErrorHint,
+  resolveRowErrorShort,
+  type SubagentCardData,
+  type SubagentStatusChipsData,
+} from "./tool-call-data";
 import { useCurrentLocale } from "./use-locale";
 
 /** Deterministic testID hooks for offline assertions. */
@@ -590,6 +595,8 @@ export interface SubagentCardProps {
   errorName?: string;
   /** Fallback raw log/output from `ToolCallData.body` for pre-upgrade rows. */
   fallbackBody?: string;
+  /** Whether to subscribe to DSH's `subagentLiveSnapshot` feed (DSH rows only). */
+  enableLive?: boolean;
 }
 
 /**
@@ -613,13 +620,14 @@ function SubagentCard({
   errorCode = "",
   errorName,
   fallbackBody = "",
+  enableLive = true,
 }: SubagentCardProps) {
   const locale = useCurrentLocale();
   const copy = SUBAGENT_COPY[locale];
   const { style: timelineStyle, sync: styleSync } = useTimelineStyle();
   const spacing = resolveTimelineRowSpacing(timelineStyle);
   const expandedMaxHeight = expandedMaxHeightProp ?? spacing.expandedMaxHeight;
-  const liveSubagent = useLiveSubagentCard(agentId, callId, subagent);
+  const liveSubagent = useLiveSubagentCard(enableLive ? agentId : "", callId, subagent);
   const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
   const expanded = controlledExpanded ?? uncontrolledExpanded;
 
@@ -690,13 +698,15 @@ function SubagentCard({
 
   const trimmedError = error.trim();
   const errorFirstLine = trimmedError === "" ? "" : trimmedError.split("\n")[0] ?? "";
+  const liveErrorShort = resolveRowErrorShort({ error, errorCode, errorShort }, locale);
+  const liveErrorHint = resolveRowErrorHint({ error, errorCode, errorHint }, locale);
   const errorPreview =
     liveSubagent.status === "failed"
-      ? errorShort !== ""
-        ? errorShort
+      ? liveErrorShort !== ""
+        ? liveErrorShort
         : errorFirstLine
       : "";
-  const hasErrorBlock = trimmedError !== "" || errorHint !== "" || errorCode !== "";
+  const hasErrorBlock = trimmedError !== "" || liveErrorHint !== "" || errorCode !== "";
 
   const factLine = useMemo(
     () => subagentFactParts(liveSubagent, locale).join(" · "),
@@ -905,10 +915,10 @@ function SubagentCard({
                   <Text style={{ ...font.overline, color: colors.statusDanger }}>
                     {copy.errorLabel}
                   </Text>
-                  {errorHint !== "" || errorCode !== "" ? (
+                  {liveErrorHint !== "" || errorCode !== "" ? (
                     <Text style={{ ...font.caption, color: colors.foregroundMuted }} selectable>
                       {[
-                        errorHint,
+                        liveErrorHint,
                         errorCode !== ""
                           ? `${errorCode}${errorName ? ` (${errorName})` : ""}`
                           : "",

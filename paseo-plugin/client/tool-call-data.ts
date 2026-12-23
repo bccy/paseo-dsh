@@ -16,8 +16,18 @@
  */
 import type { AgentMessage } from "./agent-message";
 import { z } from "zod";
-import { agentMessageLabel, currentLocale, localeText, teamToolErrorDisplay, type ToolCardsText } from "./locale";
 import {
+  agentMessageLabel,
+  allText,
+  currentLocale,
+  localeText,
+  teamToolErrorDisplay,
+  translateCommonToolError,
+  type Locale,
+  type ToolCardsText,
+} from "./locale";
+import {
+  extractAutoLabelTargetFromRow,
   extractGenericMcpToolFromRow,
   inferMcpToolIcon,
   inferMcpToolLabel,
@@ -112,6 +122,8 @@ export type DiffRow = {
 export type DiffBlockData = {
   rows: DiffRow[];
   body: string;
+  /** Optional verbatim clipboard text (set by fallback Write/Edit blocks). */
+  copyText?: string;
   /** `write`'s `meta.operation`; empty for `edit`. */
   operation: "create" | "update" | "";
   /** The first changed file, for the card head. */
@@ -636,13 +648,24 @@ function parseRead(detail: ToolDetail, meta: Record<string, unknown>): ReadBlock
   return { path, lang, lines, totalLines, text: lines.map((line) => line.text).join("\n") };
 }
 
-function parseWeb(meta: Record<string, unknown>, shape: "search" | "fetch"): WebBlockData | null {
+function parseWeb(
+  meta: Record<string, unknown>,
+  shape: "search" | "fetch",
+  detail?: ToolDetail,
+): WebBlockData | null {
   const truncated = meta.truncated === true;
   if (shape === "fetch") {
     if (typeof meta.url !== "string") return null;
     const statusCode = numberField(meta, "statusCode");
     if (statusCode === null) return null;
-    return { shape, sources: [], answer: "", url: meta.url, statusCode, truncated };
+    return {
+      shape,
+      sources: [],
+      answer: detail !== undefined ? str(detail, "result") : "",
+      url: meta.url,
+      statusCode,
+      truncated,
+    };
   }
   if (!Array.isArray(meta.sources)) return null;
   const sources: WebSource[] = [];
@@ -665,6 +688,574 @@ function parseWeb(meta: Record<string, unknown>, shape: "search" | "fetch"): Web
     statusCode: null,
     truncated,
   };
+}
+
+function ownGet(record: Readonly<Record<string, string>>, key: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
+function parseSearchFromDetail(detail: ToolDetail): SearchBlockData | null {
+  const content = str(detail, "content");
+  if (content !== "") {
+    const fileMap = new Map<string, SearchMatch[]>();
+    const order: string[] = [];
+    let matchedLines = 0;
+    const rawLines = content.split(/\r?\n/u).filter((line) => line.trim() !== "");
+    for (const rawLine of rawLines) {
+      const m = /^((?:[A-Za-z]:)?[^:\n]+):(\d+):(.*)$/u.exec(rawLine);
+      if (m === null) continue;
+      const filePath = m[1]!.trim();
+      const lineNumber = Number.parseInt(m[2]!, 10);
+      if (!filePath || !Number.isSafeInteger(lineNumber) || lineNumber <= 0) continue;
+      let list = fileMap.get(filePath);
+      if (list === undefined) {
+        list = [];
+        fileMap.set(filePath, list);
+        order.push(filePath);
+      }
+      list.push({ lineNumber, line: m[3]! });
+      matchedLines += 1;
+    }
+    // Require every non-empty line to parse cleanly so mixed context or diagnostic
+    // lines are never silently dropped from display or copy output.
+    if (matchedLines > 0 && matchedLines === rawLines.length) {
+      const files: SearchFile[] = order.map((filePath) => {
+        const matches = fileMap.get(filePath)!;
+        return { path: filePath, matches, count: matches.length };
+      });
+      const numMatches = numberField(detail, "numMatches");
+      const total = numMatches !== null && numMatches >= matchedLines ? numMatches : matchedLines;
+      const truncated = detail.truncated === true || total > matchedLines;
+      return {
+        shape: "matches",
+        files,
+        paths: [],
+        shown: matchedLines,
+        total,
+        truncated,
+        text: searchCopyText({ shape: "matches", files, paths: [] }),
+      };
+    }
+    // Non-empty content did not parse cleanly as `file:line:text` (e.g. mixed
+    // context lines): return null so `searchResultText(detail)` preserves the
+    // full body instead of hiding it behind a paths-only card.
+    return null;
+  }
+  if (Array.isArray(detail.filePaths)) {
+    const paths = detail.filePaths.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "");
+    if (paths.length > 0) {
+      const numFiles = numberField(detail, "numFiles");
+      const total = numFiles !== null && numFiles >= paths.length ? numFiles : paths.length;
+      const truncated = detail.truncated === true || total > paths.length;
+      return {
+        shape: "paths",
+        files: [],
+        paths,
+        shown: paths.length,
+        total,
+        truncated,
+        text: searchCopyText({ shape: "paths", files: [], paths }),
+      };
+    }
+  }
+  return null;
+}
+
+function parseWebFromDetail(detail: ToolDetail, shape: "search" | "fetch"): WebBlockData | null {
+  if (shape === "fetch") {
+    const url = str(detail, "url");
+    const statusCode = numberField(detail, "code");
+    if (url === "" || statusCode === null) return null;
+    return {
+      shape: "fetch",
+      sources: [],
+      answer: str(detail, "result"),
+      url,
+      statusCode,
+      truncated: detail.truncated === true,
+    };
+  }
+  if (!Array.isArray(detail.webResults) || detail.webResults.length === 0) return null;
+  const sources: WebSource[] = [];
+  for (const hit of detail.webResults) {
+    if (!isRecord(hit) || typeof hit.url !== "string" || hit.url.trim() === "") continue;
+    const url = hit.url.trim();
+    const title = typeof hit.title === "string" ? hit.title.trim() : "";
+    sources.push({
+      url,
+      title,
+      label: linkLabel(url, title),
+      snippet: typeof hit.snippet === "string" ? hit.snippet : "",
+      publishedAt: typeof hit.publishedAt === "string" ? hit.publishedAt : "",
+    });
+  }
+  if (sources.length === 0) return null;
+  const contentText = str(detail, "content").trim();
+  const annotations = Array.isArray(detail.annotations)
+    ? detail.annotations.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+    : [];
+  const answerParts = [contentText, ...annotations].filter((part) => part !== "");
+  return {
+    shape: "search",
+    sources,
+    answer: answerParts.join("\n"),
+    url: "",
+    statusCode: null,
+    truncated: detail.truncated === true,
+  };
+}
+
+/**
+ * Build a `ReadBlockData` from a windowed Paseo `read` detail (when `offset` or
+ * `limit` is present without DSH `presentationMeta`) so line numbers start at
+ * the actual offset instead of 1, using `totalLines = 0` for unknown file length.
+ */
+function parseReadFromDetail(detail: ToolDetail): ReadBlockData | null {
+  const offset = numberField(detail, "offset");
+  const limit = numberField(detail, "limit");
+  if (offset === null && limit === null) return null;
+  const content = str(detail, "content");
+  if (content === "") return null;
+  const rawLines = contentLines(content);
+  if (rawLines.length === 0) return null;
+  const startLine = offset !== null ? Math.max(1, Math.floor(offset)) : 1;
+  const lines = rawLines.map((text, index) => ({ number: startLine + index, text }));
+  return {
+    path: str(detail, "filePath"),
+    lang: "",
+    lines,
+    totalLines: 0,
+    text: content,
+  };
+}
+
+const WRITE_TOOL_KEYS = new Set([
+  "write",
+  "write_file",
+  "write_to_file",
+  "create_file",
+  "file_write",
+  "save_file",
+]);
+
+/** Whether a tool wire name (including namespaced & host-prefixed forms) represents a whole-file write. */
+export function isWriteToolName(name: string): boolean {
+  const unwrapped = unwrapInternalNamespace(name) ?? name;
+  if (WRITE_TOOL_KEYS.has(canonicalToolKey(unwrapped))) return true;
+  const hostPrefixed = parseHostPrefixedTool(unwrapped);
+  return hostPrefixed !== undefined && WRITE_TOOL_KEYS.has(canonicalToolKey(hostPrefixed.baseName));
+}
+
+/**
+ * Derive a `ReadBlockData` view model from standard Paseo `read` tool rows
+ * (Codex/Claude/Antigravity) that do not carry DSH's `presentationMeta`.
+ */
+export function fallbackReadBlock(
+  data: Pick<ToolCallData, "kind" | "read" | "headline" | "summary" | "body">,
+): ReadBlockData | null {
+  if (data.read !== null || data.kind !== "read" || data.body === "") return null;
+  const rawLines = contentLines(data.body);
+  if (rawLines.length === 0) return null;
+  const lines = rawLines.map((text, index) => ({ number: index + 1, text }));
+  const path = data.headline || data.summary;
+  return {
+    path,
+    lang: "",
+    lines,
+    totalLines: lines.length,
+    text: data.body,
+  };
+}
+
+/**
+ * Derive a `DiffBlockData` view model from standard Paseo `edit`/`write` rows
+ * (Codex `apply_patch`, Claude `Edit`/`Write`) that carry unified diff or raw
+ * write content without DSH's `presentationMeta`.
+ */
+export function fallbackDiffBlock(
+  data: Pick<ToolCallData, "kind" | "diff" | "diffBlock" | "headline" | "summary" | "body" | "name">,
+): DiffBlockData | null {
+  if (data.diffBlock !== null || !data.diff || data.body === "") return null;
+  const rawPath = data.headline || data.summary;
+  const isWrite = isWriteToolName(data.name);
+  const lines = contentLines(data.body);
+  if (lines.length === 0) return null;
+
+  // For `Write` tools, always render verbatim file contents as additions so
+  // Markdown lists (`- item`), YAML frontmatter (`---`), or code lines starting
+  // with `+`/`-` are never misparsed as unified diff deletions or stripped.
+  if (isWrite) {
+    const rows: DiffRow[] = [
+      { kind: "hunk", text: `@@ -0,0 +1,${lines.length} @@` },
+      ...lines.map((text): DiffRow => ({ kind: "add", text })),
+    ];
+    return {
+      rows,
+      body: data.body,
+      copyText: data.body,
+      operation: "",
+      path: rawPath,
+    };
+  }
+
+  const isSynthesizedPair =
+    !lines.some((line) => line.startsWith("diff --git ") || line.startsWith("@@") || line.startsWith("--- ")) &&
+    lines.every((line) => line.startsWith("- ") || line.startsWith("+ "));
+
+  const rows: DiffRow[] = [];
+  const filePaths: string[] = [];
+  let remOld = 0;
+  let remNew = 0;
+  let inHunk = false;
+  let pendingOldPath = "";
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      remOld = 0;
+      remNew = 0;
+      pendingOldPath = "";
+      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      const nextPath = m ? m[2] : line.slice("diff --git ".length).trim();
+      if (nextPath) {
+        filePaths.push(nextPath);
+        rows.push({ kind: "path", text: nextPath });
+      }
+      continue;
+    }
+    const hunkMatch = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line);
+    if (hunkMatch !== null || line.startsWith("@@")) {
+      inHunk = true;
+      pendingOldPath = "";
+      remOld = hunkMatch !== null ? (hunkMatch[2] === undefined ? 1 : Number.parseInt(hunkMatch[2], 10)) : Number.POSITIVE_INFINITY;
+      remNew = hunkMatch !== null ? (hunkMatch[4] === undefined ? 1 : Number.parseInt(hunkMatch[4], 10)) : Number.POSITIVE_INFINITY;
+      rows.push({ kind: "hunk", text: line });
+      continue;
+    }
+    if (!inHunk) {
+      if (line.startsWith("--- ")) {
+        const oldHdr = line.slice(4).split("\t")[0]?.trim() ?? "";
+        const cleanedOld = oldHdr.replace(/^a\//, "");
+        pendingOldPath = cleanedOld !== "" && cleanedOld !== "/dev/null" ? cleanedOld : "";
+        continue;
+      }
+      if (line.startsWith("+++ ")) {
+        const hdrPath = line.slice(4).split("\t")[0]?.trim() ?? "";
+        const cleanedNew = hdrPath.replace(/^b\//, "");
+        const resolvedHdr = cleanedNew !== "" && cleanedNew !== "/dev/null" ? cleanedNew : pendingOldPath;
+        pendingOldPath = "";
+        if (resolvedHdr !== "" && filePaths[filePaths.length - 1] !== resolvedHdr) {
+          filePaths.push(resolvedHdr);
+          rows.push({ kind: "path", text: resolvedHdr });
+        }
+        continue;
+      }
+      if (
+        line.startsWith("index ") ||
+        line.startsWith("new file mode") ||
+        line.startsWith("deleted file mode")
+      ) {
+        continue;
+      }
+    }
+    if (line.startsWith("\\ ")) {
+      rows.push({ kind: "context", text: line });
+      continue;
+    }
+    if (line.startsWith("+")) {
+      rows.push({ kind: "add", text: isSynthesizedPair ? line.slice(2) : line.slice(1) });
+      if (inHunk && Number.isFinite(remNew)) {
+        remNew = Math.max(0, remNew - 1);
+        if (remOld === 0 && remNew === 0) inHunk = false;
+      }
+      continue;
+    }
+    if (line.startsWith("-")) {
+      rows.push({ kind: "del", text: isSynthesizedPair ? line.slice(2) : line.slice(1) });
+      if (inHunk && Number.isFinite(remOld)) {
+        remOld = Math.max(0, remOld - 1);
+        if (remOld === 0 && remNew === 0) inHunk = false;
+      }
+      continue;
+    }
+    if (line.startsWith(" ")) {
+      rows.push({ kind: "context", text: line.slice(1) });
+      if (inHunk) {
+        if (Number.isFinite(remOld)) remOld = Math.max(0, remOld - 1);
+        if (Number.isFinite(remNew)) remNew = Math.max(0, remNew - 1);
+        if (remOld === 0 && remNew === 0) inHunk = false;
+      }
+      continue;
+    }
+    rows.push({ kind: "context", text: line });
+    if (inHunk) {
+      if (Number.isFinite(remOld)) remOld = Math.max(0, remOld - 1);
+      if (Number.isFinite(remNew)) remNew = Math.max(0, remNew - 1);
+      if (remOld === 0 && remNew === 0) inHunk = false;
+    }
+  }
+  if (rows.length === 0) return null;
+  // Drop redundant single-file path row because CardHead already renders `data.path`.
+  const distinctPaths = new Set(filePaths);
+  const cleanedRows =
+    distinctPaths.size === 1 ? rows.filter((row) => row.kind !== "path") : rows;
+  if (cleanedRows.length === 0) return null;
+  return {
+    rows: cleanedRows,
+    body: data.body,
+    copyText: data.body,
+    operation: "",
+    path: rawPath || filePaths[0] || "",
+  };
+}
+
+/**
+ * Extract a concise `# <summary>` header line from a multi-line shell command
+ * (used by Codex global rule conventions when the tool schema has no summary field).
+ */
+export function extractShellCommentSummary(
+  command: string,
+): { summary: string; command: string } | undefined {
+  const nlIdx = command.indexOf("\n");
+  if (nlIdx < 0) return undefined;
+  const firstLine = command.slice(0, nlIdx).trim();
+  const rest = command.slice(nlIdx + 1).replace(/^\r?\n+/u, "");
+  if (rest.trim() === "") return undefined;
+  if (!firstLine.startsWith("#") || firstLine.startsWith("#!")) return undefined;
+  const body = firstLine.replace(/^#+\s*/u, "").trim();
+  if (body === "" || body.length > 80) return undefined;
+  if (/^(?:shellcheck|-\*-|coding[:=]|pragma\b|region\b|endregion\b|eslint|ts-|biome)/i.test(body)) {
+    return undefined;
+  }
+  return { summary: body, command: rest };
+}
+
+function shortPathToken(raw: string): string {
+  const cleaned = raw.replace(/^['"]|['"]$/gu, "").trim();
+  if (cleaned === "") return "";
+  const parts = cleaned.split(/[\\/]/u).filter(Boolean);
+  return parts.length === 0 ? cleaned : parts[parts.length - 1]!;
+}
+
+/**
+ * Zero-cost rule-based fallback summary for simple shell commands that lack a
+ * native `description`, `toolSummary`, or leading `# <summary>` comment.
+ * Bails out (`""`) on compound chains, redirections, heredocs, or mutating
+ * flags so potentially destructive commands are never mislabeled as read-only.
+ */
+export function inferShellCommandSummary(
+  command: string,
+  locale: Locale = currentLocale(),
+): string {
+  const trimmed = command.trim();
+  if (trimmed === "") return "";
+  const isZh = locale === "zh-CN";
+  const nonCommentLines = trimmed
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith("#"));
+  // Multi-line scripts or heredocs stay verbatim so complex logic isn't oversimplified.
+  if (nonCommentLines.length !== 1) return "";
+  const singleLine = nonCommentLines[0]!;
+  // Bail out conservatively on any shell metacharacter for pipelines, chains,
+  // backgrounding (`&` with or without spaces), redirection, or heredocs.
+  if (/[|;&<>]/.test(singleLine)) return "";
+  const head = singleLine.trim();
+  if (head === "") return "";
+  // Strip leading env assignments (`FOO=bar cmd ...`).
+  const tokens = head.split(/\s+/u).filter(Boolean);
+  let idx = 0;
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!)) idx += 1;
+  const cmd = tokens[idx];
+  if (!cmd) return "";
+  const rest = tokens.slice(idx + 1);
+  const nonFlagArgs = rest.filter((tok) => !tok.startsWith("-"));
+  const lastArg = nonFlagArgs.length > 0 ? shortPathToken(nonFlagArgs[nonFlagArgs.length - 1]!) : "";
+
+  if (cmd === "rg" || cmd === "grep" || cmd === "ag" || cmd === "ack") {
+    return isZh ? (lastArg ? `搜索内容 · ${lastArg}` : "搜索内容") : (lastArg ? `Search · ${lastArg}` : "Search");
+  }
+  if (cmd === "sed") {
+    // In-place `sed -i` / `-Ei` / `--in-place` modifies files — never label as read-only view.
+    if (
+      rest.some(
+        (tok) =>
+          tok === "-i" ||
+          tok === "--in-place" ||
+          tok.startsWith("--in-place=") ||
+          /^-[A-Za-z]*i/.test(tok),
+      )
+    ) {
+      return isZh ? (lastArg ? `替换文件内容 · ${lastArg}` : "替换文件内容") : "Edit file in place";
+    }
+    return isZh ? (lastArg ? `查看文件 · ${lastArg}` : "查看文件") : (lastArg ? `View · ${lastArg}` : "View file");
+  }
+  if (cmd === "cat" || cmd === "head" || cmd === "tail" || cmd === "nl" || cmd === "bat") {
+    return isZh ? (lastArg ? `查看文件 · ${lastArg}` : "查看文件") : (lastArg ? `View · ${lastArg}` : "View file");
+  }
+  if (cmd === "ls" || cmd === "tree") {
+    return isZh ? (lastArg ? `列出目录 · ${lastArg}` : "列出目录") : (lastArg ? `List · ${lastArg}` : "List directory");
+  }
+  if (cmd === "find" || cmd === "fd") {
+    if (rest.some((tok) => tok === "-delete" || tok === "-exec")) return "";
+    return isZh ? "查找文件" : "Find files";
+  }
+  if (cmd === "git") {
+    // Skip global options that take a value (`-C <dir>`, `-c <k=v>`, `--git-dir <p>`).
+    let gi = 0;
+    while (gi < rest.length && rest[gi]!.startsWith("-")) {
+      const flag = rest[gi]!;
+      gi += flag === "-C" || flag === "-c" || flag === "--git-dir" || flag === "--work-tree" ? 2 : 1;
+    }
+    const sub = rest[gi] ?? "";
+    const subArgs = rest.slice(gi + 1);
+    if (sub === "branch") {
+      // Strict read-only allowlist for `git branch`: only pure listing/query
+      // flags are labeled "查看 Git 分支"; branch creation (`git branch feat`),
+      // force-move (`-f`), deletion (`-D`), or `--set-upstream-to=...` stay verbatim.
+      const readOnlyBranchFlags = new Set([
+        "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
+        "-l", "--list", "--show-current", "--merged", "--no-merged",
+        "--contains", "--no-contains", "--points-at", "--color", "--no-color",
+        "--column", "--no-column", "--no-abbrev", "-i", "--ignore-case",
+      ]);
+      const readOnlyBranchPrefixes = [
+        "--sort=", "--format=", "--color=", "--column=", "--abbrev=",
+        "--merged=", "--no-merged=", "--contains=", "--no-contains=", "--points-at=",
+      ];
+      let hasExplicitList = false;
+      for (const arg of subArgs) {
+        if (arg === "-l" || arg === "--list") {
+          hasExplicitList = true;
+          continue;
+        }
+        if (arg.startsWith("-")) {
+          if (
+            !readOnlyBranchFlags.has(arg) &&
+            !readOnlyBranchPrefixes.some((p) => arg.startsWith(p))
+          ) {
+            return "";
+          }
+        } else if (!hasExplicitList) {
+          // Positional arg without `--list` creates or modifies a branch.
+          return "";
+        }
+      }
+    }
+    const gitMap: Record<string, [string, string]> = {
+      status: ["查看 Git 状态", "Git status"],
+      diff: ["查看 Git 差异", "Git diff"],
+      log: ["查看提交历史", "Git log"],
+      show: ["查看提交详情", "Git show"],
+      branch: ["查看 Git 分支", "Git branch"],
+      commit: ["提交代码", "Git commit"],
+      pull: ["拉取代码", "Git pull"],
+      fetch: ["获取远程更新", "Git fetch"],
+      push: ["推送代码", "Git push"],
+      checkout: ["切换分支或文件", "Git checkout"],
+      switch: ["切换分支", "Git switch"],
+      add: ["暂存改动", "Git add"],
+    };
+    const hit = Object.prototype.hasOwnProperty.call(gitMap, sub) ? gitMap[sub] : undefined;
+    if (hit) return isZh ? hit[0] : hit[1];
+    return isZh ? "执行 Git 命令" : "Run git";
+  }
+  if (cmd === "pytest" || cmd === "vitest" || cmd === "jest") {
+    return isZh ? "运行测试" : "Run tests";
+  }
+  if (cmd === "tsc") {
+    return isZh ? "类型检查" : "Type check";
+  }
+  if (cmd === "npm" || cmd === "pnpm" || cmd === "yarn" || cmd === "bun") {
+    let ni = 0;
+    while (ni < rest.length && rest[ni]!.startsWith("-")) {
+      const flag = rest[ni]!;
+      ni += flag === "--prefix" || flag === "-C" || flag === "--cwd" ? 2 : 1;
+    }
+    const sub = rest[ni] ?? "";
+    const arg = rest[ni + 1] ?? "";
+    if (sub === "test" || (sub === "run" && /test/i.test(arg))) return isZh ? "运行测试" : "Run tests";
+    if (sub === "run" && /build/i.test(arg)) return isZh ? "构建项目" : "Build project";
+    if (sub === "run" && /typecheck|check|lint/i.test(arg)) return isZh ? "代码检查" : "Run checks";
+    if (sub === "install" || sub === "ci" || sub === "add") return isZh ? "安装依赖" : "Install dependencies";
+  }
+  if (cmd === "cargo" || cmd === "go") {
+    const sub = rest[0] ?? "";
+    if (sub === "test") return isZh ? "运行测试" : "Run tests";
+    if (sub === "build" || sub === "check") return isZh ? "编译检查" : "Build check";
+  }
+  if (cmd === "node" || cmd === "python" || cmd === "python3" || cmd === "tsx") {
+    if (rest.includes("--test")) return isZh ? "运行测试" : "Run tests";
+    if (rest.includes("--check")) return isZh ? "语法检查" : "Syntax check";
+    const mIdx = rest.indexOf("-m");
+    if (mIdx >= 0 && /^(?:pytest|unittest)$/i.test(rest[mIdx + 1] ?? "")) {
+      return isZh ? "运行测试" : "Run tests";
+    }
+    const script = nonFlagArgs.find((a) => /\.(?:m?js|cjs|ts|py)$/i.test(a));
+    if (script) {
+      const name = shortPathToken(script);
+      return isZh ? `运行脚本 · ${name}` : `Run ${name}`;
+    }
+    return isZh ? "运行脚本" : "Run script";
+  }
+  if (cmd === "curl" || cmd === "wget") {
+    return isZh ? "发起网络请求" : "HTTP request";
+  }
+  if (cmd === "docker" || cmd === "systemctl") {
+    const sub = rest.find((tok) => !tok.startsWith("-")) ?? "";
+    if (/^(?:ps|status|logs|inspect|images|info|version|list-units|is-active)$/i.test(sub)) {
+      return isZh ? "检查服务与进程" : "Inspect service";
+    }
+    return "";
+  }
+  if (cmd === "ps" || cmd === "ss" || cmd === "lsof" || cmd === "netstat") {
+    return isZh ? "检查服务与进程" : "Inspect service";
+  }
+  if (cmd === "mkdir") {
+    return isZh ? (lastArg ? `创建目录 · ${lastArg}` : "创建目录") : (lastArg ? `Create dir · ${lastArg}` : "Create directory");
+  }
+  if (cmd === "rm" || cmd === "rmdir") {
+    return isZh ? (lastArg ? `删除文件 · ${lastArg}` : "删除文件") : (lastArg ? `Remove · ${lastArg}` : "Remove files");
+  }
+  if (cmd === "cp" || cmd === "mv" || cmd === "chmod" || cmd === "chown" || cmd === "touch") {
+    const map: Record<string, [string, string]> = {
+      cp: ["复制文件", "Copy files"],
+      mv: ["移动文件", "Move files"],
+      chmod: ["修改文件权限", "Change permissions"],
+      chown: ["修改文件归属", "Change ownership"],
+      touch: ["创建或更新文件", "Touch file"],
+    };
+    const hit = map[cmd]!;
+    return isZh ? (lastArg ? `${hit[0]} · ${lastArg}` : hit[0]) : (lastArg ? `${hit[1]} · ${lastArg}` : hit[1]);
+  }
+  if (cmd === "which" || cmd === "whereis" || cmd === "type") {
+    return isZh ? (lastArg ? `查找命令 · ${lastArg}` : "查找命令路径") : "Locate command";
+  }
+  if (cmd === "pwd" || cmd === "env" || cmd === "uname" || cmd === "uptime" || cmd === "df" || cmd === "du" || cmd === "free") {
+    return isZh ? "查看系统环境" : "Check environment";
+  }
+  if (cmd === "wc" || cmd === "jq" || cmd === "awk" || cmd === "sort" || cmd === "uniq" || cmd === "cut") {
+    return isZh ? (lastArg ? `统计分析 · ${lastArg}` : "统计分析输出") : "Analyze output";
+  }
+  if (cmd === "ping" || cmd === "dig" || cmd === "nslookup" || cmd === "ip") {
+    return isZh ? "检查网络状态" : "Check network";
+  }
+  if (cmd === "ssh" || cmd === "scp" || cmd === "rsync") {
+    return isZh ? "远程连接或同步" : "Remote sync";
+  }
+  if (cmd === "tar" || cmd === "zip" || cmd === "unzip") {
+    return isZh ? "打包或解压文件" : "Archive files";
+  }
+  if (cmd === "sleep") {
+    return isZh ? "等待定时延迟" : "Wait";
+  }
+  if (cmd === "gh") {
+    return isZh ? "执行 GitHub CLI" : "Run GitHub CLI";
+  }
+  if (cmd === "paseo" || cmd === "codex" || cmd === "claude" || cmd === "dsh" || cmd === "agy") {
+    const sub = rest.find((tok) => !tok.startsWith("-")) ?? "";
+    return isZh ? (sub ? `调用 ${cmd} ${sub}` : `调用 ${cmd}`) : `Run ${cmd}`;
+  }
+  return "";
 }
 
 /**
@@ -1049,13 +1640,26 @@ function applyPatchSummary(input: unknown, fallbackPath = ""): string {
   return files.length === 1 ? files[0] : `${files[0]} (+${String(files.length - 1)})`;
 }
 
+/**
+ * Convert CamelCase / PascalCase tool names (e.g. Claude's `WebSearch`,
+ * `AskUserQuestion`, `MultiEdit`) into lowercase `snake_case` table keys.
+ */
+export function canonicalToolKey(name: string): string {
+  return name
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase();
+}
+
 /** The block a detail type dispatches to, mirroring DSH's own order. */
 function blockKind(type: string, toolName: string): ToolBlockKind {
+  const canonical = canonicalToolKey(toolName);
   switch (type) {
     case "shell":
       // Antigravity's lazy MCP meta-tool (`call_mcp_tool`) arrives from ACP as a
       // `shell` detail (`command: "MCP Tool <name>"`), not a real shell command.
-      return toolName.trim().toLowerCase() === "call_mcp_tool" ? "generic" : "terminal";
+      return canonical === "call_mcp_tool" ? "generic" : "terminal";
     case "read":
       return "read";
     case "write":
@@ -1064,12 +1668,12 @@ function blockKind(type: string, toolName: string): ToolBlockKind {
     case "fetch":
       return "web";
     case "search":
-      // `web_search` arrives as Paseo's `search` detail (it has a query and
-      // results); DSH draws it with the same component as `web_fetch`.
-      return toolName === "web_search" ? "web" : "search";
+      // `web_search` / `WebSearch` arrives as Paseo's `search` detail (it has a
+      // query and results); DSH draws it with the same component as `web_fetch`.
+      return canonical === "web_search" ? "web" : "search";
     default:
       // DSH 0.3.0 `apply_patch` arrives as `unknown` with structured `meta.diffs`.
-      return toolName === "apply_patch" ? "diff" : "generic";
+      return canonical === "apply_patch" ? "diff" : "generic";
   }
 }
 
@@ -1309,6 +1913,111 @@ const TOOL_NAME_ICONS: Record<string, string> = {
   agent_errored: "Bot",
   agent_needs_permission: "Bot",
   agent_closed: "Bot",
+  // Codex & Claude Code built-in tools.
+  shell: "SquareTerminal",
+  exec: "SquareTerminal",
+  exec_command: "SquareTerminal",
+  command: "SquareTerminal",
+  write_stdin: "SquareTerminal",
+  terminal: "SquareTerminal",
+  apply_diff: "Pencil",
+  create_file: "Pencil",
+  search: "Search",
+  plan: "Brain",
+  plan_approval: "ClipboardCheck",
+  request_user_input: "MessageCircleQuestion",
+  update_plan: "ListChecks",
+  view_image: "Image",
+  image_generation: "Image",
+  compact: "Sparkles",
+  goal: "Target",
+  codex_retry: "Repeat",
+  codex_bash: "SquareTerminal",
+  codex_file_change: "Pencil",
+  codex_plan_approval: "ClipboardCheck",
+  "sub-agent": "Bot",
+  spawn_agent: "Bot",
+  close_agent: "Bot",
+  send_input: "Bot",
+  multi_edit: "Pencil",
+  notebook_edit: "Pencil",
+  enter_plan_mode: "Brain",
+  agent: "Bot",
+  task: "Bot",
+  task_output: "Timer",
+  task_stop: "Timer",
+  task_create: "ListTodo",
+  task_update: "ListTodo",
+  task_list: "ListTodo",
+  task_get: "ListTodo",
+  tool_search: "Search",
+  web_fetch_tool: "Eye",
+  webfetch: "Eye",
+  cron_create: "CalendarClock",
+  cron_delete: "CalendarClock",
+  cron_list: "CalendarClock",
+  // Additional DSH, Codex 0.180+, Claude Code 2.1.35x+, and Antigravity tools.
+  memory_skill_archive: "BookOpen",
+  memory_skill_list: "BookOpen",
+  memory_skill_pin: "BookOpen",
+  memory_skill_read: "BookOpen",
+  memory_edit: "Brain",
+  manage_skill: "BookOpen",
+  rewind: "History",
+  undo: "History",
+  set_goal_tasks: "Target",
+  update_goal_task: "Target",
+  shell_command: "SquareTerminal",
+  wait: "Hourglass",
+  resume_agent: "Bot",
+  list_agent_models: "Bot",
+  followup_task: "ListTodo",
+  request_user_input_async: "MessageCircleQuestion",
+  sleep: "Clock",
+  clock: "Clock",
+  curr_time: "Clock",
+  message_user: "MessageCircleQuestion",
+  js_repl: "Code",
+  tool_suggest: "Search",
+  "web.run": "Globe",
+  open_page: "Globe",
+  open_url: "Globe",
+  find_in_page: "Search",
+  grep_files: "Search",
+  task_notification: "Bot",
+  todo_read: "ListChecks",
+  notebook_read: "Eye",
+  ls: "FolderOpen",
+  list_mcp_resources_tool: "Server",
+  read_mcp_resource_tool: "FileText",
+  monitor: "Activity",
+  push_notification: "Send",
+  report_findings: "ScrollText",
+  schedule_wakeup: "CalendarClock",
+  design_sync: "RefreshCw",
+  brief: "Send",
+  config: "UserCog",
+  power_shell: "SquareTerminal",
+  powershell: "SquareTerminal",
+  remote_trigger: "Play",
+  team_create: "Users",
+  team_delete: "Trash2",
+  browser_subagent: "Globe",
+  generate_image: "Image",
+  read_terminal: "SquareTerminal",
+  ast_edit: "Pencil",
+  security_scan: "ShieldCheck",
+  notify_user: "Send",
+  refresh_mcp_tools: "RefreshCw",
+  read_mcp_resource_dir: "FolderOpen",
+  propose_skills: "BookOpen",
+  propose_goal: "Target",
+  artifact: "FileText",
+  show_onboarding_role_picker: "Users",
+  offer_chrome_setup: "Globe",
+  read_notifications: "ScrollText",
+  ask: "MessageCircleQuestion",
+  notify: "Send",
 };
 
 /**
@@ -1373,6 +2082,90 @@ function isPaseoServerName(server: string): boolean {
   return normalized === "paseo" || normalized.startsWith("paseo_");
 }
 
+/**
+ * Unwrap Codex internal tool namespaces (`multi_agent_v1__spawn_agent`,
+ * `goals__update_goal`, `message_user__ask`, `clock.curr_time`) to their leaf
+ * tool name so static tables hit before falling back to auto-translation.
+ */
+const KNOWN_INTERNAL_NAMESPACES = new Set([
+  "multi_agent_v1",
+  "multi_agent_v2",
+  "goals",
+  "message_user",
+  "clock",
+  "functions",
+  "default_api",
+]);
+
+/** Common leading action verbs that must NOT be misread as `<host>_<baseTool>` prefixes. */
+const NON_HOST_VERB_PREFIXES = new Set([
+  "delete", "create", "update", "list", "get", "read", "write", "run", "check",
+  "cancel", "stop", "start", "send", "find", "search", "open", "close", "show",
+  "set", "add", "remove", "fetch", "query", "edit", "patch", "view", "inspect",
+  "clear", "reset", "sync", "refresh", "enable", "disable", "export", "import",
+  "upload", "download", "copy", "move", "test", "build", "lint", "audit", "review",
+  "fix", "parse", "format", "render", "watch", "wait", "spawn", "fork", "kill",
+  "pause", "resume", "archive", "restore", "trigger", "notify", "report", "ask",
+  "pin", "unpin", "propose", "offer",
+]);
+
+function unwrapInternalNamespace(name: string): string | undefined {
+  const trimmed = name.trim();
+  const dunder = trimmed.indexOf("__");
+  if (dunder > 0 && dunder + 2 < trimmed.length) {
+    const ns = trimmed.slice(0, dunder).toLowerCase();
+    if (KNOWN_INTERNAL_NAMESPACES.has(ns)) {
+      return trimmed.slice(dunder + 2);
+    }
+  }
+  const dot = trimmed.indexOf(".");
+  if (dot > 0 && dot + 1 < trimmed.length) {
+    const ns = trimmed.slice(0, dot).toLowerCase();
+    if (KNOWN_INTERNAL_NAMESPACES.has(ns)) {
+      return trimmed.slice(dot + 1);
+    }
+  }
+  const colon = trimmed.indexOf(":");
+  if (colon > 0 && colon + 1 < trimmed.length) {
+    const ns = trimmed.slice(0, colon).toLowerCase();
+    if (KNOWN_INTERNAL_NAMESPACES.has(ns)) {
+      return trimmed.slice(colon + 1);
+    }
+  }
+  return undefined;
+}
+
+function parseHostPrefixedTool(name: string): { hostPrefix: string; baseName: string } | undefined {
+  const sepIdx = name.indexOf("_");
+  if (sepIdx <= 0 || sepIdx >= name.length - 1) return undefined;
+  const hostPrefix = name.slice(0, sepIdx);
+  const baseName = name.slice(sepIdx + 1);
+  if (NON_HOST_VERB_PREFIXES.has(hostPrefix.toLowerCase())) return undefined;
+  return { hostPrefix, baseName };
+}
+
+function resolveHostPrefixedToolLabel(
+  name: string,
+  locale: Locale = currentLocale(),
+): string | undefined {
+  const parsed = parseHostPrefixedTool(name);
+  if (parsed === undefined) return undefined;
+  const labels = allText()[locale].toolLabels;
+  const baseLabel = ownGet(labels, parsed.baseName) ?? ownGet(labels, canonicalToolKey(parsed.baseName));
+  return baseLabel === undefined ? undefined : `${parsed.hostPrefix}: ${baseLabel}`;
+}
+
+/** Fallback label key derived from a typed protocol `detail.type`. */
+const DETAIL_TYPE_LABEL_KEYS: Record<string, string> = {
+  shell: "shell",
+  read: "read",
+  write: "write",
+  edit: "edit",
+  fetch: "web_fetch",
+  plan: "plan",
+  sub_agent: "sub-agent",
+};
+
 export function toolLabel(name: string, detail?: ToolDetail, mcp?: McpIdentity): string {
   const gateway = gatewayPaseoTool(name, detail, mcp);
   if (gateway !== undefined) {
@@ -1392,19 +2185,32 @@ export function toolLabel(name: string, detail?: ToolDetail, mcp?: McpIdentity):
     const fastLabel = agyFastToolLabel(mcp.tool);
     if (fastLabel !== undefined) return fastLabel;
   }
-  const resolved = localeText().toolLabels[name] ?? paseoMcpLabel(name) ?? agyFastToolLabel(name);
+  const labels = localeText().toolLabels;
+  const lower = name.trim().toLowerCase();
+  const canonical = canonicalToolKey(name);
+  const unwrapped = unwrapInternalNamespace(name);
+  const resolved =
+    ownGet(labels, name) ??
+    ownGet(labels, lower) ??
+    ownGet(labels, canonical) ??
+    (unwrapped !== undefined
+      ? (ownGet(labels, unwrapped) ?? ownGet(labels, unwrapped.toLowerCase()) ?? ownGet(labels, canonicalToolKey(unwrapped)))
+      : undefined) ??
+    paseoMcpLabel(name) ??
+    agyFastToolLabel(name);
   if (resolved !== undefined) return resolved;
   // Execution-host prefix mode (`<host>_<baseTool>`, e.g. `dev_apply_patch`):
-  // recognize known base tool suffixes and keep the host prefix visible.
-  const sepIdx = name.indexOf("_");
-  if (sepIdx > 0 && sepIdx < name.length - 1) {
-    const hostPrefix = name.slice(0, sepIdx);
-    const baseName = name.slice(sepIdx + 1);
-    const baseLabel = localeText().toolLabels[baseName];
-    if (baseLabel !== undefined) return `${hostPrefix}: ${baseLabel}`;
-  }
+  // recognize known base tool suffixes and keep the host prefix visible, while
+  // avoiding verb prefixes like `delete_task` being misread as host `delete`.
+  const hostPrefixed = resolveHostPrefixedToolLabel(name, currentLocale());
+  if (hostPrefixed !== undefined) return hostPrefixed;
   if (mcp !== undefined && mcp.tool.trim().toLowerCase() !== "speak") {
     return `${mcp.server}.${mcp.tool}`;
+  }
+  if (detail !== undefined && typeof detail.type === "string") {
+    const fallbackKey = ownGet(DETAIL_TYPE_LABEL_KEYS, detail.type);
+    const fallbackLabel = fallbackKey === undefined ? undefined : ownGet(labels, fallbackKey);
+    if (fallbackLabel !== undefined) return fallbackLabel;
   }
   return name;
 }
@@ -1473,11 +2279,12 @@ export const UNNAMED_TOOL = "tool";
 /** Choose the same icon Paseo's stock row would. */
 export function toolIcon(name: string, detail: ToolDetail | undefined, mcp?: McpIdentity): string {
   const normalized = name.trim().toLowerCase();
+  const canonical = canonicalToolKey(name);
   if (normalized === UNNAMED_TOOL) return "Wrench";
   if (detail !== undefined && detail.type === "plain_text" && typeof detail.icon === "string") {
-    return PLAIN_ICONS[detail.icon] ?? "Wrench";
+    return ownGet(PLAIN_ICONS, detail.icon) ?? "Wrench";
   }
-  const webRow = WEB_ROW_ICONS[normalized];
+  const webRow = ownGet(WEB_ROW_ICONS, normalized) ?? ownGet(WEB_ROW_ICONS, canonical);
   if (webRow !== undefined) return webRow;
   if (normalized === "thinking" && (detail === undefined || detail.type === "unknown")) return "Sparkle";
   if (normalized === "speak") return "MicVocal";
@@ -1492,13 +2299,20 @@ export function toolIcon(name: string, detail: ToolDetail | undefined, mcp?: Mcp
   );
   const sepIdx = normalized.indexOf("_");
   const prefixedBaseIcon =
-    sepIdx > 0 && sepIdx < normalized.length - 1
-      ? TOOL_NAME_ICONS[normalized.slice(sepIdx + 1)]
+    sepIdx > 0 &&
+    sepIdx < normalized.length - 1 &&
+    !NON_HOST_VERB_PREFIXES.has(normalized.slice(0, sepIdx))
+      ? ownGet(TOOL_NAME_ICONS, normalized.slice(sepIdx + 1))
       : undefined;
+  const unwrapped = unwrapInternalNamespace(name);
   const named = (gateway === undefined ? undefined : paseoMcpIcon(gateway))
     ?? (mcp !== undefined && isPaseoServerName(mcp.server) ? paseoMcpIcon(`mcp__paseo__${mcp.tool}`) : undefined)
-    ?? (agyFastBare === undefined ? undefined : TOOL_NAME_ICONS[agyFastBare])
-    ?? TOOL_NAME_ICONS[normalized]
+    ?? (agyFastBare === undefined ? undefined : ownGet(TOOL_NAME_ICONS, agyFastBare))
+    ?? ownGet(TOOL_NAME_ICONS, normalized)
+    ?? ownGet(TOOL_NAME_ICONS, canonical)
+    ?? (unwrapped !== undefined
+      ? (ownGet(TOOL_NAME_ICONS, unwrapped.toLowerCase()) ?? ownGet(TOOL_NAME_ICONS, canonicalToolKey(unwrapped)))
+      : undefined)
     ?? prefixedBaseIcon
     ?? paseoMcpIcon(name);
   // A `plain_text` row that names no protocol icon key is the second gap the name
@@ -1520,7 +2334,7 @@ export function toolIcon(name: string, detail: ToolDetail | undefined, mcp?: Mcp
     return named;
   }
   if (detail !== undefined && typeof detail.type === "string") {
-    return DETAIL_ICONS[detail.type] ?? "Wrench";
+    return ownGet(DETAIL_ICONS, detail.type) ?? "Wrench";
   }
   return "Wrench";
 }
@@ -3485,13 +4299,13 @@ function isPaseoToolName(name: string, mcp?: McpIdentity): boolean {
 /** The label for a Paseo MCP tool in the reader's language, or undefined. */
 export function paseoMcpLabel(name: string): string | undefined {
   const bare = paseoMcpName(name);
-  return bare === undefined ? undefined : localeText().paseoMcpLabels[bare];
+  return bare === undefined ? undefined : ownGet(localeText().paseoMcpLabels, bare);
 }
 
 /** The icon for a Paseo MCP tool, or undefined if we do not know it. */
 export function paseoMcpIcon(name: string): string | undefined {
   const bare = paseoMcpName(name);
-  return bare === undefined ? undefined : PASEO_MCP_ICONS[bare];
+  return bare === undefined ? undefined : ownGet(PASEO_MCP_ICONS, bare);
 }
 
 /**
@@ -3600,30 +4414,156 @@ export function resolveRowDisplayLabel(
     }
     return text.toolLabels[normalizedName] ?? data.label;
   }
+  const canonical = canonicalToolKey(data.name);
+  const unwrapped = unwrapInternalNamespace(data.name);
   if (Object.prototype.hasOwnProperty.call(text.toolLabels, data.name)) {
     return text.toolLabels[data.name];
   }
   if (Object.prototype.hasOwnProperty.call(text.toolLabels, normalizedName)) {
     return text.toolLabels[normalizedName];
   }
-  const builtIn = paseoMcpLabel(data.name) ?? agyFastToolLabel(data.name);
+  if (Object.prototype.hasOwnProperty.call(text.toolLabels, canonical)) {
+    return text.toolLabels[canonical];
+  }
+  if (unwrapped !== undefined) {
+    const unwrappedKey = canonicalToolKey(unwrapped);
+    if (Object.prototype.hasOwnProperty.call(text.toolLabels, unwrapped)) {
+      return text.toolLabels[unwrapped];
+    }
+    if (Object.prototype.hasOwnProperty.call(text.toolLabels, unwrappedKey)) {
+      return text.toolLabels[unwrappedKey];
+    }
+  }
+  const builtIn =
+    paseoMcpLabel(data.name) ??
+    agyFastToolLabel(data.name) ??
+    resolveHostPrefixedToolLabel(data.name, locale);
   if (builtIn !== undefined) return builtIn;
-  const generic = extractGenericMcpToolFromRow(data);
-  if (generic !== undefined) {
-    const autoLabel = inferMcpToolLabel(generic.bareTool, locale);
+  // Re-localize typed-detail fallback labels (`Run command` <-> `运行命令`, etc.)
+  // when the user toggles language live after `toolCallData()` already ran.
+  const typedFallback = resolveTypedDetailFallbackLabel(data, locale);
+  if (typedFallback !== undefined) return typedFallback;
+  const autoTarget = extractAutoLabelTargetFromRow(data);
+  if (autoTarget !== undefined) {
+    const autoLabel = inferMcpToolLabel(autoTarget.bareTool, locale);
     if (autoLabel !== undefined) return autoLabel;
   }
   return data.label;
 }
 
+function resolveTypedDetailFallbackLabel(
+  data: Pick<ToolCallData, "name" | "label">,
+  locale: Locale = currentLocale(),
+): string | undefined {
+  if (data.label === "" || data.label === data.name) return undefined;
+  const tables = allText();
+  for (const key of Object.values(DETAIL_TYPE_LABEL_KEYS)) {
+    if (
+      ownGet(tables.en.toolLabels, key) === data.label ||
+      ownGet(tables["zh-CN"].toolLabels, key) === data.label
+    ) {
+      return ownGet(tables[locale].toolLabels, key);
+    }
+  }
+  return undefined;
+}
+
+function liveTeamErrorResolution(
+  name: string | undefined,
+  error: string,
+  locale: Locale,
+): { message?: string; clearStaleZh?: true } | undefined {
+  if (!name || error === "" || !TEAM_TOOLS.has(name)) return undefined;
+  const copy = allText()[locale];
+  const teamError = teamToolErrorDisplay(error, copy.team);
+  if (teamError?.original !== undefined) {
+    return { message: teamError.message };
+  }
+  // In English, `translateToolError` returns undefined so `toolCallData()` falls
+  // through to any registered `toolFailures[errorCode]` and otherwise leaves
+  // `errorShort`/`errorHint` empty. Flag `clearStaleZh` so we never keep a
+  // stale zh-CN team sentence while still allowing `toolFailures[errorCode]`
+  // to render when present.
+  if (locale === "en") {
+    const zhTeamError = teamToolErrorDisplay(error, allText()["zh-CN"].team);
+    if (zhTeamError?.original !== undefined) {
+      return { clearStaleZh: true };
+    }
+  }
+  return undefined;
+}
+
 /**
- * Return the third-party MCP target that still needs Layer 2 remote Chinese
- * translation (when built-in tables and Layer 1's local lexicon did not match).
+ * Resolve the live localized short failure headline for a row under `locale`
+ * so switching `en <-> zh-CN` updates known failure codes, goal refusals, team
+ * tool errors, and common runtime errors immediately without re-projecting history.
+ */
+export function resolveRowErrorShort(
+  data: Pick<ToolCallData, "error" | "errorCode" | "errorShort"> & { name?: string },
+  locale: Locale = currentLocale(),
+): string {
+  const copy = allText()[locale];
+  const teamRes = liveTeamErrorResolution(data.name, data.error, locale);
+  if (data.errorCode !== "") {
+    if (Object.hasOwn(copy.goalCard.refusals, data.errorCode)) {
+      return copy.goalCard.refusals[data.errorCode]!.short;
+    }
+    if (teamRes?.message !== undefined) return teamRes.message;
+    if (Object.hasOwn(copy.toolFailures, data.errorCode)) {
+      return copy.toolFailures[data.errorCode]!.short;
+    }
+  } else if (teamRes?.message !== undefined) {
+    return teamRes.message;
+  }
+  const firstLine = data.error === "" ? "" : (data.error.split("\n")[0] ?? "");
+  if (firstLine !== "") {
+    const translated = translateCommonToolError(firstLine, locale);
+    if (translated !== undefined) return translated;
+    // If `errorShort` was baked in zh-CN before switching to en, drop the stale zh string.
+    if (locale === "en" && translateCommonToolError(firstLine, "zh-CN") === data.errorShort) {
+      return "";
+    }
+  }
+  if (teamRes?.clearStaleZh) return "";
+  return data.errorShort;
+}
+
+/**
+ * Resolve the live localized expanded failure hint for a row under `locale`
+ * so switching `en <-> zh-CN` updates known refusal/failure hints immediately.
+ */
+export function resolveRowErrorHint(
+  data: Pick<ToolCallData, "error" | "errorCode" | "errorHint"> & { name?: string },
+  locale: Locale = currentLocale(),
+): string {
+  const copy = allText()[locale];
+  const teamRes = liveTeamErrorResolution(data.name, data.error, locale);
+  if (data.errorCode !== "") {
+    if (Object.hasOwn(copy.goalCard.refusals, data.errorCode)) {
+      return copy.goalCard.refusals[data.errorCode]!.hint;
+    }
+    if (teamRes?.message !== undefined) return teamRes.message;
+    if (Object.hasOwn(copy.toolFailures, data.errorCode)) {
+      return copy.toolFailures[data.errorCode]!.hint;
+    }
+  } else if (teamRes?.message !== undefined) {
+    return teamRes.message;
+  }
+  if (teamRes?.clearStaleZh) return "";
+  return data.errorHint;
+}
+
+/**
+ * Return the third-party MCP or unrecognized English tool target that still
+ * needs Layer 2 remote Chinese translation (when built-in tables and Layer 1's
+ * local lexicon did not match).
  */
 export function resolveMcpTranslationTarget(
   data: Pick<ToolCallData, "name" | "label" | "headline" | "summary">,
 ): GenericMcpToolTarget | undefined {
   if (currentLocale() !== "zh-CN") return undefined;
+  if (resolveTypedDetailFallbackLabel(data, "zh-CN") !== undefined) return undefined;
+  if (resolveHostPrefixedToolLabel(data.name, "zh-CN") !== undefined) return undefined;
   const text = localeText();
   const normalizedName = data.name.trim().toLowerCase();
   if (normalizedName === "agent_message") return undefined;
@@ -3641,25 +4581,33 @@ export function resolveMcpTranslationTarget(
       if (agyFastToolLabel(target.tool) !== undefined) return undefined;
     }
   } else {
+    const canonical = canonicalToolKey(data.name);
+    const unwrapped = unwrapInternalNamespace(data.name);
+    const unwrappedKey = unwrapped !== undefined ? canonicalToolKey(unwrapped) : "";
     if (
       Object.prototype.hasOwnProperty.call(text.toolLabels, data.name) ||
       Object.prototype.hasOwnProperty.call(text.toolLabels, normalizedName) ||
+      Object.prototype.hasOwnProperty.call(text.toolLabels, canonical) ||
+      (unwrapped !== undefined &&
+        (Object.prototype.hasOwnProperty.call(text.toolLabels, unwrapped) ||
+          Object.prototype.hasOwnProperty.call(text.toolLabels, unwrappedKey))) ||
       paseoMcpLabel(data.name) !== undefined ||
       agyFastToolLabel(data.name) !== undefined
     ) {
       return undefined;
     }
   }
-  const generic = extractGenericMcpToolFromRow(data);
-  if (generic === undefined) return undefined;
-  if (inferMcpToolLabel(generic.bareTool, "zh-CN") !== undefined) return undefined;
-  return generic;
+  const autoTarget = extractAutoLabelTargetFromRow(data);
+  if (autoTarget === undefined) return undefined;
+  if (inferMcpToolLabel(autoTarget.bareTool, "zh-CN") !== undefined) return undefined;
+  return autoTarget;
 }
 
 /**
  * Resolve the Lucide icon name rendered by `InlineToolCall`, automatically
- * adapting generic `"Wrench"` / meta `"Play"` glyphs on third-party MCP rows
- * to a contextual verified Lucide icon while leaving built-in icons untouched.
+ * adapting generic `"Wrench"` / meta `"Play"` glyphs on third-party MCP or
+ * unknown English rows to a contextual verified Lucide icon while leaving
+ * built-in icons untouched.
  */
 export function resolveRowDisplayIcon(
   data: Pick<ToolCallData, "name" | "label" | "headline" | "summary" | "icon" | "paseoMark">,
@@ -3676,9 +4624,9 @@ export function resolveRowDisplayIcon(
       if (paseoIcon !== undefined) return paseoIcon;
     }
   }
-  const generic = extractGenericMcpToolFromRow(data);
-  if (generic === undefined) return data.icon;
-  return inferMcpToolIcon(generic.bareTool, generic.namespace || generic.server);
+  const autoTarget = extractAutoLabelTargetFromRow(data);
+  if (autoTarget === undefined) return data.icon;
+  return inferMcpToolIcon(autoTarget.bareTool, autoTarget.namespace || autoTarget.server);
 }
 
 /**
@@ -4134,7 +5082,7 @@ export function toolCallData(
   // its own UI titles the row with it ("List DSH checkout root"), not with the
   // command. The plugin carries it on the item's provider metadata because the
   // shell detail has no field for it.
-  const description = str(metadata, "description");
+  let description = str(metadata, "description");
   // The tool's own subject. It becomes the row's label only when there is no
   // description, and is what the expanded block shows.
   let primary = "";
@@ -4163,10 +5111,21 @@ export function toolCallData(
         bodyLabel = copy.bodyLabels.result;
         code = true;
       } else {
-        primary = str(detail, "command");
-        // The head keeps one line, so a multi-line command is only ever readable
-        // in the block — lead it with the command the way DSH's own row does.
-        detailHeadline = primary;
+        const rawCommand = str(detail, "command");
+        const canonicalShell = canonicalToolKey(item.name);
+        const allowCommentExtract =
+          description === "" && canonicalShell !== "bash" && canonicalShell !== "run_command";
+        const commentSummary = allowCommentExtract ? extractShellCommentSummary(rawCommand) : undefined;
+        if (commentSummary !== undefined) {
+          description = commentSummary.summary;
+          primary = commentSummary.command;
+          detailHeadline = commentSummary.command;
+        } else {
+          primary = rawCommand;
+          // The head keeps one line, so a multi-line command is only ever readable
+          // in the block — lead it with the command the way DSH's own row does.
+          detailHeadline = primary;
+        }
         body = str(detail, "output");
         bodyLabel = copy.bodyLabels.output;
       }
@@ -4306,13 +5265,33 @@ export function toolCallData(
   // card it does not have.
   const kind =
     agentMessage !== undefined ? "generic" : blockKind(type, str(detail, "toolName") || item.name);
+  const hasPresentationMeta = Object.prototype.hasOwnProperty.call(metadata, PRESENTATION_META_KEY);
   const meta = metaOf(metadata);
-  const search = kind === "search" && meta !== undefined ? parseSearch(meta) : null;
-  const read = kind === "read" && meta !== undefined ? parseRead(detail, meta) : null;
+  const search =
+    kind === "search"
+      ? meta !== undefined
+        ? parseSearch(meta)
+        : !hasPresentationMeta
+          ? parseSearchFromDetail(detail)
+          : null
+      : null;
+  const read =
+    kind === "read"
+      ? meta !== undefined
+        ? parseRead(detail, meta)
+        : !hasPresentationMeta
+          ? parseReadFromDetail(detail)
+          : null
+      : null;
   const diffBlock = kind === "diff" ? parseDiffBlock(detail, metadata, type) : null;
+  const webShape = type === "fetch" ? "fetch" : "search";
   const web =
-    kind === "web" && meta !== undefined
-      ? parseWeb(meta, type === "fetch" ? "fetch" : "search")
+    kind === "web"
+      ? meta !== undefined
+        ? parseWeb(meta, webShape, detail)
+        : !hasPresentationMeta
+          ? parseWebFromDetail(detail, webShape)
+          : null
       : null;
   if (type === "search" && agentMessage === undefined && search === null && web === null) {
     body = searchResultText(detail);
@@ -4532,6 +5511,14 @@ export function toolCallData(
   // summary either adds something or says nothing.
   const summary = rawSummary === label ? "" : rawSummary;
 
+  const commonErrorShort =
+    failed &&
+    refusal === undefined &&
+    teamError === undefined &&
+    toolFailure === undefined &&
+    failureText !== ""
+      ? (translateCommonToolError(failureText.split("\n")[0] ?? "") ?? "")
+      : "";
   return {
     callId: typeof item.callId === "string" ? item.callId : "",
     name: item.name,
@@ -4561,7 +5548,11 @@ export function toolCallData(
     // still capped is the legacy plain-text diff fallback (`diff` with no
     // `diffBlock`), whose card draws one row per line with no scroll region or
     // copy control of its own.
-    body: diff && diffBlock === null ? truncate(body) : body,
+    // Keep the legacy 6000-char cap strictly for DSH's plain-text lowercase `write`
+    // fallback (pinned by `harness/tool-call-check.cjs`). External providers' `Write`,
+    // `Edit`, `apply_patch`, etc. render inside `DiffBlockView`'s bounded ScrollView
+    // and keep their complete body intact for display and verbatim copy.
+    body: diff && diffBlock === null && item.name === "write" ? truncate(body) : body,
     bodyLabel,
     diff,
     code,
@@ -4588,7 +5579,9 @@ export function toolCallData(
     ...(errorName === "" ? {} : { errorName }),
     errorShort:
       refusal?.short ??
-      (teamError?.original === undefined ? (toolFailure?.short ?? "") : teamError.message),
+      (teamError?.original === undefined
+        ? (toolFailure?.short ?? commonErrorShort)
+        : teamError.message),
     errorHint:
       refusal?.hint ??
       (teamError?.original === undefined ? (toolFailure?.hint ?? "") : teamError.message),

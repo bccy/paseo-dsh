@@ -49,29 +49,62 @@ const useCommitEffect =
   typeof useLayoutEffect === "function" ? useLayoutEffect : useEffect;
 
 /**
- * Only the latest todo snapshot of a currently running agent should animate
- * the `StatusRingMark` spinner. Superseded historical snapshots and rows whose
- * agent turn has already ended render a static `CircleDot` with zero active
- * animation loops.
+ * Unified ownership hook for `TodoTimelineRow`:
+ * 1. Synchronously claims the same-batch render slot (`claimTodoRenderSlot`)
+ *    before ever calling `claimLatestTodoRow`, so a same-frame duplicate
+ *    sibling can never steal running-animation ownership from the visible row.
+ * 2. Promotes a surviving sibling cleanly if the primary row unmounts.
  */
-function useIsTodoRowLiveRunning(
+function useTodoRowLiveState(
   agentId: string | undefined,
   timestamp: Date | undefined,
-  hasInProgress: boolean,
-): boolean {
-  const ownerIdRef = useRef<symbol | null>(null);
-  if (ownerIdRef.current === null) {
-    ownerIdRef.current = Symbol("dsh-todo-row");
+  steps: readonly TodoStep[],
+  hasInProgressStep: boolean,
+): { isPrimaryRow: boolean; isLiveRunning: boolean } {
+  const slotOwnerRef = useRef<symbol | null>(null);
+  if (slotOwnerRef.current === null) {
+    slotOwnerRef.current = Symbol("dsh-todo-slot");
   }
-  const ownerId = ownerIdRef.current;
-  const committedRef = useRef(false);
+  const slotOwnerId = slotOwnerRef.current;
+
+  const runOwnerRef = useRef<symbol | null>(null);
+  if (runOwnerRef.current === null) {
+    runOwnerRef.current = Symbol("dsh-todo-row");
+  }
+  const runOwnerId = runOwnerRef.current;
+
+  const committedRunRef = useRef(false);
   const [, setTick] = useState(0);
   const at = normalizeRowTimestamp(timestamp);
+  const slotKey = todoRenderSlotKey(agentId, at, steps);
 
   useCommitEffect(() => {
-    committedRef.current = true;
-    const owns = claimLatestTodoRow(agentId, ownerId, at);
-    if (!hasInProgress || !owns || !agentId) return;
+    const bump = () => setTick((n) => (n + 1) & 0x7fffffff);
+    const isPrimary = slotKey ? claimTodoRenderSlot(slotKey, slotOwnerId) : true;
+    const unsubSlot = slotKey ? subscribeTodoRenderSlot(slotKey, bump) : undefined;
+    if (!isPrimary) bump();
+    return () => {
+      unsubSlot?.();
+      if (slotKey) releaseTodoRenderSlot(slotKey, slotOwnerId);
+    };
+  }, [slotKey, slotOwnerId]);
+
+  const isPrimaryRow = !slotKey || canRenderTodoSlot(slotKey, slotOwnerId);
+
+  // Separate commit effect keyed on `isPrimaryRow` AND synchronously guarded by
+  // `canRenderTodoSlot`:
+  // - On same-frame duplicate mount, Effect 1 has already set slot owner to row A,
+  //   so row B sees `canRenderTodoSlot === false` and NEVER steals `claimLatestTodoRow`.
+  // - When primary row A unmounts and promotes row B, `isPrimaryRow` flips to true,
+  //   re-running Effect 2 so row B cleanly claims latest ownership & subscriptions.
+  useCommitEffect(() => {
+    if (!isPrimaryRow || (slotKey !== "" && !canRenderTodoSlot(slotKey, slotOwnerId))) {
+      committedRunRef.current = false;
+      return;
+    }
+    committedRunRef.current = true;
+    const owns = claimLatestTodoRow(agentId, runOwnerId, at);
+    if (!hasInProgressStep || !owns || !agentId) return;
     const bump = () => setTick((n) => (n + 1) & 0x7fffffff);
     const unsubLatest = subscribeLatestTodoRow(agentId, bump);
     const unsubRunning = subscribeAgentRunningState(agentId, bump);
@@ -79,13 +112,17 @@ function useIsTodoRowLiveRunning(
       unsubLatest();
       unsubRunning();
     };
-  }, [agentId, ownerId, at, hasInProgress]);
-
-  if (!hasInProgress || !agentId) return false;
-  const isLatest = committedRef.current
-    ? isLatestTodoRow(agentId, ownerId)
-    : canClaimLatestTodoRow(agentId, ownerId, at);
-  return isLatest && getAgentRunningState(agentId) === true;
+  }, [agentId, slotKey, slotOwnerId, runOwnerId, at, hasInProgressStep, isPrimaryRow]);
+  if (!isPrimaryRow || !hasInProgressStep || !agentId) {
+    return { isPrimaryRow, isLiveRunning: false };
+  }
+  const isLatest = committedRunRef.current
+    ? isLatestTodoRow(agentId, runOwnerId)
+    : canClaimLatestTodoRow(agentId, runOwnerId, at);
+  return {
+    isPrimaryRow,
+    isLiveRunning: isLatest && getAgentRunningState(agentId) === true,
+  };
 }
 
 const TODO_COPY = {
@@ -203,35 +240,6 @@ function TodoStepRow({
  * call strictly within the same `(agentId, timestamp, steps)` identity, without
  * polluting Paseo's stateless `projectionCache` or affecting other agents/panes.
  */
-function useIsPrimaryTodoBatchRow(
-  agentId: string | undefined,
-  timestamp: Date | undefined,
-  steps: readonly TodoStep[],
-): boolean {
-  const ownerIdRef = useRef<symbol | null>(null);
-  if (ownerIdRef.current === null) {
-    ownerIdRef.current = Symbol("dsh-todo-slot");
-  }
-  const ownerId = ownerIdRef.current;
-  const [, setTick] = useState(0);
-  const at = normalizeRowTimestamp(timestamp);
-  const slotKey = todoRenderSlotKey(agentId, at, steps);
-
-  useCommitEffect(() => {
-    if (!slotKey) return undefined;
-    claimTodoRenderSlot(slotKey, ownerId);
-    const bump = () => setTick((n) => (n + 1) & 0x7fffffff);
-    const unsub = subscribeTodoRenderSlot(slotKey, bump);
-    return () => {
-      unsub();
-      releaseTodoRenderSlot(slotKey, ownerId);
-    };
-  }, [slotKey, ownerId]);
-
-  if (!slotKey) return true;
-  return canRenderTodoSlot(slotKey, ownerId);
-}
-
 /**
  * Compact frameless timeline renderer for Paseo's native `todo` items:
  * single-line progress summary + 2px left-rail expandable checklist.
@@ -245,10 +253,14 @@ function TodoTimelineRowInner({ agentId, item, theme, timestamp }: PluginTimelin
   const { colors } = theme;
   const tokenColors = colors as unknown as TokenColors;
   const steps = item.data.items;
-  const isPrimaryBatchRow = useIsPrimaryTodoBatchRow(agentId, timestamp, steps);
   const summary = summarizeTodoSteps(steps);
-  const hasInProgress = isPrimaryBatchRow && summary.inProgress.length > 0 && !summary.allDone && summary.failed === 0;
-  const isLiveRunning = useIsTodoRowLiveRunning(agentId, timestamp, hasInProgress);
+  const hasInProgressStep = summary.inProgress.length > 0 && !summary.allDone && summary.failed === 0;
+  const { isPrimaryRow: isPrimaryBatchRow, isLiveRunning } = useTodoRowLiveState(
+    agentId,
+    timestamp,
+    steps,
+    hasInProgressStep,
+  );
 
   if (!isPrimaryBatchRow) return null;
 

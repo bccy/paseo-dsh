@@ -588,25 +588,47 @@ export function resolveSubagentCardMetadata(item: {
   detail?: unknown;
   metadata?: unknown;
 }): DshSubagentMetadata | null {
-  if (!isSubagentToolName(item.name)) return null;
-  const fromMeta = subagentMetadataFromItemMetadata(item.metadata);
+  const detail = isRecord(item.detail) ? item.detail : undefined;
+  const isNativeDsh = isSubagentToolName(item.name);
+  const isExternalSubagent =
+    !isNativeDsh &&
+    item.name.trim().toLowerCase() !== "invoke_subagent" &&
+    detail?.type === "sub_agent";
+  if (!isNativeDsh && !isExternalSubagent) return null;
+  const fromMeta = isNativeDsh ? subagentMetadataFromItemMetadata(item.metadata) : null;
   if (fromMeta !== null) return fromMeta;
 
-  const detail = isRecord(item.detail) ? item.detail : undefined;
   const status = coerceStatus(item.status);
   const presentationMeta = isRecord(item.metadata) ? item.metadata.presentationMeta : undefined;
+  const resolvedKind: SubagentKind = isSubagentToolName(item.name) ? item.name : "subagent";
 
   if (detail?.type === "sub_agent") {
     const log = rawNonEmptyString(detail.log);
-    const activation = parseSubagentActivation(presentationMeta, log);
-    const role = nonEmptyString(detail.subAgentType) ?? activation?.name;
-    const title = nonEmptyString(detail.description);
+    const activation = isNativeDsh ? parseSubagentActivation(presentationMeta, log) : null;
+    const rawSubType = nonEmptyString(detail.subAgentType);
+    const role =
+      rawSubType !== undefined && !/^sub-?agent$/i.test(rawSubType)
+        ? rawSubType
+        : activation?.name;
+    const rawTitle = nonEmptyString(detail.description);
     const report = status !== "failed" && activation === null ? log : undefined;
+    const externalLongTask =
+      isExternalSubagent &&
+      rawTitle !== undefined &&
+      report === undefined &&
+      (rawTitle.length > 40 || rawTitle.includes("\n"))
+        ? rawTitle
+        : undefined;
+    // When promoting a long external description into `task`, omit `title` so
+    // the card header uses `role`/default title instead of repeating the full
+    // prompt in header, collapsed preview, and expanded body.
+    const title = externalLongTask === undefined ? rawTitle : undefined;
     return {
-      kind: item.name,
+      kind: resolvedKind,
       status: status === "completed" && activation !== null ? "running" : status,
       ...(role === undefined ? {} : { role }),
       ...(title === undefined ? {} : { title }),
+      ...(externalLongTask === undefined ? {} : { task: externalLongTask }),
       ...(report === undefined ? {} : { report }),
     };
   }
@@ -628,7 +650,7 @@ export function resolveSubagentCardMetadata(item: {
     const model = formatSubagentModel(input.provider, input.model);
     const report = status !== "failed" && activation === null ? output : undefined;
     return {
-      kind: item.name,
+      kind: resolvedKind,
       status: status === "completed" && activation !== null ? "running" : status,
       ...(role === undefined ? {} : { role }),
       ...(title === undefined ? {} : { title }),
@@ -639,7 +661,7 @@ export function resolveSubagentCardMetadata(item: {
     };
   }
 
-  return { kind: item.name, status };
+  return { kind: resolvedKind, status };
 }
 
 /** Normalize one `list_agents` status token into a chip bucket. */

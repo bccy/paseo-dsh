@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import type { PluginHandlerContext, PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/server";
 import { buildCapabilitiesSnapshot, capabilitiesGetRpc } from "./shared/capabilities";
+import { claudeToolSummariesRpc } from "./shared/claude-tool-summaries";
 import { goalControl, goalSnapshot, isTerminalGoalErrorCode, type GoalAnswer } from "./shared/goal";
 import { imagePreviewRpc } from "./shared/image-preview";
 import { isTerminalJobsErrorCode, jobsSnapshot, jobsStop, type JobsAnswer } from "./shared/jobs";
@@ -13,6 +14,7 @@ import { rewindNoticeArm } from "./shared/rewind-notice";
 import { languageSettings, timelineStyleSettings } from "./shared/settings";
 import { translateThinkingRpc, translateToolLabelRpc } from "./shared/translate";
 import { registerAntigravityServer } from "./server/antigravity";
+import { ClaudeToolSummariesReader } from "./server/claude-tool-summaries";
 import { dshHome, ensurePaseoProfile } from "./server/bootstrap";
 import { DiagnosticsService, registerDiagnosticsRpc } from "./server/diagnostics";
 import { resolveDshCommand } from "./server/dsh-command.mjs";
@@ -548,6 +550,12 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
+  const claudeToolSummaries = new ClaudeToolSummariesReader();
+  server.handle(claudeToolSummariesRpc, async ({ agentId }, context) => {
+    capture(context);
+    return claudeToolSummaries.readForAgent(context.paseo, agentId);
+  });
+
   server.handle(rewindNoticeArm, (_input, context) => {
     capture(context);
     return {};
@@ -570,6 +578,7 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     const stopped = [thinkingTranslator.dispose(), antigravity.dispose()];
+    claudeToolSummaries.dispose();
     genui.dispose();
     disposeUsageStats();
     disposePricing();

@@ -201,6 +201,38 @@ const VERB_LABELS_ZH: Readonly<Record<string, string>> = {
   count: "统计",
   stat: "统计",
   stats: "统计",
+  pin: "固定",
+  unpin: "取消固定",
+  spawn: "创建",
+  fork: "派生",
+  interrupt: "中断",
+  sleep: "等待",
+  followup: "跟进",
+  suggest: "推荐",
+  notify: "通知",
+  report: "汇报",
+  assign: "分配",
+  delegate: "委派",
+  present: "交付",
+  compact: "压缩",
+  rewind: "撤回",
+  undo: "撤销",
+  redo: "重做",
+  rollback: "回滚",
+  scan: "扫描",
+  probe: "探测",
+  preview: "预览",
+  focus: "聚焦",
+  select: "选择",
+  submit: "提交",
+  approve: "批准",
+  reject: "拒绝",
+  confirm: "确认",
+  ask: "提问",
+  answer: "回答",
+  reply: "回复",
+  speak: "朗读",
+  monitor: "监听",
 };
 
 /** Common object / domain nouns (singular & plural normalized) -> concise Chinese noun. */
@@ -444,6 +476,61 @@ const NOUN_LABELS_ZH: Readonly<Record<string, string>> = {
   remote: "远程",
   batch: "批量",
   generation: "生成",
+  plan: "计划",
+  plans: "计划",
+  step: "步骤",
+  steps: "步骤",
+  todo: "待办",
+  todos: "待办",
+  goal: "目标",
+  goals: "目标",
+  worktree: "工作树",
+  notebook: "笔记本",
+  symbol: "符号",
+  symbols: "符号",
+  outline: "大纲",
+  slice: "片段",
+  slices: "片段",
+  terminal: "终端",
+  shell: "命令",
+  command: "命令",
+  commands: "命令",
+  finding: "发现",
+  findings: "发现",
+  wakeup: "唤醒",
+  cron: "定时",
+  brief: "简报",
+  design: "设计",
+  artifact: "产物",
+  artifacts: "产物",
+  subagents: "子智能体",
+  teammate: "队友",
+  swarm: "蜂群",
+  board: "公告板",
+  budget: "预算",
+  input: "输入",
+  stdin: "输入",
+  error: "错误",
+  errors: "错误",
+  warning: "警告",
+  warnings: "警告",
+  hook: "钩子",
+  hooks: "钩子",
+  slot: "槽位",
+  slots: "槽位",
+  conflict: "冲突",
+  conflicts: "冲突",
+  room: "房间",
+  rooms: "房间",
+  scene: "场景",
+  receipt: "凭证",
+  receipts: "凭证",
+  clock: "时钟",
+  timer: "计时器",
+  telemetry: "遥测",
+  security: "安全",
+  ast: "语法树",
+  repl: "交互环境",
 };
 
 /** Stop words that can safely be elided inside Chinese verb+noun phrases. */
@@ -493,11 +580,21 @@ export function extractGenericMcpToolFromRow(data: {
 }): GenericMcpToolTarget | undefined {
   const name = data.name.trim();
   const lowerName = name.toLowerCase();
+  if (PASEO_RESERVED_RE.test(lowerName) || RENDER_UI_RESERVED_RE.test(lowerName)) {
+    return undefined;
+  }
 
   // 1. Proxied meta-tool calls (`mcp_call_tool` from DSH gateway, `call_mcp_tool` from Antigravity).
   if (lowerName === "mcp_call_tool" || lowerName === "call_mcp_tool") {
     const rawTarget = (data.headline || data.summary).trim();
-    if (rawTarget === "") return undefined;
+    const lowerTarget = rawTarget.toLowerCase();
+    if (
+      rawTarget === "" ||
+      PASEO_RESERVED_RE.test(lowerTarget) ||
+      RENDER_UI_RESERVED_RE.test(lowerTarget)
+    ) {
+      return undefined;
+    }
     const slash = /^([a-z0-9_.-]+)[/:.]([a-z0-9_.:-]+)$/iu.exec(rawTarget);
     if (slash !== null) {
       const server = slash[1]!.toLowerCase();
@@ -565,6 +662,10 @@ export function extractGenericMcpToolFromRow(data: {
   // Split at the last dot so dotted server names like `com.acme.tools.search_issues`
   // resolve cleanly to `server = "com.acme.tools"`, `bareTool = "search_issues"`.
   const label = data.label.trim();
+  const lowerLabel = label.toLowerCase();
+  if (PASEO_RESERVED_RE.test(lowerLabel) || RENDER_UI_RESERVED_RE.test(lowerLabel)) {
+    return undefined;
+  }
   const dotted = /^([a-z0-9_.-]+)\.([a-z0-9_:-]+)$/iu.exec(label);
   if (dotted !== null) {
     const server = dotted[1]!.toLowerCase();
@@ -582,6 +683,94 @@ export function extractGenericMcpToolFromRow(data: {
   return undefined;
 }
 
+const CJK_CHAR_RE = /[\u3400-\u9fff]/u;
+const ASCII_TOOL_IDENT_RE = /^[A-Za-z][A-Za-z0-9_.:/-]{1,120}$/u;
+const PASEO_RESERVED_RE = /^(?:mcp__paseo(?:_[a-z0-9-]+)*__|mcp_paseo_|paseo(?:_[a-z0-9-]+)*[.:/])/iu;
+const RENDER_UI_RESERVED_RE = /^(?:(?:mcp__(?:paseo|dsh-paseo|genui)__|(?:paseo|dsh-paseo|genui)[.:/]))?render_ui$/iu;
+const NON_AUTO_BARE_NAMES = new Set([
+  "agent_message",
+  "mcp_list_tools",
+  "mcp_tool_schema",
+  "mcp_call_tool",
+  "call_mcp_tool",
+  "tool",
+]);
+
+function ownDictGet(dict: Readonly<Record<string, string>>, key: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : undefined;
+}
+
+/**
+ * Extract an auto-localization target for BOTH third-party MCP rows and any
+ * unrecognized bare English built-in/plugin tool name (Codex, Claude, DSH,
+ * Antigravity, or future provider extensions), while keeping Paseo-owned
+ * tools (`mcp__paseo*`), `render_ui`, slash commands (`/compact`), and
+ * already-localized labels untouched.
+ */
+export function extractAutoLabelTargetFromRow(data: {
+  name: string;
+  label: string;
+  headline: string;
+  summary: string;
+}): GenericMcpToolTarget | undefined {
+  const mcpTarget = extractGenericMcpToolFromRow(data);
+  if (mcpTarget !== undefined) return mcpTarget;
+
+  const rawName = data.name.trim();
+  const lower = rawName.toLowerCase();
+  const lowerLabel = data.label.trim().toLowerCase();
+  if (
+    rawName === "" ||
+    rawName.startsWith("/") ||
+    NON_AUTO_BARE_NAMES.has(lower) ||
+    CJK_CHAR_RE.test(rawName) ||
+    PASEO_RESERVED_RE.test(lower) ||
+    RENDER_UI_RESERVED_RE.test(lower) ||
+    PASEO_RESERVED_RE.test(lowerLabel) ||
+    RENDER_UI_RESERVED_RE.test(lowerLabel)
+  ) {
+    return undefined;
+  }
+
+  // Respect labels already resolved to Chinese (e.g. via detail.type fallback
+  // or host-prefixed `<host>: <label>`).
+  if (data.label !== "" && data.label !== rawName && CJK_CHAR_RE.test(data.label)) {
+    return undefined;
+  }
+
+  if (!ASCII_TOOL_IDENT_RE.test(rawName)) return undefined;
+
+  // Handle namespaced provider tools like Codex `multi_agent_v1__custom_op`
+  // or dotted namespaces like `web.open_link` / `clock.curr_time`.
+  const { namespace, bareTool } = unwrapHubNamespace(rawName);
+  if (namespace !== "") {
+    if (isBuiltinServer(namespace)) return undefined;
+    return {
+      server: "",
+      namespace,
+      bareTool,
+      cacheKey: `builtin:${lower}`,
+    };
+  }
+  const dotIdx = rawName.lastIndexOf(".");
+  if (dotIdx > 0 && dotIdx + 1 < rawName.length) {
+    const ns = rawName.slice(0, dotIdx).toLowerCase();
+    if (isBuiltinServer(ns)) return undefined;
+    return {
+      server: "",
+      namespace: ns,
+      bareTool: rawName.slice(dotIdx + 1),
+      cacheKey: `builtin:${lower}`,
+    };
+  }
+  return {
+    server: "",
+    namespace: "",
+    bareTool: rawName,
+    cacheKey: `builtin:${lower}`,
+  };
+}
+
 /**
  * Layer 1 pure local label synthesis for a third-party MCP bare tool name.
  *
@@ -593,7 +782,7 @@ export function inferMcpToolLabel(bareTool: string, locale: "zh-CN" | "en"): str
   const normalizedSnake = tokenizeToolName(bareTool).join("_");
   if (normalizedSnake === "") return undefined;
 
-  const exact = EXACT_TOOL_LABELS_ZH[normalizedSnake];
+  const exact = ownDictGet(EXACT_TOOL_LABELS_ZH, normalizedSnake);
   if (exact !== undefined) return exact;
 
   const tokens = tokenizeToolName(bareTool).filter((t) => !IGNORED_CONNECTORS.has(t));
@@ -602,19 +791,19 @@ export function inferMcpToolLabel(bareTool: string, locale: "zh-CN" | "en"): str
   // Single token: check verb then noun.
   if (tokens.length === 1) {
     const only = tokens[0]!;
-    return VERB_LABELS_ZH[only] ?? NOUN_LABELS_ZH[only];
+    return ownDictGet(VERB_LABELS_ZH, only) ?? ownDictGet(NOUN_LABELS_ZH, only);
   }
 
   // Multi-token: expect leading verb + noun chain, OR pure noun phrase (e.g. `session_history`).
   const first = tokens[0]!;
-  const firstVerb = VERB_LABELS_ZH[first];
+  const firstVerb = ownDictGet(VERB_LABELS_ZH, first);
   const parts: string[] = [];
 
   if (firstVerb !== undefined) {
     parts.push(firstVerb);
     for (let i = 1; i < tokens.length; i += 1) {
       const tok = tokens[i]!;
-      const mapped = NOUN_LABELS_ZH[tok] ?? VERB_LABELS_ZH[tok];
+      const mapped = ownDictGet(NOUN_LABELS_ZH, tok) ?? ownDictGet(VERB_LABELS_ZH, tok);
       if (mapped === undefined) return undefined;
       parts.push(mapped);
     }
@@ -622,18 +811,18 @@ export function inferMcpToolLabel(bareTool: string, locale: "zh-CN" | "en"): str
     // Allow noun-verb (e.g. `privacy_resolve` -> `解析隐私`, `rule_search` -> `搜索规则`)
     // when the trailing token is a verb and earlier tokens are known nouns.
     const last = tokens[tokens.length - 1]!;
-    const lastVerb = VERB_LABELS_ZH[last];
+    const lastVerb = ownDictGet(VERB_LABELS_ZH, last);
     if (lastVerb !== undefined) {
       const nouns: string[] = [];
       for (let i = 0; i < tokens.length - 1; i += 1) {
-        const mapped = NOUN_LABELS_ZH[tokens[i]!];
+        const mapped = ownDictGet(NOUN_LABELS_ZH, tokens[i]!);
         if (mapped === undefined) return undefined;
         nouns.push(mapped);
       }
       parts.push(lastVerb, ...nouns);
     } else {
       for (const tok of tokens) {
-        const mapped = NOUN_LABELS_ZH[tok];
+        const mapped = ownDictGet(NOUN_LABELS_ZH, tok);
         if (mapped === undefined) return undefined;
         parts.push(mapped);
       }
