@@ -42,8 +42,8 @@ import { displayLabel } from "./labels";
 import { errorMessage, useAntigravityTranslation } from "./messages";
 import { AccountOrchestratorDialog, OrchestratorRows } from "./orchestrator";
 import { SignIn } from "./signIn";
-import { font, radius, space, tint, type Colors } from "./theme";
-import { Button, Callout, Muted } from "./ui";
+import { font, radius, space, tabular, tint, type Colors } from "./theme";
+import { Bar, Button, Callout, Muted } from "./ui";
 import { useAccounts } from "./useAccounts";
 
 export interface AntigravityTabProps {
@@ -181,11 +181,14 @@ export function AntigravityTabContent({
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [busy, setBusy] = useState<Record<string, CardAction | null>>({});
+  const [pendingRefreshIds, setPendingRefreshIds] = useState<ReadonlySet<string>>(() => new Set());
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [runningKeepalive, setRunningKeepalive] = useState(false);
   const [now, setNow] = useState(Date.now);
   const [measuredWidth, setMeasuredWidth] = useState(0);
   const dialogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const watchedRefreshAllRef = useRef(false);
+  const watchedRefreshAccountsRef = useRef<Set<string>>(new Set());
   const appActive = useAppActive();
 
   useEffect(() => {
@@ -236,6 +239,61 @@ export function AntigravityTabContent({
     [toast],
   );
 
+  const refreshProgress = data?.refreshProgress;
+  const serverRefreshingAll = Boolean(refreshProgress ? refreshProgress.all : data?.refreshing);
+  const isRefreshingAll = refreshingAll || serverRefreshingAll;
+  const activeRefreshIds = useMemo(
+    () => new Set(refreshProgress?.activeAccountIds ?? []),
+    [refreshProgress],
+  );
+
+  const notifyAccountRefreshDone = useCallback(
+    (list: readonly AccountSummary[], accountId: string) => {
+      const target = list.find((entry) => entry.id === accountId);
+      if (!target) return;
+      const name = displayLabel(target.label, t, target.kind);
+      if (target.status === "error") {
+        toast.error(
+          t("refreshAccountFailed", {
+            label: name,
+            detail: target.statusDetail || t("callout.errorTitle"),
+          }),
+        );
+      } else {
+        toast.show(t("refreshAccountDone", { label: name }), { variant: "success" });
+      }
+    },
+    [toast, t],
+  );
+
+  const notifyAllRefreshDone = useCallback(
+    (list: readonly AccountSummary[]) => {
+      const failedCount = list.filter((entry) => entry.usable && entry.status === "error").length;
+      if (failedCount > 0) {
+        toast.show(t("refreshAllDoneWithErrors", { count: failedCount }), { variant: "warning" });
+      } else {
+        toast.show(t("refreshAllDone"), { variant: "success" });
+      }
+    },
+    [toast, t],
+  );
+
+  useEffect(() => {
+    if (!data) return;
+    const liveActive = new Set(data.refreshProgress?.activeAccountIds ?? []);
+    const liveAll = Boolean(data.refreshProgress ? data.refreshProgress.all : data.refreshing);
+    for (const id of [...watchedRefreshAccountsRef.current]) {
+      if (!pendingRefreshIds.has(id) && !liveActive.has(id)) {
+        watchedRefreshAccountsRef.current.delete(id);
+        notifyAccountRefreshDone(data.accounts, id);
+      }
+    }
+    if (watchedRefreshAllRef.current && !refreshingAll && !liveAll) {
+      watchedRefreshAllRef.current = false;
+      notifyAllRefreshDone(data.accounts);
+    }
+  }, [data, pendingRefreshIds, refreshingAll, notifyAccountRefreshDone, notifyAllRefreshDone]);
+
   const onToggleMenu = useCallback((accountId: string) => {
     setOpenMenuId((current) => (current === accountId ? null : accountId));
   }, []);
@@ -246,10 +304,36 @@ export function AntigravityTabContent({
       setOpenMenuId(null);
       const input = { accountId: account.id };
       switch (action) {
-        case "refresh":
-          return void track(account.id, action, async () => {
-            accept(await refresh({ accountId: account.id, async: true }));
+        case "refresh": {
+          if (!account.usable || pendingRefreshIds.has(account.id) || activeRefreshIds.has(account.id)) return;
+          setPendingRefreshIds((prev) => {
+            const next = new Set(prev);
+            next.add(account.id);
+            return next;
           });
+          watchedRefreshAccountsRef.current.add(account.id);
+          void refresh({ accountId: account.id, async: true })
+            .then((next) => {
+              accept(next);
+              const stillActive = (next.refreshProgress?.activeAccountIds ?? []).includes(account.id);
+              if (!stillActive && watchedRefreshAccountsRef.current.delete(account.id)) {
+                notifyAccountRefreshDone(next.accounts, account.id);
+              }
+            })
+            .catch((reason: unknown) => {
+              watchedRefreshAccountsRef.current.delete(account.id);
+              toast.error(errorMessage(reason));
+            })
+            .finally(() => {
+              setPendingRefreshIds((prev) => {
+                if (!prev.has(account.id)) return prev;
+                const next = new Set(prev);
+                next.delete(account.id);
+                return next;
+              });
+            });
+          return;
+        }
         case "makeDefault":
           return void track(account.id, action, async () => {
             accept(await setDefault(input));
@@ -289,7 +373,22 @@ export function AntigravityTabContent({
           return openDialog({ kind: "orchestratorOverride", account }, wasModalMenuOpen);
       }
     },
-    [useModalMenu, track, accept, refresh, setDefault, move, setOptions, clearCooldown, toast, t, openDialog],
+    [
+      useModalMenu,
+      track,
+      accept,
+      refresh,
+      setDefault,
+      move,
+      setOptions,
+      clearCooldown,
+      toast,
+      t,
+      openDialog,
+      pendingRefreshIds,
+      activeRefreshIds,
+      notifyAccountRefreshDone,
+    ],
   );
 
   const gap = compact ? space.md : space.lg;
@@ -380,15 +479,42 @@ export function AntigravityTabContent({
                 size={compact ? "sm" : "md"}
                 variant="secondary"
                 icon="RefreshCw"
-                label={compact ? "" : t("refreshAll")}
+                label={
+                  isRefreshingAll
+                    ? refreshProgress && refreshProgress.total > 0
+                      ? compact
+                        ? `${refreshProgress.completed}/${refreshProgress.total}`
+                        : t("refreshingProgress", {
+                            completed: refreshProgress.completed,
+                            total: refreshProgress.total,
+                          })
+                      : compact
+                        ? ""
+                        : t("refreshingAll")
+                    : compact
+                      ? ""
+                      : t("refreshAll")
+                }
                 accessibilityLabel={t("refreshAll")}
-                loading={refreshingAll || Boolean(data?.refreshing)}
+                loading={isRefreshingAll}
                 onPress={() => {
+                  if (isRefreshingAll) return;
                   setOpenMenuId(null);
                   setRefreshingAll(true);
+                  watchedRefreshAllRef.current = true;
                   void refresh({ async: true })
-                    .then(accept)
-                    .catch((reason: unknown) => toast.error(errorMessage(reason)))
+                    .then((next) => {
+                      accept(next);
+                      const stillRunning = Boolean(next.refreshProgress ? next.refreshProgress.all : next.refreshing);
+                      if (!stillRunning && watchedRefreshAllRef.current) {
+                        watchedRefreshAllRef.current = false;
+                        notifyAllRefreshDone(next.accounts);
+                      }
+                    })
+                    .catch((reason: unknown) => {
+                      watchedRefreshAllRef.current = false;
+                      toast.error(errorMessage(reason));
+                    })
                     .finally(() => setRefreshingAll(false));
                 }}
               />
@@ -406,6 +532,56 @@ export function AntigravityTabContent({
               />
             </View>
           </View>
+          {isRefreshingAll ? (
+            <View
+              testID="antigravity-refresh-progress-banner"
+              style={{
+                borderWidth: 1,
+                borderColor: tint(colors.accent, 0.28),
+                backgroundColor: tint(colors.accent, 0.08),
+                borderRadius: radius.md,
+                paddingHorizontal: space.md,
+                paddingVertical: space.sm + 2,
+                gap: space.sm,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                <ActivityIndicator size="small" color={colors.accent} />
+                <Text
+                  numberOfLines={1}
+                  style={{ ...font.small, fontWeight: "500", color: colors.foreground, flex: 1 }}
+                >
+                  {(() => {
+                    const base =
+                      refreshProgress && refreshProgress.total > 0
+                        ? t("refreshingProgress", {
+                            completed: refreshProgress.completed,
+                            total: refreshProgress.total,
+                          })
+                        : t("refreshingAll");
+                    const activeNames = (refreshProgress?.activeAccountIds ?? [])
+                      .map((id) => data.accounts.find((entry) => entry.id === id))
+                      .filter((entry): entry is AccountSummary => Boolean(entry))
+                      .map((entry) => displayLabel(entry.label, t, entry.kind));
+                    return activeNames.length > 0 ? `${base} · ${activeNames.join(" / ")}` : base;
+                  })()}
+                </Text>
+                {refreshProgress && refreshProgress.total > 0 ? (
+                  <Text style={{ ...font.caption, ...tabular, fontWeight: "600", color: colors.accent }}>
+                    {`${refreshProgress.completed}/${refreshProgress.total}`}
+                  </Text>
+                ) : null}
+              </View>
+              {refreshProgress && refreshProgress.total > 0 ? (
+                <Bar
+                  colors={colors}
+                  fraction={refreshProgress.completed / refreshProgress.total}
+                  tone="accent"
+                  height={4}
+                />
+              ) : null}
+            </View>
+          ) : null}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap, zIndex: openMenuId && !useModalMenu ? 60 : 0 }}>
             {openMenuId && !useModalMenu ? (
               <Pressable
@@ -432,6 +608,7 @@ export function AntigravityTabContent({
                     count={counts ? (counts.get(account.id) ?? 0) : undefined}
                     now={now}
                     busy={busy[account.id] ?? null}
+                    refreshing={pendingRefreshIds.has(account.id) || activeRefreshIds.has(account.id)}
                     compact={compact}
                     canMoveUp={index > 0}
                     canMoveDown={index < data.accounts.length - 1}

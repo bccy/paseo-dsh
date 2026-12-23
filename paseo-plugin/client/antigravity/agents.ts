@@ -19,6 +19,7 @@ import {
   isAntigravityProvider,
   listAccountsRpc,
   pendingAccountIdFromMetadata,
+  refreshAccountsRpc,
   setOrchestratorRpc,
   subagentCountsRpc,
   switchAgentAccountRpc,
@@ -508,6 +509,8 @@ export function observeAgents(
                 pendingAccountId: live?.pendingAccount ?? scheduledSwitches.get(agentId) ?? null,
                 running: live?.running ?? false,
                 turnId: live?.turnId,
+                refreshing: Boolean(accounts?.refreshing),
+                refreshProgress: accounts?.refreshProgress ?? null,
               };
             },
             subscribe: (listener) => {
@@ -521,6 +524,16 @@ export function observeAgents(
             },
             onCancelPending: (toast) => {
               void cancelScheduledSwitch(agentId, toast);
+            },
+            onRefreshAccount: async (targetAccount) => {
+              const next = await client.rpc(refreshAccountsRpc, { accountId: targetAccount.id, async: true });
+              applyAccounts(next);
+              return next;
+            },
+            onRefreshAll: async () => {
+              const next = await client.rpc(refreshAccountsRpc, { async: true });
+              applyAccounts(next);
+              return next;
             },
             onManage: openAntigravityConsole,
             onOpen: () => {

@@ -355,7 +355,8 @@ function QuotaOverview({
   const isAuto = data?.defaultAccountId === AUTO_ACCOUNT_ID;
   const singleAccount = accounts.length === 1;
   const showAutoToggle = accounts.length > 1 || isAuto;
-  const isRefreshing = refreshing || Boolean(data?.refreshing);
+  const progress = data?.refreshProgress;
+  const isRefreshing = refreshing || Boolean(progress ? progress.all : data?.refreshing);
 
   const innerWidth = quotaPopoverWidth(rowWidth);
 
@@ -416,6 +417,11 @@ function QuotaOverview({
           </Text>
         ) : null}
         <View style={{ flex: 1 }} />
+        {isRefreshing && progress && progress.total > 0 ? (
+          <Text style={{ ...font.caption, ...tabular, fontWeight: "600", color: colors.accent }}>
+            {`${progress.completed}/${progress.total}`}
+          </Text>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("refreshAll")}

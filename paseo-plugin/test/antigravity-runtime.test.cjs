@@ -140,7 +140,7 @@ test("P1-04 account command and ordinary click never request interruption, only 
   const translate = (key) => key;
   let pendingId = null;
   const mocks = {
-    "react-native": { Pressable: "button", View: "view", Text: "text" },
+    "react-native": { ActivityIndicator: "spinner", Pressable: "button", View: "view", Text: "text" },
     react: {
       useEffect: noop,
       useState: (initial) => typeof initial === "function" ? [initial(), noop] :
@@ -152,7 +152,11 @@ test("P1-04 account command and ordinary click never request interruption, only 
     "../locale": { subscribeLocale: () => noop },
     "../corner-ring": {}, "../popover-ui": {}, "./ui": {}, "./orchestrator": {},
     "../console-theme": {}, "./theme": { tint: noop },
-    "./messages": { translateAntigravity: translate, useAntigravityTranslation: () => ({ t: translate, locale: "en" }) },
+    "./messages": {
+      translateAntigravity: translate,
+      useAntigravityTranslation: () => ({ t: translate, locale: "en" }),
+      errorMessage: (error) => (error instanceof Error ? error.message : String(error)),
+    },
   };
   const mock = context.mock.method(Module, "_load", function (id, ...args) {
     return Object.hasOwn(mocks, id) ? mocks[id] : load.call(this, id, ...args);
@@ -187,7 +191,11 @@ test("P1-04 account command and ordinary click never request interruption, only 
   context.after(() => observation.stop());
   await new Promise((resolve) => setImmediate(resolve));
   const buttons = (node) => Array.isArray(node) ? node.flatMap(buttons) :
-    node?.type === "button" && node.props?.accessibilityRole !== "tab" ? [node.props] : node?.props ? buttons(node.props.children) : [];
+    node?.type === "button" &&
+      node.props?.accessibilityRole !== "tab" &&
+      !String(node.props?.testID ?? "").startsWith("antigravity-popover-refresh")
+      ? [node.props]
+      : node?.props ? buttons(node.props.children) : [];
   const tabs = (node) => Array.isArray(node) ? node.flatMap(tabs) :
     node?.type === "button" && node.props?.accessibilityRole === "tab" ? [node.props] : node?.props ? tabs(node.props.children) : [];
   const render = () => buttons(popover({ theme: { colors: {} }, layout: {}, close: noop }));
@@ -230,7 +238,7 @@ test("account switch shows chat footer status bar and running pill animation unt
   delete require.cache[popoverPath];
   delete require.cache[footerPath];
   const mocks = {
-    "react-native": { Pressable: "button", View: "view", Text: "text" },
+    "react-native": { ActivityIndicator: "spinner", Pressable: "button", View: "view", Text: "text" },
     react: {
       createElement: element,
       useEffect: noop,
@@ -337,7 +345,11 @@ test("account switch shows chat footer status bar and running pill animation unt
   };
 
   const buttons = (node) => Array.isArray(node) ? node.flatMap(buttons) :
-    node?.type === "button" && node.props?.accessibilityRole !== "tab" ? [node.props] : node?.props ? buttons(node.props.children) : [];
+    node?.type === "button" &&
+      node.props?.accessibilityRole !== "tab" &&
+      !String(node.props?.testID ?? "").startsWith("antigravity-popover-refresh")
+      ? [node.props]
+      : node?.props ? buttons(node.props.children) : [];
   const render = () => buttons(popover({ theme: { colors: {} }, layout: {}, close: noop }));
 
   // At rest: footer renders nothing
@@ -413,6 +425,300 @@ test("account switch shows chat footer status bar and running pill animation unt
   assert.equal(renderFooter(), null);
   assert.equal(accountPill.current.icon, "UserRound");
   assert.equal(toasts.at(-1).kind, "error");
+});
+
+test("account popover supports per-account refresh and refresh-all with progress without closing or switching", async (context) => {
+  const Module = require("node:module");
+  const load = Module._load;
+  const noop = () => {};
+  const element = (type, props) => ({ type, props });
+  const translate = (key, params) =>
+    params ? `${key}:${Object.entries(params).map(([k, v]) => `${k}=${v}`).join(",")}` : key;
+  const toasts = [];
+  const toastApi = {
+    show(message, options) { toasts.push({ kind: "show", message, options }); },
+    error(message) { toasts.push({ kind: "error", message }); },
+  };
+  const slots = [];
+  let cursor = 0;
+  let effects = [];
+  const popoverPath = require.resolve("../client/antigravity/accountPopover.tsx");
+  delete require.cache[popoverPath];
+  const mocks = {
+    "react-native": { ActivityIndicator: "spinner", Pressable: "button", View: "view", Text: "text" },
+    react: {
+      createElement: element,
+      useEffect: (fn) => { effects.push(fn); },
+      useState(initial) {
+        const index = cursor++;
+        if (!(index in slots)) slots.push(typeof initial === "function" ? initial() : initial);
+        return [slots[index], (next) => { slots[index] = typeof next === "function" ? next(slots[index]) : next; }];
+      },
+    },
+    "react/jsx-runtime": { jsx: element, jsxs: element },
+    "@getpaseo/plugin/client/ui": { Icon: "icon", useToast: () => toastApi },
+    "../app-active": { isAppActiveNow: () => false, subscribeAppActive: () => noop },
+    "../popover-ui": { PopoverHairline: "hairline" },
+    "./ui": { Bar: "bar" },
+    "../console-theme": { tabular: {} },
+    "./theme": { tint: noop, remainingTone: () => "success" },
+    "./messages": {
+      translateAntigravity: translate,
+      useAntigravityTranslation: () => ({ t: translate, locale: "zh-CN" }),
+      errorMessage: (error) => (error instanceof Error ? error.message : String(error)),
+    },
+  };
+  const mock = context.mock.method(Module, "_load", function (id, ...args) {
+    return Object.hasOwn(mocks, id) ? mocks[id] : load.call(this, id, ...args);
+  });
+  const { makeAccountPopover } = require("../client/antigravity/accountPopover.tsx");
+  mock.mock.restore();
+  context.after(() => { delete require.cache[popoverPath]; });
+
+  const first = { id: "default", label: "Primary", kind: "system", usable: true, status: "signed-in", quota: null, cooldowns: [] };
+  const second = { id: "a12345678", label: "Backup", kind: "profile", usable: true, status: "signed-in", quota: null, cooldowns: [] };
+  let snapshot = {
+    accounts: [first, second],
+    currentAccountId: first.id,
+    running: false,
+    refreshing: false,
+    refreshProgress: { all: false, activeAccountIds: [], completed: 0, total: 0, startedAt: null },
+  };
+  const listeners = new Set();
+  const switches = [];
+  const refreshedAccounts = [];
+  let refreshAllCalls = 0;
+  let closed = 0;
+  const Popover = makeAccountPopover({
+    agentId: "agent-1",
+    read: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    onSwitch: (...args) => switches.push(args),
+    onManage: noop,
+    onRefreshAccount: async (account) => {
+      refreshedAccounts.push(account.id);
+      snapshot = {
+        ...snapshot,
+        refreshing: true,
+        refreshProgress: { all: false, activeAccountIds: [account.id], completed: 0, total: 0, startedAt: null },
+      };
+      listeners.forEach((listener) => listener());
+      return { accounts: snapshot.accounts, refreshing: true, refreshProgress: snapshot.refreshProgress };
+    },
+    onRefreshAll: async () => {
+      refreshAllCalls += 1;
+      snapshot = {
+        ...snapshot,
+        refreshing: true,
+        refreshProgress: { all: true, activeAccountIds: [first.id], completed: 1, total: 2, startedAt: new Date().toISOString() },
+      };
+      listeners.forEach((listener) => listener());
+      return { accounts: snapshot.accounts, refreshing: true, refreshProgress: snapshot.refreshProgress };
+    },
+  });
+
+  const render = () => {
+    cursor = 0;
+    effects = [];
+    const tree = Popover({
+      theme: { colors: { surface0: "#111111", foreground: "#fff", foregroundMuted: "#888", accent: "#09f", border: "#333", surface2: "#222" } },
+      layout: { compact: false },
+      close: () => { closed += 1; },
+    });
+    for (const effect of effects) effect();
+    return tree;
+  };
+  const findByTestId = (node, id) => {
+    if (!node || typeof node !== "object") return null;
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const hit = findByTestId(child, id);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (node.props?.testID === id) return node;
+    return node.props ? findByTestId(node.props.children, id) : null;
+  };
+  const collectTexts = (node) => {
+    if (typeof node === "string") return [node];
+    if (Array.isArray(node)) return node.flatMap(collectTexts);
+    if (node && typeof node === "object" && node.props) return collectTexts(node.props.children);
+    return [];
+  };
+
+  // Current selected account still has an enabled refresh button.
+  let tree = render();
+  const firstRefreshBtn = findByTestId(tree, `antigravity-popover-refresh-${first.id}`);
+  assert.ok(firstRefreshBtn);
+  assert.equal(firstRefreshBtn.props.disabled, false);
+
+  firstRefreshBtn.props.onPress();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(refreshedAccounts, [first.id]);
+  assert.equal(closed, 0);
+  assert.equal(switches.length, 0);
+
+  tree = render();
+  assert.equal(findByTestId(tree, `antigravity-popover-refresh-${first.id}`).props.accessibilityState.busy, true);
+  assert.ok(collectTexts(tree).includes("refreshing"));
+
+  // Push completion -> button clears busy and shows completion toast.
+  snapshot = {
+    ...snapshot,
+    refreshing: false,
+    refreshProgress: { all: false, activeAccountIds: [], completed: 0, total: 0, startedAt: null },
+  };
+  listeners.forEach((listener) => listener());
+  tree = render();
+  assert.equal(findByTestId(tree, `antigravity-popover-refresh-${first.id}`).props.accessibilityState.busy, false);
+  assert.equal(toasts.at(-1).kind, "show");
+  assert.ok(toasts.at(-1).message.startsWith("refreshAccountDone:"));
+
+  // Trigger refresh-all -> stays open, renders side-by-side footer row + progress bar, then notifies on completion.
+  const footerRow = findByTestId(tree, "antigravity-popover-footer-actions");
+  assert.ok(footerRow);
+  assert.equal(footerRow.props.style.flexDirection, "row");
+  assert.ok(findByTestId(footerRow, "antigravity-popover-refresh-all"));
+  assert.ok(findByTestId(footerRow, "antigravity-popover-manage"));
+
+  const refreshAllBtn = findByTestId(tree, "antigravity-popover-refresh-all");
+  assert.ok(refreshAllBtn);
+  refreshAllBtn.props.onPress();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(refreshAllCalls, 1);
+  assert.equal(closed, 0);
+
+  tree = render();
+  const progressTexts = collectTexts(findByTestId(tree, "antigravity-popover-refresh-all"));
+  assert.ok(progressTexts.includes("refreshingShortProgress:completed=1,total=2"));
+  assert.ok(findByTestId(tree, "antigravity-popover-refresh-progress"));
+
+  snapshot = {
+    ...snapshot,
+    refreshing: false,
+    refreshProgress: { all: false, activeAccountIds: [], completed: 0, total: 0, startedAt: null },
+  };
+  listeners.forEach((listener) => listener());
+  render();
+  assert.equal(toasts.at(-1).kind, "show");
+  assert.equal(toasts.at(-1).message, "refreshAllDone");
+});
+
+test("AccountCard reflects server-driven refreshing state and disables refresh for unusable accounts", (context) => {
+  const Module = require("node:module");
+  const load = Module._load;
+  const noop = () => {};
+  const element = (type, props) => ({ type, props });
+  const cardPath = require.resolve("../client/antigravity/AccountCard.tsx");
+  delete require.cache[cardPath];
+  const mocks = {
+    "react-native": { Platform: { OS: "web" }, Pressable: "button", View: "view", Text: "text" },
+    "react/jsx-runtime": { jsx: element, jsxs: element },
+    "@getpaseo/plugin/client/ui": { Icon: "icon", Modal: Object.assign("modal", { Content: "content" }) },
+    "./messages": { useAntigravityTranslation: () => ({ t: (k) => k, locale: "zh-CN" }) },
+    "./ui": {
+      Avatar: "avatar",
+      Badge: "badge",
+      Bar: "bar",
+      Button: "btn",
+      Callout: "callout",
+      Card: "card",
+      Divider: "divider",
+      IconButton: "icon-button",
+      Muted: "muted",
+      hueFor: () => 200,
+    },
+  };
+  const mock = context.mock.method(Module, "_load", function (id, ...args) {
+    return Object.hasOwn(mocks, id) ? mocks[id] : load.call(this, id, ...args);
+  });
+  const { AccountCard } = require("../client/antigravity/AccountCard.tsx");
+  mock.mock.restore();
+  context.after(() => { delete require.cache[cardPath]; });
+
+  const findAll = (node, type) => {
+    if (!node || typeof node !== "object") return [];
+    if (Array.isArray(node)) return node.flatMap((child) => findAll(child, type));
+    const here = node.type === type ? [node] : [];
+    return node.props ? here.concat(findAll(node.props.children, type)) : here;
+  };
+  const collectTexts = (node) => {
+    if (typeof node === "string") return [node];
+    if (Array.isArray(node)) return node.flatMap(collectTexts);
+    if (node && typeof node === "object" && node.props) return collectTexts(node.props.children);
+    return [];
+  };
+  const colors = {
+    foreground: "#fff",
+    foregroundMuted: "#888",
+    accent: "#09f",
+    border: "#333",
+    surface0: "#111",
+    surface1: "#222",
+    statusSuccess: "#0f0",
+    statusWarning: "#fa0",
+    statusDanger: "#f00",
+  };
+  const baseAccount = {
+    id: "default",
+    label: "System",
+    kind: "system",
+    isDefaultForNewAgents: true,
+    status: "signed-in",
+    email: "user@example.test",
+    plan: "Pro",
+    statusDetail: null,
+    checkedAt: new Date(Date.now() - 120_000).toISOString(),
+    quota: null,
+    createdAt: null,
+    usable: true,
+    fallbackEnabled: true,
+    cooldowns: [],
+    orchestratorOverride: null,
+    note: null,
+    supportedModels: null,
+  };
+
+  const refreshingTree = AccountCard({
+    account: baseAccount,
+    colors,
+    count: 0,
+    now: Date.now(),
+    busy: null,
+    refreshing: true,
+    compact: false,
+    canMoveUp: false,
+    canMoveDown: false,
+    menuOpen: false,
+    onToggleMenu: noop,
+    onAction: noop,
+  });
+  const refreshBtn = findAll(refreshingTree, "icon-button").find((item) => item.props.icon === "RefreshCw");
+  assert.ok(refreshBtn);
+  assert.equal(refreshBtn.props.loading, true);
+  assert.equal(refreshBtn.props.tone, "accent");
+  assert.ok(collectTexts(refreshingTree).includes("refreshing"));
+
+  const unusableTree = AccountCard({
+    account: { ...baseAccount, usable: false },
+    colors,
+    count: 0,
+    now: Date.now(),
+    busy: null,
+    refreshing: false,
+    compact: false,
+    canMoveUp: false,
+    canMoveDown: false,
+    menuOpen: false,
+    onToggleMenu: noop,
+    onAction: noop,
+  });
+  const disabledRefreshBtn = findAll(unusableTree, "icon-button").find((item) => item.props.icon === "RefreshCw");
+  assert.equal(disabledRefreshBtn.props.disabled, true);
 });
 
 test("P1-04 only a confirmed interruption can force reload on an active turn", async (context) => {

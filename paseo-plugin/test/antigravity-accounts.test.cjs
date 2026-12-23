@@ -453,3 +453,78 @@ test("AG-ACC-06 ordinary samples coalesce, switches and service disposal persist
     assert.equal(fs.readFileSync(target, "utf8"), invalid);
   }
 });
+
+test("AccountService reports per-account and batch refreshProgress across startRefreshOne and startRefreshAll", async (context) => {
+  const { file, binary } = fixture(`
+    if (process.argv.includes("--version")) {
+      console.log("agy 1.5.0");
+      process.exit(0);
+    }
+    const tag = process.env.HOME === ${JSON.stringify(process.env.HOME)} ? "default" : "profile";
+    fs.writeFileSync(file("started-" + tag), "ok");
+    const timer = setInterval(() => {
+      if (!fs.existsSync(file("release-" + tag))) return;
+      clearInterval(timer);
+      console.log(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [] } } }));
+    }, 10);
+    setTimeout(() => process.exit(1), 5000).unref();
+  `);
+  const service = await account(context, binary);
+  fs.writeFileSync(path.join(paths.profileCliDir(id), "antigravity-oauth-token"), "synthetic");
+
+  const observed = [];
+  const stop = service.onChange(() => {
+    observed.push(service.refreshProgress());
+  });
+  context.after(stop);
+
+  // 1. Single-account async refresh tracks only that account and clears on finish.
+  service.startRefreshOne(id, { skipPlan: true });
+  let state = await service.state();
+  assert.equal(state.refreshing, true);
+  assert.equal(state.refreshProgress?.all, false);
+  assert.deepEqual(state.refreshProgress?.activeAccountIds, [id]);
+  assert.equal(state.refreshProgress?.completed, 0);
+  assert.equal(state.refreshProgress?.total, 0);
+
+  await until(() => fs.existsSync(file("started-profile")));
+  fs.writeFileSync(file("release-profile"), "ok");
+  await until(() => !service.isRefreshing());
+  state = await service.state();
+  assert.equal(state.refreshing, false);
+  assert.deepEqual(state.refreshProgress?.activeAccountIds, []);
+
+  // 2. Batch refreshAll tracks all/total/completed/activeAccountIds step by step.
+  fs.rmSync(file("started-profile"), { force: true });
+  fs.rmSync(file("release-profile"), { force: true });
+  observed.length = 0;
+
+  service.startRefreshAll({ forcePlan: false });
+  state = await service.state();
+  assert.equal(state.refreshing, true);
+  assert.equal(state.refreshProgress?.all, true);
+  assert.equal(state.refreshProgress?.total, 2);
+
+  await until(() => fs.existsSync(file("started-default")) && fs.existsSync(file("started-profile")));
+  state = await service.state();
+  assert.equal(state.refreshProgress?.all, true);
+  assert.deepEqual([...(state.refreshProgress?.activeAccountIds ?? [])].sort(), [id, "default"].sort());
+
+  fs.writeFileSync(file("release-default"), "ok");
+  await until(() => service.refreshProgress().completed === 1);
+  state = await service.state();
+  assert.equal(state.refreshProgress?.all, true);
+  assert.equal(state.refreshProgress?.completed, 1);
+  assert.equal(state.refreshProgress?.total, 2);
+  assert.deepEqual(state.refreshProgress?.activeAccountIds, [id]);
+
+  fs.writeFileSync(file("release-profile"), "ok");
+  await until(() => !service.isRefreshing());
+  state = await service.state();
+  assert.equal(state.refreshing, false);
+  assert.equal(state.refreshProgress?.all, false);
+  assert.equal(state.refreshProgress?.completed, 0);
+  assert.equal(state.refreshProgress?.total, 0);
+  assert.deepEqual(state.refreshProgress?.activeAccountIds, []);
+  assert.ok(observed.some((item) => item.all && item.completed === 1 && item.total === 2));
+});

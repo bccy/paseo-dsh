@@ -2,6 +2,7 @@ import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { Icon, useToast, type ToastApi } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState, type ComponentType } from "react";
 import {
+  ActivityIndicator,
   Pressable,
   ScrollView as RNScrollView,
   Text,
@@ -9,7 +10,7 @@ import {
   type PressableStateCallbackType,
   type ScrollView as NativeScrollView,
 } from "react-native";
-import type { AccountSummary, QuotaBucket } from "../../shared/antigravity/contracts";
+import type { AccountsState, AccountSummary, QuotaBucket, RefreshProgress } from "../../shared/antigravity/contracts";
 import { isAppActiveNow, subscribeAppActive } from "../app-active";
 import { tabular } from "../console-theme";
 import {
@@ -17,6 +18,7 @@ import {
   LIGHT_SURFACE_LUMINANCE,
   MARK_BOX,
   ROW_GAP,
+  ROW_MARGIN_HORIZONTAL,
   TITLE_FONT_SIZE,
   popoverRootBox,
   relativeLuminance,
@@ -47,6 +49,8 @@ export interface AccountPopoverSnapshot {
   readonly pendingAccountId?: string | null;
   readonly running: boolean;
   readonly turnId?: string | null;
+  readonly refreshing?: boolean;
+  readonly refreshProgress?: RefreshProgress | null;
 }
 
 export interface AccountPopoverOptions {
@@ -55,6 +59,8 @@ export interface AccountPopoverOptions {
   readonly subscribe: (listener: () => void) => () => void;
   readonly onSwitch: (account: AccountSummary, when: "now" | "after-turn", toast?: ToastApi, turnId?: string | null) => void;
   readonly onCancelPending?: (toast?: ToastApi) => void;
+  readonly onRefreshAccount?: (account: AccountSummary, toast?: ToastApi) => Promise<AccountsState | null | void>;
+  readonly onRefreshAll?: (toast?: ToastApi) => Promise<AccountsState | null | void>;
   readonly onManage: () => void;
   readonly onOpen?: () => void;
   readonly speed?: SpeedPopoverOptions;
@@ -244,6 +250,14 @@ export function makeAccountPopover(
       ref: null as NativeScrollView | null,
       scrollingTo: null as "accounts" | "speed" | null,
     }));
+    const [refreshState] = useState(() => ({
+      pendingAccounts: new Set<string>(),
+      watchAccounts: new Set<string>(),
+      pendingAll: false,
+      watchAll: false,
+    }));
+    const [, setRefreshTick] = useState(() => 0);
+    const bumpRefresh = () => setRefreshTick((value) => value + 1);
     const [speedState, setSpeedState] = useState<SpeedExternalState>(() => {
       const cached = options.speed ? readCachedTelemetry(options.speed.agentId) : null;
       return {
@@ -266,6 +280,103 @@ export function makeAccountPopover(
       options.onOpen?.();
       return options.subscribe(() => setSnapshot(options.read()));
     }, []);
+
+    const notifyAccountRefreshDone = (list: readonly AccountSummary[], accountId: string) => {
+      const target = list.find((entry) => entry.id === accountId);
+      if (!target) return;
+      const name = displayLabel(target.label, t, target.kind);
+      if (target.status === "error") {
+        toast.error(
+          t("refreshAccountFailed", {
+            label: name,
+            detail: target.statusDetail || t("callout.errorTitle"),
+          }),
+        );
+      } else {
+        toast.show(t("refreshAccountDone", { label: name }), { variant: "success" });
+      }
+    };
+
+    const notifyAllRefreshDone = (list: readonly AccountSummary[]) => {
+      const failedCount = list.filter((entry) => entry.usable && entry.status === "error").length;
+      if (failedCount > 0) {
+        toast.show(t("refreshAllDoneWithErrors", { count: failedCount }), { variant: "warning" });
+      } else {
+        toast.show(t("refreshAllDone"), { variant: "success" });
+      }
+    };
+
+    const progress = snapshot.refreshProgress ?? null;
+    const activeRefreshIds = new Set(progress?.activeAccountIds ?? []);
+    const serverRefreshingAll = Boolean(progress ? progress.all : snapshot.refreshing);
+    const isRefreshingAll = refreshState.pendingAll || serverRefreshingAll;
+
+    useEffect(() => {
+      const liveActive = new Set(snapshot.refreshProgress?.activeAccountIds ?? []);
+      const liveAll = Boolean(snapshot.refreshProgress ? snapshot.refreshProgress.all : snapshot.refreshing);
+      for (const id of [...refreshState.watchAccounts]) {
+        if (!refreshState.pendingAccounts.has(id) && !liveActive.has(id)) {
+          refreshState.watchAccounts.delete(id);
+          notifyAccountRefreshDone(snapshot.accounts, id);
+        }
+      }
+      if (refreshState.watchAll && !refreshState.pendingAll && !liveAll) {
+        refreshState.watchAll = false;
+        notifyAllRefreshDone(snapshot.accounts);
+      }
+    }, [snapshot]);
+
+    const handleRefreshAccount = (account: AccountSummary) => {
+      if (!options.onRefreshAccount || !account.usable) return;
+      if (refreshState.pendingAccounts.has(account.id) || activeRefreshIds.has(account.id)) return;
+      refreshState.pendingAccounts.add(account.id);
+      refreshState.watchAccounts.add(account.id);
+      bumpRefresh();
+      void options
+        .onRefreshAccount(account, toast)
+        .then((next) => {
+          refreshState.pendingAccounts.delete(account.id);
+          if (next) {
+            const stillActive = (next.refreshProgress?.activeAccountIds ?? []).includes(account.id);
+            if (!stillActive && refreshState.watchAccounts.delete(account.id)) {
+              notifyAccountRefreshDone(next.accounts, account.id);
+            }
+          }
+          bumpRefresh();
+        })
+        .catch((err: unknown) => {
+          refreshState.pendingAccounts.delete(account.id);
+          refreshState.watchAccounts.delete(account.id);
+          bumpRefresh();
+          toast.error(errorMessage(err));
+        });
+    };
+
+    const handleRefreshAll = () => {
+      if (!options.onRefreshAll || isRefreshingAll) return;
+      refreshState.pendingAll = true;
+      refreshState.watchAll = true;
+      bumpRefresh();
+      void options
+        .onRefreshAll(toast)
+        .then((next) => {
+          refreshState.pendingAll = false;
+          if (next) {
+            const stillRunning = Boolean(next.refreshProgress ? next.refreshProgress.all : next.refreshing);
+            if (!stillRunning && refreshState.watchAll) {
+              refreshState.watchAll = false;
+              notifyAllRefreshDone(next.accounts);
+            }
+          }
+          bumpRefresh();
+        })
+        .catch((err: unknown) => {
+          refreshState.pendingAll = false;
+          refreshState.watchAll = false;
+          bumpRefresh();
+          toast.error(errorMessage(err));
+        });
+    };
 
     // Prefetch telemetry silently the moment the popover opens so switching to the
     // Speed & cache tab renders immediately with zero loading jump; poll every 5s
@@ -445,111 +556,177 @@ export function makeAccountPopover(
             : unavailable
               ? muted
               : colors.foregroundMuted;
+          const canRefresh = Boolean(options.onRefreshAccount && account.usable);
+          const accountRefreshing =
+            refreshState.pendingAccounts.has(account.id) || activeRefreshIds.has(account.id);
+          const refreshBtnSize = compact ? 28 : 24;
 
           return (
             <View key={account.id}>
-              <Pressable
-                disabled={disabled}
-                accessibilityRole="button"
-                accessibilityState={{ selected, disabled, expanded: confirming }}
-                accessibilityLabel={titleLine}
-                onPress={() => {
-                  if (disabled) return;
-                  if (snapshot.running) {
-                    setPendingId((prev) => (prev === account.id ? null : account.id));
-                    return;
-                  }
-                  close();
-                  options.onSwitch(account, "after-turn", toast);
-                }}
-                style={({ hovered = false, pressed }: HoverState) => {
-                  const fill = !disabled ? rowActiveFill(hovered, pressed) : undefined;
-                  return [
-                    {
-                      ...rowBox({ compact }),
-                      flexDirection: "column",
-                      alignItems: "stretch",
-                      gap: gemini ? 6 : 0,
-                      paddingVertical: compact ? (gemini ? 10 : 10) : gemini ? 8 : 6,
-                      opacity: unavailable ? 0.55 : 1,
-                    },
-                    fill === undefined ? undefined : { backgroundColor: colors[fill] },
-                  ];
-                }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: ROW_GAP }}>
-                  <View style={{ width: MARK_BOX, height: MARK_BOX, alignItems: "center", justifyContent: "center" }}>
-                    <Icon name={iconName} size={MARK_BOX} color={iconColor} />
-                  </View>
-                  <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "baseline", gap: 6 }}>
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        fontSize: TITLE_FONT_SIZE,
-                        fontWeight: selected ? "600" : "500",
-                        color: unavailable ? muted : colors.foreground,
-                        flexShrink: 0,
-                      }}
-                    >
-                      {label}
-                    </Text>
-                    {secondaryText ? (
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          fontSize: FACTS_FONT_SIZE,
-                          fontWeight: "400",
-                          color: muted,
-                          opacity: 0.78,
-                        }}
-                      >
-                        {secondaryText}
-                      </Text>
-                    ) : null}
-                  </View>
-                  {planTag ? <PlanBadge colors={colors} label={planTag} /> : null}
-                </View>
-
-                {gemini ? (
+              <View style={{ position: "relative" }}>
+                <Pressable
+                  disabled={disabled}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected, disabled, expanded: confirming }}
+                  accessibilityLabel={titleLine}
+                  onPress={() => {
+                    if (disabled) return;
+                    if (snapshot.running) {
+                      setPendingId((prev) => (prev === account.id ? null : account.id));
+                      return;
+                    }
+                    close();
+                    options.onSwitch(account, "after-turn", toast);
+                  }}
+                  style={({ hovered = false, pressed }: HoverState) => {
+                    const fill = !disabled ? rowActiveFill(hovered, pressed) : undefined;
+                    return [
+                      {
+                        ...rowBox({ compact }),
+                        flexDirection: "column",
+                        alignItems: "stretch",
+                        justifyContent: gemini ? "flex-start" : "center",
+                        gap: gemini ? 6 : 0,
+                        paddingVertical: compact ? (gemini ? 10 : 10) : gemini ? 8 : 6,
+                        opacity: unavailable ? 0.55 : 1,
+                      },
+                      fill === undefined ? undefined : { backgroundColor: colors[fill] },
+                    ];
+                  }}
+                >
                   <View
                     style={{
                       flexDirection: "row",
-                      alignItems: "flex-start",
-                      gap: 16,
-                      paddingLeft: MARK_BOX + ROW_GAP,
+                      alignItems: "center",
+                      gap: ROW_GAP,
+                      paddingRight: options.onRefreshAccount ? refreshBtnSize + 4 : 0,
                     }}
                   >
-                    {gemini.fiveHour ? (
-                      <InlineQuotaMeter
-                        colors={colors}
-                        mutedColor={muted}
-                        label={fiveHourLabel}
-                        bucket={gemini.fiveHour}
-                        locale={locale}
-                        isZh={isZh}
-                        now={now}
-                        resettingLabel={resettingLabel}
-                        showResetRow={showResetRow}
-                      />
-                    ) : null}
-                    {gemini.weekly ? (
-                      <InlineQuotaMeter
-                        colors={colors}
-                        mutedColor={muted}
-                        label={weeklyLabel}
-                        bucket={gemini.weekly}
-                        locale={locale}
-                        isZh={isZh}
-                        now={now}
-                        resettingLabel={resettingLabel}
-                        showResetRow={showResetRow}
-                      />
-                    ) : null}
+                    <View style={{ width: MARK_BOX, height: MARK_BOX, alignItems: "center", justifyContent: "center" }}>
+                      <Icon name={iconName} size={MARK_BOX} color={iconColor} />
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "baseline", gap: 6 }}>
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: TITLE_FONT_SIZE,
+                          fontWeight: selected ? "600" : "500",
+                          color: unavailable ? muted : colors.foreground,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {label}
+                      </Text>
+                      {accountRefreshing ? (
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            fontSize: FACTS_FONT_SIZE,
+                            fontWeight: "500",
+                            color: colors.accent,
+                          }}
+                        >
+                          {t("refreshing")}
+                        </Text>
+                      ) : secondaryText ? (
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            fontSize: FACTS_FONT_SIZE,
+                            fontWeight: "400",
+                            color: muted,
+                            opacity: 0.78,
+                          }}
+                        >
+                          {secondaryText}
+                        </Text>
+                      ) : null}
+                    </View>
+                    {planTag ? <PlanBadge colors={colors} label={planTag} /> : null}
+                  </View>
+
+                  {gemini ? (
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "flex-start",
+                        gap: 16,
+                        paddingLeft: MARK_BOX + ROW_GAP,
+                      }}
+                    >
+                      {gemini.fiveHour ? (
+                        <InlineQuotaMeter
+                          colors={colors}
+                          mutedColor={muted}
+                          label={fiveHourLabel}
+                          bucket={gemini.fiveHour}
+                          locale={locale}
+                          isZh={isZh}
+                          now={now}
+                          resettingLabel={resettingLabel}
+                          showResetRow={showResetRow}
+                        />
+                      ) : null}
+                      {gemini.weekly ? (
+                        <InlineQuotaMeter
+                          colors={colors}
+                          mutedColor={muted}
+                          label={weeklyLabel}
+                          bucket={gemini.weekly}
+                          locale={locale}
+                          isZh={isZh}
+                          now={now}
+                          resettingLabel={resettingLabel}
+                          showResetRow={showResetRow}
+                        />
+                      ) : null}
+                    </View>
+                  ) : null}
+                </Pressable>
+
+                {options.onRefreshAccount ? (
+                  <View
+                    style={
+                      gemini
+                        ? { position: "absolute", right: 10, top: 6, zIndex: 2 }
+                        : { position: "absolute", right: 10, top: 0, bottom: 0, justifyContent: "center", zIndex: 2 }
+                    }
+                  >
+                    <Pressable
+                      testID={`antigravity-popover-refresh-${account.id}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={t("action.refreshAccount", { label })}
+                      accessibilityState={{ disabled: !canRefresh || accountRefreshing, busy: accountRefreshing }}
+                      disabled={!canRefresh || accountRefreshing}
+                      onPress={() => handleRefreshAccount(account)}
+                      style={({ hovered = false, pressed }: HoverState) => ({
+                        width: refreshBtnSize,
+                        height: refreshBtnSize,
+                        borderRadius: 6,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        opacity: !canRefresh ? 0.35 : 1,
+                        backgroundColor:
+                          hovered || pressed ? tint(colors.foreground, 0.08) : "transparent",
+                      })}
+                    >
+                      {accountRefreshing && ActivityIndicator ? (
+                        <ActivityIndicator size="small" color={colors.accent} />
+                      ) : (
+                        <Icon
+                          name="RefreshCw"
+                          size={compact ? 14 : 13}
+                          color={accountRefreshing ? colors.accent : colors.foregroundMuted}
+                        />
+                      )}
+                    </Pressable>
                   </View>
                 ) : null}
-              </Pressable>
+              </View>
 
               {confirming ? (
                 <View
@@ -656,34 +833,152 @@ export function makeAccountPopover(
 
         {snapshot.accounts.length > 0 ? <PopoverHairline theme={theme} marginVertical={4} /> : null}
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t("manage")}
-          onPress={() => {
-            close();
-            options.onManage();
-          }}
-          style={({ hovered = false, pressed }: HoverState) => {
-            const fill = rowActiveFill(hovered, pressed);
-            return [rowBox({ compact }), fill === undefined ? undefined : { backgroundColor: colors[fill] }];
-          }}
-        >
-          <View style={{ width: MARK_BOX, height: MARK_BOX, alignItems: "center", justifyContent: "center" }}>
-            <Icon name="Settings2" size={MARK_BOX} color={colors.foregroundMuted} />
-          </View>
-          <Text
-            numberOfLines={1}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              fontSize: TITLE_FONT_SIZE,
-              fontWeight: "400",
-              color: colors.foreground,
+        {options.onRefreshAll && snapshot.accounts.length > 0 ? (
+          <>
+            {isRefreshingAll && progress && progress.total > 0 ? (
+              <View
+                testID="antigravity-popover-refresh-progress"
+                style={{ marginHorizontal: 12, marginTop: 2, marginBottom: 4 }}
+              >
+                <Bar
+                  colors={colors}
+                  fraction={progress.completed / progress.total}
+                  tone="accent"
+                  height={3}
+                />
+              </View>
+            ) : null}
+            <View
+              testID="antigravity-popover-footer-actions"
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                marginHorizontal: ROW_MARGIN_HORIZONTAL,
+              }}
+            >
+              <Pressable
+                testID="antigravity-popover-refresh-all"
+                accessibilityRole="button"
+                accessibilityLabel={t("refreshAllAccounts")}
+                accessibilityState={{ disabled: isRefreshingAll, busy: isRefreshingAll }}
+                disabled={isRefreshingAll}
+                onPress={handleRefreshAll}
+                style={({ hovered = false, pressed }: HoverState) => {
+                  const fill = !isRefreshingAll ? rowActiveFill(hovered, pressed) : undefined;
+                  return [
+                    {
+                      ...rowBox({ compact }),
+                      flex: 1,
+                      minWidth: 0,
+                      marginHorizontal: 0,
+                      justifyContent: "center",
+                    },
+                    fill === undefined ? undefined : { backgroundColor: colors[fill] },
+                  ];
+                }}
+              >
+                <View style={{ width: MARK_BOX, height: MARK_BOX, alignItems: "center", justifyContent: "center" }}>
+                  {isRefreshingAll && ActivityIndicator ? (
+                    <ActivityIndicator size="small" color={colors.accent} />
+                  ) : (
+                    <Icon
+                      name="RefreshCw"
+                      size={MARK_BOX}
+                      color={isRefreshingAll ? colors.accent : colors.foregroundMuted}
+                    />
+                  )}
+                </View>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: TITLE_FONT_SIZE,
+                    fontWeight: isRefreshingAll ? "500" : "400",
+                    color: isRefreshingAll ? colors.accent : colors.foreground,
+                    flexShrink: 1,
+                    ...(isRefreshingAll ? tabular : {}),
+                  }}
+                >
+                  {isRefreshingAll
+                    ? progress && progress.total > 0
+                      ? t("refreshingShortProgress", { completed: progress.completed, total: progress.total })
+                      : t("refreshing")
+                    : t("refreshAllAccounts")}
+                </Text>
+              </Pressable>
+
+              <View style={{ width: 1, height: 16, backgroundColor: tint(colors.border, 0.7) }} />
+
+              <Pressable
+                testID="antigravity-popover-manage"
+                accessibilityRole="button"
+                accessibilityLabel={t("manage")}
+                onPress={() => {
+                  close();
+                  options.onManage();
+                }}
+                style={({ hovered = false, pressed }: HoverState) => {
+                  const fill = rowActiveFill(hovered, pressed);
+                  return [
+                    {
+                      ...rowBox({ compact }),
+                      flex: 1,
+                      minWidth: 0,
+                      marginHorizontal: 0,
+                      justifyContent: "center",
+                    },
+                    fill === undefined ? undefined : { backgroundColor: colors[fill] },
+                  ];
+                }}
+              >
+                <View style={{ width: MARK_BOX, height: MARK_BOX, alignItems: "center", justifyContent: "center" }}>
+                  <Icon name="Settings2" size={MARK_BOX} color={colors.foregroundMuted} />
+                </View>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: TITLE_FONT_SIZE,
+                    fontWeight: "400",
+                    color: colors.foreground,
+                    flexShrink: 1,
+                  }}
+                >
+                  {t("manage")}
+                </Text>
+              </Pressable>
+            </View>
+          </>
+        ) : (
+          <Pressable
+            testID="antigravity-popover-manage"
+            accessibilityRole="button"
+            accessibilityLabel={t("manage")}
+            onPress={() => {
+              close();
+              options.onManage();
+            }}
+            style={({ hovered = false, pressed }: HoverState) => {
+              const fill = rowActiveFill(hovered, pressed);
+              return [rowBox({ compact }), fill === undefined ? undefined : { backgroundColor: colors[fill] }];
             }}
           >
-            {t("manage")}
-          </Text>
-        </Pressable>
+            <View style={{ width: MARK_BOX, height: MARK_BOX, alignItems: "center", justifyContent: "center" }}>
+              <Icon name="Settings2" size={MARK_BOX} color={colors.foregroundMuted} />
+            </View>
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                fontSize: TITLE_FONT_SIZE,
+                fontWeight: "400",
+                color: colors.foreground,
+              }}
+            >
+              {t("manage")}
+            </Text>
+          </Pressable>
+        )}
       </View>
     );
 

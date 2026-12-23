@@ -238,6 +238,7 @@ export function AccountCard({
   count,
   now,
   busy,
+  refreshing = false,
   compact,
   canMoveUp,
   canMoveDown,
@@ -250,6 +251,7 @@ export function AccountCard({
   count: number | undefined;
   now: number;
   busy: CardAction | null;
+  refreshing?: boolean;
   compact: boolean;
   canMoveUp: boolean;
   canMoveDown: boolean;
@@ -267,6 +269,7 @@ export function AccountCard({
   const justChecked = account.checkedAt !== null && now - Date.parse(account.checkedAt) < 45_000;
   const activeCooldowns = account.cooldowns.filter((item) => Date.parse(item.until) > now);
   const isBusy = busy !== null;
+  const isRefreshing = busy === "refresh" || refreshing;
   const triggerAction = (action: CardAction) => {
     if (!isBusy) onAction(account, action);
   };
@@ -442,21 +445,30 @@ export function AccountCard({
         {/* Auto margin pins the footer to the bottom of an equal-height card without an extra gap. */}
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, marginTop: "auto", paddingTop: space.xs }}>
           <View style={{ flex: 1 }}>
-            <Muted colors={colors} small>
-              {justChecked
-                ? t("checkedJustNow")
-                : account.checkedAt
-                  ? t("checked", { time: relative(account.checkedAt, now, locale) })
-                  : t("neverChecked")}
-            </Muted>
+            {isRefreshing ? (
+              <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "500", color: colors.accent }}>
+                {t("refreshing")}
+              </Text>
+            ) : (
+              <Muted colors={colors} small>
+                {justChecked
+                  ? t("checkedJustNow")
+                  : account.checkedAt
+                    ? t("checked", { time: relative(account.checkedAt, now, locale) })
+                    : t("neverChecked")}
+              </Muted>
+            )}
           </View>
           <IconButton
             colors={colors}
             icon="RefreshCw"
             label={t("action.refresh")}
-            loading={busy === "refresh"}
-            disabled={isBusy}
-            onPress={() => triggerAction("refresh")}
+            loading={isRefreshing}
+            disabled={isBusy || !account.usable}
+            tone={isRefreshing ? "accent" : "neutral"}
+            onPress={() => {
+              if (!isRefreshing && account.usable) triggerAction("refresh");
+            }}
           />
         </View>
       </View>

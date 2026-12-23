@@ -484,6 +484,20 @@ export const quotaRecoveryEventSchema = z.object({
 });
 export type QuotaRecoveryEvent = z.infer<typeof quotaRecoveryEventSchema>;
 
+export const refreshProgressSchema = z.object({
+  /** True while a batch refresh-all run is in flight. */
+  all: z.boolean(),
+  /** Account ids currently being refreshed (manual single-account refresh or active probe during refresh-all). */
+  activeAccountIds: z.array(accountIdSchema),
+  /** Number of accounts completed so far in the current refresh-all batch. */
+  completed: z.number().int().nonnegative(),
+  /** Total accounts scheduled in the current refresh-all batch. */
+  total: z.number().int().nonnegative(),
+  /** ISO timestamp when the current refresh-all batch started, when known. */
+  startedAt: z.string().nullable().optional(),
+});
+export type RefreshProgress = z.infer<typeof refreshProgressSchema>;
+
 export const accountsStateSchema = z.object({
   /** Accounts in configured fallback priority order. */
   accounts: z.array(accountSummarySchema),
@@ -505,8 +519,10 @@ export const accountsStateSchema = z.object({
   quotaKeepaliveStatus: quotaKeepaliveStatusSchema.optional(),
   /** Optional per-workspace default account overrides keyed by workspaceId. */
   workspaceDefaults: z.record(z.string(), defaultAccountIdSchema).optional(),
-  /** True while a background refreshAll run is currently in flight. */
+  /** True while a background refreshAll or single-account refresh run is currently in flight. */
   refreshing: z.boolean().optional(),
+  /** Detailed live progress for single-account and batch quota refreshes. */
+  refreshProgress: refreshProgressSchema.optional(),
   /** Recently recovered accounts that transitioned from exhausted to available. */
   recentRecoveries: z.array(quotaRecoveryEventSchema).optional(),
   /** Increases on every change; clients can compare it with the watch event. */

@@ -19,6 +19,7 @@ import {
   type QuotaKeepaliveSettings,
   type QuotaKeepaliveStatus,
   type QuotaRecoveryEvent,
+  type RefreshProgress,
   type SavedFiles,
   type SignInPhase,
   type SignInStatus,
@@ -228,8 +229,14 @@ export class AccountService {
   private readonly pendingPersistenceErrors = new Map<string, string>();
   private readonly exhaustedPools = new Map<string, Set<ModelQuotaPool>>();
   private readonly recentRecoveries: QuotaRecoveryEvent[] = [];
-  private activeRefreshAll: Promise<void> | null = null;
-  private activeSingleRefreshes = 0;
+  private activeRefreshAll: {
+    promise: Promise<void>;
+    total: number;
+    completed: number;
+    startedAt: string;
+    activeIds: Set<string>;
+  } | null = null;
+  private readonly activeSingleRefreshCounts = new Map<string, number>();
   private activeProbeSlots = 0;
   private readonly probeSlotQueue: Array<() => void> = [];
   private readonly shutdown = new AbortController();
@@ -1033,20 +1040,43 @@ export class AccountService {
   async refreshAll(options?: { forcePlan?: boolean }): Promise<void> {
     if (this.disposed) return;
     if (this.activeRefreshAll) {
-      await this.activeRefreshAll;
+      await this.activeRefreshAll.promise;
       return;
     }
+    const initialIds = orderedAccountIds(this.store.readonlyData()).filter((id) => !this.isUnsafeAccount(id));
+    const batch = {
+      promise: Promise.resolve(),
+      total: initialIds.length,
+      completed: 0,
+      startedAt: new Date().toISOString(),
+      activeIds: new Set<string>(),
+    };
     const run = (async () => {
       await this.agy(true);
       const ids = orderedAccountIds(this.store.readonlyData()).filter((id) => !this.isUnsafeAccount(id));
-      await runPool(ids, REFRESH_CONCURRENCY, (id) => this.refreshOne(id, options));
+      if (ids.length !== batch.total) {
+        batch.total = ids.length;
+        this.changed();
+      }
+      await runPool(ids, REFRESH_CONCURRENCY, async (id) => {
+        batch.activeIds.add(id);
+        this.changed();
+        try {
+          await this.refreshOne(id, options);
+        } finally {
+          batch.activeIds.delete(id);
+          batch.completed += 1;
+          this.changed();
+        }
+      });
     })();
-    this.activeRefreshAll = run;
+    batch.promise = run;
+    this.activeRefreshAll = batch;
     this.changed();
     try {
       await run;
     } finally {
-      if (this.activeRefreshAll === run) {
+      if (this.activeRefreshAll === batch) {
         this.activeRefreshAll = null;
         this.changed();
       }
@@ -1061,23 +1091,44 @@ export class AccountService {
     });
   }
 
-  /** Kicks off a single-account refresh in the background while tracking refreshing state. */
+  /** Kicks off a single-account refresh in the background while tracking per-account refreshing state. */
   startRefreshOne(accountId: string, options?: RefreshOneOptions): void {
     if (this.disposed) return;
-    this.activeSingleRefreshes += 1;
+    this.activeSingleRefreshCounts.set(accountId, (this.activeSingleRefreshCounts.get(accountId) ?? 0) + 1);
     this.changed();
     void this.refreshOne(accountId, options)
       .catch((error) => {
         console.error(`antigravity-accounts: background refreshOne(${accountId}) failed`, error);
       })
       .finally(() => {
-        this.activeSingleRefreshes = Math.max(0, this.activeSingleRefreshes - 1);
+        const next = (this.activeSingleRefreshCounts.get(accountId) ?? 1) - 1;
+        if (next <= 0) this.activeSingleRefreshCounts.delete(accountId);
+        else this.activeSingleRefreshCounts.set(accountId, next);
         this.changed();
       });
   }
 
   isRefreshing(): boolean {
-    return this.activeRefreshAll !== null || this.activeSingleRefreshes > 0;
+    return this.activeRefreshAll !== null || this.activeSingleRefreshCounts.size > 0;
+  }
+
+  refreshProgress(knownIds?: ReadonlySet<string>): RefreshProgress {
+    const active = new Set<string>();
+    for (const id of this.activeSingleRefreshCounts.keys()) {
+      if (!knownIds || knownIds.has(id)) active.add(id);
+    }
+    if (this.activeRefreshAll) {
+      for (const id of this.activeRefreshAll.activeIds) {
+        if (!knownIds || knownIds.has(id)) active.add(id);
+      }
+    }
+    return {
+      all: this.activeRefreshAll !== null,
+      activeAccountIds: [...active],
+      completed: this.activeRefreshAll?.completed ?? 0,
+      total: this.activeRefreshAll?.total ?? 0,
+      startedAt: this.activeRefreshAll?.startedAt ?? null,
+    };
   }
 
   /** Last known status without probing. */
@@ -1246,6 +1297,7 @@ export class AccountService {
       ...(keepaliveStatus ? { quotaKeepaliveStatus: keepaliveStatus } : {}),
       workspaceDefaults: { ...data.workspaceDefaults },
       refreshing: this.isRefreshing(),
+      refreshProgress: this.refreshProgress(new Set(accounts.map((account) => account.id))),
       recentRecoveries: this.prunedRecoveries(),
       revision: this.revision,
     };
@@ -2010,7 +2062,7 @@ export class AccountService {
       ...this.emailWrites.values(),
     ];
     if (this.initialized) stopping.push(this.initialized);
-    if (this.activeRefreshAll) stopping.push(this.activeRefreshAll);
+    if (this.activeRefreshAll) stopping.push(this.activeRefreshAll.promise);
     for (const probe of this.probing.values()) stopping.push(probe.task);
     for (const tasks of this.backgroundTasks.values()) {
       for (const [task, controller] of tasks) {
