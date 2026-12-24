@@ -920,6 +920,10 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   assert.equal(flatStyle(todoRow1Live.props.style).marginVertical, 4);
   const todoHead = findAll(todoRow1Live, (n) => n.type === "Pressable")[0];
   assert.equal(flatStyle(todoHead.props.style).minHeight, 30);
+  assert.ok(
+    todoHead.props.accessibilityLabel.includes("1/2"),
+    "active step 1 of 2 displays 1/2 alongside Step 1",
+  );
   assert.equal(
     countTodoIcons(todoRow1Live, (n) => n.type === "StatusRingMark"),
     1,
@@ -956,6 +960,11 @@ test("Antigravity timeline rows & subagent views unify frameless styling, timeli
   };
   const todoRow2Live = rt.render("todo-row-2", { type: TodoTimelineRow, props: todoRow2Props });
   assert.equal(countTodoIcons(todoRow2Live, (n) => n.type === "StatusRingMark"), 1);
+  const todoRow2Head = findAll(todoRow2Live, (n) => n.type === "Pressable")[0];
+  assert.ok(
+    todoRow2Head.props.accessibilityLabel.includes("2/3"),
+    "step 1 done + step 2 in_progress displays 2/3 alongside Step 2",
+  );
   const todoRow1Superseded = rt.render("todo-row-1", { type: TodoTimelineRow, props: todoRow1Props });
   assert.equal(
     countTodoIcons(todoRow1Superseded, (n) => n.type === "StatusRingMark"),

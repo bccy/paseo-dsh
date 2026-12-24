@@ -291,6 +291,12 @@ function TodoTimelineRowInner({ agentId, item, theme, timestamp }: PluginTimelin
     <Icon name="ListChecks" size={15} color={colors.foregroundMuted} />
   );
 
+  const progressCount =
+    !summary.allDone && summary.activeStepNumber !== null
+      ? summary.activeStepNumber
+      : summary.done;
+  const progressText = `${progressCount}/${summary.total}`;
+
   return (
     <View
       style={{
@@ -303,7 +309,7 @@ function TodoTimelineRowInner({ agentId, item, theme, timestamp }: PluginTimelin
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded }}
-        accessibilityLabel={`${copy.title} ${summary.done}/${summary.total} ${headline}`}
+        accessibilityLabel={`${copy.title} ${progressText} ${headline}`}
         onPress={() => setExpanded((prev) => !prev)}
         style={{
           flexDirection: "row",
@@ -339,7 +345,7 @@ function TodoTimelineRowInner({ agentId, item, theme, timestamp }: PluginTimelin
                   flexShrink: 0,
                 }}
               >
-                {`${summary.done}/${summary.total}`}
+                {progressText}
               </Text>
               <View style={separatorStyle(tokenColors)} />
               <Text

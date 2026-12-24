@@ -28,6 +28,8 @@ export interface TodoSummary {
   readonly total: number;
   readonly done: number;
   readonly inProgress: readonly TodoStep[];
+  /** 1-based index of the first `in_progress` step in the list, or `null` when none is active. */
+  readonly activeStepNumber: number | null;
   readonly skipped: number;
   readonly failed: number;
   readonly pending: number;
@@ -138,13 +140,16 @@ export function summarizeTodoSteps(steps: readonly TodoStep[]): TodoSummary {
   let skipped = 0;
   let failed = 0;
   let pending = 0;
+  let activeStepNumber: number | null = null;
   const inProgress: TodoStep[] = [];
-  for (const step of steps) {
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i]!;
     switch (step.status) {
       case "done":
         done += 1;
         break;
       case "in_progress":
+        if (activeStepNumber === null) activeStepNumber = i + 1;
         inProgress.push(step);
         break;
       case "skipped":
@@ -159,7 +164,7 @@ export function summarizeTodoSteps(steps: readonly TodoStep[]): TodoSummary {
     }
   }
   const allDone = total > 0 && done + skipped === total && failed === 0;
-  return { total, done, inProgress, skipped, failed, pending, allDone };
+  return { total, done, inProgress, activeStepNumber, skipped, failed, pending, allDone };
 }
 
 /* -------------------------------------------------------------------------- */
