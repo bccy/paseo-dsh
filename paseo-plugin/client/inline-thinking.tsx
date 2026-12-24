@@ -36,6 +36,7 @@ import {
   type ViewStyle,
 } from "react-native";
 import { EXPANDED_MAX_HEIGHT_DEFAULT } from "../shared/settings";
+import { notifyAntigravityReplyActivity } from "./antigravity/background-tasks";
 import { isAppActiveNow, useAppActive } from "./app-active";
 import { animateNativeValue, nativeFrameTime as nowMonotonicMs } from "./native-frames";
 import { subscribeDurationTick } from "./shared-duration-ticker";
@@ -2860,6 +2861,14 @@ export function InlineThinking({
   // Subscribe via `useLocaleText()` so host-relayed or settings-driven locale
   // changes re-render the label and screen-reader strings live.
   const copy = useLocaleText();
+  const isStreamingThinking = phase === "streaming" || growing;
+  // Dismiss any settled background-command footer as soon as the model wakes up
+  // and begins streaming reasoning, rather than waiting for final body text.
+  useEffect(() => {
+    if (isStreamingThinking && typeof agentId === "string" && agentId !== "") {
+      notifyAntigravityReplyActivity(agentId);
+    }
+  }, [isStreamingThinking, agentId, rowKey]);
   const isZhLocale = currentLocale() === "zh-CN";
   const translationAppActive = useAppActive(
     isZhLocale && (phase === "streaming" || growing || !isAppActiveNow()),

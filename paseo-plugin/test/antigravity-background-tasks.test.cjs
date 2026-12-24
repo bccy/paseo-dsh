@@ -671,3 +671,58 @@ test("computeBackgroundTaskBarPercent returns exact percent when known, monotoni
     { percent: 100, determinate: true },
   );
 });
+
+test("handleLiveTimelineEvent bumps reply activity on reasoning, dsh-thinking, assistant_message, and new running tool_call", (t) => {
+  const monitor = require(path.join(buildDir, "client/agent-activity-monitor.js"));
+  const sharedBg = require(path.join(buildDir, "client/antigravity/background-tasks.js"));
+  const reactMod = require("react");
+  const agentId = "ag-reasoning-dismiss";
+
+  const readSeq = () => {
+    const savedState = reactMod.useState;
+    const savedRef = reactMod.useRef;
+    const savedEff = reactMod.useEffect;
+    reactMod.useState = (init) => [typeof init === "function" ? init() : init, () => {}];
+    reactMod.useRef = (init) => ({ current: init });
+    reactMod.useEffect = () => {};
+    try {
+      return sharedBg.useAntigravityReplyActivitySeq(agentId, true);
+    } finally {
+      reactMod.useState = savedState;
+      reactMod.useRef = savedRef;
+      reactMod.useEffect = savedEff;
+    }
+  };
+
+  const seq0 = readSeq();
+  monitor.handleLiveTimelineEvent(agentId, {
+    event: { type: "timeline", item: { type: "reasoning", text: "Evaluating output..." } },
+  });
+  assert.equal(readSeq(), seq0 + 1, "reasoning event must bump reply activity seq");
+
+  monitor.handleLiveTimelineEvent(agentId, {
+    event: { type: "timeline", item: { type: "plugin", kind: "dsh-thinking", data: {} } },
+  });
+  assert.equal(readSeq(), seq0 + 2, "dsh-thinking plugin event must bump reply activity seq");
+
+  monitor.handleLiveTimelineEvent(agentId, {
+    event: { type: "timeline", item: { type: "assistant_message", text: "Done." } },
+  });
+  assert.equal(readSeq(), seq0 + 3, "assistant_message event must bump reply activity seq");
+
+  monitor.handleLiveTimelineEvent(agentId, {
+    event: { type: "timeline", item: { type: "tool_call", status: "running", callId: "call-next" } },
+  });
+  assert.equal(readSeq(), seq0 + 4, "new running tool_call must bump reply activity seq");
+
+  monitor.handleLiveTimelineEvent(agentId, {
+    event: { type: "timeline", item: { type: "tool_call", status: "running", callId: "call-next" } },
+  });
+  assert.equal(readSeq(), seq0 + 4, "duplicate running tool_call callId must not re-bump");
+
+  monitor.handleLiveTimelineEvent(agentId, {
+    event: { type: "timeline", item: { type: "tool_call", status: "completed", callId: "call-done" } },
+  });
+  assert.equal(readSeq(), seq0 + 4, "completed tool_call must not dismiss settled footer prematurely");
+  void t;
+});

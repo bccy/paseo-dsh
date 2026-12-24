@@ -73,7 +73,7 @@ export interface AgentActivityMonitorOptions {
  * `notification`, `compaction`, etc.) sits below the previous row and does not
  * claim `seq` itself, so it yields immediately.
  */
-function handleLiveTimelineEvent(agentId: string, message: PaseoAgentTimelineEvent): void {
+export function handleLiveTimelineEvent(agentId: string, message: PaseoAgentTimelineEvent): void {
   const event = message.event;
   if (event.type === "turn_started") {
     setAgentRunningState(agentId, true);
@@ -94,11 +94,16 @@ function handleLiveTimelineEvent(agentId: string, message: PaseoAgentTimelineEve
     markAgentLiveActivity(agentId);
     if (item.type === "tool_call" && item.status === "running") {
       notifyAntigravityToolActivity(agentId, item.callId);
+    } else if (item.type === "reasoning") {
+      notifyAntigravityReplyActivity(agentId);
     }
     return;
   }
   if (item.type === "plugin" && (item.kind === "dsh-tool" || item.kind === "dsh-thinking")) {
     markAgentLiveActivity(agentId);
+    if (item.kind === "dsh-thinking") {
+      notifyAntigravityReplyActivity(agentId);
+    }
     return;
   }
   if (item.type === "assistant_message") {
