@@ -49,6 +49,12 @@ import {
 } from "./antigravity/background-tasks";
 import { useAntigravityCommandSummary } from "./antigravity/tool-summaries";
 import { useClaudeCommandSummary } from "./claude-tool-summaries";
+import {
+  getCachedCommandSummary,
+  needsCommandDescriptionTranslation,
+  useCommandSummaryTranslation,
+  type CommandSummaryTranslateTarget,
+} from "./command-summary-translate";
 import { highlightModeFor, tokenizeCodeLines, type CodeToken, type HighlightMode } from "./code-highlight";
 import { HighlightedCode, HighlightedLine } from "./highlighted-code";
 import { ringColorFor } from "./jobs-popover-layout";
@@ -1762,6 +1768,7 @@ function InlineToolCall({
       normalizedName === "power_shell" ||
       data.name === "Bash" ||
       normalizedName === "bash");
+  const isAnyShellRow = isExternalShellRow || normalizedName === "run_command";
   const ruleShellSummary =
     !silenced &&
     isExternalShellRow &&
@@ -1774,7 +1781,7 @@ function InlineToolCall({
       ? inferShellCommandSummary(data.headline, activeLocale)
       : "";
 
-  const effectiveSummary =
+  const baseSummary =
     agSummary !== ""
       ? agSummary
       : claudeSummary !== ""
@@ -1784,12 +1791,54 @@ function InlineToolCall({
           : ruleShellSummary !== ""
             ? ruleShellSummary
             : data.summary;
-  const effectiveTitled =
+  const baseTitled =
     data.titled ||
     agSummary !== "" ||
     claudeSummary !== "" ||
     (agBgTask?.summary ?? "") !== "" ||
     ruleShellSummary !== "";
+
+  const displayLabel = resolveRowDisplayLabel(data);
+  const mcpTranslationTarget = silenced ? undefined : resolveMcpTranslationTarget(data);
+  let commandSummaryTarget: CommandSummaryTranslateTarget | undefined;
+  let commandSummaryDelayMs = 0;
+  if (!silenced && !errorHeadline && activeLocale === "zh-CN" && isAnyShellRow) {
+    if (baseTitled && ruleShellSummary === "" && needsCommandDescriptionTranslation(baseSummary)) {
+      const trimmedDesc = baseSummary.replace(/\s+/gu, " ").trim().slice(0, 240);
+      commandSummaryTarget = {
+        cacheKey: `desc:${trimmedDesc}`,
+        mode: "description",
+        text: trimmedDesc,
+      };
+    } else if (!baseTitled && data.headline.trim() !== "") {
+      const trimmedCmd = data.headline.trim().slice(0, 600);
+      commandSummaryTarget = {
+        cacheKey: `cmd:${trimmedCmd}`,
+        mode: "command",
+        text: trimmedCmd,
+      };
+      if (data.status === "running" && (needsAgSummary || needsClaudeSummary)) {
+        commandSummaryDelayMs = 500;
+      }
+    }
+  }
+  // Only subscribe to AppState/visibility changes while this row actually needs
+  // an uncached Layer 2 translation RPC (zero subscription overhead for settled
+  // or Layer-1/cached rows).
+  const needsMcpAppActive =
+    mcpTranslationTarget !== undefined && getCachedMcpToolLabel(mcpTranslationTarget.cacheKey) === undefined;
+  const needsCmdSummaryAppActive =
+    commandSummaryTarget !== undefined && getCachedCommandSummary(commandSummaryTarget.cacheKey) === undefined;
+  const appActive = useAppActive(needsMcpAppActive || needsCmdSummaryAppActive);
+  const translatedMcpLabel = useMcpToolLabelTranslation(mcpTranslationTarget, appActive);
+  const translatedCommandSummary = useCommandSummaryTranslation(
+    commandSummaryTarget,
+    appActive,
+    commandSummaryDelayMs,
+  );
+  const effectiveLabel = translatedMcpLabel ?? displayLabel;
+  const effectiveSummary = translatedCommandSummary ?? baseSummary;
+  const effectiveTitled = baseTitled || translatedCommandSummary !== undefined;
   const liveErrorShort = resolveRowErrorShort(data, activeLocale);
   const liveErrorHint = resolveRowErrorHint(data, activeLocale);
   const headSummary = errorHeadline ? (liveErrorShort !== "" ? liveErrorShort : errorLine) : effectiveSummary;
@@ -1820,16 +1869,6 @@ function InlineToolCall({
   const { style, windowHeight, sync: styleSync } = useTimelineStyleAndWindow();
   const commandMaxHeight = resolveCommandMaxHeight(style, windowHeight);
   const expandedMaxHeight = style.expandedMaxHeight ?? EXPANDED_MAX_HEIGHT_DEFAULT;
-  const displayLabel = resolveRowDisplayLabel(data);
-  const mcpTranslationTarget = silenced ? undefined : resolveMcpTranslationTarget(data);
-  // Only subscribe to AppState/visibility changes while this row actually needs
-  // an uncached Layer 2 translation RPC (zero subscription overhead for settled
-  // or Layer-1/cached rows).
-  const needsMcpAppActive =
-    mcpTranslationTarget !== undefined && getCachedMcpToolLabel(mcpTranslationTarget.cacheKey) === undefined;
-  const appActive = useAppActive(needsMcpAppActive);
-  const translatedMcpLabel = useMcpToolLabelTranslation(mcpTranslationTarget, appActive);
-  const effectiveLabel = translatedMcpLabel ?? displayLabel;
   const displayIcon = resolveRowDisplayIcon(data);
 
   const TOOL_BLOOM_TRAIL_WIDTH = 9;

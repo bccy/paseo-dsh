@@ -1481,3 +1481,153 @@ test("ThinkingTranslator tags DSH requests with dedicated auxiliary agent/sessio
   assert.equal(capturedHeaders["X-Session-Id"], TRANSLATION_AGENT_ID);
   assert.equal(capturedHeaders["X-Magpie-Session"], TRANSLATION_AGENT_ID);
 });
+
+test("translateCommandSummaryRpc, server redaction/caching, and client command summary hook work end-to-end", async (t) => {
+  const { translateCommandSummaryRpc } = require("../shared/translate.ts");
+  const {
+    ThinkingTranslator,
+    sanitizeCommandForSummary,
+    sanitizeTranslatedCommandSummary,
+  } = require("../server/translate.ts");
+  const {
+    __resetCommandSummaryTranslatorForTests,
+    getCachedCommandSummary,
+    needsCommandDescriptionTranslation,
+    registerCommandSummaryTranslator,
+    requestCommandSummaryTranslation,
+  } = require("../client/command-summary-translate.ts");
+
+  assert.equal(translateCommandSummaryRpc.name, "command-summary.translate");
+  assert.deepEqual(
+    translateCommandSummaryRpc.input.parse({ mode: "command", text: "docker exec app-svc env" }),
+    { mode: "command", text: "docker exec app-svc env", target: "zh-CN" },
+  );
+  assert.throws(() => translateCommandSummaryRpc.input.parse({ mode: "other", text: "x" }));
+  assert.throws(() => translateCommandSummaryRpc.input.parse({ mode: "command", text: "" }));
+
+  // Redact inline secrets before sending to the fast model.
+  const redacted = sanitizeCommandForSummary(
+    "API_KEY=sk-secret-123456 curl -H 'Authorization: Bearer tok_abcdef123456' https://alice:pass123@example.test/api --token=xyz999",
+  );
+  assert.equal(redacted.includes("sk-secret-123456"), false);
+  assert.equal(redacted.includes("tok_abcdef123456"), false);
+  assert.equal(redacted.includes("pass123"), false);
+  assert.equal(redacted.includes("xyz999"), false);
+  assert.ok(redacted.includes("API_KEY=***"));
+  assert.ok(redacted.includes("Bearer ***"));
+
+  assert.equal(sanitizeTranslatedCommandSummary("「统计 Nginx 接口日志。」"), "统计 Nginx 接口日志");
+  assert.equal(sanitizeTranslatedCommandSummary("English only"), null);
+  assert.equal(sanitizeTranslatedCommandSummary("字".repeat(65)), null);
+
+  assert.equal(needsCommandDescriptionTranslation("Count lines of key files"), true);
+  assert.equal(needsCommandDescriptionTranslation("Locate key functions in db.py"), true);
+  assert.equal(needsCommandDescriptionTranslation("检查 Nginx 日志"), false);
+  assert.equal(needsCommandDescriptionTranslation("/workspace/demo-app"), false);
+
+  const dir = makeTempDir(t, "paseo-cmd-summary-");
+  const patchFile = path.join(dir, "profiles", "paseo", "cordis.patch.yml");
+  fs.mkdirSync(path.dirname(patchFile), { recursive: true });
+  fs.writeFileSync(
+    patchFile,
+    [
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      local:",
+      "        api: openai-completions",
+      "        apiKeyEnv: TEST_CMD_KEY",
+      "        baseURL: https://example.test/v1",
+      "        models:",
+      "          - id: fast-mini",
+    ].join("\n"),
+  );
+  fs.writeFileSync(path.join(dir, ".credentials.yaml"), 'TEST_CMD_KEY: "dummy-token"\n');
+
+  let fetchCalls = 0;
+  let lastPayload = null;
+  const mockFetch = async (_url, init) => {
+    fetchCalls += 1;
+    lastPayload = JSON.parse(init.body);
+    const userContent = lastPayload.messages[1].content;
+    const reply = userContent.includes("docker exec")
+      ? "运行容器内诊断脚本"
+      : "统计关键文件行数";
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ finish_reason: "stop", message: { content: reply } }],
+      }),
+    };
+  };
+
+  const cacheFile = path.join(dir, "cmd-summaries.json");
+  const translator = new ThinkingTranslator({
+    cacheFile: path.join(dir, "thinking.json"),
+    commandSummaryCacheFile: cacheFile,
+    fetchImpl: mockFetch,
+    dshHomeDir: dir,
+    profile: "paseo",
+    allowPublicFallback: true,
+  });
+  t.after(() => translator.dispose());
+
+  const cmdRes1 = await translator.translateCommandSummary(
+    "command",
+    "docker exec -i app-svc /app/.venv/bin/python - <<'EOF'\nprint(1)\nEOF",
+    "zh-CN",
+  );
+  assert.deepEqual(cmdRes1, {
+    translated: "运行容器内诊断脚本",
+    cached: false,
+    provider: "dsh",
+  });
+  assert.equal(fetchCalls, 1);
+
+  const cmdRes2 = await translator.translateCommandSummary(
+    "command",
+    "docker exec -i app-svc /app/.venv/bin/python - <<'EOF'\nprint(1)\nEOF",
+    "zh-CN",
+  );
+  assert.deepEqual(cmdRes2, {
+    translated: "运行容器内诊断脚本",
+    cached: true,
+    provider: "cache",
+  });
+  assert.equal(fetchCalls, 1);
+
+  const descRes = await translator.translateCommandSummary(
+    "description",
+    "Count lines of key files",
+    "zh-CN",
+  );
+  assert.equal(descRes.translated, "统计关键文件行数");
+  assert.equal(fetchCalls, 2);
+
+  await translator.flushCommandSummaryCache();
+  assert.equal(fs.existsSync(cacheFile), true);
+
+  // Client cache & deduplication
+  __resetCommandSummaryTranslatorForTests();
+  t.after(() => __resetCommandSummaryTranslatorForTests());
+  let clientCalls = 0;
+  registerCommandSummaryTranslator(async (req) => {
+    clientCalls += 1;
+    const res = await translator.translateCommandSummary(req.mode, req.text, req.target);
+    return res.translated;
+  });
+  const target = {
+    cacheKey: "desc:Count lines of key files",
+    mode: "description",
+    text: "Count lines of key files",
+  };
+  const [a, b] = await Promise.all([
+    requestCommandSummaryTranslation(target),
+    requestCommandSummaryTranslation(target),
+  ]);
+  assert.equal(a, "统计关键文件行数");
+  assert.equal(b, "统计关键文件行数");
+  assert.equal(clientCalls, 1);
+  assert.equal(getCachedCommandSummary(target.cacheKey), "统计关键文件行数");
+});

@@ -46,3 +46,19 @@ export const translateToolLabelRpc = defineRpc({
     provider: z.string(),
   }),
 });
+
+export const translateCommandSummaryRpc = defineRpc({
+  name: "command-summary.translate",
+  input: z
+    .object({
+      mode: z.enum(["command", "description"]),
+      text: z.string().min(1).max(600),
+      target: z.enum(["zh-CN"]).default("zh-CN"),
+    })
+    .strict(),
+  output: z.object({
+    translated: z.string(),
+    cached: z.boolean(),
+    provider: z.string(),
+  }),
+});

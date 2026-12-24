@@ -52,6 +52,17 @@ const MAX_TOOL_LABEL_CACHE_ENTRIES = 1_000;
 const MAX_TOOL_LABEL_CONCURRENT = 2;
 const MAX_TOOL_LABEL_QUEUE = 64;
 const TOOL_LABEL_TIMEOUT_MS = 5_000;
+const CMD_DESC_SYSTEM_PROMPT =
+  "将英文命令描述翻译为 4 到 18 个字的简洁简体中文动作短语，保留关键文件名、服务名或标识符，不要解释、不要引号、不要句号，只输出译文。";
+const CMD_RAW_SYSTEM_PROMPT =
+  "用 4 到 18 个字的简体中文准确概括这条 shell 命令的操作目的（如「统计 Nginx 接口日志」「检查脚本差异」「运行容器内诊断脚本」），保留关键服务名或文件名，如实区分只读与修改，不要解释、不要引号、不要句号，只输出短语。";
+const CMD_SUMMARY_CACHE_VERSION = "v1";
+const MAX_CMD_SUMMARY_CACHE_ENTRIES = 1_000;
+const MAX_CMD_SUMMARY_CONCURRENT = 3;
+const MAX_CMD_SUMMARY_QUEUE = 64;
+const CMD_SUMMARY_TIMEOUT_MS = 6_000;
+const MAX_CMD_SUMMARY_INPUT_CHARS = 600;
+const MAX_CMD_SUMMARY_OUTPUT_CHARS = 64;
 const CJK_RE = /[\u3400-\u9fff]/u;
 export const TRANSLATION_AGENT_ID = "dsh-paseo-translate";
 const TRANSLATION_USER_AGENT = `${TRANSLATION_AGENT_ID}/1.0`;
@@ -108,6 +119,44 @@ export function sanitizeTranslatedToolLabel(raw: string): string | null {
   return cleaned;
 }
 
+/**
+ * Redact obvious inline credentials/tokens from raw shell commands before
+ * sending them to the local fast translation model or hashing/caching them.
+ */
+export function sanitizeCommandForSummary(raw: string): string {
+  return raw
+    .trim()
+    .slice(0, MAX_CMD_SUMMARY_INPUT_CHARS)
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu, "$1 ***")
+    .replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/giu, "$1***:***@")
+    .replace(
+      /\b([A-Za-z0-9_]*(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH_?KEY)[A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s;|&'"]+)/giu,
+      "$1=***",
+    )
+    .replace(
+      /(--(?:token|api-key|apikey|password|passwd|secret)(?:=|\s+))("[^"]*"|'[^']*'|[^\s;|&'"]+)/giu,
+      "$1***",
+    )
+    .trim();
+}
+
+/** Validate and normalize a short Chinese command summary from the model. */
+export function sanitizeTranslatedCommandSummary(raw: string): string | null {
+  const firstLine = raw
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .find((line) => line !== "");
+  if (!firstLine) return null;
+  const cleaned = firstLine
+    .replace(/^[「『"“'【\[\(（\s]+|[」』"”'】\]\)）。，、；：:;,.!！?？\s]+$/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (cleaned === "" || cleaned.length > MAX_CMD_SUMMARY_OUTPUT_CHARS || !CJK_RE.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
 export interface TranslateResult {
   translated: string;
   cached: boolean;
@@ -123,6 +172,7 @@ export interface DshEndpoint {
 export interface ThinkingTranslatorOptions {
   cacheFile?: string;
   toolLabelCacheFile?: string;
+  commandSummaryCacheFile?: string;
   fetchImpl?: typeof fetch;
   /** Override `$DSH_HOME` (mainly for offline tests). Pass `null` to disable DSH discovery. */
   dshHomeDir?: string | null;
@@ -379,25 +429,33 @@ export class ThinkingTranslator {
   private readonly cacheDir = path.join(paseoHome(), "plugin-data", "dsh-paseo");
   private readonly cacheFile: string;
   private readonly toolLabelCacheFile: string;
+  private readonly commandSummaryCacheFile: string;
   private readonly fetchImpl: typeof fetch;
   private readonly dshHomeDir: string | null;
   private readonly profile: string;
   private readonly allowPublicFallback: boolean;
   private readonly cache = new Map<string, string>();
   private readonly toolLabelCache = new Map<string, string>();
+  private readonly commandSummaryCache = new Map<string, string>();
   private readonly inflight = new Map<string, Promise<TranslateResult>>();
   private readonly queue: QueuedTranslationWaiter[] = [];
   private activeRequests = 0;
   private readonly toolLabelQueue: QueuedTranslationWaiter[] = [];
   private activeToolLabelRequests = 0;
+  private readonly commandSummaryQueue: QueuedTranslationWaiter[] = [];
+  private activeCommandSummaryRequests = 0;
   private flushChain: Promise<void> = Promise.resolve();
   private toolLabelFlushChain: Promise<void> = Promise.resolve();
+  private commandSummaryFlushChain: Promise<void> = Promise.resolve();
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
   private toolLabelLoaded = false;
   private toolLabelLoadPromise: Promise<void> | null = null;
+  private commandSummaryLoaded = false;
+  private commandSummaryLoadPromise: Promise<void> | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private toolLabelSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private commandSummarySaveTimer: ReturnType<typeof setTimeout> | null = null;
   private endpointCache: { at: number; value: DshEndpoint | null } | null = null;
   private readonly lifetime = new AbortController();
 
@@ -408,6 +466,8 @@ export class ThinkingTranslator {
   constructor(options: ThinkingTranslatorOptions = {}) {
     this.cacheFile = options.cacheFile ?? path.join(this.cacheDir, "thinking-translations.json");
     this.toolLabelCacheFile = options.toolLabelCacheFile ?? path.join(this.cacheDir, "mcp-tool-labels.json");
+    this.commandSummaryCacheFile =
+      options.commandSummaryCacheFile ?? path.join(this.cacheDir, "command-summaries.json");
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.dshHomeDir = options.dshHomeDir === undefined ? dshHome() : options.dshHomeDir;
     this.profile = options.profile ?? profileName();
@@ -985,6 +1045,184 @@ export class ThinkingTranslator {
     return promise;
   }
 
+  private async ensureCommandSummariesLoaded(): Promise<void> {
+    if (this.commandSummaryLoaded) return;
+    if (!this.commandSummaryLoadPromise) {
+      this.commandSummaryLoadPromise = readPrivateCache(
+        this.commandSummaryCacheFile,
+        path.dirname(this.commandSummaryCacheFile) === this.cacheDir,
+      )
+        .then((raw) => {
+          const parsed = JSON.parse(raw) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+              if (typeof value === "string") {
+                const clean = sanitizeTranslatedCommandSummary(value);
+                if (clean !== null) this.commandSummaryCache.set(key, clean);
+              }
+            }
+            while (this.commandSummaryCache.size > MAX_CMD_SUMMARY_CACHE_ENTRIES) {
+              const oldest = this.commandSummaryCache.keys().next().value;
+              if (oldest === undefined) break;
+              this.commandSummaryCache.delete(oldest);
+            }
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.commandSummaryLoaded = true;
+          this.commandSummaryLoadPromise = null;
+        });
+    }
+    await this.commandSummaryLoadPromise;
+  }
+
+  private rememberCommandSummary(cacheKey: string, translated: string): void {
+    this.commandSummaryCache.delete(cacheKey);
+    this.commandSummaryCache.set(cacheKey, translated);
+    while (this.commandSummaryCache.size > MAX_CMD_SUMMARY_CACHE_ENTRIES) {
+      const oldest = this.commandSummaryCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.commandSummaryCache.delete(oldest);
+    }
+    if (this.disposed || this.commandSummarySaveTimer !== null) return;
+    this.commandSummarySaveTimer = setTimeout(() => {
+      this.commandSummarySaveTimer = null;
+      void this.flushCommandSummaryCache().catch(() => undefined);
+    }, SAVE_DEBOUNCE_MS);
+    this.commandSummarySaveTimer.unref?.();
+  }
+
+  flushCommandSummaryCache(): Promise<void> {
+    const next = this.commandSummaryFlushChain.then(() =>
+      savePrivateCache(
+        this.commandSummaryCacheFile,
+        path.dirname(this.commandSummaryCacheFile) === this.cacheDir,
+        this.commandSummaryCache,
+      ));
+    this.commandSummaryFlushChain = next.catch(() => undefined);
+    return next;
+  }
+
+  private async runWithCommandSummarySlot<T>(task: () => Promise<T>): Promise<T> {
+    if (this.disposed) {
+      throw new Error("ThinkingTranslator disposed");
+    }
+    if (this.activeCommandSummaryRequests >= MAX_CMD_SUMMARY_CONCURRENT) {
+      if (this.commandSummaryQueue.length >= MAX_CMD_SUMMARY_QUEUE) {
+        throw new Error("Command summary translation queue full");
+      }
+      await new Promise<void>((resolve, reject) => {
+        const waiter: QueuedTranslationWaiter = {
+          resolve,
+          reject,
+          priority: false,
+          timer: setTimeout(() => {
+            const idx = this.commandSummaryQueue.indexOf(waiter);
+            if (idx >= 0) this.commandSummaryQueue.splice(idx, 1);
+            reject(new Error("Command summary translation queue wait timed out"));
+          }, QUEUE_WAIT_TIMEOUT_MS),
+        };
+        waiter.timer.unref?.();
+        this.commandSummaryQueue.push(waiter);
+      });
+    } else {
+      this.activeCommandSummaryRequests += 1;
+    }
+    try {
+      checkActive(this.lifetime.signal);
+      return await task();
+    } finally {
+      const next = this.commandSummaryQueue.shift();
+      if (next) {
+        clearTimeout(next.timer);
+        next.resolve();
+      } else {
+        this.activeCommandSummaryRequests -= 1;
+      }
+    }
+  }
+
+  private async translateCommandSummaryWithDsh(
+    endpoint: DshEndpoint,
+    mode: "command" | "description",
+    text: string,
+  ): Promise<string> {
+    const systemPrompt = mode === "description" ? CMD_DESC_SYSTEM_PROMPT : CMD_RAW_SYSTEM_PROMPT;
+    const requestBody = JSON.stringify({
+      model: endpoint.model,
+      temperature: 0,
+      max_tokens: 80,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: text },
+      ],
+    });
+    const choice = await this.requestDshTranslation(
+      endpoint,
+      requestBody,
+      CMD_SUMMARY_TIMEOUT_MS,
+      "DSH command-summary translation",
+    );
+    if (choice?.finish_reason === "length") {
+      throw new Error("DSH command-summary translation truncated by max_tokens");
+    }
+    const content = choice?.message?.content;
+    if (typeof content !== "string") {
+      throw new Error("DSH command-summary translation returned empty content");
+    }
+    const clean = sanitizeTranslatedCommandSummary(content);
+    if (clean === null) {
+      throw new Error("Invalid translated command summary");
+    }
+    return clean;
+  }
+
+  async translateCommandSummary(
+    mode: "command" | "description",
+    rawText: string,
+    target: "zh-CN" = "zh-CN",
+  ): Promise<TranslateResult> {
+    const normalized =
+      mode === "command"
+        ? sanitizeCommandForSummary(rawText)
+        : rawText.replace(/\s+/gu, " ").trim().slice(0, MAX_CMD_SUMMARY_INPUT_CHARS);
+    if (normalized === "") {
+      throw new Error("Empty command summary input");
+    }
+    await this.ensureCommandSummariesLoaded();
+    const scopedKey = crypto
+      .createHash("sha256")
+      .update(`${CMD_SUMMARY_CACHE_VERSION}\0${target}\0${mode}\0${normalized}`)
+      .digest("hex")
+      .slice(0, 32);
+    const hit = this.commandSummaryCache.get(scopedKey);
+    if (hit !== undefined) {
+      this.commandSummaryCache.delete(scopedKey);
+      this.commandSummaryCache.set(scopedKey, hit);
+      return { translated: hit, cached: true, provider: "cache" };
+    }
+
+    const inflightKey = `cmdSummary:${scopedKey}`;
+    const pending = this.inflight.get(inflightKey);
+    if (pending) return pending;
+
+    const promise = this.runWithCommandSummarySlot(async () => {
+      const endpoint = await this.getDshEndpoint();
+      if (endpoint === null) {
+        throw new Error("No DSH translation endpoint configured");
+      }
+      const translated = await this.translateCommandSummaryWithDsh(endpoint, mode, normalized);
+      this.rememberCommandSummary(scopedKey, translated);
+      return { translated, cached: false, provider: "dsh" };
+    }).finally(() => {
+      this.inflight.delete(inflightKey);
+    });
+
+    this.inflight.set(inflightKey, promise);
+    return promise;
+  }
+
   async dispose(): Promise<void> {
     this.lifetime.abort();
     while (this.queue.length > 0) {
@@ -1001,6 +1239,13 @@ export class ThinkingTranslator {
         waiter.reject(new Error("ThinkingTranslator disposed"));
       }
     }
+    while (this.commandSummaryQueue.length > 0) {
+      const waiter = this.commandSummaryQueue.shift();
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error("ThinkingTranslator disposed"));
+      }
+    }
     if (this.saveTimer !== null) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
@@ -1011,6 +1256,16 @@ export class ThinkingTranslator {
       this.toolLabelSaveTimer = null;
       void this.flushToolLabelCache().catch(() => undefined);
     }
-    await Promise.allSettled([...this.inflight.values(), this.flushChain, this.toolLabelFlushChain]);
+    if (this.commandSummarySaveTimer !== null) {
+      clearTimeout(this.commandSummarySaveTimer);
+      this.commandSummarySaveTimer = null;
+      void this.flushCommandSummaryCache().catch(() => undefined);
+    }
+    await Promise.allSettled([
+      ...this.inflight.values(),
+      this.flushChain,
+      this.toolLabelFlushChain,
+      this.commandSummaryFlushChain,
+    ]);
   }
 }

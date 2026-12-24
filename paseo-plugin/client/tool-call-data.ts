@@ -1036,11 +1036,199 @@ function shortPathToken(raw: string): string {
   return parts.length === 0 ? cleaned : parts[parts.length - 1]!;
 }
 
+const SAFE_PIPE_FILTER_CMDS = new Set([
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+  "head",
+  "tail",
+  "awk",
+  "cut",
+  "sort",
+  "uniq",
+  "wc",
+  "tr",
+  "jq",
+  "nl",
+  "cat",
+  "fmt",
+  "column",
+  "fold",
+  "rev",
+]);
+
+function stripBenignStderrRedirects(segment: string): string {
+  return segment
+    .replace(/(?:^|\s)2>&1(?=\s|[|;&]|$)/g, " ")
+    .replace(/(?:^|\s)2>\s*\/dev\/null(?=\s|[|;&]|$)/g, " ")
+    .trim();
+}
+
+/**
+ * Quote-aware scanner that splits a single-line shell command into `;`/`&&`
+ * statements and rejects unsafe metacharacters (redirections other than benign
+ * `2>&1`/`2>/dev/null`, background `&`, `||`, command substitution, unclosed quotes).
+ */
+function splitSafeStatements(singleLine: string): string[] | null {
+  const sanitized = stripBenignStderrRedirects(singleLine);
+  const statements: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let i = 0;
+  while (i < sanitized.length) {
+    const ch = sanitized[i]!;
+    const next = sanitized[i + 1] ?? "";
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") quote = null;
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && next !== "") {
+        current += ch + next;
+        i += 2;
+        continue;
+      }
+      if (ch === "`" || (ch === "$" && next === "(")) return null;
+      current += ch;
+      if (ch === '"') quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && next !== "") {
+      current += ch + next;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "`" || (ch === "$" && next === "(") || ch === "<" || ch === ">") {
+      return null;
+    }
+    if (ch === "&") {
+      if (next === "&") {
+        const piece = current.trim();
+        if (piece !== "") statements.push(piece);
+        current = "";
+        i += 2;
+        continue;
+      }
+      // Single `&` (backgrounding or `&>`) is never classified as safe.
+      return null;
+    }
+    if (ch === "|" && (next === "|" || next === "&")) {
+      return null;
+    }
+    if (ch === ";") {
+      const piece = current.trim();
+      if (piece !== "") statements.push(piece);
+      current = "";
+      i += 1;
+      continue;
+    }
+    current += ch;
+    i += 1;
+  }
+  if (quote !== null) return null;
+  const tail = current.trim();
+  if (tail !== "") statements.push(tail);
+  return statements;
+}
+
+function splitUnquotedPipes(statement: string): string[] | null {
+  const segments: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < statement.length; i += 1) {
+    const ch = statement[i]!;
+    const next = statement[i + 1] ?? "";
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && next !== "") {
+        current += ch + next;
+        i += 1;
+        continue;
+      }
+      current += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && next !== "") {
+      current += ch + next;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "|") {
+      const piece = current.trim();
+      if (piece === "") return null;
+      segments.push(piece);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  const tail = current.trim();
+  if (tail === "") return null;
+  segments.push(tail);
+  return segments;
+}
+
+function isPureAssignmentOrCd(statement: string): boolean {
+  if (/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"'`]+)$/.test(statement)) {
+    return true;
+  }
+  if (/^cd(?:\s+(?:"[^"]*"|'[^']*'|[^\s"'`]+))?$/.test(statement)) {
+    return true;
+  }
+  return false;
+}
+
+function isSafeReadOnlyPipeFilter(segment: string): boolean {
+  const tokens = segment.trim().split(/\s+/u).filter(Boolean);
+  let idx = 0;
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!)) idx += 1;
+  const cmd = tokens[idx];
+  if (!cmd) return false;
+  const rest = tokens.slice(idx + 1);
+  if (cmd === "sed") {
+    return !rest.some(
+      (tok) =>
+        tok === "-i" ||
+        tok === "--in-place" ||
+        tok.startsWith("--in-place=") ||
+        /^-[A-Za-z]*i/.test(tok),
+    );
+  }
+  if (cmd === "awk") {
+    if (/\bsystem\s*\(|[>|]/i.test(segment)) return false;
+    return true;
+  }
+  return SAFE_PIPE_FILTER_CMDS.has(cmd);
+}
+
 /**
  * Zero-cost rule-based fallback summary for simple shell commands that lack a
  * native `description`, `toolSummary`, or leading `# <summary>` comment.
- * Bails out (`""`) on compound chains, redirections, heredocs, or mutating
- * flags so potentially destructive commands are never mislabeled as read-only.
+ * Allows leading `VAR=...` / `cd <dir>` setup statements and strictly read-only
+ * output-filter pipelines (e.g. `docker logs foo 2>&1 | grep ...`), while
+ * bailing out (`""`) on multi-command scripts, redirections, background `&`,
+ * heredocs, or mutating pipe targets so potentially destructive commands are
+ * never mislabeled as read-only.
  */
 export function inferShellCommandSummary(
   command: string,
@@ -1056,10 +1244,20 @@ export function inferShellCommandSummary(
   // Multi-line scripts or heredocs stay verbatim so complex logic isn't oversimplified.
   if (nonCommentLines.length !== 1) return "";
   const singleLine = nonCommentLines[0]!;
-  // Bail out conservatively on any shell metacharacter for pipelines, chains,
-  // backgrounding (`&` with or without spaces), redirection, or heredocs.
-  if (/[|;&<>]/.test(singleLine)) return "";
-  const head = singleLine.trim();
+  const statements = splitSafeStatements(singleLine);
+  if (statements === null || statements.length === 0) return "";
+  let stmtIdx = 0;
+  while (stmtIdx < statements.length - 1 && isPureAssignmentOrCd(statements[stmtIdx]!)) {
+    stmtIdx += 1;
+  }
+  if (statements.length - stmtIdx !== 1) return "";
+  const primaryStatement = statements[stmtIdx]!;
+  const pipeSegments = splitUnquotedPipes(primaryStatement);
+  if (pipeSegments === null || pipeSegments.length === 0) return "";
+  for (let i = 1; i < pipeSegments.length; i += 1) {
+    if (!isSafeReadOnlyPipeFilter(pipeSegments[i]!)) return "";
+  }
+  const head = pipeSegments[0]!.trim();
   if (head === "") return "";
   // Strip leading env assignments (`FOO=bar cmd ...`).
   const tokens = head.split(/\s+/u).filter(Boolean);

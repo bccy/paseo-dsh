@@ -12,7 +12,7 @@ import { isTerminalTeamErrorCode, teamSnapshot, type TeamAnswer } from "./shared
 import { subagentLiveSnapshot } from "./shared/subagent-live";
 import { rewindNoticeArm } from "./shared/rewind-notice";
 import { languageSettings, timelineStyleSettings } from "./shared/settings";
-import { translateThinkingRpc, translateToolLabelRpc } from "./shared/translate";
+import { translateCommandSummaryRpc, translateThinkingRpc, translateToolLabelRpc } from "./shared/translate";
 import { registerAntigravityServer } from "./server/antigravity";
 import { ClaudeToolSummariesReader } from "./server/claude-tool-summaries";
 import { dshHome, ensurePaseoProfile } from "./server/bootstrap";
@@ -437,6 +437,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(translateToolLabelRpc, async ({ cacheKey, server: mcpServer, tool, target }, context) => {
     capture(context);
     return thinkingTranslator.translateToolLabel(cacheKey, mcpServer, tool, target);
+  });
+  server.handle(translateCommandSummaryRpc, async ({ mode, text, target }, context) => {
+    capture(context);
+    return thinkingTranslator.translateCommandSummary(mode, text, target);
   });
 
   const MAX_IMAGE_BYTES = 12 * 1024 * 1024;

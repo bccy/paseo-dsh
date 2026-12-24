@@ -59,11 +59,16 @@ import { markAgentLiveActivity } from "./client/row-cascade";
 import { registerAntigravityBackgroundTasksReader } from "./client/antigravity/background-tasks";
 import { registerAntigravityToolSummariesReader } from "./client/antigravity/tool-summaries";
 import { registerClaudeToolSummariesReader } from "./client/claude-tool-summaries";
+import { registerCommandSummaryTranslator } from "./client/command-summary-translate";
 import { registerMcpLabelTranslator } from "./client/mcp-label-translate";
 import { registerThinkingTranslator } from "./client/thinking-translate";
 import { backgroundTasksRpc, toolSummariesRpc } from "./shared/antigravity/contracts";
 import { claudeToolSummariesRpc } from "./shared/claude-tool-summaries";
-import { translateThinkingRpc, translateToolLabelRpc } from "./shared/translate";
+import {
+  translateCommandSummaryRpc,
+  translateThinkingRpc,
+  translateToolLabelRpc,
+} from "./shared/translate";
 import { contributeJobsPill } from "./client/jobs-pill";
 import {
   DISPLAY_SETTINGS_ID,
@@ -869,6 +874,10 @@ function buildContributions(client: PluginClientContext): () => void {
     const res = await client.rpc(translateToolLabelRpc, request);
     return res.translated;
   });
+  const unregisterCommandSummaryTranslator = registerCommandSummaryTranslator(async (request) => {
+    const res = await client.rpc(translateCommandSummaryRpc, request);
+    return res.translated;
+  });
   const unregisterClaudeToolSummaries = registerClaudeToolSummariesReader(
     (agentId) => client.rpc(claudeToolSummariesRpc, { agentId }),
     { isAppActiveNow, subscribeAppActive },
@@ -882,6 +891,7 @@ function buildContributions(client: PluginClientContext): () => void {
     () => liveAssistantStreams.clear(),
     unregisterThinkingTranslator,
     unregisterMcpLabelTranslator,
+    unregisterCommandSummaryTranslator,
     unregisterClaudeToolSummaries,
     () => {
       disposed = true;

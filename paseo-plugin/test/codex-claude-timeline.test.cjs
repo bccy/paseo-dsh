@@ -1106,3 +1106,43 @@ test("ClaudeToolSummariesReader enforces cross-project cache isolation, parent s
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("inferShellCommandSummary safely handles leading setup statements and read-only pipelines", () => {
+  assert.equal(
+    inferShellCommandSummary("docker logs app-svc 2>&1 | grep -oE 'method=[A-Z]+ route=[^ ]+' | sort | uniq -c", "zh-CN"),
+    "检查服务与进程",
+  );
+  assert.equal(
+    inferShellCommandSummary("docker logs app-svc 2>&1|grep -E 'status=403|error'", "zh-CN"),
+    "检查服务与进程",
+  );
+  assert.equal(
+    inferShellCommandSummary("cd /workspace/scripts; ls -la bridge.py", "zh-CN"),
+    "列出目录 · bridge.py",
+  );
+  assert.equal(
+    inferShellCommandSummary("M=/tmp/memories; cd $M; sed -n 1,40p notes.md", "zh-CN"),
+    "查看文件 · notes.md",
+  );
+  assert.equal(
+    inferShellCommandSummary("cd repo && git log --oneline | head -n 20", "zh-CN"),
+    "查看提交历史",
+  );
+  // Multi-command chains, docker exec, heredocs, and mutating pipe stages stay empty for Layer 2 LLM summary.
+  assert.equal(
+    inferShellCommandSummary("cd /tmp/scripts; ls -la app.py; diff -u app.py app.py.bak", "zh-CN"),
+    "",
+  );
+  assert.equal(
+    inferShellCommandSummary("P=/app/pkg; docker exec app-svc sh -c 'grep -rn foo $P'", "zh-CN"),
+    "",
+  );
+  assert.equal(
+    inferShellCommandSummary("docker exec -i app-svc /app/.venv/bin/python - <<'EOF'\nprint(1)\nEOF", "zh-CN"),
+    "",
+  );
+  assert.equal(inferShellCommandSummary("cat a.txt | awk '{print > \"b.txt\"}'", "zh-CN"), "");
+  assert.equal(inferShellCommandSummary("cat a.txt | sed -i 's/a/b/' b.txt", "zh-CN"), "");
+  assert.equal(inferShellCommandSummary("cat a.txt && rm b.txt", "zh-CN"), "");
+  assert.equal(inferShellCommandSummary("cat $(rm -rf /tmp/x)", "zh-CN"), "");
+});
