@@ -2978,20 +2978,25 @@ export function InlineThinking({
     !open &&
     lineWidth > 0;
   const rowLineHeight = Math.min(ROW_LINE_HEIGHT, style.toolRowMinHeight);
-  // Hold the collapsed marquee on the calm placeholder until the first closed
-  // Chinese segment commits (`marqueeTranslated !== ""`), preventing mid-sentence
-  // English->Chinese clause inversions from pushing the same words right repeatedly.
-  const collapsedAwaitingStableZh =
-    !open &&
-    growing &&
+  // Keep the scrolling marquee inactive until the first closed Chinese segment
+  // commits (`marqueeTranslated !== ""`), preventing mid-sentence English->Chinese
+  // clause inversions from pushing already-scrolled words right repeatedly.
+  // Meanwhile, once live-tail Chinese (`latestTranslatedLine` / `translatedPreview`)
+  // has arrived, display it statically on the collapsed line right away instead
+  // of holding on the "推理中…" placeholder while the expanded body already shows Chinese.
+  const suppressRawMarquee =
     !showOriginal &&
     (translationPending || (liveTranslatedFull !== "" && marqueeTranslated === ""));
+  const hasCollapsedZhFallback =
+    !showOriginal && (latestTranslatedLine !== "" || translatedPreview !== "");
   const collapsedPlaceholder =
-    collapsedAwaitingStableZh
+    !open && !showOriginal && translationPending && !hasCollapsedZhFallback
       ? effectivePhase === "streaming"
         ? "推理中…"
         : "正在加载译文…"
-      : pendingPlaceholder;
+      : !hasCollapsedZhFallback
+        ? pendingPlaceholder
+        : "";
   const lastScroll = useRef<{
     epoch: number;
     kind: "zh" | "raw";
@@ -3011,7 +3016,7 @@ export function InlineThinking({
     ? previousScroll.source
     : scrollSourceKind === "zh"
       ? marqueeTranslated
-      : collapsedPlaceholder !== ""
+      : suppressRawMarquee || collapsedPlaceholder !== ""
         ? ""
         : text;
   const marqueeResetKey = `${translateRowEpoch}:${scrollSourceKind}`;
@@ -3116,9 +3121,7 @@ export function InlineThinking({
       : "";
   const streamingTranslatedFallback =
     growing &&
-    phase === "streaming" &&
     !showOriginal &&
-    !collapsedAwaitingStableZh &&
     latestTranslatedLine !== ""
       ? latestTranslatedLine
       : "";
@@ -3127,7 +3130,7 @@ export function InlineThinking({
       ? streamingScrolledLine
       : streamingTranslatedFallback !== ""
         ? streamingTranslatedFallback
-        : !(growing && phase === "streaming") && translatedPreview !== "" && !showOriginal
+        : translatedPreview !== "" && !showOriginal
           ? translatedPreview
           : collapsedPlaceholder !== ""
             ? collapsedPlaceholder

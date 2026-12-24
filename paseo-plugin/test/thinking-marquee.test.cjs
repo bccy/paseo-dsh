@@ -1201,3 +1201,70 @@ test("P1-07/P2-06 native CoreAnimation timing preserves marquee progress on non-
     h.cleanup();
   }
 });
+
+test("collapsed thinking line immediately shows static live-tail Chinese instead of holding on 推理中… before first sentence closes", async () => {
+  let state = {
+    translated: "",
+    marqueeTranslated: "",
+    latestTranslatedLine: "",
+    pending: true,
+    failed: false,
+    disabled: false,
+    used: true,
+  };
+  const h = createNativeThinkingHarness(() => state, { nativeTiming: true });
+  try {
+    const collectText = (node, out = []) => {
+      if (typeof node === "string") {
+        out.push(node);
+      } else if (Array.isArray(node)) {
+        for (const child of node) collectText(child, out);
+      } else if (node && typeof node === "object") {
+        if ("tree" in node) collectText(node.tree, out);
+        if (node.props && "children" in node.props) collectText(node.props.children, out);
+      }
+      return out;
+    };
+    const allText = () => h.findHost("Text").flatMap((t) => collectText(t)).join("");
+
+    // Stage 1: translation pending, no Chinese yet -> show 推理中… placeholder, no raw English, no marquee.
+    h.render(makeProps({ text: "Inspecting authentication flow", phase: "streaming" }));
+    h.layoutChrome({ rowWidth: 300, labelWidth: 28 });
+    await h.flushMicrotasks();
+    const stage1Text = allText();
+    assert.ok(stage1Text.includes("推理中…"), `expected 推理中… while pending, got: ${stage1Text}`);
+    assert.equal(stage1Text.includes("Inspecting"), false, "must not flash raw English while pending");
+    assert.equal(h.findComponents("NativeSmoothMarqueeLine").length, 0);
+
+    // Stage 2: liveTail Chinese arrived, but first sentence has not closed yet (marqueeTranslated === "").
+    // Collapsed row must show the Chinese preview statically right away (not stuck on 推理中…),
+    // while keeping marquee inactive so word-order inversions cannot jump.
+    state = {
+      ...state,
+      translated: "正在检查认证流程和令牌刷新逻辑…",
+      marqueeTranslated: "",
+      latestTranslatedLine: "正在检查认证流程和令牌刷新逻辑",
+      pending: false,
+    };
+    h.render(makeProps({ text: "Inspecting authentication flow and token refresh logic", phase: "streaming" }));
+    await h.flushMicrotasks();
+    const stage2Text = allText();
+    assert.equal(stage2Text.includes("推理中…"), false, `must not stay on 推理中… once Chinese live-tail exists: ${stage2Text}`);
+    assert.ok(stage2Text.includes("正在检查认证流程和令牌刷新逻辑"), `expected static Chinese live-tail in collapsed row: ${stage2Text}`);
+    assert.equal(h.findComponents("NativeSmoothMarqueeLine").length, 0, "marquee stays off until first sentence closes");
+
+    // Stage 3: first sentence closes and marqueeTranslated commits -> native smooth marquee engages.
+    state = {
+      ...state,
+      translated: "正在检查认证流程和令牌刷新逻辑。",
+      marqueeTranslated: "正在检查认证流程和令牌刷新逻辑。",
+      latestTranslatedLine: "正在检查认证流程和令牌刷新逻辑。",
+      pending: false,
+    };
+    h.render(makeProps({ text: "Inspecting authentication flow and token refresh logic.\n", phase: "streaming" }));
+    await h.flushMicrotasks();
+    assert.ok(h.findComponents("NativeSmoothMarqueeLine").length >= 1, "marquee starts once closed Chinese commits");
+  } finally {
+    h.cleanup();
+  }
+});
