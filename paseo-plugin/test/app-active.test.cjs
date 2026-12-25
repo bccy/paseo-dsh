@@ -279,6 +279,13 @@ test("SweepNative pauses loop in background, mounts single seamless PNG veil, an
   assert.equal(overlay.props.children.props.children.type, "Image", "single 256-level seamless PNG veil");
   assert.equal(overlay.props.children.props.children.props.tintColor, "#101011");
   assert.equal(overlay.props.children.props.children.props.resizeMode, "stretch");
+  // Short row (60pt) must clamp its physical beam period to >= 160pt instead of compressing to 30pt.
+  firstTree.props.onLayout({ nativeEvent: { layout: { width: 60, height: 20 } } });
+  const shortTree = renderSweep();
+  const shortVeilStyle = shortTree.props.children[1].props.children.props.style;
+  assert.equal(shortVeilStyle.left, -160);
+  assert.equal(shortVeilStyle.width, 480);
+  assert.deepEqual(shortVeilStyle.transform[0].translateX.cfg.outputRange, [0, 160]);
   assert.equal(pending.size, 0, "sweep waits for its 120ms lead-in before animating");
   await new Promise((resolve) => setTimeout(resolve, 180));
   assert.equal(pending.size, 1, "sweep loop runs after the lead-in");

@@ -16,12 +16,12 @@ import { Animated, Image, StyleSheet, View, type StyleProp, type ViewStyle } fro
 import { useAppActive } from "./app-active";
 import { useNativeClock } from "./shared-native-clock";
 import {
-  SWEEP_BEAMS,
   SWEEP_DELAY_MS,
   SWEEP_MASK_PNG_URI,
   SWEEP_PEAK_OPACITY_DARK,
   SWEEP_PERIOD_MS,
   SWEEP_VEIL_DIM_DARK,
+  resolveSweepVeilGeometry,
 } from "./sweep-geometry";
 
 interface SweepNativeProps {
@@ -67,7 +67,7 @@ export function SweepNative({
   const effectiveActive = active && appActive;
 
   const width = box?.width ?? 0;
-  const periodPx = width / SWEEP_BEAMS;
+  const { periodPx, veilWidth, veilLeft } = resolveSweepVeilGeometry(width);
   const canRenderVeil =
     typeof Image !== "undefined" &&
     typeof surfaceColor === "string" &&
@@ -96,13 +96,13 @@ export function SweepNative({
             position: "absolute" as const,
             top: 0,
             bottom: 0,
-            left: -periodPx,
-            width: width + periodPx,
+            left: veilLeft,
+            width: veilWidth,
             opacity: dimOpacity,
             transform: [{ translateX: sweepX }],
           }
         : null,
-    [showVeil, sweepX, periodPx, width, dimOpacity],
+    [showVeil, sweepX, veilLeft, veilWidth, dimOpacity],
   );
 
   return (

@@ -28,6 +28,7 @@ const {
   SWEEP_DELAY_MS,
   SWEEP_MASK_PERIODS,
   SWEEP_MASK_PNG_URI,
+  SWEEP_MIN_PERIOD_PX,
   SWEEP_PEAK_OPACITY_DARK,
   SWEEP_PEAK_OPACITY_LIGHT,
   SWEEP_PERIOD_MS,
@@ -41,6 +42,7 @@ const {
   beamPeriodProfile,
   concentricBeamLayers,
   quantize,
+  resolveSweepVeilGeometry,
   sweepOffset,
   sweepProfile,
 } = require("./client/sweep-geometry.js");
@@ -205,6 +207,40 @@ console.log("concentric nested beam layers helper compatibility");
   check("every ring sits strictly inside the previous ring (zero edge-to-edge seams)", nested);
   check("composited core reaches exact peakOpacity", near(composited, SWEEP_PEAK_OPACITY_DARK, 1e-3), `${composited} vs ${SWEEP_PEAK_OPACITY_DARK}`);
   check("every single concentric step stays balanced and gentle (<= 0.32)", maxStep <= 0.32, `maxStep=${maxStep.toFixed(3)}`);
+}
+
+console.log("minimum physical period geometry for short rows");
+{
+  const zero = resolveSweepVeilGeometry(0);
+  check("zero width produces empty veil geometry", zero.periodPx === 0 && zero.veilWidth === 0 && zero.veilLeft === 0);
+
+  const shortRow = resolveSweepVeilGeometry(64);
+  check(
+    "short rows clamp periodPx to SWEEP_MIN_PERIOD_PX (no dense beam compression)",
+    shortRow.periodPx === SWEEP_MIN_PERIOD_PX && SWEEP_MIN_PERIOD_PX === 160,
+    JSON.stringify(shortRow),
+  );
+  check(
+    "short-row veil spans 3 full periods and covers [0, rowWidth] across full [0, periodPx] travel",
+    shortRow.veilWidth === SWEEP_MASK_PERIODS * shortRow.periodPx &&
+      shortRow.veilLeft === -shortRow.periodPx &&
+      shortRow.veilLeft + shortRow.veilWidth >= 64,
+    JSON.stringify(shortRow),
+  );
+
+  const standardRow = resolveSweepVeilGeometry(320);
+  check(
+    "standard 320pt row preserves exact 2-beam layout (periodPx=160, veilWidth=480)",
+    standardRow.periodPx === 160 && standardRow.veilWidth === 480 && standardRow.veilLeft === -160,
+    JSON.stringify(standardRow),
+  );
+
+  const wideRow = resolveSweepVeilGeometry(600);
+  check(
+    "wide 600pt row scales proportionally (periodPx=300, veilWidth=900)",
+    wideRow.periodPx === 300 && wideRow.veilWidth === 900 && wideRow.veilLeft === -300,
+    JSON.stringify(wideRow),
+  );
 }
 
 console.log("steps(96, end)");

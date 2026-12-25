@@ -38,6 +38,38 @@ export const SWEEP_VEIL_DIM_LIGHT = 0.45;
 /** Number of identical seamless periods baked into `SWEEP_MASK_PNG_URI` (`SWEEP_BEAMS + 1 = 3`). */
 export const SWEEP_MASK_PERIODS = SWEEP_BEAMS + 1;
 /**
+ * Minimum physical beam period (pt/px) so short labels (e.g. 4-character tool
+ * titles) keep the same gentle beam width and glide speed as full-width rows
+ * instead of compressing multiple beams into narrow zebra stripes.
+ */
+export const SWEEP_MIN_PERIOD_PX = 160;
+
+export interface SweepVeilGeometry {
+  readonly periodPx: number;
+  readonly veilWidth: number;
+  readonly veilLeft: number;
+}
+
+/**
+ * Computes the physical veil track geometry for a row of `rowWidth` points.
+ * - Full-width rows (`rowWidth >= SWEEP_BEAMS * SWEEP_MIN_PERIOD_PX`, >=320pt)
+ *   keep exact `SWEEP_BEAMS` visible beams (`periodPx = rowWidth / 2`).
+ * - Short rows clamp `periodPx` to `SWEEP_MIN_PERIOD_PX` so beams never squash
+ *   together; `veilWidth = 3 * periodPx` guarantees full `[0, rowWidth]`
+ *   coverage across the entire `[0, periodPx]` translation cycle.
+ */
+export function resolveSweepVeilGeometry(rowWidth: number): SweepVeilGeometry {
+  if (!Number.isFinite(rowWidth) || rowWidth <= 0) {
+    return { periodPx: 0, veilWidth: 0, veilLeft: 0 };
+  }
+  const periodPx = Math.max(SWEEP_MIN_PERIOD_PX, rowWidth / SWEEP_BEAMS);
+  return {
+    periodPx,
+    veilWidth: SWEEP_MASK_PERIODS * periodPx,
+    veilLeft: -periodPx,
+  };
+}
+/**
  * Pre-rendered `384x1` RGBA PNG containing 3 identical seamless 256-level
  * raised-cosine alpha periods (`128px` each, RGB=#FFFFFF for `tintColor={surface0}`).
  * At each beam peak (`u = 0.5`), alpha = 0 (full foreground highlight); at each

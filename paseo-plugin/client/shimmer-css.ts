@@ -74,32 +74,47 @@ ${r(SHIMMER_ROOT)}:has(${r(SHIMMER_DECORATION)}) > ${r(SHIMMER_CONTENT)} {
   opacity: 0.78 !important;
 }
 
-/* 4 repeating beam periods across 133.3333% width (-33.3333%..100%), shifting
-   by exactly 1 period (+25% of self = +33.3333% of row) every 0.5s (= 1.5s full
-   row transit) for a pixel-seamless, 100% evenly spaced 3-beam conveyor. */
+/* Fixed physical 180px repeating beam period with 8% pure-transparent tile
+   margins (keeping the 105deg slant strictly inside alpha=0 at tile edges).
+   Short labels and full-width rows share identical beam width, spacing, and
+   glide velocity without compressing multiple beams onto a few characters. */
 ${r(SHIMMER_SWEEP)} {
   position: absolute !important;
   top: 0 !important;
   bottom: 0 !important;
-  left: -33.333333% !important;
-  width: 133.333333% !important;
+  left: -180px !important;
+  width: calc(100% + 180px) !important;
   overflow: hidden !important;
   color: var(${COLOR_VAR}) !important;
   mask-image: linear-gradient(
     105deg,
-    transparent 0%, rgba(0, 0, 0, 0.18) 5%, rgba(0, 0, 0, 0.72) 9%, black 12.5%, rgba(0, 0, 0, 0.72) 16%, rgba(0, 0, 0, 0.18) 20%, transparent 25%,
-    rgba(0, 0, 0, 0.18) 30%, rgba(0, 0, 0, 0.72) 34%, black 37.5%, rgba(0, 0, 0, 0.72) 41%, rgba(0, 0, 0, 0.18) 45%, transparent 50%,
-    rgba(0, 0, 0, 0.18) 55%, rgba(0, 0, 0, 0.72) 59%, black 62.5%, rgba(0, 0, 0, 0.72) 66%, rgba(0, 0, 0, 0.18) 70%, transparent 75%,
-    rgba(0, 0, 0, 0.18) 80%, rgba(0, 0, 0, 0.72) 84%, black 87.5%, rgba(0, 0, 0, 0.72) 91%, rgba(0, 0, 0, 0.18) 95%, transparent 100%
+    transparent 0%,
+    transparent 8%,
+    rgba(0, 0, 0, 0.18) 24%,
+    rgba(0, 0, 0, 0.72) 38%,
+    black 50%,
+    rgba(0, 0, 0, 0.72) 62%,
+    rgba(0, 0, 0, 0.18) 76%,
+    transparent 92%,
+    transparent 100%
   ) !important;
+  mask-size: 180px 100% !important;
+  mask-repeat: repeat-x !important;
   -webkit-mask-image: linear-gradient(
     105deg,
-    transparent 0%, rgba(0, 0, 0, 0.18) 5%, rgba(0, 0, 0, 0.72) 9%, black 12.5%, rgba(0, 0, 0, 0.72) 16%, rgba(0, 0, 0, 0.18) 20%, transparent 25%,
-    rgba(0, 0, 0, 0.18) 30%, rgba(0, 0, 0, 0.72) 34%, black 37.5%, rgba(0, 0, 0, 0.72) 41%, rgba(0, 0, 0, 0.18) 45%, transparent 50%,
-    rgba(0, 0, 0, 0.18) 55%, rgba(0, 0, 0, 0.72) 59%, black 62.5%, rgba(0, 0, 0, 0.72) 66%, rgba(0, 0, 0, 0.18) 70%, transparent 75%,
-    rgba(0, 0, 0, 0.18) 80%, rgba(0, 0, 0, 0.72) 84%, black 87.5%, rgba(0, 0, 0, 0.72) 91%, rgba(0, 0, 0, 0.18) 95%, transparent 100%
+    transparent 0%,
+    transparent 8%,
+    rgba(0, 0, 0, 0.18) 24%,
+    rgba(0, 0, 0, 0.72) 38%,
+    black 50%,
+    rgba(0, 0, 0, 0.72) 62%,
+    rgba(0, 0, 0, 0.18) 76%,
+    transparent 92%,
+    transparent 100%
   ) !important;
-  transform: translateX(0%);
+  -webkit-mask-size: 180px 100% !important;
+  -webkit-mask-repeat: repeat-x !important;
+  transform: translateX(0px);
   animation-name: dsh-row-shimmer-sweep;
 }
 
@@ -108,15 +123,15 @@ ${r(SHIMMER_SWEEP)} * {
   color: inherit !important;
 }
 
-/* Opposite transform keeps every glyph locked to the row while the 4-period mask glides. */
+/* Opposite pixel transform keeps every glyph locked to the row while the 180px mask glides. */
 ${r(SHIMMER_HIGHLIGHT)} {
   position: absolute !important;
   top: 0 !important;
   bottom: 0 !important;
-  left: 25% !important;
-  width: 75% !important;
+  left: 180px !important;
+  width: calc(100% - 180px) !important;
   height: 100% !important;
-  transform: translateX(0%);
+  transform: translateX(0px);
   animation-name: dsh-row-shimmer-highlight;
 }
 
@@ -129,13 +144,13 @@ ${r(SHIMMER_HIGHLIGHT)} {
 }
 
 @keyframes dsh-row-shimmer-sweep {
-  0% { transform: translateX(0%); }
-  100% { transform: translateX(25%); }
+  0% { transform: translateX(0px); }
+  100% { transform: translateX(180px); }
 }
 
 @keyframes dsh-row-shimmer-highlight {
-  0% { transform: translateX(0%); }
-  100% { transform: translateX(-33.333333%); }
+  0% { transform: translateX(0px); }
+  100% { transform: translateX(-180px); }
 }
 
 @media (prefers-reduced-motion: reduce) {
