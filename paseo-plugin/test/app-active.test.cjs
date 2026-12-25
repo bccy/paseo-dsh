@@ -374,6 +374,19 @@ test("useInkStreamReveal disarms animate on completion and backgrounding so app 
     assert.equal(state.active, true, "live row starts streaming");
     assert.equal(liveListeners.size, 1, "active row holds shared AppState listener");
 
+    // 1b. Native short-row reveal runs at full 120Hz VSync (8.33ms steps) without 60Hz gating.
+    fakeNow = 1050;
+    let cb = rafCallbacks.shift();
+    assert.equal(typeof cb, "function");
+    cb(fakeNow);
+    const p1 = renderRow().labelProgress;
+    fakeNow += 1000 / 120;
+    cb = rafCallbacks.shift();
+    assert.equal(typeof cb, "function");
+    cb(fakeNow);
+    const p2 = renderRow().labelProgress;
+    assert.ok(p2 > p1, `expected native short-row reveal to advance on 8.33ms 120Hz tick (${p1} -> ${p2})`);
+
     // 2. Advance past stream + tail settle: row finishes and MUST detach AppState listener.
     fakeNow += 2000;
     const queued = rafCallbacks.splice(0);

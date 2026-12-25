@@ -27,6 +27,8 @@ import { normalizeRowTimestamp, yieldRowPulse } from "./newest";
 import { claimCascadeDelay } from "./row-cascade";
 import { advanceFrameBudget, type FrameBudgetState } from "./stream-reveal";
 import {
+  HEIGHT_120HZ_ENTER_VEL_PT_S,
+  HEIGHT_120HZ_EXIT_VEL_PT_S,
   INK_BLOOM_DURATION_MS,
   INK_BLOOM_MIN_ALPHA,
   INK_CALM_FRAME_INTERVAL_MS,
@@ -169,19 +171,53 @@ function roundToPhysicalPixel(heightPt: number): number {
 }
 
 const RGBA_ALPHA_RE = /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/i;
+const COLOR_ALPHA_LUT_MAX_COLORS = 16;
+const colorAlphaLut = new Map<string, (string | undefined)[]>();
+const scaledAlphaLut = new Map<string, (string | undefined)[]>();
+
+function lookupColorAlpha(
+  cache: Map<string, (string | undefined)[]>,
+  color: string,
+  alpha: number,
+  compute: (base: string, clamped: number) => string,
+): string {
+  const clamped = Math.max(0, Math.min(1, alpha));
+  const idx = Math.round(clamped * 100);
+  let table = cache.get(color);
+  if (table === undefined) {
+    if (cache.size >= COLOR_ALPHA_LUT_MAX_COLORS) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    table = new Array<string | undefined>(101);
+    cache.set(color, table);
+  }
+  const hit = table[idx];
+  if (hit !== undefined) return hit;
+  const resolved = compute(color, idx / 100);
+  table[idx] = resolved;
+  return resolved;
+}
+
+function withAlphaCached(color: string, alpha: number): string {
+  return lookupColorAlpha(colorAlphaLut, color, alpha, withAlpha);
+}
 
 /** Scale an existing color's alpha multiplicatively so translucent surfaces never flash opaque mid-fade. */
 function scaleColorAlpha(color: string, factor: number): string {
-  const clamped = Math.max(0, Math.min(1, factor));
-  const match = RGBA_ALPHA_RE.exec(color.trim());
-  if (match !== null) {
-    const baseAlpha = Number.parseFloat(match[4]!);
-    if (Number.isFinite(baseAlpha)) {
-      const nextAlpha = Number(Math.max(0, Math.min(1, baseAlpha * clamped)).toFixed(3));
-      return nextAlpha <= 0 ? "transparent" : `rgba(${match[1]}, ${match[2]}, ${match[3]}, ${nextAlpha})`;
+  return lookupColorAlpha(scaledAlphaLut, color, factor, (base, clamped) => {
+    const match = RGBA_ALPHA_RE.exec(base.trim());
+    if (match !== null) {
+      const baseAlpha = Number.parseFloat(match[4]!);
+      if (Number.isFinite(baseAlpha)) {
+        const nextAlpha = Number(Math.max(0, Math.min(1, baseAlpha * clamped)).toFixed(3));
+        return nextAlpha <= 0
+          ? "transparent"
+          : `rgba(${match[1]}, ${match[2]}, ${match[3]}, ${nextAlpha})`;
+      }
     }
-  }
-  return withAlpha(color, clamped);
+    return withAlpha(base, clamped);
+  });
 }
 
 function parseSpanAlpha(color: string, opacity: string): number {
@@ -283,7 +319,7 @@ function renderStyledRun(
   if (isTransparent) {
     styleObj.color = "transparent";
   } else if (!isFull) {
-    const tinted = withAlpha(targetColor, alpha);
+    const tinted = withAlphaCached(targetColor, alpha);
     if (tinted !== "transparent") styleObj.color = tinted;
     else styleObj.opacity = alpha;
   } else if (styleKind === "link") {
@@ -1643,15 +1679,18 @@ function useStreamingProseElement({
     // (which runs without a new render) never leaves the restarted rAF dead on frame 1.
     s.loopActive = true;
 
-    // Single rAF loop with two independent phase-anchored budgets sharing the exact
-    // same VSync timestamp `rafTs`:
-    // - `heightBudget`: drives outer container linear height glide at 60.000Hz (`1000/60` ms)
-    //   while moving (odd ticks bail out of `ProseBlocksContent` in O(1) with zero CoreText work).
-    // - `proseBudget`: drives 9-level ink-bloom prose updates at 30.000Hz (`1000/30` ms;
-    //   steps down to 20.000Hz during calm slow tails) without perturbing height pacing.
+    // Single rAF loop with two phase-anchored budgets sharing the exact same
+    // VSync timestamp `rafTs`:
+    // - `heightBudget`: drives outer container linear height glide at 60.000Hz (`1000/60` ms),
+    //   automatically shifting up to native 120Hz VSync (`>= 84pt/s`, exit `<= 72pt/s`) during
+    //   fast multi-line bursts where every 8.33ms step clears the 0.6pt native scroll threshold
+    //   (odd 120Hz frames bail out of `ProseBlocksContent` in O(1) with zero CoreText work).
+    // - `proseBudget`: drives fixed-grid continuous 0.01-step ink-bloom at 60.000Hz (`1000/60` ms,
+    //   stepping down to 30.000Hz during calm slow tails) while hitting RN's `TextMeasureCache`.
     let heightBudget: FrameBudgetState | null = null;
     let proseBudget: FrameBudgetState | null = null;
     let lastProseIntervalMs = 0;
+    let highSpeedHeight120Hz = false;
     const tick = (rafTs?: number) => {
       s.rafId = null;
       if (!s.loopActive) {
@@ -1672,6 +1711,15 @@ function useStreamingProseElement({
         activeTargetHeight > 0 &&
         (heightGap > SMOOTH_HEIGHT_EPSILON_PT || Math.abs(s.heightVel) > SMOOTH_HEIGHT_VEL_EPSILON);
       const heightMoving = heightActive && (heightGap >= 0.8 || s.heightVel >= 12);
+      if (Platform?.OS !== "web" && heightMoving) {
+        if (!highSpeedHeight120Hz && s.heightVel >= HEIGHT_120HZ_ENTER_VEL_PT_S) {
+          highSpeedHeight120Hz = true;
+        } else if (highSpeedHeight120Hz && s.heightVel <= HEIGHT_120HZ_EXIT_VEL_PT_S) {
+          highSpeedHeight120Hz = false;
+        }
+      } else {
+        highSpeedHeight120Hz = false;
+      }
       const textAlreadyDone =
         s.targetLen <= 0 ||
         (s.cursorFloat >= s.targetLen + s.waveWidth - 0.05 && s.tailWaves.length === 0);
@@ -1688,6 +1736,7 @@ function useStreamingProseElement({
         s.heightVel = 0;
         s.lastFrame = null;
         s.lastInkStepMs = null;
+        highSpeedHeight120Hz = false;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
@@ -1698,10 +1747,17 @@ function useStreamingProseElement({
           ? INK_CALM_FRAME_INTERVAL_MS
           : INK_FRAME_INTERVAL_MS;
 
-      let heightFrame = null;
+      let heightFrame: { readonly state: FrameBudgetState } | null = null;
       if (heightActive) {
-        const heightIntervalMs = heightMoving ? INK_FAST_FRAME_INTERVAL_MS : proseIntervalMs;
-        heightFrame = advanceFrameBudget(heightBudget, now, heightIntervalMs);
+        if (highSpeedHeight120Hz) {
+          const prevActual = heightBudget?.lastActualMs ?? null;
+          if (prevActual === null || now - prevActual >= 4.5 || now < prevActual) {
+            heightFrame = { state: { anchorMs: now, lastActualMs: now } };
+          }
+        } else {
+          const heightIntervalMs = heightMoving ? INK_FAST_FRAME_INTERVAL_MS : proseIntervalMs;
+          heightFrame = advanceFrameBudget(heightBudget, now, heightIntervalMs);
+        }
       } else {
         heightBudget = null;
         s.lastFrame = null;

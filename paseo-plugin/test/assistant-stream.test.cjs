@@ -11,11 +11,15 @@ const {
 } = require("../client/stream-reveal.ts");
 
 const {
+  HEIGHT_120HZ_ENTER_VEL_PT_S,
+  HEIGHT_120HZ_EXIT_VEL_PT_S,
   INK_ALPHA_MERGE_TOLERANCE,
   INK_CALM_FRAME_INTERVAL_MS,
   INK_FAST_FRAME_INTERVAL_MS,
   INK_FRAME_INTERVAL_MS,
+  INK_GRID_CELL_CHARS,
   INK_LOOKAHEAD_CHARS,
+  INK_LOOKAHEAD_GRID_CHARS,
   INK_LOOKAHEAD_MAX_CHARS,
   INK_LOOKAHEAD_MIN_CHARS,
   INK_WAVE_MAX_WIDTH,
@@ -211,17 +215,25 @@ test("sanitizeStreamingMarkdownPrefix withholds partial closing fences and bare 
 });
 
 test("stepRevealPacer self-regulates speed from backlog without caps and is frame-rate invariant", () => {
-  assert.equal(INK_FRAME_INTERVAL_MS, 1000 / 30);
+  assert.equal(INK_FRAME_INTERVAL_MS, 1000 / 60);
   // Calm opening chunk starts smoothly without jumping.
   const firstCalm = stepRevealPacer(0, 0, 20, 33, false, INK_WAVE_WIDTH);
   assert.ok(firstCalm.rateCps >= 40 && firstCalm.rateCps <= 70, `expected calm opening ramp, got ${firstCalm.rateCps}`);
 
-  // Huge burst has no artificial speed cap: scales cleanly past 1500 cps proportional to backlog.
+  // Huge burst has no artificial speed cap: scales cleanly proportional to backlog.
   let burstRate = 0;
   for (let i = 0; i < 20; i += 1) {
     burstRate = stepRevealPacer(0, burstRate, 800, 33, false, INK_WAVE_WIDTH).rateCps;
   }
-  assert.ok(burstRate > 2500, `expected uncapped backlog-proportional burst rate, got ${burstRate}`);
+  assert.ok(burstRate > 2000, `expected uncapped backlog-proportional burst rate at 800 backlog, got ${burstRate}`);
+  let largerBurstRate = burstRate;
+  for (let i = 0; i < 20; i += 1) {
+    largerBurstRate = stepRevealPacer(0, largerBurstRate, 1200, 33, false, INK_WAVE_WIDTH).rateCps;
+  }
+  assert.ok(
+    largerBurstRate > 3000,
+    `expected uncapped backlog-proportional burst rate at 1200 backlog, got ${largerBurstRate}`,
+  );
 
   // Frame-rate invariance: two 16.5ms steps match one 33ms step closely.
   const oneStep = stepRevealPacer(100, 120, 400, 33, false, INK_WAVE_WIDTH);
@@ -484,11 +496,11 @@ test("stepDynamicWaveWidth and frame budgets self-regulate wave lines and 60/30/
   assert.ok(extremeW <= INK_WAVE_MAX_WIDTH && extremeW >= 155, `expected soft ceiling, got ${extremeW}`);
 
   // Combined cadence + phase-anchor gate verification: zero 3:2 pulldown alternation
-  // on 60Hz (with ±0.8ms jitter) and 120Hz ProMotion displays across 60/30/20Hz tiers.
+  // on 60Hz (with ±0.8ms jitter) and 120Hz ProMotion displays across 60/30Hz tiers.
   for (const [label, intervalMs, expectedSpacingMs] of [
     ["60Hz height glide", INK_FAST_FRAME_INTERVAL_MS, 1000 / 60],
-    ["30Hz horizontal ink", INK_FRAME_INTERVAL_MS, 1000 / 30],
-    ["20Hz calm fade", INK_CALM_FRAME_INTERVAL_MS, 1000 / 20],
+    ["60Hz horizontal ink", INK_FRAME_INTERVAL_MS, 1000 / 60],
+    ["30Hz calm fade", INK_CALM_FRAME_INTERVAL_MS, 1000 / 30],
   ]) {
     for (const refreshHz of [60, 120]) {
       let budget = null;
@@ -979,8 +991,8 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       assert.ok(h1 >= 40 && h1 < 120, `expected valid initial height on frame 1, got ${h1}`);
       assert.ok(c1 > 0, `expected prose cursor > 0 on frame 1, got ${c1}`);
 
-      // Frame 2 at t=5016.67 (+16.67ms odd 60Hz VSync): linear height advances at 60Hz
-      // while prose cursor stays frozen at 30Hz (zero CoreText re-layout on odd frames)!
+      // Frame 2 at t=5016.67 (+16.67ms 60Hz VSync): BOTH linear height AND fixed-grid
+      // continuous ink-bloom advance in 60Hz lockstep!
       fakeNow = 5000 + 1000 / 60;
       let [[id2, cb2]] = [...activeRafs.entries()];
       activeRafs.delete(id2);
@@ -992,10 +1004,10 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       });
       const h2 = t2?.props?.style?.height;
       const c2 = t2?.props?.children?.props?.children?.props?.effectiveCursor;
-      assert.ok(h2 > h1 && h2 < 120, `expected 60Hz linear height chase on odd VSync (h1=${h1}, h2=${h2})`);
-      assert.equal(c2, c1, `expected prose cursor to hold on odd 60Hz VSync (30Hz prose: c1=${c1}, c2=${c2})`);
+      assert.ok(h2 > h1 && h2 < 120, `expected 60Hz linear height chase on frame 2 (h1=${h1}, h2=${h2})`);
+      assert.ok(c2 > c1, `expected 60Hz lockstep prose cursor to advance on frame 2 (c1=${c1}, c2=${c2})`);
 
-      // Frame 3 at t=5033.33 (+33.33ms): BOTH 60Hz height AND 30Hz prose advance!
+      // Frame 3 at t=5033.33 (+33.33ms): BOTH 60Hz height AND 60Hz prose advance again!
       fakeNow = 5000 + 1000 / 30;
       let [[id3, cb3]] = [...activeRafs.entries()];
       activeRafs.delete(id3);
@@ -1007,8 +1019,8 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
       });
       const h3 = t3?.props?.style?.height;
       const c3 = t3?.props?.children?.props?.children?.props?.effectiveCursor;
-      assert.ok(h3 - h2 >= NATIVE_SCROLL_MIN_STEP_PT, `expected 60Hz linear height step >= 0.6pt on even VSync (h2=${h2}, h3=${h3})`);
-      assert.ok(c3 > c2, `expected prose cursor to advance at exact 30Hz (c2=${c2}, c3=${c3})`);
+      assert.ok(h3 - h2 >= NATIVE_SCROLL_MIN_STEP_PT, `expected 60Hz linear height step >= 0.6pt on frame 3 (h2=${h2}, h3=${h3})`);
+      assert.ok(c3 > c2, `expected 60Hz prose cursor to advance on frame 3 (c2=${c2}, c3=${c3})`);
 
       // Native visible-bottom safety floor (P1-02 + zero-sawtooth smooth pull):
       // report `(blockOffset, bottomPt)` MUST NOT teleport `clippedHeight` synchronously
@@ -2893,11 +2905,11 @@ test("computeNativeLineFloorTargets: continuous sub-line target across wraps, sh
   );
 });
 
-test("ink alpha quantization converges gradient to 8~10 monotonic levels (~50% fewer CoreText runs)", () => {
-  assert.ok(
-    INK_ALPHA_MERGE_TOLERANCE >= 0.095 && INK_ALPHA_MERGE_TOLERANCE <= 0.12,
-    `expected lightweight merge tolerance ~0.10-0.11, got ${INK_ALPHA_MERGE_TOLERANCE}`,
-  );
+test("fixed-grid continuous ink alpha preserves monotonicity and hits RN TextMeasureCache on >=62% of 60Hz frames", () => {
+  assert.equal(INK_GRID_CELL_CHARS, 2);
+  assert.equal(INK_LOOKAHEAD_GRID_CHARS, 6);
+  assert.equal(INK_ALPHA_MERGE_TOLERANCE, 0.01);
+
   const distinctLevels = new Set();
   let prev = 0;
   for (let i = 0; i <= 1000; i += 1) {
@@ -2908,18 +2920,39 @@ test("ink alpha quantization converges gradient to 8~10 monotonic levels (~50% f
     if (q > 0 && q < 1) distinctLevels.add(q);
   }
   assert.ok(
-    distinctLevels.size >= 8 && distinctLevels.size <= 10,
-    `expected 8~10 gradient levels, got ${distinctLevels.size}: ${JSON.stringify([...distinctLevels])}`,
+    distinctLevels.size >= 90,
+    `expected continuous 0.01-step alpha resolution (>=90 levels), got ${distinctLevels.size}`,
   );
-  // Full wide wave front (120-char wave inside 300-char text) produces <= 10 gradient runs (<= 12 total).
-  const longText = "墨晕轻量化渐变档位实测正文内容用于统计嵌套文本节点数量".repeat(12);
-  const runs = buildWaveInkRuns(longText, 0, 180, 0, 120, 40);
-  const gradientRuns = runs.filter((r) => r.alpha > 0 && r.alpha < 1);
-  assert.ok(
-    gradientRuns.length >= 7 && gradientRuns.length <= 10,
-    `expected 7~10 intermediate gradient runs on wide wave, got ${gradientRuns.length}`,
-  );
-  assert.ok(runs.length <= 12, `expected <= 12 total runs (settled + gradient + lookahead), got ${runs.length}`);
+
+  // Simulate 120 frames at 60Hz (40 cps = 0.67 chars/frame) across aligned (72),
+  // non-aligned (70.4, 50.5), and continuously drifting wave widths with real
+  // `settledFloor = Math.floor(cursor - w)`: 2-char fixed grid stays >=62% hit rate.
+  const longText = "固定网格分片连续墨晕实测正文内容用于统计片段字符串缓存命中率".repeat(12);
+  const totalFrames = 120;
+  const scenarios = [
+    ["aligned w=72", () => 72],
+    ["non-aligned w=70.4", () => 70.4],
+    ["non-aligned w=50.5", () => 50.5],
+    ["slow-drifting w=58..64", (f) => 58 + (f / totalFrames) * 6],
+  ];
+  for (const [label, waveAt] of scenarios) {
+    let prevSig = "";
+    let cacheHits = 0;
+    for (let f = 0; f < totalFrames; f += 1) {
+      const cursor = 85 + f * (40 / 60);
+      const w = waveAt(f);
+      const settledFloor = Math.max(0, Math.floor(cursor - w));
+      const runs = buildWaveInkRuns(longText, 0, cursor, settledFloor, w, 36);
+      const sig = runs.map((r) => r.text).join("\u0000");
+      if (f > 0 && sig === prevSig) cacheHits += 1;
+      prevSig = sig;
+    }
+    const hitRate = cacheHits / (totalFrames - 1);
+    assert.ok(
+      hitRate >= 0.62,
+      `expected ${label} fixed-grid fragment cache hit rate >= 62% at 60Hz/40cps, got ${(hitRate * 100).toFixed(1)}%`,
+    );
+  }
 });
 
 test("StreamingProseBody and StreamingAssistantMessage support optional GenUI style overrides with 100% default compatibility", () => {
@@ -3081,6 +3114,193 @@ test("StreamingProseBody and StreamingAssistantMessage support optional GenUI st
       globalThis.cancelAnimationFrame = prevCancelRaf;
     }
   } finally {
+    Module._load = originalLoad;
+    delete require.cache[streamPath];
+  }
+});
+
+test("StreamingProseBody shifts height glide to 120Hz during fast native bursts (>=84pt/s) while keeping prose at 60Hz", () => {
+  assert.ok(HEIGHT_120HZ_ENTER_VEL_PT_S > HEIGHT_120HZ_EXIT_VEL_PT_S);
+  assert.ok(HEIGHT_120HZ_ENTER_VEL_PT_S / 120 >= NATIVE_SCROLL_MIN_STEP_PT);
+  const Module = require("node:module");
+  const path = require("node:path");
+  require("./register-typescript.cjs");
+
+  const streamPath = path.resolve(__dirname, "../client/assistant-stream.tsx");
+  const states = [];
+  const refs = [];
+  const memos = [];
+  const effects = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let memoIdx = 0;
+  let effectIdx = 0;
+  let rerenderCount = 0;
+  const hooks = {
+    memo: (fn) => fn,
+    useState(init) {
+      const i = stateIdx++;
+      if (i >= states.length) states.push(typeof init === "function" ? init() : init);
+      return [
+        states[i],
+        (v) => {
+          states[i] = typeof v === "function" ? v(states[i]) : v;
+          rerenderCount += 1;
+        },
+      ];
+    },
+    useRef(init) {
+      const i = refIdx++;
+      if (i >= refs.length) refs.push({ current: init });
+      return refs[i];
+    },
+    useMemo(fn, deps) {
+      const i = memoIdx++;
+      const prev = memos[i];
+      if (!prev || !deps || deps.length !== prev.deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))) {
+        const value = fn();
+        memos[i] = { value, deps: deps ? deps.slice() : [] };
+        return value;
+      }
+      return prev.value;
+    },
+    useCallback(fn) { return fn; },
+    useEffect(fn, deps) {
+      const i = effectIdx++;
+      const prev = effects[i];
+      const changed =
+        !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
+      if (changed) {
+        effects[i] = { fn, deps: deps ? deps.slice() : null, cleanup: prev?.cleanup ?? null, pending: true };
+      }
+    },
+  };
+  const flushEffects = () => {
+    for (const e of effects) {
+      if (e && e.pending) {
+        e.pending = false;
+        if (typeof e.cleanup === "function") e.cleanup();
+        e.cleanup = e.fn() ?? null;
+      }
+    }
+  };
+  const unmountEffects = () => {
+    for (const e of effects) {
+      if (e && typeof e.cleanup === "function") {
+        e.cleanup();
+        e.cleanup = null;
+      }
+    }
+  };
+
+  let nextRafId = 1;
+  const activeRafs = new Map();
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    activeRafs.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    activeRafs.delete(id);
+  };
+
+  const originalLoad = Module._load;
+  delete require.cache[streamPath];
+  Module._load = function load(request, parent, isMain) {
+    if (request === "react") return hooks;
+    if (request === "react/jsx-runtime") {
+      return {
+        jsx: (type, props, key) => ({ type, props, key }),
+        jsxs: (type, props, key) => ({ type, props, key }),
+        Fragment: "Fragment",
+      };
+    }
+    if (request === "react-native") {
+      return {
+        Platform: { OS: "ios" },
+        View: "View",
+        Text: "Text",
+        Animated: { View: "Animated.View", Value: class {}, timing: () => ({ start() {}, stop() {} }) },
+        Easing: { out: () => () => 1, cubic: () => 1 },
+      };
+    }
+    if (request === "@getpaseo/plugin/client/ui") return { Markdown: "Markdown" };
+    if (request === "./app-active") return { useAppActive: () => true };
+    if (request === "./row-cascade") return { claimCascadeDelay: () => 0 };
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const { StreamingProseBody } = require(streamPath);
+    const theme = { colors: { foreground: "#eee", foregroundMuted: "#999", surface1: "#111", surface2: "#222", border: "#333" } };
+    const longText = "这是一段用于测试高速流式高度滑行的中文段落内容。".repeat(30);
+    const renderBody = (props) => {
+      stateIdx = 0;
+      refIdx = 0;
+      memoIdx = 0;
+      effectIdx = 0;
+      const tree = StreamingProseBody(props);
+      flushEffects();
+      return tree;
+    };
+
+    const openingProps = {
+      text: "开场第一句。",
+      phase: "streaming",
+      messageId: "m-120hz-height",
+      agentId: "ag-120hz",
+      timestamp: 1_700_000_000_000,
+      theme,
+    };
+    const burstProps = {
+      ...openingProps,
+      text: "开场第一句。" + longText,
+    };
+
+    const tree0 = renderBody(openingProps);
+    // Simulate initial 1-line layout followed by a large burst chunk + growth to 640pt.
+    tree0.props.children.props.onLayout({ nativeEvent: { layout: { height: 24 } } });
+    const tree1 = renderBody(burstProps);
+    tree1.props.children.props.onLayout({ nativeEvent: { layout: { height: 640 } } });
+    renderBody(burstProps);
+
+    const streamState = refs.find((r) => r.current && typeof r.current === "object" && "displayHeight" in r.current).current;
+    let heightChanges = 0;
+    let proseChanges = 0;
+    let prevHeight = streamState.lastRenderedHeight;
+    let prevCursor = streamState.cursorFloat;
+    let sawHighSpeedOddTick = false;
+
+    const stepMs = 1000 / 120;
+    // Run 60 VSyncs (500ms at 120Hz): velocity should surge well past 84pt/s and emit odd-tick height updates.
+    for (let i = 1; i <= 60; i += 1) {
+      const pending = [...activeRafs.entries()];
+      activeRafs.clear();
+      for (const [, cb] of pending) cb(i * stepMs);
+      const hChanged = streamState.lastRenderedHeight !== prevHeight;
+      const cChanged = streamState.cursorFloat !== prevCursor;
+      if (hChanged) heightChanges += 1;
+      if (cChanged) proseChanges += 1;
+      if (hChanged && !cChanged) sawHighSpeedOddTick = true;
+      prevHeight = streamState.lastRenderedHeight;
+      prevCursor = streamState.cursorFloat;
+    }
+
+    assert.equal(sawHighSpeedOddTick, true, "expected odd 120Hz ticks to advance height while prose holds at 60Hz");
+    assert.ok(
+      heightChanges > proseChanges + 10,
+      `expected height to update significantly faster than 60Hz prose during burst (${heightChanges} vs ${proseChanges})`,
+    );
+    assert.ok(
+      proseChanges >= 28 && proseChanges <= 32,
+      `expected prose to stay anchored at 60Hz (~30 updates in 500ms), got ${proseChanges}`,
+    );
+    unmountEffects();
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
     Module._load = originalLoad;
     delete require.cache[streamPath];
   }

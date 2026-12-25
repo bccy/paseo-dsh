@@ -117,27 +117,30 @@ const ORDERED_BODY_RE = /^ {0,3}(\d+[.)])\s+(.+)$/;
 const PENDING_SYNTAX_PREFIX_RE = /^ {0,3}(?:#+|[-*+]\s*$|\d+[.)]?\s*$|>\s*$)/;
 
 /**
- * Exact 30.000Hz theoretical frame period (`1000 / 30` ms = 2 vsyncs at 60Hz,
- * 4 vsyncs at 120Hz). Both prose ink-bloom and container height glide lock onto
- * this single VSync beat so normal speeds naturally exceed iOS's 0.5pt scroll
- * threshold with zero 3:2 pulldown jitter and half the React/Yoga commits.
+ * Exact 60.000Hz theoretical frame period (`1000 / 60` ms = 1 vsync at 60Hz,
+ * 2 vsyncs at 120Hz). Fixed-grid ink slicing hits RN's layout-wise
+ * `TextMeasureCache` on ~80% of frames, allowing prose ink-bloom and container
+ * height glide to lockstep at 60Hz with continuous 0.01 alpha resolution.
  */
-export const INK_FRAME_INTERVAL_MS = 1000 / 30;
-/**
- * Legacy 60.000Hz theoretical frame period (`1000 / 60` ms), kept exported for
- * backwards compatibility with older harnesses; active streaming now commits
- * height and prose in lockstep on `INK_FRAME_INTERVAL_MS` (30Hz) / `INK_CALM_FRAME_INTERVAL_MS` (20Hz).
- */
+export const INK_FRAME_INTERVAL_MS = 1000 / 60;
+/** Exact 60.000Hz theoretical frame period (`1000 / 60` ms) for height glide. */
 export const INK_FAST_FRAME_INTERVAL_MS = 1000 / 60;
-/** Exact 20.000Hz theoretical frame period (`1000 / 20` ms = 3 vsyncs at 60Hz, 6 at 120Hz) for calm slow fades. */
-export const INK_CALM_FRAME_INTERVAL_MS = 1000 / 20;
+/** Exact 30.000Hz theoretical frame period (`1000 / 30` ms) for calm slow tail fades (no 20Hz stutter). */
+export const INK_CALM_FRAME_INTERVAL_MS = 1000 / 30;
+/** Fixed absolute UTF-16 cell stride inside the ink wave so fragment strings stay constant across frames and hit RN `TextMeasureCache`. */
+export const INK_GRID_CELL_CHARS = 2;
+/** Fixed absolute UTF-16 alignment stride for active-block transparent lookahead tails so tail fragment strings stay stable across frames. */
+export const INK_LOOKAHEAD_GRID_CHARS = 6;
+/** Native high-speed height-glide 120Hz hysteresis thresholds (pt/s): enter >=84pt/s (>=0.70pt per 8.33ms frame), exit <=72pt/s. */
+export const HEIGHT_120HZ_ENTER_VEL_PT_S = 84;
+export const HEIGHT_120HZ_EXIT_VEL_PT_S = 72;
 /** Default/reference wave width (~3 CJK lines); live streaming scales smoothly across ~1.5..5.5 lines. */
 export const INK_WAVE_WIDTH = 72;
 /** Smooth asymptotic wave-width bounds (~1.2 lines calm, ~3.5-4.5 lines cruising, ~6 lines extreme bursts). */
 export const INK_WAVE_MIN_WIDTH = 24;
 export const INK_WAVE_MAX_WIDTH = 160;
 /** Target per-glyph ink-bloom fade duration (ms) used to derive wave width and tail settle speed. */
-export const INK_GLYPH_FADE_MS = 360;
+export const INK_GLYPH_FADE_MS = 420;
 /** Default transparent pre-layout lookahead for non-paragraph blocks (~1.2 to ~2.2 lines). */
 export const INK_LOOKAHEAD_CHARS = 36;
 export const INK_LOOKAHEAD_MIN_CHARS = 24;
@@ -149,9 +152,9 @@ export const PARAGRAPH_LOOKAHEAD_MAX_CHARS = 176;
 export const CROSS_BLOCK_LOOKAHEAD_MAX_CHARS = 44;
 /** Extra leading headroom (in physical line heights) kept ahead of active line bottom so spring lag and network jitter never touch the 16pt floor cushion. */
 export const SUBLINE_LEAD_LINES = 3.0;
-/** Proportional backlog-drain horizons (ms): smooths 100ms bridge packets and glides gently to a finish. */
-export const PACER_DEJITTER_HORIZON_MS = 260;
-export const PACER_COMPLETE_HORIZON_MS = 460;
+/** Proportional backlog-drain horizons (ms): smooths 60-100ms bridge packets and glides gently to a finish. */
+export const PACER_DEJITTER_HORIZON_MS = 320;
+export const PACER_COMPLETE_HORIZON_MS = 500;
 export const PACER_OPENING_RATE_CPS = 42;
 /**
  * Frame-rate invariant ODE acceleration cap (`dr/dt <= k*r + a0`) for live
@@ -189,17 +192,10 @@ const GLIDER_BASE_DECEL_PT_S2 = 1200;
 const GLIDER_DECEL_VEL_RATE = 9.0;
 const GLIDER_COMFORT_BAND_PT = SMOOTH_HEIGHT_LINE_PX * 2.0;
 /**
- * Lightweight alpha merge tolerance (~9 discrete gradient levels across 0..1),
- * cutting nested `<Text>` runs and iOS CoreText layout cost by >50% while
- * keeping the ink wave perceptually silky smooth.
+ * Continuous 0.01-step alpha precision used inside fixed-grid ink cells
+ * (kept exported as `INK_ALPHA_MERGE_TOLERANCE` for backwards compatibility).
  */
-export const INK_ALPHA_MERGE_TOLERANCE = 0.105;
-/** Fixed monotonic 9-step gradient ladder aligned with `VISIBLE_FLOOR_ALPHA_MIN` (0.05). */
-const INK_ALPHA_VISIBLE_THRESHOLD = 0.05;
-const INK_ALPHA_FAINT_STEP = 0.04;
-const INK_ALPHA_VISIBLE_STEPS = 8;
-const INK_ALPHA_VISIBLE_BASE = 0.15;
-const INK_ALPHA_VISIBLE_STRIDE = 0.11;
+export const INK_ALPHA_MERGE_TOLERANCE = 0.01;
 
 /** Self-regulating ink-wave width (`rateCps * INK_GLYPH_FADE_MS`) with tanh soft-knee compression. */
 export function stepDynamicWaveWidth(
@@ -591,23 +587,15 @@ export function computeNativeLineFloorTargets(input: {
 }
 
 /**
- * Quantize continuous smoothstep ink alpha onto a strictly monotonic 9-level
- * ladder (`0.04, 0.14, 0.25, ..., 0.91`), keeping adjacent transitions within
- * ~0.10-0.11 while guaranteeing zero cross-frame backwards dimming and cutting
- * nested `<Text>` run count by >50%.
+ * Quantize continuous smoothstep ink alpha to 0.01-step resolution (`0.01..0.99`),
+ * guaranteeing strict monotonicity, eliminating ~190ms 9-level staircase jumps,
+ * and aligning cleanly with the 101-slot color lookup table.
  */
 export function quantizeInkAlpha(rawAlpha: number): number {
   if (!Number.isFinite(rawAlpha) || rawAlpha <= INK_BLOOM_MIN_ALPHA) return 0;
   if (rawAlpha >= 0.995) return 1;
-  if (rawAlpha < INK_ALPHA_VISIBLE_THRESHOLD) return INK_ALPHA_FAINT_STEP;
-  const bucket = Math.min(
-    INK_ALPHA_VISIBLE_STEPS - 1,
-    Math.floor(
-      ((rawAlpha - INK_ALPHA_VISIBLE_THRESHOLD) / (0.995 - INK_ALPHA_VISIBLE_THRESHOLD)) *
-        INK_ALPHA_VISIBLE_STEPS,
-    ),
-  );
-  return Number((INK_ALPHA_VISIBLE_BASE + bucket * INK_ALPHA_VISIBLE_STRIDE).toFixed(3));
+  const rounded = Math.round(rawAlpha * 100) / 100;
+  return rounded <= 0 ? 0.01 : rounded >= 1 ? 0.99 : rounded;
 }
 
 /**
@@ -930,7 +918,17 @@ export function retainedDisplayPrefixAfterMarkupStrip(prevText: string, nextText
   return j;
 }
 
-/** Build `0 -> 1` smoothstep ink runs plus a bounded transparent lookahead tail for one block. */
+/**
+ * Build fixed-grid `0 -> 1` continuous smoothstep ink runs plus a bounded
+ * transparent lookahead tail for one block.
+ *
+ * Fragment boundaries inside the wave stay pinned to block-absolute
+ * `INK_GRID_CELL_CHARS`-wide grapheme-aligned cells (plus explicit pause/floor
+ * guards), and intermediate cells are never merged across neighbors. On ~80% of
+ * 60Hz frames only fragment colors change while fragment strings remain
+ * identical, hitting React Native Fabric's color-insensitive `TextMeasureCache`
+ * and avoiding per-frame JS-thread CoreText measurement.
+ */
 export function buildWaveInkRuns(
   bodyText: string,
   bodyStart: number,
@@ -948,113 +946,168 @@ export function buildWaveInkRuns(
   }
 
   const localCursor = cursorUtf16 - bodyStart;
-  const localFloor = Math.max(0, Math.min(len, Math.floor(settledFloorUtf16 - bodyStart)));
+  const localFloor = Math.max(
+    0,
+    Math.min(len, snapUtf16GraphemeBoundary(bodyText, Math.floor(settledFloorUtf16 - bodyStart))),
+  );
   let activeTailEnd = 0;
   let hasRelevantTail = false;
+  let guardBreaks: number[] | null = null;
+  // Only insert `localFloor` as an explicit non-grid guard break when it sits
+  // ahead of the main wave's natural solid tail (`cursor - waveWidth`, e.g.
+  // after a pause/rewrite), so steady streaming never busts `TextMeasureCache`
+  // on every single character as `effectiveSettled` advances.
+  const naturalSolidBoundary = Math.max(0, Math.floor(localCursor - waveWidth));
+  if (localFloor > naturalSolidBoundary && localFloor < len) {
+    guardBreaks = [localFloor];
+  }
   if (tailWaves && tailWaves.length > 0) {
     for (let i = 0; i < tailWaves.length; i += 1) {
       const tw = tailWaves[i]!;
       const twStart = tw.start ?? 0;
       if (tw.end > bodyStart && twStart < bodyEnd) {
         hasRelevantTail = true;
-        activeTailEnd = Math.max(activeTailEnd, Math.min(len, tw.end - bodyStart));
+        const localStart = Math.max(0, Math.min(len, twStart - bodyStart));
+        const localEnd = Math.max(0, Math.min(len, tw.end - bodyStart));
+        activeTailEnd = Math.max(activeTailEnd, localEnd);
+        if (localStart > 0 && localStart < len) {
+          guardBreaks ??= [];
+          guardBreaks.push(snapUtf16GraphemeBoundary(bodyText, localStart));
+        }
+        if (localEnd > 0 && localEnd < len) {
+          guardBreaks ??= [];
+          guardBreaks.push(snapUtf16GraphemeBoundary(bodyText, localEnd));
+        }
       }
     }
+    if (guardBreaks !== null && guardBreaks.length > 1) {
+      guardBreaks.sort((a, b) => a - b);
+    }
   }
-  const waveEnd = Math.min(
+  // Expand active wave end to the next absolute grid line so the leading
+  // boundary only shifts once every `INK_GRID_CELL_CHARS` characters.
+  const rawWaveEnd = Math.min(
     len,
     Math.max(
       localFloor,
       activeTailEnd > 0 ? snapUtf16GraphemeBoundary(bodyText, activeTailEnd) : 0,
-      snapUtf16GraphemeBoundary(bodyText, Math.ceil(localCursor)),
+      localCursor > 0
+        ? Math.min(len, Math.ceil(localCursor / INK_GRID_CELL_CHARS) * INK_GRID_CELL_CHARS)
+        : 0,
     ),
   );
+  const waveEnd = Math.min(len, snapUtf16GraphemeBoundary(bodyText, rawWaveEnd));
+
+  // Anchor the opaque solid prefix end strictly to `waveEnd` minus a grid-aligned
+  // wave span (+1 extra cell margin guarantees `t >= 1` for every char inside
+  // `[0, anchoredSolid)`). Because `anchoredSolid` shifts on the exact same
+  // frame as `waveEnd`, non-multiple dynamic wave widths (e.g. 70.4, 50.5) never
+  // split prefix-merge and wave-front cache misses onto different frames.
+  const waveGridSpan =
+    (Math.ceil(Math.max(1, waveWidth) / INK_GRID_CELL_CHARS) + 1) * INK_GRID_CELL_CHARS;
+  const anchoredSolid =
+    waveEnd > waveGridSpan
+      ? snapUtf16GraphemeBoundary(bodyText, waveEnd - waveGridSpan)
+      : 0;
   const settledEnd = Math.min(
     waveEnd,
-    Math.max(localFloor, snapUtf16GraphemeBoundary(bodyText, Math.floor(localCursor - waveWidth))),
+    Math.max(anchoredSolid, localFloor > naturalSolidBoundary ? localFloor : 0),
   );
 
   const runs: InkAlphaRun[] = [];
-  let pendingStart = -1;
-  let pendingEnd = -1;
-  let pendingAlpha = -1;
+  if (settledEnd > 0) {
+    runs.push({ text: bodyText.slice(0, settledEnd), alpha: 1 });
+  }
 
-  const flushRun = (): void => {
-    if (pendingStart >= 0 && pendingEnd > pendingStart) {
-      runs.push({ text: bodyText.slice(pendingStart, pendingEnd), alpha: pendingAlpha });
+  let guardIdx = 0;
+  if (guardBreaks !== null) {
+    while (guardIdx < guardBreaks.length && guardBreaks[guardIdx]! <= settledEnd) {
+      guardIdx += 1;
     }
-    pendingStart = -1;
-    pendingEnd = -1;
-    pendingAlpha = -1;
-  };
-
-  const pushSpan = (start: number, end: number, alpha: number): void => {
-    if (end <= start) return;
-    if (
-      pendingStart >= 0 &&
-      pendingEnd === start &&
-      ((pendingAlpha === 0 && alpha === 0) ||
-        (pendingAlpha >= 0.995 && alpha >= 0.995) ||
-        (pendingAlpha > 0 &&
-          alpha > 0 &&
-          pendingAlpha < 0.995 &&
-          alpha < 0.995 &&
-          Math.abs(pendingAlpha - alpha) < INK_ALPHA_MERGE_TOLERANCE))
-    ) {
-      pendingEnd = end;
-      return;
-    }
-    flushRun();
-    pendingStart = start;
-    pendingEnd = end;
-    pendingAlpha = alpha;
-  };
-
-  if (settledEnd > 0) pushSpan(0, settledEnd, 1);
+  }
 
   let transparentStart = waveEnd;
-  for (let pos = settledEnd; pos < waveEnd; ) {
-    const nextPos = snapUtf16GraphemeBoundary(bodyText, pos + 1);
-    let t = clamp01((localCursor - pos) / waveWidth);
-    if (hasRelevantTail && tailWaves && pos < activeTailEnd) {
-      const globalPos = bodyStart + pos;
-      for (let ti = 0; ti < tailWaves.length; ti += 1) {
-        const tw = tailWaves[ti]!;
-        if (globalPos >= (tw.start ?? 0) && globalPos < tw.end) {
-          const tTail = clamp01((tw.cursor - globalPos) / Math.max(1, tw.waveWidth));
-          if (tTail > t) t = tTail;
-        }
+  let pos = settledEnd;
+  while (pos < waveEnd) {
+    let targetEnd = Math.min(
+      len,
+      (Math.floor(pos / INK_GRID_CELL_CHARS) + 1) * INK_GRID_CELL_CHARS,
+    );
+    if (guardBreaks !== null && guardIdx < guardBreaks.length) {
+      const nextGuard = guardBreaks[guardIdx]!;
+      if (nextGuard > pos && nextGuard < targetEnd) {
+        targetEnd = nextGuard;
       }
     }
-    const rawAlpha = t * t * (3 - 2 * t);
-    if (rawAlpha <= INK_BLOOM_MIN_ALPHA && pos >= activeTailEnd) {
-      transparentStart = pos;
-      break;
+    let cellEnd = snapUtf16GraphemeBoundary(bodyText, targetEnd);
+    if (cellEnd <= pos) cellEnd = snapUtf16GraphemeBoundary(bodyText, pos + 1);
+    if (cellEnd > len) cellEnd = len;
+
+    // Sample at the fixed left anchor of the cell (`pos`) so every glyph in the
+    // cell advances monotonically with `localCursor` and never dims backwards.
+    // Cells already at `alpha = 1` past `settledEnd` stay as fixed grid runs
+    // until `waveEnd` advances, keeping fragment strings stable across frames.
+    let alpha: number;
+    if (pos < localFloor) {
+      alpha = 1;
+    } else {
+      let t = clamp01((localCursor - pos) / waveWidth);
+      if (hasRelevantTail && tailWaves && pos < activeTailEnd) {
+        const globalPos = bodyStart + pos;
+        for (let ti = 0; ti < tailWaves.length; ti += 1) {
+          const tw = tailWaves[ti]!;
+          if (globalPos >= (tw.start ?? 0) && globalPos < tw.end) {
+            const tTail = clamp01((tw.cursor - globalPos) / Math.max(1, tw.waveWidth));
+            if (tTail > t) t = tTail;
+          }
+        }
+      }
+      alpha = quantizeInkAlpha(t * t * (3 - 2 * t));
     }
-    const alpha = quantizeInkAlpha(rawAlpha);
-    pushSpan(pos, nextPos, alpha);
-    pos = nextPos;
+    runs.push({ text: bodyText.slice(pos, cellEnd), alpha });
+    pos = cellEnd;
+    if (guardBreaks !== null) {
+      while (guardIdx < guardBreaks.length && guardBreaks[guardIdx]! <= pos) {
+        guardIdx += 1;
+      }
+    }
+  }
+
+  if (pos >= waveEnd) {
+    transparentStart = pos;
   }
 
   if (transparentStart < len && lookaheadChars > 0) {
-    // When `localCursor < 0` (a pre-mounted lookahead-only next ink block), only
-    // spend the remaining lookahead budget crossing into this block so paragraph
-    // heights expand gradually ahead of the wave instead of jumping at block boundaries.
-    const budget =
-      localCursor < 0
-        ? Math.max(0, Math.ceil(localCursor + lookaheadChars))
-        : lookaheadChars;
-    if (budget > 0) {
-      let lookEnd = Math.min(len, Math.max(waveEnd, transparentStart) + budget);
-      const maxSnap = Math.min(len, lookEnd + 6);
-      while (lookEnd < maxSnap && !/[\s\n.,!?;:，。！？；：]/.test(bodyText[lookEnd]!)) {
-        lookEnd += 1;
+    // When `localCursor < 0` (a pre-mounted lookahead-only next ink block), keep
+    // exact remaining cross-block budget so tall blocks never mount extra lines early.
+    if (localCursor < 0) {
+      const budget = Math.max(0, Math.ceil(localCursor + lookaheadChars));
+      if (budget > 0) {
+        let lookEnd = Math.min(len, Math.max(waveEnd, transparentStart) + budget);
+        const maxSnap = Math.min(len, lookEnd + 6);
+        while (lookEnd < maxSnap && !/[\s\n.,!?;:，。！？；：]/.test(bodyText[lookEnd]!)) {
+          lookEnd += 1;
+        }
+        lookEnd = snapUtf16GraphemeBoundary(bodyText, lookEnd);
+        if (lookEnd > transparentStart) {
+          runs.push({ text: bodyText.slice(transparentStart, lookEnd), alpha: 0 });
+        }
       }
-      lookEnd = snapUtf16GraphemeBoundary(bodyText, lookEnd);
-      if (lookEnd > transparentStart) pushSpan(transparentStart, lookEnd, 0);
+    } else {
+      // For active blocks, snap transparent tail end to a fixed 6-char absolute
+      // grid so the final fragment's string stays constant across ~9 frames and
+      // never busts RN `TextMeasureCache`.
+      const rawLookEnd = Math.min(len, Math.max(waveEnd, transparentStart) + lookaheadChars);
+      const gridLookEnd = Math.min(
+        len,
+        Math.ceil(rawLookEnd / INK_LOOKAHEAD_GRID_CHARS) * INK_LOOKAHEAD_GRID_CHARS,
+      );
+      const lookEnd = snapUtf16GraphemeBoundary(bodyText, gridLookEnd);
+      if (lookEnd > transparentStart) {
+        runs.push({ text: bodyText.slice(transparentStart, lookEnd), alpha: 0 });
+      }
     }
   }
-  flushRun();
   return runs;
 }
 

@@ -958,10 +958,13 @@ export function useInkStreamReveal({
 
     const scheduleNext = (fn: (ts?: number) => void): void => {
       if (cancelled) return;
-      if (!isWebPlatform()) {
-        unsubscribeFrame ??= subscribeNativeFrames(fn);
-      } else if (typeof raf === "function") {
+      // Short one-shot row ink reveal (<=48 chars, ~0.6s) drives directly from
+      // native display VSync (120Hz ProMotion on iOS) without unlocking the
+      // shared indicator clock (`native-frames.ts`), keeping idle & shimmer cost zero.
+      if (typeof raf === "function") {
         rafId = raf(fn);
+      } else if (!isWebPlatform()) {
+        unsubscribeFrame ??= subscribeNativeFrames(fn);
       } else {
         timerId = setTimeout(() => fn(), STREAM_FRAME_INTERVAL_MS);
       }
@@ -1002,7 +1005,9 @@ export function useInkStreamReveal({
         return;
       }
 
-      if (unsubscribeFrame === null) {
+      // Keep Web capped at 60Hz; native short-row reveals run at full display
+      // VSync (120Hz ProMotion) for continuous sub-0.12 alpha steps over ~0.6s.
+      if (isWebPlatform() && unsubscribeFrame === null) {
         const frame = advanceFrameBudget(budgetState, now, MAX_60HZ_FRAME_INTERVAL_MS);
         if (!frame) {
           scheduleNext(tick);
