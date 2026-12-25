@@ -850,17 +850,31 @@ test("index.client.tsx dsh-inline-tool runs Antigravity transformToolCall BEFORE
       { title: "实现新功能", status: "in_progress" },
     ]);
 
-    // Transformer stays pure & stateless so Paseo's projectionCache never poisons
-    // split panes or cross-agent views with cached empty arrays.
+    // Adjacent identical snapshots split by Paseo's appendTodoList in the same
+    // synchronous pass collapse to `{ items: [] }` so the host does not mount a
+    // second outer plugin wrapper with an extra 16px bottom gap.
     const dup1 = todoTx.transform({
       phase: "complete",
       item: { type: "todo", items: batchSnapshot.map((entry) => ({ ...entry })) },
     });
-    assert.equal(dup1?.items.length, 1, "transformer must remain stateless for valid todo snapshots");
-    assert.equal(dup1?.items[0].kind, "dsh-todo");
+    assert.deepEqual(dup1, { items: [] }, "same-batch duplicate todo snapshot collapses to empty items");
 
-    // Empty todo array returns undefined so host clears todo state
+    // An intervening non-todo row resets the batch key so a later identical snapshot still renders
+    thinkingTx.transform({ phase: "complete", item: { type: "reasoning", text: "next" } });
+    const afterReset = todoTx.transform({
+      phase: "complete",
+      item: { type: "todo", items: batchSnapshot.map((entry) => ({ ...entry })) },
+    });
+    assert.equal(afterReset?.items.length, 1, "todo snapshot after intervening row must render");
+    assert.equal(afterReset?.items[0].kind, "dsh-todo");
+
+    // Empty todo array returns undefined so host clears todo state and resets batch dedup
     assert.equal(todoTx.transform({ phase: "complete", item: { type: "todo", items: [] } }), undefined);
+    const afterEmpty = todoTx.transform({
+      phase: "complete",
+      item: { type: "todo", items: batchSnapshot.map((entry) => ({ ...entry })) },
+    });
+    assert.equal(afterEmpty?.items.length, 1, "todo snapshot after empty reset must render");
 
     // Per-(agentId, timestamp, steps) render-slot deduplication collapses split entries
     // from Paseo's appendTodoList without affecting other agents or turns

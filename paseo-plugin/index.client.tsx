@@ -81,6 +81,7 @@ import { contributeTeamPill } from "./client/team-pill";
 import { TodoTimelineRow } from "./client/todo-timeline";
 import {
   TODO_TIMELINE_KIND,
+  createTodoBatchDeduplicator,
   normalizeTodoItems,
   todoTimelineCardSchema,
 } from "./client/todo-timeline-data";
@@ -302,19 +303,24 @@ function buildContributions(client: PluginClientContext): () => void {
     refreshCapabilities(0);
   };
 
+  const todoBatchDedup = createTodoBatchDeduplicator();
+
   client.addTimelineTransformer({
     id: "dsh-inline-thinking",
     query: { itemType: "reasoning" },
-    transform: ({ item, phase }) => ({
-      items: [
-        {
-          type: "plugin",
-          kind: "dsh-thinking",
-          version: 1,
-          data: { text: item.text, phase },
-        },
-      ],
-    }),
+    transform: ({ item, phase }) => {
+      todoBatchDedup.reset();
+      return {
+        items: [
+          {
+            type: "plugin",
+            kind: "dsh-thinking",
+            version: 1,
+            data: { text: item.text, phase },
+          },
+        ],
+      };
+    },
   });
 
   client.addTimelineRenderer({
@@ -330,6 +336,7 @@ function buildContributions(client: PluginClientContext): () => void {
     id: "dsh-assistant-activity",
     query: { itemType: "assistant_message" },
     transform: (ctx) => {
+      todoBatchDedup.reset();
       if (ctx.phase === "streaming") {
         const rawCtxAgent = (ctx as { agentId?: unknown }).agentId;
         const rawItemAgent = (ctx.item as { agentId?: unknown }).agentId;
@@ -443,16 +450,23 @@ function buildContributions(client: PluginClientContext): () => void {
   // Render Paseo's native `todo` items (from Antigravity `update_steps`, DSH
   // `todo_write`, Claude/Codex todos, etc.) with our compact frameless checklist row,
   // while leaving Paseo's native composer task pill untouched.
-  // Keep the transformer pure & stateless so Paseo's `projectionCache` never caches
-  // an empty array across split panes or concurrent views; same-(agent, timestamp, steps)
-  // split rows from Paseo's `appendTodoList` collapse safely inside `TodoTimelineRow`.
+  // - Empty todo arrays reset the batch dedup key and return `undefined` so the host
+  //   clears active todo state.
+  // - Multi-step updates split by Paseo's `appendTodoList` into N adjacent identical
+  //   snapshots are collapsed in-pass via `{ items: [] }` so Paseo never mounts an
+  //   empty outer plugin row wrapper (which would add a dead 16px SPACING[4] gap).
+  //   `TodoTimelineRow` keeps its render-slot dedup as a second safety net.
   client.addTimelineTransformer({
     id: "dsh-inline-todo",
     query: { itemType: "todo" },
     transform: ({ item }) => {
       const normalized = normalizeTodoItems(item.items);
       if (normalized.length === 0) {
+        todoBatchDedup.reset();
         return undefined;
+      }
+      if (todoBatchDedup.isDuplicateInBatch(normalized)) {
+        return { items: [] };
       }
       return {
         items: [
@@ -478,6 +492,7 @@ function buildContributions(client: PluginClientContext): () => void {
     id: "dsh-inline-tool",
     query: { itemType: "tool_call" },
     transform: ({ item, phase }) => {
+      todoBatchDedup.reset();
       // Deterministic `tool_call` precedence: Antigravity swarm and compact
       // tool cards run FIRST; ordinary subagents, tasks, and all other tool
       // calls fall through to DSH's `dsh-tool` mapper below.
@@ -1005,6 +1020,7 @@ function buildContributions(client: PluginClientContext): () => void {
   // cleanup is the one that actually does work today; running them in order
   // keeps the renderer teardown ahead of it if that ever starts to matter.
   return () => {
+    todoBatchDedup.reset();
     for (const cleanup of cleanups) cleanup();
   };
 }
