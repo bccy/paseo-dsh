@@ -1268,3 +1268,115 @@ test("collapsed thinking line immediately shows static live-tail Chinese instead
     h.cleanup();
   }
 });
+
+test("InlineThinking keeps historical collapsed thoughts strictly zero-upstream across miss/hover/pressIn and retains retry + mode controls after switching to original on failure", async () => {
+  // Part A: real thinking-translate integration inside InlineThinking.
+  const h = createNativeThinkingHarness(undefined, { nativeTiming: true });
+  const translateMod = require("../client/thinking-translate.ts");
+  const lookupCalls = [];
+  const upstreamCalls = [];
+  const unregisterLookup = translateMod.registerThinkingCacheLookup(async (texts) => {
+    lookupCalls.push([...texts]);
+    return texts.map(() => ({ hit: false }));
+  });
+  const unregisterTrans = translateMod.registerThinkingTranslator(async (text) => {
+    upstreamCalls.push(text);
+    return `译:${text.slice(0, 12)}`;
+  });
+  try {
+    const historicalText =
+      "Historical reasoning paragraph that was never cached before reopening the session.\nSecond line of historical reasoning.";
+    h.render(makeProps({ text: historicalText, phase: "complete" }));
+    h.layoutChrome({ rowWidth: 320, labelWidth: 28 });
+    await h.flushMicrotasks();
+    await h.advanceTime(30);
+    await h.flushMicrotasks();
+
+    // Hover and press-in on collapsed historical row must NOT trigger upstream translation.
+    const headPressable = h.findHost("Pressable")[0];
+    assert.ok(headPressable, "expected collapsed row head Pressable");
+    headPressable.props.onHoverIn?.();
+    headPressable.props.onPressIn?.();
+    await h.flushMicrotasks();
+    await h.advanceTime(30);
+    await h.flushMicrotasks();
+    assert.ok(lookupCalls.length >= 1, "collapsed historical row must query daemon cache");
+    assert.equal(
+      upstreamCalls.length,
+      0,
+      "collapsed historical row must trigger ZERO upstream translations on mount, cache miss, hover, or pressIn",
+    );
+
+    // Clicking the row to expand flips cacheOnly -> false and immediately starts upstream translation.
+    headPressable.props.onPress?.();
+    await h.flushMicrotasks();
+    await h.advanceTime(30);
+    await h.flushMicrotasks();
+    assert.equal(upstreamCalls.length, 1, "expanding the row must trigger upstream translation");
+  } finally {
+    unregisterLookup();
+    unregisterTrans();
+    h.cleanup();
+  }
+
+  // Part B: switching to "原文" before a failure must NOT hide the retry button or mode selector.
+  let retryCount = 0;
+  let mockState = {
+    translated: "第一段译文",
+    marqueeTranslated: "第一段译文",
+    latestTranslatedLine: "第一段译文",
+    pending: false,
+    failedCount: 0,
+    retryFailed: () => {
+      retryCount += 1;
+    },
+    cacheLookupSettled: true,
+  };
+  const hUi = createNativeThinkingHarness(() => mockState, { nativeTiming: true });
+  try {
+    const collectText = (node, out = []) => {
+      if (typeof node === "string") out.push(node);
+      else if (Array.isArray(node)) for (const c of node) collectText(c, out);
+      else if (node && typeof node === "object") {
+        if ("tree" in node) collectText(node.tree, out);
+        if (node.props && "children" in node.props) collectText(node.props.children, out);
+      }
+      return out;
+    };
+    const findButtonByLabel = (label) =>
+      hUi.findHost("Pressable").find((p) => collectText(p).join("").trim() === label);
+
+    hUi.render(makeProps({ text: "First sentence.\nSecond sentence.", phase: "complete" }));
+    hUi.layoutChrome({ rowWidth: 320, labelWidth: 28 });
+    await hUi.flushMicrotasks();
+
+    // Expand the row -> simple "查看原文" toggle appears.
+    hUi.findHost("Pressable")[0].props.onPress();
+    await hUi.flushMicrotasks();
+    const originalBtn = findButtonByLabel("查看原文");
+    assert.ok(originalBtn, "expected 查看原文 toggle button when expanded");
+
+    // Switch to original view, then simulate translation failing completely (`translated: ""`, `failedCount: 1`).
+    originalBtn.props.onPress({ stopPropagation() {} });
+    await hUi.flushMicrotasks();
+    mockState = {
+      ...mockState,
+      translated: "",
+      marqueeTranslated: "",
+      latestTranslatedLine: "",
+      pending: false,
+      failedCount: 1,
+    };
+    hUi.render(makeProps({ text: "First sentence.\nSecond sentence.", phase: "complete" }));
+    await hUi.flushMicrotasks();
+
+    const retryBtn = findButtonByLabel("重试");
+    assert.ok(retryBtn, "retry button must remain visible even when viewing original and translation failed");
+    assert.ok(findButtonByLabel("查看译文"), "查看译文 toggle must remain visible after failure in original view");
+    retryBtn.props.onPress({ stopPropagation() {} });
+    await hUi.flushMicrotasks();
+    assert.equal(retryCount, 1, "clicking 重试 must invoke retryFailed()");
+  } finally {
+    hUi.cleanup();
+  }
+});

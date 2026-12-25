@@ -61,10 +61,14 @@ import { registerAntigravityToolSummariesReader } from "./client/antigravity/too
 import { registerClaudeToolSummariesReader } from "./client/claude-tool-summaries";
 import { registerCommandSummaryTranslator } from "./client/command-summary-translate";
 import { registerMcpLabelTranslator } from "./client/mcp-label-translate";
-import { registerThinkingTranslator } from "./client/thinking-translate";
+import {
+  registerThinkingCacheLookup,
+  registerThinkingTranslator,
+} from "./client/thinking-translate";
 import { backgroundTasksRpc, toolSummariesRpc } from "./shared/antigravity/contracts";
 import { claudeToolSummariesRpc } from "./shared/claude-tool-summaries";
 import {
+  lookupThinkingCacheRpc,
   translateCommandSummaryRpc,
   translateThinkingRpc,
   translateToolLabelRpc,
@@ -881,10 +885,22 @@ function buildContributions(client: PluginClientContext): () => void {
     }
     command.openSettings(DISPLAY_SETTINGS_ID);
   };
-  const unregisterThinkingTranslator = registerThinkingTranslator(async (text, target) => {
-    const res = await client.rpc(translateThinkingRpc, { text, target });
+  const unregisterThinkingTranslator = registerThinkingTranslator(async (text, target, options) => {
+    const input = options?.contextHint
+      ? { text, target, contextHint: options.contextHint }
+      : { text, target };
+    const res = await client.rpc(translateThinkingRpc, input);
     return res.translated;
   });
+  const unregisterThinkingCacheLookup = registerThinkingCacheLookup(
+    async (texts, target, contextHints) => {
+      const input = contextHints
+        ? { texts, target, contextHints }
+        : { texts, target };
+      const res = await client.rpc(lookupThinkingCacheRpc, input);
+      return res.results;
+    },
+  );
   const unregisterMcpLabelTranslator = registerMcpLabelTranslator(async (request) => {
     const res = await client.rpc(translateToolLabelRpc, request);
     return res.translated;
@@ -905,6 +921,7 @@ function buildContributions(client: PluginClientContext): () => void {
     disposeGenUi,
     () => liveAssistantStreams.clear(),
     unregisterThinkingTranslator,
+    unregisterThinkingCacheLookup,
     unregisterMcpLabelTranslator,
     unregisterCommandSummaryTranslator,
     unregisterClaudeToolSummaries,

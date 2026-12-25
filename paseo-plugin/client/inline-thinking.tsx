@@ -53,7 +53,6 @@ import { RowStatusIcon, resolveThinkingIconStatus } from "./row-status-icon";
 import { TextShimmer } from "./text-shimmer";
 import { currentLocale } from "./locale";
 import {
-  EAGER_FULL_TRANSLATE_MAX_CHARS,
   prefetchThinkingTranslation,
   useStreamingTranslatedThinking,
   useTranslatedThinking,
@@ -2891,33 +2890,42 @@ export function InlineThinking({
   }
   const translateRowEpoch = translateRowEpochRef.current;
   const translateRowKey = durationKey !== undefined ? `${translateRowEpoch}` : undefined;
-  // Translate short/medium settled thoughts (<=1500 chars) in full while collapsed
-  // so clicking to expand renders Chinese in 0ms instead of showing a loading placeholder.
-  const eagerFullEligible =
-    phase === "complete" && text.length <= EAGER_FULL_TRANSLATE_MAX_CHARS;
-  const streamingTranslateEnabled =
+  // Live/just-streamed and expanded thoughts translate upstream immediately.
+  // Historical collapsed thoughts are strictly cache-only (zero upstream model
+  // requests across full text, preview, hover, and press-in); upstream
+  // translation starts only when the user actually expands the row.
+  const allowUpstreamFull =
     isZhLocale &&
-    (phase === "streaming" ||
-      open ||
-      wasStreamingTranslateRef.current ||
-      eagerFullEligible);
+    (phase === "streaming" || open || wasStreamingTranslateRef.current);
+  const cacheOnlyFull = isZhLocale && !allowUpstreamFull && phase === "complete";
   const {
     translated: liveTranslatedFull,
     marqueeTranslated,
     latestTranslatedLine,
     pending: translationPending,
+    failedCount = 0,
+    retryFailed,
+    cacheLookupSettled = true,
   } = useStreamingTranslatedThinking(
     text,
     phase,
-    streamingTranslateEnabled,
+    allowUpstreamFull || cacheOnlyFull,
     translateRowKey,
     translationAppActive,
+    { cacheOnly: cacheOnlyFull },
   );
   const previewReady =
     isZhLocale &&
-    !streamingTranslateEnabled &&
+    !allowUpstreamFull &&
+    liveTranslatedFull === "" &&
+    (!cacheOnlyFull || cacheLookupSettled) &&
     isPreviewReadyForTranslation(text, settledPreview, phase);
-  const fallbackTranslatedPreview = useTranslatedThinking(settledPreview, previewReady, translationAppActive);
+  const fallbackTranslatedPreview = useTranslatedThinking(
+    settledPreview,
+    previewReady,
+    translationAppActive,
+    { cacheOnly: cacheOnlyFull },
+  );
   const translatedPreview = useMemo(
     () =>
       liveTranslatedFull !== ""
@@ -3228,10 +3236,30 @@ export function InlineThinking({
         lineHeight: layout.compact ? 19 : 21,
         opacity: 0.8,
       },
+      modeBar: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+        flexShrink: 0,
+      },
+      modeButton: {
+        flexShrink: 0,
+        paddingHorizontal: 4,
+        paddingVertical: 1,
+        borderRadius: 4,
+      },
+      retryText: {
+        color: theme.colors.foreground,
+        fontSize: ROW_FONT_SIZE - 1,
+        lineHeight: rowLineHeight,
+        fontWeight: "600" as const,
+        opacity: 0.9,
+      },
     };
   }, [
     mutedColor,
     railBorderColor,
+    theme.colors.foreground,
     layout.compact,
     growing,
     marqueeDraining,
@@ -3346,12 +3374,12 @@ export function InlineThinking({
           }
           onPress={() => setManual((value) => !(value ?? false))}
           onPressIn={() => {
-            if (isZhLocale && !open && effectiveFullTranslation === "") {
+            if (isZhLocale && !open && !cacheOnlyFull && effectiveFullTranslation === "") {
               prefetchThinkingTranslation(text);
             }
           }}
           onHoverIn={() => {
-            if (isZhLocale && !open && effectiveFullTranslation === "") {
+            if (isZhLocale && !open && !cacheOnlyFull && effectiveFullTranslation === "") {
               prefetchThinkingTranslation(text);
             }
           }}
@@ -3375,19 +3403,43 @@ export function InlineThinking({
             />
           </RowStatusIcon>
           {shimmerMainNode}
-          {open && (effectiveFullTranslation !== "" || translationPending) ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={(event: { stopPropagation?: () => void }) => {
-                event?.stopPropagation?.();
-                setShowOriginal((prev) => !prev);
-              }}
-              style={{ flexShrink: 0, paddingHorizontal: 4, paddingVertical: 1, borderRadius: 4 }}
-            >
-              <Text style={styles.duration} numberOfLines={1}>
-                {showOriginal ? "查看译文" : "查看原文"}
-              </Text>
-            </Pressable>
+          {open &&
+          isZhLocale &&
+          (effectiveFullTranslation !== "" ||
+            translationPending ||
+            failedCount > 0 ||
+            showOriginal) ? (
+            <View style={styles.modeBar}>
+              {failedCount > 0 && typeof retryFailed === "function" ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={(event: { stopPropagation?: () => void }) => {
+                    event?.stopPropagation?.();
+                    if (showOriginal) {
+                      setShowOriginal(false);
+                    }
+                    retryFailed();
+                  }}
+                  style={styles.modeButton}
+                >
+                  <Text style={styles.retryText} numberOfLines={1}>
+                    {failedCount > 1 ? `重试(${failedCount})` : "重试"}
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                onPress={(event: { stopPropagation?: () => void }) => {
+                  event?.stopPropagation?.();
+                  setShowOriginal((prev) => !prev);
+                }}
+                style={styles.modeButton}
+              >
+                <Text style={styles.duration} numberOfLines={1}>
+                  {showOriginal ? "查看译文" : "查看原文"}
+                </Text>
+              </Pressable>
+            </View>
           ) : null}
           <ThinkingDuration
             growing={growing}

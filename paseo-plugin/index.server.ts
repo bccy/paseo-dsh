@@ -12,7 +12,12 @@ import { isTerminalTeamErrorCode, teamSnapshot, type TeamAnswer } from "./shared
 import { subagentLiveSnapshot } from "./shared/subagent-live";
 import { rewindNoticeArm } from "./shared/rewind-notice";
 import { languageSettings, timelineStyleSettings } from "./shared/settings";
-import { translateCommandSummaryRpc, translateThinkingRpc, translateToolLabelRpc } from "./shared/translate";
+import {
+  lookupThinkingCacheRpc,
+  translateCommandSummaryRpc,
+  translateThinkingRpc,
+  translateToolLabelRpc,
+} from "./shared/translate";
 import { registerAntigravityServer } from "./server/antigravity";
 import { ClaudeToolSummariesReader } from "./server/claude-tool-summaries";
 import { dshHome, ensurePaseoProfile } from "./server/bootstrap";
@@ -430,9 +435,13 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const thinkingTranslator = new ThinkingTranslator();
-  server.handle(translateThinkingRpc, async ({ text, target }, context) => {
+  server.handle(translateThinkingRpc, async ({ text, target, contextHint }, context) => {
     capture(context);
-    return thinkingTranslator.translate(text, target);
+    return thinkingTranslator.translate(text, target, { contextHint });
+  });
+  server.handle(lookupThinkingCacheRpc, async ({ texts, target, contextHints }, context) => {
+    capture(context);
+    return { results: await thinkingTranslator.lookupCache(texts, target, contextHints) };
   });
   server.handle(translateToolLabelRpc, async ({ cacheKey, server: mcpServer, tool, target }, context) => {
     capture(context);

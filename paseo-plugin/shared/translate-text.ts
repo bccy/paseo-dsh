@@ -9,21 +9,119 @@
 
 /** Maximum source text length accepted by `thinking.translate` RPC (keeps client & server aligned). */
 export const MAX_TRANSLATE_TEXT_LENGTH = 20_000;
+/** Maximum length of optional preceding-context hint passed for terminology consistency. */
+export const MAX_TRANSLATE_CONTEXT_HINT_LENGTH = 240;
+/** Maximum number of entries queried in a single `thinking.lookup_cache` batch RPC. */
+export const MAX_CACHE_LOOKUP_BATCH = 64;
+
+const BARE_CODE_STATEMENT_PATTERNS: readonly RegExp[] = [
+  // Variable declarations must end with code punctuation, contain code syntax
+  // tokens, or assign a well-formed quoted/primitive literal — avoiding false
+  // positives on English prose such as `const result = the user's cached value`.
+  /^(?:export\s+)?(?:const|let|var|val)\s+[\w$]+(?:\s*:[^=]+)?\s*=\s*(?:.*(?:[;{}()[\]`=>]|::|\.\w+\s*\()|(?:[^'\n]*[\s=(:,[])?'[^'\n]*'\s*;?$|"[^"\n]*"\s*;?$|\d[\d._]*\s*$|(?:true|false|null|undefined)\s*$)/,
+  /^(?:export\s+)?(?:async\s+)?(?:function|def|fn|class|interface|type)\s+[\w$]+(?:\s*[<(={\[:]|\s+extends\b|\s+implements\b)/,
+  /^(?:return|throw)\b.*;$/,
+  // Control-flow headers must either open a block `{` or contain code operators/calls inside `(...)`.
+  /^(?:if|for|while|switch|catch)\s*\([^)]*\)\s*\{\s*$/,
+  /^(?:if|for|while|switch|catch)\s*\([^)]*(?:===|!==|==|!=|<=|>=|&&|\|\||=>|;|\.\w+\s*\()[^)]*\)\s*$/,
+  /^(?:[\w$]+\.)+[\w$]+\([^)]*\)\s*;?$/,
+  /^(?:import\s+[\w.{},*\s]+\s+from\s+['"][^'"]+['"]\s*;?|import\s+[\w.]+|from\s+[\w.]+\s+import\s+[\w*, ]+)$/,
+  /^import\s+['"][^'"]+['"]\s*;?$/,
+];
+
+const BARE_CODE_SCAFFOLD_RE = /^(?:[{}[\](),;]+|\/\/.*|#.*)$/;
+
+/**
+ * Detects unfenced bare code blocks (statements, imports, braces, comments) so
+ * raw code snippets are never sent to translation models. Strictly Hermes-safe
+ * (zero regex lookbehind).
+ */
+export function isBareCodeText(text: string): boolean {
+  if (/[\u4e00-\u9fff]/.test(text)) return false;
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  const isStatement = (line: string) =>
+    BARE_CODE_STATEMENT_PATTERNS.some((pattern) => pattern.test(line));
+  return (
+    lines.some(isStatement) &&
+    lines.every((line) => isStatement(line) || BARE_CODE_SCAFFOLD_RE.test(line))
+  );
+}
+
+/**
+ * Normalizes an optional terminology context hint: strips fenced code blocks,
+ * collapses whitespace, and keeps the trailing `maxLength` characters closest
+ * to the segment being translated.
+ */
+export function normalizeContextHint(
+  hint: string | null | undefined,
+  maxLength = MAX_TRANSLATE_CONTEXT_HINT_LENGTH,
+): string | undefined {
+  if (typeof hint !== "string") return undefined;
+  const cleaned = hint
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/```[\s\S]*$/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  if (cleaned.length <= maxLength) return cleaned;
+  return cleaned.slice(cleaned.length - maxLength).trimStart() || undefined;
+}
+
+/**
+ * Extracts a compact trailing context hint from the nearest preceding closed,
+ * non-code segments to keep terminology and pronoun references consistent
+ * across segmented translations.
+ */
+export function buildTranslationContextHint(
+  segments: readonly { readonly text: string; readonly closed?: boolean; readonly isCode?: boolean }[],
+  targetIndex: number,
+  maxLength = MAX_TRANSLATE_CONTEXT_HINT_LENGTH,
+): string | undefined {
+  if (targetIndex <= 0) return undefined;
+  const parts: string[] = [];
+  let collected = 0;
+  for (let i = targetIndex - 1; i >= 0 && collected < maxLength; i -= 1) {
+    const seg = segments[i];
+    if (!seg || seg.isCode || seg.closed === false) continue;
+    const trimmed = seg.text.trim();
+    if (!trimmed) continue;
+    parts.unshift(trimmed);
+    collected += trimmed.length + 1;
+    if (parts.length >= 2) break;
+  }
+  if (parts.length === 0) return undefined;
+  return normalizeContextHint(parts.join(" "), maxLength);
+}
 
 /**
  * Returns true when `text` is predominantly non-Chinese prose that benefits
  * from Chinese translation. Already-Chinese thoughts (even with English code
- * identifiers, file paths, or URLs) return false so zero requests are wasted.
+ * identifiers, file paths, or URLs) and bare code snippets return false so
+ * zero requests are wasted.
  */
 export function needsChineseTranslation(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length < 8) return false;
+  if (isBareCodeText(trimmed)) return false;
   const prose = trimmed
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/```[\s\S]*$/g, " ")
     .replace(/`[^`\n]+`/g, " ")
-    .replace(/https?:\/\/\S+/g, " ")
-    .replace(/(?:\/[\w.-]+){2,}/g, " ");
+    .replace(/\b(?:https?:\/\/|www\.)\S+/gi, " ")
+    .replace(/(?:\/[\w.-]+){2,}/g, " ")
+    .replace(/\b[A-Za-z]:\\[\w.\\-]+/g, " ")
+    .replace(
+      /\b[\w-]+\.(?:tsx?|jsx?|mjs|cjs|json|yaml|yml|py|rs|rb|go|java|cs|cpp|css|scss|html|md|txt|toml|sh|sql|lock|svg|png|jpg|pdf)\b/gi,
+      " ",
+    )
+    .replace(
+      /\b(?:[A-Za-z\d]+(?:_[A-Za-z\d]+)+|[a-z][a-z\d]*[A-Z][A-Za-z\d]*|[A-Z][a-z\d]+[A-Z][A-Za-z\d]*)\b/g,
+      " ",
+    );
   const cjkCount = (prose.match(/[\u4e00-\u9fff]/g) ?? []).length;
   const latinCount = (prose.match(/[A-Za-z]/g) ?? []).length;
   if (latinCount < 8) return false;

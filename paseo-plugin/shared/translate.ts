@@ -9,8 +9,19 @@
  */
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import {
+  MAX_CACHE_LOOKUP_BATCH,
+  MAX_TRANSLATE_CONTEXT_HINT_LENGTH,
+  MAX_TRANSLATE_TEXT_LENGTH,
+} from "./translate-text";
 export {
+  MAX_CACHE_LOOKUP_BATCH,
+  MAX_TRANSLATE_CONTEXT_HINT_LENGTH,
+  MAX_TRANSLATE_TEXT_LENGTH,
+  buildTranslationContextHint,
+  isBareCodeText,
   needsChineseTranslation,
+  normalizeContextHint,
   splitTranslationChunks,
   type TranslationChunkPlan,
 } from "./translate-text";
@@ -19,14 +30,51 @@ export const translateThinkingRpc = defineRpc({
   name: "thinking.translate",
   input: z
     .object({
-      text: z.string().min(1).max(20_000),
+      text: z.string().min(1).max(MAX_TRANSLATE_TEXT_LENGTH),
       target: z.enum(["zh-CN"]).default("zh-CN"),
+      contextHint: z.string().max(MAX_TRANSLATE_CONTEXT_HINT_LENGTH).optional(),
     })
     .strict(),
   output: z.object({
     translated: z.string(),
     cached: z.boolean(),
     provider: z.string(),
+  }),
+});
+
+export const thinkingCacheLookupItemSchema = z.discriminatedUnion("hit", [
+  z.object({
+    hit: z.literal(true),
+    translated: z.string().max(MAX_TRANSLATE_TEXT_LENGTH * 2),
+    skipped: z.boolean(),
+  }),
+  z.object({
+    hit: z.literal(false),
+  }),
+]);
+export type ThinkingCacheLookupItem = z.infer<typeof thinkingCacheLookupItemSchema>;
+
+export const lookupThinkingCacheRpc = defineRpc({
+  name: "thinking.lookup_cache",
+  input: z
+    .object({
+      texts: z
+        .array(z.string().min(1).max(MAX_TRANSLATE_TEXT_LENGTH))
+        .min(1)
+        .max(MAX_CACHE_LOOKUP_BATCH),
+      target: z.enum(["zh-CN"]).default("zh-CN"),
+      contextHints: z
+        .array(z.string().max(MAX_TRANSLATE_CONTEXT_HINT_LENGTH).nullable())
+        .max(MAX_CACHE_LOOKUP_BATCH)
+        .optional(),
+    })
+    .strict()
+    .refine(
+      (data) => data.contextHints === undefined || data.contextHints.length === data.texts.length,
+      { message: "contextHints length must match texts length" },
+    ),
+  output: z.object({
+    results: z.array(thinkingCacheLookupItemSchema).max(MAX_CACHE_LOOKUP_BATCH),
   }),
 });
 
