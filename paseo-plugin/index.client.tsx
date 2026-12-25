@@ -27,6 +27,7 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useSyncExternalStore } from "react";
 import { z } from "zod";
 import { contributeAntigravityClient } from "./client/antigravity";
+import { contributeCustomThemes } from "./client/custom-themes";
 import { ConsoleDiagnosticsSection } from "./client/console-diagnostics";
 import {
   CONSOLE_SCREEN_ID,
@@ -937,6 +938,7 @@ function buildContributions(client: PluginClientContext): () => void {
     contributeGoalPill(client, workspaceStatus.observer("goal")),
     contributeTeamPill(client, workspaceStatus.observer("team")),
     contributeWorkspaceBadges(client, workspaceStatus),
+    contributeCustomThemes(client),
     guardCleanup("timeline settings", () =>
       contributeTimelineSettings(client, ConsoleSettingsEntry)),
     guardCleanup("display settings command", () =>
