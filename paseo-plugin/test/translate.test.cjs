@@ -2282,3 +2282,110 @@ test("client & server prevent late lookup overwrite, NUL cache-key collision, an
   assert.equal(serverCalls, 2, "NUL-containing source and (source, contextHint) pair must not collide in server cache");
   assert.notEqual(rBase.translated, rCtx.translated);
 });
+
+test("ThinkingTranslator reassembles full-thought lookupCache & translate hits from persisted streaming sentences and progressive chunks", async (t) => {
+  const dir = makeTempDir(t, "paseo-reassemble-cache-");
+  const patchFile = path.join(dir, "profiles", "paseo", "cordis.patch.yml");
+  fs.mkdirSync(path.dirname(patchFile), { recursive: true });
+  fs.writeFileSync(
+    patchFile,
+    [
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      local:",
+      "        api: openai-completions",
+      "        apiKey: dummy-key",
+      "        baseURL: https://example.test/v1",
+      "        models:",
+      "          - id: fast-model",
+    ].join("\n"),
+  );
+  const cacheFile = path.join(dir, "thinking.json");
+  let fetchCalls = 0;
+  const mockFetch = async (_url, init) => {
+    fetchCalls += 1;
+    const body = JSON.parse(init.body);
+    const raw = body.messages[1].content;
+    const match = /<source>([\s\S]*)<\/source>/i.exec(raw);
+    const src = (match ? match[1] : raw).trim();
+    return Response.json({
+      choices: [{ finish_reason: "stop", message: { content: `译[${src.slice(0, 12)}]` } }],
+    });
+  };
+
+  const t1 = new ThinkingTranslator({
+    cacheFile,
+    dshHomeDir: dir,
+    profile: "paseo",
+    allowPublicFallback: false,
+    fetchImpl: mockFetch,
+  });
+  t.after(() => t1.dispose());
+
+  // 1. Simulate streaming translation storing individual sentences (with leading spaces, code fence, and contextHints) — never storing the whole text.
+  const fullStreamingThought = [
+    "  First sentence inspects the daemon cache.",
+    "```ts",
+    "const x = 1;",
+    "```",
+    "Second sentence verifies reopen hydration. Third sentence finishes cleanly.",
+  ].join("\n");
+  const segs = splitStreamingThinkingSegments(fullStreamingThought, "complete");
+  const { buildTranslationContextHint } = require("../shared/translate-text.ts");
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i];
+    if (seg.isCode || !needsChineseTranslation(seg.text)) continue;
+    const hint = buildTranslationContextHint(segs, i);
+    await t1.translate(seg.text, "zh-CN", { contextHint: hint });
+  }
+  assert.equal(fetchCalls, 3);
+
+  // 2. Also simulate progressive chunk translation (>1200 chars) storing 750-char chunks only.
+  const longP1 = "Long paragraph one checking progressive chunk cache reassembly. ".repeat(12).trim();
+  const longP2 = "Long paragraph two confirming second chunk reassembly works. ".repeat(12).trim();
+  const longThought = `${longP1}\n\n${longP2}`;
+  assert.ok(longThought.length > 1200);
+  const { pieces } = splitTranslationChunks(longThought, 750);
+  assert.ok(pieces.length >= 2);
+  for (const piece of pieces) {
+    await t1.translate(piece, "zh-CN");
+  }
+  await t1.flushCache();
+  await t1.dispose();
+
+  // 3. Reopen fresh translator (simulating iOS app cold restart with empty client memory) and query whole texts via lookupCache.
+  const callsBeforeReopen = fetchCalls;
+  const t2 = new ThinkingTranslator({
+    cacheFile,
+    dshHomeDir: dir,
+    profile: "paseo",
+    allowPublicFallback: false,
+    fetchImpl: mockFetch,
+  });
+  t.after(() => t2.dispose());
+
+  const partialThought = "  First sentence inspects the daemon cache.\nMissing uncached fourth sentence.";
+  const batch = await t2.lookupCache([fullStreamingThought, longThought, partialThought], "zh-CN");
+  assert.equal(fetchCalls, callsBeforeReopen, "cold reopen lookupCache must issue ZERO upstream requests");
+
+  assert.equal(batch[0].hit, true, "streaming thought must reassemble from cached sentences on reopen");
+  assert.equal(batch[0].skipped, false);
+  assert.equal(
+    batch[0].translated,
+    "  译[First senten]\n```ts\nconst x = 1;\n```\n译[Second sente] 译[Third senten]",
+  );
+
+  assert.equal(batch[1].hit, true, "long progressive thought must reassemble from cached 750-char chunks on reopen");
+  assert.equal(batch[1].skipped, false);
+  assert.ok(batch[1].translated.includes("译[Long paragra]"));
+
+  assert.deepEqual(batch[2], { hit: false }, "partially cached thought must not return incomplete full-text hit");
+
+  // 4. Whole-text translate() also reuses assembled segments with zero upstream calls.
+  const direct = await t2.translate(fullStreamingThought, "zh-CN");
+  assert.equal(direct.cached, true);
+  assert.equal(direct.provider, "cache");
+  assert.equal(direct.translated, batch[0].translated);
+  assert.equal(fetchCalls, callsBeforeReopen);
+});

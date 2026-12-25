@@ -13,6 +13,9 @@ export const MAX_TRANSLATE_TEXT_LENGTH = 20_000;
 export const MAX_TRANSLATE_CONTEXT_HINT_LENGTH = 240;
 /** Maximum number of entries queried in a single `thinking.lookup_cache` batch RPC. */
 export const MAX_CACHE_LOOKUP_BATCH = 64;
+/** Long historical thoughts above this length split into parallel paragraph chunks for progressive display. */
+export const PROGRESSIVE_COMPLETE_THRESHOLD_CHARS = 1_200;
+export const PROGRESSIVE_COMPLETE_CHUNK_CHARS = 750;
 
 const BARE_CODE_STATEMENT_PATTERNS: readonly RegExp[] = [
   // Variable declarations must end with code punctuation, contain code syntax

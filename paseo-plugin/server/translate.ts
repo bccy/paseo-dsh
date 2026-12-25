@@ -24,10 +24,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { paseoHome } from "./antigravity/paths";
 import { dshHome, profileName } from "./bootstrap";
 import {
+  PROGRESSIVE_COMPLETE_CHUNK_CHARS,
+  PROGRESSIVE_COMPLETE_THRESHOLD_CHARS,
   buildTranslationContextHint,
   needsChineseTranslation,
   normalizeContextHint,
+  splitStreamingThinkingSegments,
   splitTranslationChunks,
+  type StreamingThinkingSegment,
 } from "../shared/translate-text";
 import type { ThinkingCacheLookupItem } from "../shared/translate";
 
@@ -929,6 +933,83 @@ export class ThinkingTranslator {
     return null;
   }
 
+  private assembleCachedSegments(
+    target: "zh-CN",
+    segments: readonly StreamingThinkingSegment[],
+    leadingContextHint?: string,
+  ): string | null {
+    if (segments.length === 0) return null;
+    let assembled = "";
+    let translatedCount = 0;
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i]!;
+      if (!seg.text) {
+        assembled += seg.sep;
+        continue;
+      }
+      if (seg.isCode || !needsChineseTranslation(seg.text)) {
+        assembled += seg.text + seg.sep;
+        continue;
+      }
+      const segHint =
+        i === 0 ? leadingContextHint : buildTranslationContextHint(segments, i);
+      const trimmed = seg.text.trim();
+      const hit =
+        this.lookupCachedEntry(target, seg.text, segHint) ??
+        (trimmed !== seg.text ? this.lookupCachedEntry(target, trimmed, segHint) : null);
+      if (hit === null) return null;
+      const leadingSpace = seg.text.slice(0, seg.text.length - seg.text.trimStart().length);
+      assembled += leadingSpace + hit.translated + seg.sep;
+      translatedCount += 1;
+    }
+    return translatedCount > 0 ? assembled : null;
+  }
+
+  /**
+   * Reconstructs a full-thought translation from cached streaming sentences or
+   * progressive history chunks in memory (zero upstream requests). This ensures
+   * thoughts translated sentence-by-sentence during streaming hit the persisted
+   * daemon cache cleanly when reopened collapsed after an app restart (e.g. iOS).
+   */
+  private tryAssembleFromCachedSegments(
+    target: "zh-CN",
+    text: string,
+    leadingContextHint?: string,
+  ): string | null {
+    const streamingSegments = splitStreamingThinkingSegments(text, "complete");
+    if (
+      streamingSegments.length > 1 ||
+      (streamingSegments.length === 1 && streamingSegments[0]!.text !== text)
+    ) {
+      const fromStreaming = this.assembleCachedSegments(
+        target,
+        streamingSegments,
+        leadingContextHint,
+      );
+      if (fromStreaming !== null) return fromStreaming;
+    }
+
+    if (text.length > PROGRESSIVE_COMPLETE_THRESHOLD_CHARS) {
+      const { pieces, seps } = splitTranslationChunks(text, PROGRESSIVE_COMPLETE_CHUNK_CHARS);
+      if (pieces.length > 1) {
+        const chunkSegments: StreamingThinkingSegment[] = pieces.map((piece, idx) => ({
+          text: piece,
+          sep: seps[idx] ?? "",
+          closed: true,
+          isCode: false,
+        }));
+        const fromChunks = this.assembleCachedSegments(
+          target,
+          chunkSegments,
+          leadingContextHint,
+        );
+        if (fromChunks !== null) return fromChunks;
+      }
+    }
+
+    return null;
+  }
+
   /**
    * Zero-upstream batch lookup against the daemon's in-memory + persisted disk
    * cache. Used by clients (especially iOS without `localStorage`) to hydrate
@@ -949,6 +1030,10 @@ export class ThinkingTranslator {
       if (hit !== null) {
         return { hit: true, translated: hit.translated, skipped: false };
       }
+      const assembled = this.tryAssembleFromCachedSegments(target, text, hint);
+      if (assembled !== null) {
+        return { hit: true, translated: assembled, skipped: false };
+      }
       return { hit: false };
     });
   }
@@ -966,6 +1051,10 @@ export class ThinkingTranslator {
     const cachedHit = this.lookupCachedEntry(target, text, contextHint);
     if (cachedHit !== null) {
       return { translated: cachedHit.translated, cached: true, provider: "cache" };
+    }
+    const assembledHit = this.tryAssembleFromCachedSegments(target, text, contextHint);
+    if (assembledHit !== null) {
+      return { translated: assembledHit, cached: true, provider: "cache" };
     }
 
     const entryHash = hashText(target, text, contextHint);

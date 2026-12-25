@@ -12,6 +12,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   MAX_CACHE_LOOKUP_BATCH,
   MAX_TRANSLATE_TEXT_LENGTH,
+  PROGRESSIVE_COMPLETE_CHUNK_CHARS,
+  PROGRESSIVE_COMPLETE_THRESHOLD_CHARS,
   buildTranslationContextHint,
   isLikelyStartingEnglish,
   needsChineseTranslation,
@@ -52,9 +54,6 @@ const LIVE_TAIL_TRAILING_MS = 180;
 const LIVE_TAIL_MAX_WAIT_MS = 320;
 const PENDING_FALLBACK_STREAMING_MS = 6_000;
 const PENDING_FALLBACK_SETTLED_MS = 2_200;
-/** Long historical thoughts (>1200 chars) split into parallel paragraph chunks for progressive display. */
-const PROGRESSIVE_COMPLETE_THRESHOLD_CHARS = 1_200;
-const PROGRESSIVE_COMPLETE_CHUNK_CHARS = 750;
 const CACHE_LOOKUP_COALESCE_MS = 16;
 const CACHE_LOOKUP_TIMEOUT_MS = 2_000;
 const MAX_KEY_WRITE_SEQ = 1_000;
