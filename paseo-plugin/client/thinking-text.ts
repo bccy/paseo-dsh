@@ -507,13 +507,148 @@ export function countCodePoints(text: string): number {
 
 /** Width (code points) of the soft front-to-back emergence wave in expanded thinking body. */
 export const EXPANDED_BLOOM_WAVE_WIDTH = 24;
-/** Transparent lookahead characters pre-placed in layout so whole sentences/paragraphs emerge without wrap jitter. */
-export const EXPANDED_BLOOM_LOOKAHEAD_CHARS = 48;
+/** Fixed absolute code-point cell stride inside the expanded bloom wave so fragment strings hit RN `TextMeasureCache`. */
+export const EXPANDED_BLOOM_GRID_CHARS = 2;
+/** Transparent lookahead characters pre-placed within the current line/paragraph so wrapping stays steady without injecting multi-line transparent air. */
+export const EXPANDED_BLOOM_LOOKAHEAD_CHARS = 24;
+/** Fixed alignment stride for expanded transparent lookahead tails so tail fragment strings stay stable across frames. */
+export const EXPANDED_BLOOM_LOOKAHEAD_GRID_CHARS = 6;
+/** Jitter-buffer drain horizon (ms) while batch translations are still arriving (~0.8–1.5s intervals) so consecutive paragraphs flow continuously without sprint-then-pause gaps. */
+export const EXPANDED_TRANSLATE_DEJITTER_HORIZON_MS = 1_550;
+
+export interface ExpandedInkPacerOptions {
+  /** Wave width in code points (defaults to `EXPANDED_BLOOM_WAVE_WIDTH`). */
+  readonly waveWidth?: number;
+  /**
+   * True while upstream translation batches are still in flight: engages the
+   * ~1.55s dejitter absorption horizon so each translated paragraph flows
+   * steadily into the next instead of sprinting dry and pausing between batches.
+   */
+  readonly buffered?: boolean;
+}
+
+export interface ExpandedInkPacerStep {
+  readonly cursor: number;
+  readonly rateCps: number;
+}
+
+/**
+ * Stateful C1-smooth ink-reveal pacer for expanded thinking bodies.
+ *
+ * - In `buffered` mode (live or progressive chunked translation still in flight),
+ *   absorbs ~0.8–1.5s translation batch latency using a ~1.55s drain horizon
+ *   with smooth EMA velocity inertia (220ms accel / 340ms decel) so paragraphs
+ *   connect into one continuous stream instead of sprinting and freezing.
+ * - Once translation completes (`buffered: false`) or on native non-translated
+ *   streams, transitions smoothly into a brisk settle pace without dragging.
+ */
+export function stepExpandedInkPacer(
+  current: number,
+  currentRateCps: number,
+  target: number,
+  dtMs: number,
+  options?: ExpandedInkPacerOptions,
+): ExpandedInkPacerStep {
+  const waveWidth = options?.waveWidth ?? EXPANDED_BLOOM_WAVE_WIDTH;
+  const buffered = options?.buffered === true;
+  if (!Number.isFinite(target) || target <= 0) {
+    return { cursor: 0, rateCps: 0 };
+  }
+  const settledTarget = target + waveWidth;
+  const safeCursor = Number.isFinite(current) && current >= 0 ? current : 0;
+  if (safeCursor >= settledTarget) {
+    return { cursor: settledTarget, rateCps: 0 };
+  }
+  const safeRate = Number.isFinite(currentRateCps) && currentRateCps > 0 ? currentRateCps : 0;
+  if (!Number.isFinite(dtMs) || dtMs <= 0) {
+    return { cursor: safeCursor, rateCps: safeRate };
+  }
+  const clampedDt = Math.min(dtMs, 50);
+  const unread = Math.max(0, target - safeCursor);
+
+  let desiredRate: number;
+  if (buffered) {
+    if (unread > 0) {
+      const horizonSec = EXPANDED_TRANSLATE_DEJITTER_HORIZON_MS / 1000;
+      if (unread <= 200) {
+        desiredRate = Math.max(22, unread / horizonSec);
+      } else {
+        const rateAt200 = 200 / horizonSec;
+        desiredRate = Math.min(260, rateAt200 + (unread - 200) * 0.95);
+      }
+    } else {
+      const gentleTail = Math.max(24, waveWidth / 0.65);
+      desiredRate = safeRate > 0 ? Math.max(24, Math.min(safeRate, gentleTail)) : gentleTail;
+    }
+  } else {
+    if (unread > 0) {
+      desiredRate =
+        unread <= 20
+          ? 26 + unread * 1.0
+          : Math.min(360, 46 + (unread - 20) * 1.7);
+    } else {
+      desiredRate = Math.max(32, waveWidth / 0.45);
+    }
+  }
+
+  const startRate = safeRate > 0 ? safeRate : Math.min(desiredRate, buffered ? 32 : 42);
+  const tauMs = desiredRate >= startRate ? 220 : 340;
+  const blend = 1 - Math.exp(-clampedDt / tauMs);
+  const nextRate = startRate + (desiredRate - startRate) * blend;
+  const nextCursor = Math.min(settledTarget, safeCursor + (nextRate * clampedDt) / 1000);
+  return {
+    cursor: nextCursor,
+    rateCps: nextCursor >= settledTarget ? 0 : nextRate,
+  };
+}
+
+export interface LinearGlideStep {
+  readonly value: number;
+  readonly velocity: number;
+  readonly settled: boolean;
+}
+
+/**
+ * C1-continuous velocity-limited linear glider shared by expanded thinking
+ * `< maxHeight` box growth and `ScrollView` bottom-follow (`scrollTo`),
+ * turning discrete +21pt/+42pt line wraps into smooth 1–2pt/frame motion.
+ */
+export function stepLinearScrollGlide(
+  current: number,
+  velocity: number,
+  target: number,
+  dtMs: number,
+): LinearGlideStep {
+  const safeTarget = Number.isFinite(target) && target > 0 ? target : 0;
+  const safeCur = Number.isFinite(current) && current > 0 ? current : 0;
+  if (safeCur >= safeTarget - 0.35) {
+    return { value: safeTarget, velocity: 0, settled: true };
+  }
+  const safeVel = Number.isFinite(velocity) && velocity > 0 ? velocity : 0;
+  if (!Number.isFinite(dtMs) || dtMs <= 0) {
+    return { value: safeCur, velocity: safeVel, settled: false };
+  }
+  const dtSec = Math.min(dtMs, 50) / 1000;
+  const gap = safeTarget - safeCur;
+  const desiredVel = Math.min(480, Math.max(28, gap * 4.8));
+  const maxAccel = 1_400 + safeVel * 6.5;
+  const maxDecel = 1_200 + safeVel * 8.0;
+  const nextVel =
+    desiredVel >= safeVel
+      ? Math.min(desiredVel, safeVel + maxAccel * dtSec)
+      : Math.max(desiredVel, safeVel - maxDecel * dtSec);
+  const nextVal = safeCur + nextVel * dtSec;
+  if (nextVal >= safeTarget - 0.35) {
+    return { value: safeTarget, velocity: 0, settled: true };
+  }
+  return { value: nextVal, velocity: nextVel, settled: false };
+}
 
 /**
  * Advance the floating-point code-point wave front for expanded thinking body
- * emergence at a deliberately unhurried reading pace (~14–42 chars/sec) so each
- * glyph takes ~0.6–1.1s to slowly materialize from its front half to its tail.
+ * emergence: stays calm (~24–40 chars/sec) on small incremental chunks while
+ * scaling smoothly with backlog (~480ms drain horizon, up to 360 chars/sec) so
+ * whole translated paragraphs emerge fluidly without multi-second lag.
  */
 export function advanceExpandedInkCursor(
   current: number,
@@ -526,12 +661,14 @@ export function advanceExpandedInkCursor(
   if (!Number.isFinite(current) || current < 0) return 0;
   if (current >= settledTarget) return settledTarget;
   if (!Number.isFinite(dtMs) || dtMs <= 0) return current;
-  const clampedDt = Math.min(dtMs, 40);
+  const clampedDt = Math.min(dtMs, 50);
   const unread = Math.max(0, target - current);
   const charsPerSec =
     unread > 0
-      ? Math.min(42, 14 + unread * 0.28)
-      : Math.max(18, waveWidth / 0.78);
+      ? unread <= 20
+        ? 22 + unread * 0.9
+        : Math.min(360, 40 + (unread - 20) * 1.65)
+      : Math.max(28, waveWidth / 0.55);
   return Math.min(settledTarget, current + (charsPerSec * clampedDt) / 1000);
 }
 
@@ -542,13 +679,12 @@ export interface ExpandedBloomSegment {
 }
 
 /**
- * Build soft front-to-back emergence runs for an expanded thinking tail.
+ * Build fixed-grid front-to-back emergence runs for an expanded thinking tail.
  *
- * Unlike `buildInkTrailSegments` (which slices at `ceil(progress)` and uses
- * nested `opacity` + leading highlight), this keeps upcoming characters
- * pre-placed at `alpha: 0` (within a bounded lookahead window) and ramps a
- * wide 16-char smoothstep wave from `0 -> 1` so iOS `NSAttributedString`
- * `rgba(...)` text surfaces smoothly from the front half with zero popping.
+ * Fragment boundaries are anchored on an absolute `EXPANDED_BLOOM_GRID_CHARS`
+ * grid with `settledEnd` locked in phase with `waveEnd`, so React Native's
+ * layout-wise `TextMeasureCache` hits across frames when only alpha colors
+ * advance at 60Hz, while keeping upcoming text pre-laid-out at `alpha: 0`.
  */
 export function buildExpandedBloomSegments(
   text: string | readonly string[],
@@ -567,41 +703,55 @@ export function buildExpandedBloomSegments(
     return [{ text: typeof text === "string" ? text : chars.join(""), alpha: 1 }];
   }
 
-  const floorEnd = Number.isFinite(settledFloor) ? Math.max(0, Math.floor(settledFloor)) : 0;
-  const waveEnd = Math.min(len, Math.max(floorEnd, Math.ceil(waveProgress)));
-  const settledEnd = Math.min(
-    waveEnd,
-    Math.max(floorEnd, Math.floor(waveProgress - waveWidth)),
-  );
+  const grid = EXPANDED_BLOOM_GRID_CHARS;
+  const floorEnd = Number.isFinite(settledFloor) ? Math.max(0, Math.min(len, Math.floor(settledFloor))) : 0;
+  const rawWaveEnd = Math.ceil(Math.max(0, waveProgress) / grid) * grid;
+  const waveEnd = Math.min(len, Math.max(floorEnd, rawWaveEnd));
+  const waveGridCells = Math.ceil(Math.max(1, waveWidth) / grid) + 1;
+  const anchoredSolid = Math.max(0, waveEnd - waveGridCells * grid);
+  const settledEnd = Math.min(waveEnd, Math.max(floorEnd, anchoredSolid));
   const segments: ExpandedBloomSegment[] = [];
 
   if (settledEnd > 0) {
     segments.push({ text: chars.slice(0, settledEnd).join(""), alpha: 1 });
   }
 
-  let transparentStart = waveEnd;
-  for (let i = settledEnd; i < waveEnd; i += 1) {
-    const age = waveProgress - i;
+  let pos = settledEnd;
+  while (pos < waveEnd) {
+    const nextGrid = Math.floor(pos / grid) * grid + grid;
+    const cellEnd = Math.min(waveEnd, nextGrid);
+    const age = waveProgress - pos;
     const t = Math.max(0, Math.min(1, age / waveWidth));
     const smooth = t * t * (3 - 2 * t);
-    const alpha = Number(smooth.toFixed(3));
-    if (alpha <= 0.005) {
-      transparentStart = i;
-      break;
-    }
-    segments.push({ text: chars[i]!, alpha });
+    const alpha =
+      smooth <= 0.005
+        ? 0
+        : smooth >= 0.995
+          ? 1
+          : Math.max(0.01, Math.min(0.99, Math.round(smooth * 100) / 100));
+    segments.push({ text: chars.slice(pos, cellEnd).join(""), alpha });
+    pos = cellEnd;
   }
 
-  if (transparentStart < len && lookaheadChars > 0) {
-    // Pre-lay out a bounded lookahead window invisibly so line wrapping stays
-    // rock-steady while the wave emerges, without pushing a huge burst off-screen.
-    let lookEnd = Math.min(len, Math.max(waveEnd, transparentStart) + lookaheadChars);
-    const maxSnap = Math.min(len, lookEnd + 8);
-    while (lookEnd < maxSnap && !/[\s\n.,!?;:，。！？；：]/.test(chars[lookEnd]!)) {
-      lookEnd += 1;
+  if (waveEnd < len && lookaheadChars > 0) {
+    // Pre-lay out a bounded grid-aligned lookahead window strictly within the
+    // current paragraph (stop at the first newline) so intra-line wrapping
+    // stays steady while newly arrived paragraphs never inject multi-line
+    // transparent air that jumps ScrollView height.
+    const rawLookEnd = Math.min(len, waveEnd + lookaheadChars);
+    let lookEnd = Math.min(
+      len,
+      Math.ceil(rawLookEnd / EXPANDED_BLOOM_LOOKAHEAD_GRID_CHARS) *
+        EXPANDED_BLOOM_LOOKAHEAD_GRID_CHARS,
+    );
+    for (let i = waveEnd; i < lookEnd; i += 1) {
+      if (chars[i] === "\n" || chars[i] === "\r") {
+        lookEnd = i;
+        break;
+      }
     }
-    if (lookEnd > transparentStart) {
-      segments.push({ text: chars.slice(transparentStart, lookEnd).join(""), alpha: 0 });
+    if (lookEnd > waveEnd) {
+      segments.push({ text: chars.slice(waveEnd, lookEnd).join(""), alpha: 0 });
     }
   }
 

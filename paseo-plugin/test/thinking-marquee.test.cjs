@@ -454,8 +454,12 @@ function createNativeThinkingHarness(translation, options = {}) {
         },
       };
     }
-    if (req === "./thinking-translate" && translation) {
-      return { ...originalLoad.call(this, req, parent, isMain), useStreamingTranslatedThinking: translation };
+    if (req === "./thinking-translate" && (translation || options.previewTranslation)) {
+      return {
+        ...originalLoad.call(this, req, parent, isMain),
+        ...(translation ? { useStreamingTranslatedThinking: translation } : null),
+        ...(options.previewTranslation ? { useTranslatedThinking: options.previewTranslation } : null),
+      };
     }
     if (req === "react") return hooks;
     if (req === "react/jsx-runtime") {
@@ -1378,5 +1382,597 @@ test("InlineThinking keeps historical collapsed thoughts strictly zero-upstream 
     assert.equal(retryCount, 1, "clicking 重试 must invoke retryFailed()");
   } finally {
     hUi.cleanup();
+  }
+});
+
+test("expanded thinking blooms smoothly when completed historical translation arrives, keeps blooming across live-tail rewrites without blanking, and decouples trailing ellipsis", async () => {
+  let mockState = {
+    translated: "",
+    marqueeTranslated: "",
+    latestTranslatedLine: "",
+    pending: true,
+    failedCount: 0,
+    retryFailed: () => {},
+    cacheLookupSettled: true,
+    translating: true,
+    hasPendingTail: false,
+  };
+  const h = createNativeThinkingHarness(() => mockState);
+  const frames = new Map();
+  let nextId = 0;
+  globalThis.requestAnimationFrame = (cb) => {
+    frames.set(++nextId, cb);
+    return nextId;
+  };
+  globalThis.cancelAnimationFrame = (id) => frames.delete(id);
+
+  const collectTextNodes = (node, out = []) => {
+    if (!node) return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectTextNodes(child, out);
+    } else if (typeof node === "object") {
+      if ("tree" in node) collectTextNodes(node.tree, out);
+      if (node.type === "Text") out.push(node);
+      if (node.props && "children" in node.props) collectTextNodes(node.props.children, out);
+    }
+    return out;
+  };
+  const collectPlainText = (node) => {
+    if (typeof node === "string") return node;
+    if (Array.isArray(node)) return node.map(collectPlainText).join("");
+    if (node && typeof node === "object") {
+      if ("tree" in node) return collectPlainText(node.tree);
+      if (node.props && "children" in node.props) return collectPlainText(node.props.children);
+    }
+    return "";
+  };
+  const getSelectableBody = () =>
+    h.findHost("Text").filter((n) => n.props.selectable);
+  const runFrames = (count, startMs = 1000, stepMs = 17) => {
+    let t = startMs;
+    for (let i = 0; i < count; i += 1) {
+      const pending = [...frames.entries()];
+      frames.clear();
+      if (pending.length === 0) break;
+      t += stepMs;
+      for (const [, cb] of pending) cb(t);
+      h.rerenderIfDirty();
+    }
+    return t;
+  };
+
+  try {
+    // 1. Historical completed English thought expanded while translation is loading (`growing === false`).
+    h.render(makeProps({ text: "Analyzing the scroll pipeline in detail.\nChecking layout cache.", phase: "complete" }));
+    const head = h.findHost("Pressable").find((p) => p.props.onPress);
+    head.props.onPress();
+    h.rerenderIfDirty();
+    assert.ok(
+      getSelectableBody().map(collectPlainText).join("").includes("正在加载译文…"),
+      "expanded completed thought should show loading placeholder while pending",
+    );
+    assert.equal(frames.size, 0, "loading placeholder itself should not animate ink frames");
+
+    // 2. First translated chunk arrives with synthetic trailing ellipsis (`hasPendingTail: true`).
+    // Must start 60Hz ink bloom even though `phase === "complete"` (`growing === false`),
+    // and strip the synthetic `…` while the ink wave is sweeping.
+    mockState = {
+      ...mockState,
+      translated: "正在详细分析滚动管线逻辑。…",
+      marqueeTranslated: "正在详细分析滚动管线逻辑。",
+      latestTranslatedLine: "正在详细分析滚动管线逻辑。",
+      pending: false,
+      translating: true,
+      hasPendingTail: true,
+    };
+    h.render(makeProps({ text: "Analyzing the scroll pipeline in detail.\nChecking layout cache.", phase: "complete" }));
+    assert.equal(frames.size, 1, "completed historical translation arriving after placeholder must start ink bloom");
+    const activeBodyText = getSelectableBody().map(collectPlainText).join("");
+    assert.equal(activeBodyText.endsWith("…"), false, "synthetic trailing ellipsis must not be ink-bloomed as body text");
+
+    // Advance until first chunk finishes blooming -> calm muted `…` appears because `hasPendingTail` is true.
+    let now = runFrames(120, 1000, 17);
+    assert.equal(frames.size, 0, "first chunk should finish blooming cleanly");
+    assert.equal(
+      getSelectableBody().map(collectPlainText).join(""),
+      "正在详细分析滚动管线逻辑。…",
+      "settled body should show decoupled trailing ellipsis while waiting for remaining chunks",
+    );
+
+    // 3. Non-prefix live-tail / closed-sentence wording revision arrives with extended length.
+    // Must preserve already-visible coverage length (no blanking back to transparent) while blooming new tail.
+    mockState = {
+      ...mockState,
+      translated: "正在深入剖析滚动链路机制。\n检查布局缓存命中率表现。",
+      marqueeTranslated: "正在深入剖析滚动链路机制。\n检查布局缓存命中率表现。",
+      latestTranslatedLine: "检查布局缓存命中率表现。",
+      pending: false,
+      translating: false,
+      hasPendingTail: false,
+    };
+    h.render(makeProps({ text: "Analyzing the scroll pipeline in detail.\nChecking layout cache.", phase: "complete" }));
+    assert.equal(frames.size, 1, "extended revised translation must keep blooming the newly added tail");
+    const bodyNodesAfterRewrite = getSelectableBody();
+    const firstChild = bodyNodesAfterRewrite[0]?.props?.children;
+    const solidPrefix = Array.isArray(firstChild) && typeof firstChild[0] === "string" ? firstChild[0] : "";
+    assert.ok(
+      solidPrefix.length >= 13,
+      `non-prefix wording revision must preserve already-visible prefix coverage instead of blanking back to common prefix ("正在"), got solidPrefix="${solidPrefix}"`,
+    );
+
+    // Finish blooming -> clean plain selectable text with no trailing ellipsis.
+    runFrames(120, now, 17);
+    assert.equal(frames.size, 0);
+    assert.equal(
+      getSelectableBody().map(collectPlainText).join(""),
+      "正在深入剖析滚动链路机制。\n检查布局缓存命中率表现。",
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("P1-1: live-tail revision ahead of active ink cursor never jumps unreached chars (80..200) to opaque", () => {
+  const stable200 = "这是一段已经翻译完成的稳定中文推理前缀内容，共二十五字。".repeat(8); // 208 chars
+  assert.ok(stable200.length >= 200);
+  let mockState = {
+    translated: "",
+    marqueeTranslated: "",
+    latestTranslatedLine: "",
+    pending: true,
+    failedCount: 0,
+    retryFailed: () => {},
+    cacheLookupSettled: true,
+    translating: true,
+    hasPendingTail: false,
+  };
+  const h = createNativeThinkingHarness(() => mockState);
+  const frames = new Map();
+  let nextId = 0;
+  globalThis.requestAnimationFrame = (cb) => {
+    frames.set(++nextId, cb);
+    return nextId;
+  };
+  globalThis.cancelAnimationFrame = (id) => frames.delete(id);
+
+  const getActiveTextChildren = () => {
+    const selectable = h.findHost("Text").filter((n) => n.props.selectable);
+    return selectable[selectable.length - 1]?.props?.children;
+  };
+  const solidLengthOf = () => {
+    const selectable = h.findHost("Text").filter((n) => n.props.selectable);
+    let solid = 0;
+    for (let idx = 0; idx < selectable.length; idx += 1) {
+      const ch = selectable[idx].props.children;
+      if (idx < selectable.length - 1) {
+        if (typeof ch === "string") solid += Array.from(ch).length;
+      } else if (typeof ch === "string") {
+        solid += Array.from(ch).length;
+      } else if (Array.isArray(ch) && typeof ch[0] === "string") {
+        solid += Array.from(ch[0]).length;
+      }
+    }
+    return solid;
+  };
+
+  try {
+    h.render(makeProps({ text: "Long streaming reasoning text...", phase: "streaming" }));
+    const head = h.findHost("Pressable").find((p) => p.props.onPress);
+    head.props.onPress();
+    h.rerenderIfDirty();
+
+    // Arrival of 208 stable chars + draft live tail -> starts blooming from 0.
+    mockState = {
+      ...mockState,
+      translated: `${stable200}末尾旧草稿句`,
+      marqueeTranslated: stable200,
+      latestTranslatedLine: "末尾旧草稿句",
+      pending: false,
+      translating: true,
+      hasPendingTail: false,
+    };
+    h.render(makeProps({ text: "Long streaming reasoning text... draft", phase: "streaming" }));
+    assert.equal(frames.size, 1);
+
+    // Advance only ~10 frames (~170ms) so cursor is roughly around 40..90 (< 150, well behind commonCp=208).
+    let t = 1000;
+    for (let i = 0; i < 10; i += 1) {
+      const pending = [...frames.entries()];
+      frames.clear();
+      t += 17;
+      for (const [, cb] of pending) cb(t);
+      h.rerenderIfDirty();
+    }
+    const solidBefore = solidLengthOf();
+    assert.ok(solidBefore < 140, `expected ink cursor well behind 200 before revision, got solidBefore=${solidBefore}`);
+
+    // Now liveTail revises ONLY the draft tail past char 208 (`commonCp = 208 > prevCursor`)
+    // while the underlying English stream grows monotonically.
+    mockState = {
+      ...mockState,
+      translated: `${stable200}润色后的全新末尾草稿内容`,
+      latestTranslatedLine: "润色后的全新末尾草稿内容",
+    };
+    h.render(makeProps({ text: "Long streaming reasoning text... draft and more English words", phase: "streaming" }));
+
+    const solidAfter = solidLengthOf();
+    assert.ok(
+      solidAfter <= solidBefore + 2,
+      `revision at commonCp=208 must NOT snap unreached chars (80..200) opaque: solidBefore=${solidBefore}, solidAfter=${solidAfter}`,
+    );
+    const activeChildren = getActiveTextChildren();
+    assert.ok(
+      Array.isArray(activeChildren) && activeChildren.some((c) => c && typeof c === "object" && c.props?.style?.color === "transparent"),
+      "unreached chars past cursor must remain transparently pre-laid-out and keep blooming",
+    );
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("P1-2: transitioning from visible translated preview preserves shared prefix without blanking, and blooms from 0 when disjoint", () => {
+  let mockFull = {
+    translated: "",
+    marqueeTranslated: "",
+    latestTranslatedLine: "",
+    pending: true,
+    failedCount: 0,
+    retryFailed: () => {},
+    cacheLookupSettled: true,
+    translating: true,
+    hasPendingTail: false,
+  };
+  let mockPreview = "我需要先检查配置文件。";
+
+  const frames = new Map();
+  let nextId = 0;
+  const hPreview = createNativeThinkingHarness(() => mockFull, {
+    previewTranslation: () => mockPreview,
+  });
+  globalThis.requestAnimationFrame = (cb) => {
+    frames.set(++nextId, cb);
+    return nextId;
+  };
+  globalThis.cancelAnimationFrame = (id) => frames.delete(id);
+
+  const getSolidPrefix = () => {
+    const selectable = hPreview.findHost("Text").filter((n) => n.props.selectable);
+    const ch = selectable[0]?.props?.children;
+    if (typeof ch === "string") return ch;
+    if (Array.isArray(ch) && typeof ch[0] === "string") return ch[0];
+    return "";
+  };
+
+  try {
+    // Case A: Full translation shares opening prefix with preview -> preview stays solid (no flash white).
+    hPreview.render(
+      makeProps({
+        text: "First I need to check the config file.\nThen update the layout cache.",
+        phase: "complete",
+      }),
+    );
+    const head = hPreview.findHost("Pressable").find((p) => p.props.onPress);
+    head.props.onPress();
+    hPreview.rerenderIfDirty();
+    assert.equal(getSolidPrefix(), "我需要先检查配置文件。\n\n…");
+
+    mockFull = {
+      ...mockFull,
+      translated: "我需要先检查配置文件。\n然后更新布局缓存实现细节。",
+      marqueeTranslated: "我需要先检查配置文件。\n然后更新布局缓存实现细节。",
+      latestTranslatedLine: "然后更新布局缓存实现细节。",
+      pending: false,
+      translating: false,
+      hasPendingTail: false,
+    };
+    hPreview.render(
+      makeProps({
+        text: "First I need to check the config file.\nThen update the layout cache.",
+        phase: "complete",
+      }),
+    );
+    assert.equal(frames.size, 1, "remainder after shared preview prefix must bloom");
+    assert.equal(
+      getSolidPrefix(),
+      "我需要先检查配置文件。",
+      "shared preview prefix must stay solid without blanking back to 0",
+    );
+
+    // Case B: New row whose preview is disjoint from full translation -> blooms cleanly from 0.
+    frames.clear();
+    mockPreview = "最后一步验证通过。";
+    mockFull = {
+      ...mockFull,
+      translated: "",
+      marqueeTranslated: "",
+      latestTranslatedLine: "",
+      pending: true,
+      translating: true,
+    };
+    hPreview.render(
+      makeProps({
+        text: "Step one inspects logs.\nFinal step verified.",
+        phase: "complete",
+        timestamp: new Date(1_700_000_099_000),
+      }),
+    );
+    assert.equal(getSolidPrefix(), "最后一步验证通过。\n\n…");
+
+    mockFull = {
+      ...mockFull,
+      translated: "第一步先排查日志输出。\n最后一步验证通过。",
+      marqueeTranslated: "第一步先排查日志输出。\n最后一步验证通过。",
+      latestTranslatedLine: "最后一步验证通过。",
+      pending: false,
+      translating: false,
+    };
+    hPreview.render(
+      makeProps({
+        text: "Step one inspects logs.\nFinal step verified.",
+        phase: "complete",
+        timestamp: new Date(1_700_000_099_000),
+      }),
+    );
+    assert.equal(frames.size, 1, "disjoint full translation after preview must bloom from 0");
+    assert.equal(getSolidPrefix(), "", "disjoint preview must not leave stale solid prefix");
+  } finally {
+    hPreview.cleanup();
+  }
+});
+
+test("expanded thinking strips dangling paragraph newlines and stops transparent lookahead at newline boundaries to prevent height shrink/jump", () => {
+  // 1. Transparent lookahead must stop at the first newline so a newly arrived
+  //    paragraph never dumps multi-line transparent air ahead of the wave.
+  const multiPara = "第一段末尾文字。\n\n第二段整段很长的新译文内容，绝对不能提前塞进透明占位里撑高滚动框。";
+  const beforeBreak = buildExpandedBloomSegments(multiPara, 6, 24, 0, 24);
+  const renderedBeforeBreak = beforeBreak.map((s) => s.text).join("");
+  assert.equal(
+    renderedBeforeBreak.includes("\n"),
+    false,
+    `transparent lookahead must stop before paragraph break newline, got "${renderedBeforeBreak}"`,
+  );
+
+  // 2. Closing a paragraph with trailing `\n\n` (`hasPendingTail: false`) followed
+  //    immediately by next paragraph starting (`hasPendingTail: true`, `trimEnd() + "…"`)
+  //    must feed identical clean body text to ExpandedThinkingBody (zero -42pt shrink).
+  let mockState = {
+    translated: "第一段完整译文。\n\n",
+    marqueeTranslated: "第一段完整译文。\n\n",
+    latestTranslatedLine: "第一段完整译文。",
+    pending: false,
+    failedCount: 0,
+    retryFailed: () => {},
+    cacheLookupSettled: true,
+    translating: true,
+    hasPendingTail: false,
+  };
+  const h = createNativeThinkingHarness(() => mockState);
+  const collectPlainText = (node) => {
+    if (typeof node === "string") return node;
+    if (Array.isArray(node)) return node.map(collectPlainText).join("");
+    if (node && typeof node === "object") {
+      if ("tree" in node) return collectPlainText(node.tree);
+      if (node.props && "children" in node.props) return collectPlainText(node.props.children);
+    }
+    return "";
+  };
+  const getBodyText = () =>
+    h.findHost("Text").filter((n) => n.props.selectable).map(collectPlainText).join("");
+
+  try {
+    h.render(makeProps({ text: "First paragraph.\n\n", phase: "streaming" }));
+    const head = h.findHost("Pressable").find((p) => p.props.onPress);
+    head.props.onPress();
+    h.rerenderIfDirty();
+    assert.equal(getBodyText(), "第一段完整译文。", "dangling trailing \\n\\n must be stripped so height never overshoots +2 lines");
+
+    mockState = {
+      ...mockState,
+      translated: "第一段完整译文。…",
+      hasPendingTail: true,
+    };
+    h.render(makeProps({ text: "First paragraph.\n\nWhen ", phase: "streaming" }));
+    assert.equal(getBodyText(), "第一段完整译文。…", "transition to pending next paragraph only adds inline muted ellipsis without shrinking newlines");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("expanded ScrollView glides smoothly at 60Hz via scrollTo on live growth and cancels immediately on user drag", () => {
+  const h = createNativeThinkingHarness();
+  const frames = new Map();
+  let nextId = 0;
+  globalThis.requestAnimationFrame = (cb) => {
+    frames.set(++nextId, cb);
+    return nextId;
+  };
+  globalThis.cancelAnimationFrame = (id) => frames.delete(id);
+
+  const scrollToCalls = [];
+  const scrollToEndCalls = [];
+  const attachRef = () => {
+    const scroll = h.findHost("ScrollView")[0];
+    if (scroll && scroll.props?.ref && !scroll.props.ref.current) {
+      scroll.props.ref.current = {
+        scrollTo(opts) {
+          scrollToCalls.push(opts);
+        },
+        scrollToEnd(opts) {
+          scrollToEndCalls.push(opts);
+        },
+      };
+    }
+    return scroll;
+  };
+
+  try {
+    h.render(makeProps({ text: "第一段内容\n".repeat(15), phase: "streaming" }));
+    const head = h.findHost("Pressable").find((p) => p.props.onPress);
+    head.props.onPress();
+    h.rerenderIfDirty();
+    const scroll = attachRef();
+    assert.ok(scroll, "ScrollView should mount when expanded");
+
+    // Initial open layout & content size snap immediately via scrollToEnd (no glide from y=0).
+    scroll.props.onLayout({ nativeEvent: { layout: { height: 260 } } });
+    scroll.props.onContentSizeChange(320, 400);
+    assert.ok(scrollToEndCalls.length >= 1, "initial open should snap directly to bottom");
+    assert.equal(scrollToCalls.length, 0, "initial open should not glide from top");
+
+    scroll.props.onScroll({
+      nativeEvent: {
+        contentOffset: { y: 140 },
+        layoutMeasurement: { height: 260 },
+        contentSize: { height: 400 },
+      },
+    });
+    scrollToEndCalls.length = 0;
+
+    // Live 2-line growth (+42pt -> target y=182): must engage 60Hz smooth scrollTo glide instead of jumping via scrollToEnd.
+    scroll.props.onContentSizeChange(320, 442);
+    assert.equal(scrollToEndCalls.length, 0, "incremental live growth should glide smoothly instead of jumping with scrollToEnd");
+    assert.ok(frames.size >= 1, "smooth scroll glide should schedule rAF");
+
+    let now = 1000;
+    for (let i = 0; i < 40; i += 1) {
+      const pending = [...frames.entries()];
+      frames.clear();
+      if (pending.length === 0) break;
+      now += 17;
+      for (const [, cb] of pending) cb(now);
+    }
+    assert.ok(scrollToCalls.length >= 10, `expected multi-frame smooth scrollTo steps, got ${scrollToCalls.length}`);
+    assert.equal(scrollToCalls[scrollToCalls.length - 1].y, 182);
+    for (let i = 1; i < scrollToCalls.length; i += 1) {
+      assert.ok(scrollToCalls[i].y >= scrollToCalls[i - 1].y, "scrollTo glide must be monotonic");
+    }
+
+    // Subsequent growth interrupted by user drag must cancel glide immediately.
+    scroll.props.onScroll({
+      nativeEvent: {
+        contentOffset: { y: 182 },
+        layoutMeasurement: { height: 260 },
+        contentSize: { height: 442 },
+      },
+    });
+    scrollToCalls.length = 0;
+    scroll.props.onContentSizeChange(320, 484);
+    assert.ok(frames.size >= 1);
+    scroll.props.onScrollBeginDrag();
+    assert.equal(frames.size, 0, "user drag must immediately cancel pending scroll glide rAF");
+    assert.equal(scrollToCalls.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("iOS duplicate onScroll from _handleFinishedScrolling after a content shrink never detaches smooth bottom follow, while real drag upward still detaches", () => {
+  const h = createNativeThinkingHarness();
+  const frames = new Map();
+  let nextId = 0;
+  globalThis.requestAnimationFrame = (cb) => {
+    frames.set(++nextId, cb);
+    return nextId;
+  };
+  globalThis.cancelAnimationFrame = (id) => frames.delete(id);
+
+  let currentContentH = 400;
+  const scrollToCalls = [];
+  let scrollRefNode = null;
+  const attachRef = () => {
+    const scroll = h.findHost("ScrollView")[0];
+    if (scroll && scroll.props?.ref && !scroll.props.ref.current) {
+      scrollRefNode = scroll;
+      scroll.props.ref.current = {
+        scrollTo(opts) {
+          scrollToCalls.push(opts);
+          // Simulate exact iOS RN 0.86 behavior (`RCTScrollViewComponentView.mm:1025-1031`):
+          // setContentOffset emits onScroll(y), then _handleFinishedScrolling emits a
+          // duplicate identical-y onScroll(y) PLUS onMomentumScrollEnd.
+          const ev = {
+            nativeEvent: {
+              contentOffset: { y: opts.y },
+              layoutMeasurement: { height: 260 },
+              contentSize: { height: currentContentH },
+            },
+          };
+          scrollRefNode.props.onScroll(ev);
+          scrollRefNode.props.onScroll(ev);
+          scrollRefNode.props.onMomentumScrollEnd();
+        },
+        scrollToEnd() {},
+      };
+    }
+    return scroll;
+  };
+
+  try {
+    h.render(makeProps({ text: "第一段内容\n".repeat(15), phase: "streaming" }));
+    const head = h.findHost("Pressable").find((p) => p.props.onPress);
+    head.props.onPress();
+    h.rerenderIfDirty();
+    const scroll = attachRef();
+    scroll.props.onLayout({ nativeEvent: { layout: { height: 260 } } });
+    scroll.props.onContentSizeChange(320, 400);
+    // Land at bottom y=140 -> stickyAnchorY becomes 140.
+    scroll.props.onScroll({
+      nativeEvent: {
+        contentOffset: { y: 140 },
+        layoutMeasurement: { height: 260 },
+        contentSize: { height: 400 },
+      },
+    });
+
+    // Simulate content shrinking by 21pt (e.g. liveTail revision or frozen/active merge diff):
+    // UIKit clamps offset down to 119.
+    currentContentH = 379;
+    scroll.props.onScroll({
+      nativeEvent: {
+        contentOffset: { y: 119 },
+        layoutMeasurement: { height: 260 },
+        contentSize: { height: 379 },
+      },
+    });
+    scroll.props.onContentSizeChange(320, 379);
+
+    // Content grows again (+51pt -> 430, target y=170) and starts gliding from 119 -> 170.
+    // Every scrollTo emits TWO identical-y onScroll events while y < old 140 and distanceFromBottom > 1.
+    currentContentH = 430;
+    scrollToCalls.length = 0;
+    scroll.props.onContentSizeChange(320, 430);
+    let now = 2000;
+    for (let i = 0; i < 60; i += 1) {
+      const pending = [...frames.entries()];
+      frames.clear();
+      if (pending.length === 0) break;
+      now += 17;
+      for (const [, cb] of pending) cb(now);
+    }
+    assert.ok(scrollToCalls.length >= 10, `expected full smooth glide to bottom, got ${scrollToCalls.length} steps`);
+    assert.equal(
+      scrollToCalls[scrollToCalls.length - 1].y,
+      170,
+      "iOS duplicate onScroll events after a shrink must NOT detach stickToBottom mid-glide",
+    );
+
+    // Genuine user drag upward (>1pt off bottom) MUST still detach auto-follow.
+    scrollToCalls.length = 0;
+    scroll.props.onScrollBeginDrag();
+    scroll.props.onScroll({
+      nativeEvent: {
+        contentOffset: { y: 120 },
+        layoutMeasurement: { height: 260 },
+        contentSize: { height: 430 },
+      },
+    });
+    scroll.props.onScrollEndDrag({
+      nativeEvent: { velocity: { y: 0 }, contentOffset: { y: 120 }, targetContentOffset: { y: 120 } },
+    });
+    currentContentH = 490;
+    scroll.props.onContentSizeChange(320, 490);
+    assert.equal(frames.size, 0, "genuine user upward drag must still pause auto-follow");
+    assert.equal(scrollToCalls.length, 0);
+  } finally {
+    h.cleanup();
   }
 });

@@ -1378,23 +1378,85 @@ test("client/thinking-text.ts left-scroll stream normalizer and adaptive cursor 
   assert.ok(w1.endsWith("…") && w2.endsWith("…"));
   assert.equal(w2.slice(-2, -1), chars[22], "newest character enters at the right edge as older chars scroll left");
 
-  // Expanded thinking body ink-bloom helpers: code-point counting, calm wave cursor, and paragraph freeze split
+  // Expanded thinking body ink-bloom helpers: code-point counting, C0-continuous
+  // backlog-adaptive wave cursor, fixed 2-char grid cache stability, and paragraph freeze split
   const {
+    EXPANDED_BLOOM_GRID_CHARS,
     EXPANDED_BLOOM_WAVE_WIDTH,
     advanceExpandedInkCursor,
     buildExpandedBloomSegments,
     countCodePoints,
     findSettledBodySplit,
+    stepExpandedInkPacer,
+    stepLinearScrollGlide,
   } = require("../client/thinking-text.ts");
+  assert.equal(EXPANDED_BLOOM_GRID_CHARS, 2);
   assert.equal(countCodePoints("你好🚀world"), 8);
-  const ink1 = advanceExpandedInkCursor(0, 30, 16, EXPANDED_BLOOM_WAVE_WIDTH);
-  assert.ok(ink1 > 0.2 && ink1 < 0.8, `expected slow front-emergence advance per 60fps frame, got ${ink1}`);
+  const inkSmall = advanceExpandedInkCursor(0, 10, 16, EXPANDED_BLOOM_WAVE_WIDTH);
+  assert.ok(inkSmall > 0.3 && inkSmall < 0.7, `expected calm emergence advance on small chunk, got ${inkSmall}`);
+  const inkBoundaryLo = advanceExpandedInkCursor(0, 20, 16, EXPANDED_BLOOM_WAVE_WIDTH);
+  const inkBoundaryHi = advanceExpandedInkCursor(0, 20.01, 16, EXPANDED_BLOOM_WAVE_WIDTH);
+  assert.ok(Math.abs(inkBoundaryHi - inkBoundaryLo) < 0.01, "cursor speed must be C0-continuous across unread=20");
   const inkBurst = advanceExpandedInkCursor(0, 500, 16, EXPANDED_BLOOM_WAVE_WIDTH);
-  assert.ok(inkBurst > ink1 && inkBurst <= 0.8, `expected calm capped <=0.8 chars/frame under burst, got ${inkBurst}`);
+  assert.ok(inkBurst > inkSmall * 5 && inkBurst <= 6.0, `expected brisk capped catch-up under burst, got ${inkBurst}`);
   const inkSettle = advanceExpandedInkCursor(30, 30, 40, EXPANDED_BLOOM_WAVE_WIDTH);
   assert.ok(inkSettle > 30 && inkSettle < 30 + EXPANDED_BLOOM_WAVE_WIDTH);
 
-  // buildExpandedBloomSegments pre-places lookahead at alpha=0 and fades smoothly from front half
+  // stepExpandedInkPacer in buffered mode absorbs 1.2s batch translation gaps continuously
+  // without stalling between consecutive 100-char paragraphs, then finishes briskly once unbuffered.
+  let pCursor = 0;
+  let pRate = 0;
+  let pTarget = 100;
+  let stallFrames = 0;
+  let maxSingleFrameJump = 0;
+  for (let frame = 1; frame <= 216; frame += 1) {
+    if (frame === 72) pTarget += 100; // +1.2s batch 2
+    if (frame === 144) pTarget += 100; // +2.4s batch 3
+    const prevRate = pRate;
+    const step = stepExpandedInkPacer(pCursor, pRate, pTarget, 1000 / 60, { buffered: true });
+    if (step.cursor - pCursor < 0.2) stallFrames += 1;
+    if (prevRate > 0) maxSingleFrameJump = Math.max(maxSingleFrameJump, Math.abs(step.rateCps - prevRate));
+    pCursor = step.cursor;
+    pRate = step.rateCps;
+  }
+  assert.equal(stallFrames, 0, "buffered translation pacer must bridge 1.2s batch gaps with zero stall frames");
+  assert.ok(pCursor > 210 && pCursor < 300, `expected healthy jitter buffer cushion across 3.6s, got cursor=${pCursor}`);
+  assert.ok(maxSingleFrameJump < 12, `EMA inertia must avoid sudden speed lurches, got maxJump=${maxSingleFrameJump}`);
+
+  // Once translation finishes (`buffered: false`), remaining backlog + wave tail drains smoothly in 0.5–1.5s.
+  let settleFrames = 0;
+  for (let f = 0; f < 100; f += 1) {
+    const step = stepExpandedInkPacer(pCursor, pRate, pTarget, 1000 / 60, { buffered: false });
+    pCursor = step.cursor;
+    pRate = step.rateCps;
+    settleFrames += 1;
+    if (pCursor >= pTarget + EXPANDED_BLOOM_WAVE_WIDTH) break;
+  }
+  assert.equal(pCursor, pTarget + EXPANDED_BLOOM_WAVE_WIDTH);
+  assert.equal(pRate, 0);
+  assert.ok(settleFrames >= 30 && settleFrames <= 90, `expected smooth brisk post-complete settle (0.5–1.5s), got ${settleFrames} frames`);
+
+  // stepLinearScrollGlide turns a discrete +21pt line jump into smooth ~1pt/frame 60Hz motion without overshoot.
+  let gVal = 140;
+  let gVel = 0;
+  let gFrames = 0;
+  let maxStepPt = 0;
+  for (let f = 0; f < 60; f += 1) {
+    const step = stepLinearScrollGlide(gVal, gVel, 161, 1000 / 60);
+    assert.ok(step.value >= gVal && step.value <= 161, "linear scroll glide must be monotonic and never overshoot");
+    maxStepPt = Math.max(maxStepPt, step.value - gVal);
+    gVal = step.value;
+    gVel = step.velocity;
+    gFrames += 1;
+    if (step.settled) break;
+  }
+  assert.equal(gVal, 161);
+  assert.equal(gVel, 0);
+  assert.ok(gFrames >= 10 && gFrames <= 35, `expected smooth multi-frame 21pt glide, got ${gFrames} frames`);
+  assert.ok(maxStepPt <= 2.5, `expected small per-frame pixel steps (<=2.5pt), got ${maxStepPt}`);
+
+  // buildExpandedBloomSegments pre-places lookahead at alpha=0, fades smoothly on fixed 2-char grid,
+  // and preserves identical fragment strings across frames to hit RN TextMeasureCache.
   const bloomMid = buildExpandedBloomSegments("已定格内容接下来缓慢浮现出来", 9, 24, 5, 48);
   assert.equal(bloomMid[0].text, "已定格内容");
   assert.equal(bloomMid[0].alpha, 1);
@@ -1404,6 +1466,19 @@ test("client/thinking-text.ts left-scroll stream normalizer and adaptive cursor 
   const tailSeg = bloomMid[bloomMid.length - 1];
   assert.equal(tailSeg.alpha, 0, "un-emerged tail stays pre-placed invisibly at alpha=0");
   assert.equal(bloomMid.map((s) => s.text).join(""), "已定格内容接下来缓慢浮现出来");
+
+  const gridSample = "这是一段用于验证展开思考固定网格缓存命中率的长中文推理段落内容。".repeat(6);
+  let prevSig = "";
+  let hits = 0;
+  let totalFrames = 0;
+  for (let p = 10; p < 120; p += 0.65) {
+    const segs = buildExpandedBloomSegments(gridSample, p, 24, 0, 96);
+    const sig = segs.map((s) => s.text).join("\0");
+    if (prevSig !== "" && sig === prevSig) hits += 1;
+    prevSig = sig;
+    totalFrames += 1;
+  }
+  assert.ok(hits / totalFrames >= 0.65, `expected >=65% fragment cache hit rate on fixed 2-char grid, got ${(hits / totalFrames).toFixed(3)}`);
 
   const splitBlank = findSettledBodySplit("第一段内容\n\n第二段新内容", 8);
   assert.deepEqual(splitBlank, {

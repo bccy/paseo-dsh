@@ -648,6 +648,18 @@ export interface StreamingThinkingTranslation {
   retryFailed: () => void;
   /** False while an initial daemon disk cache lookup for this completed row is still in flight. */
   cacheLookupSettled: boolean;
+  /**
+   * True whenever translation is still actively loading or resolving remaining
+   * segments (including progressive complete-row chunks or late trailing
+   * sentences after streaming ends), so expanded body ink reveal stays alive.
+   */
+  translating?: boolean;
+  /**
+   * True when `translated` has a synthetic trailing ellipsis (`…`) appended for
+   * an unresolved tail; expanded body can strip it during ink bloom and render
+   * a calm trailing ellipsis separately once the current wave catches up.
+   */
+  hasPendingTail?: boolean;
 }
 
 /**
@@ -1201,15 +1213,18 @@ export function useStreamingTranslatedThinking(
     allTranslatableResolved: boolean;
   } => {
     if (!eligible) {
+      const pending = startingEnglish && !placeholderTimedOut;
       return {
         output: {
           translated: "",
           marqueeTranslated: "",
           latestTranslatedLine: "",
-          pending: startingEnglish && !placeholderTimedOut,
+          pending,
           failedCount: 0,
           retryFailed,
           cacheLookupSettled: true,
+          translating: pending,
+          hasPendingTail: false,
         },
         allTranslatableResolved: false,
       };
@@ -1226,6 +1241,8 @@ export function useStreamingTranslatedThinking(
           failedCount: 0,
           retryFailed,
           cacheLookupSettled: true,
+          translating: false,
+          hasPendingTail: false,
         },
         allTranslatableResolved: true,
       };
@@ -1234,15 +1251,18 @@ export function useStreamingTranslatedThinking(
     if (!useIncremental) {
       const inCooldown = isInFailureCooldown(text);
       const failedCount = !cacheOnly && (inCooldown || placeholderTimedOut) ? 1 : 0;
+      const pending = !cacheOnly && !inCooldown && !placeholderTimedOut;
       return {
         output: {
           translated: "",
           marqueeTranslated: "",
           latestTranslatedLine: "",
-          pending: !cacheOnly && !inCooldown && !placeholderTimedOut,
+          pending,
           failedCount,
           retryFailed,
           cacheLookupSettled,
+          translating: pending,
+          hasPendingTail: false,
         },
         allTranslatableResolved: false,
       };
@@ -1382,25 +1402,34 @@ export function useStreamingTranslatedThinking(
     }
 
     if (!hasAnyTranslation) {
+      const pending = !cacheOnly && hasActiveTranslatable && !placeholderTimedOut && !settledTimedOut;
       return {
         output: {
           translated: "",
           marqueeTranslated: "",
           latestTranslatedLine: "",
-          pending: !cacheOnly && hasActiveTranslatable && !placeholderTimedOut && !settledTimedOut,
+          pending,
           failedCount,
           retryFailed,
           cacheLookupSettled,
+          translating: pending,
+          hasPendingTail: false,
         },
         allTranslatableResolved: false,
       };
     }
 
-    if ((phase === "streaming" || !allTranslatableResolved) && hasUnresolvedTail && assembled.trim() !== "") {
+    const appendedTailEllipsis =
+      (phase === "streaming" || !allTranslatableResolved) && hasUnresolvedTail && assembled.trim() !== "";
+    if (appendedTailEllipsis) {
       assembled = assembled.trimEnd() + "…";
     }
 
     const finalMarquee = marqueeAssembled.trim() !== "" ? marqueeAssembled : "";
+    const translating =
+      !cacheOnly &&
+      !allTranslatableResolved &&
+      (hasActiveTranslatable || (!settledTimedOut && (phase === "streaming" || hasUnresolvedTail)));
 
     return {
       output: {
@@ -1411,6 +1440,8 @@ export function useStreamingTranslatedThinking(
         failedCount,
         retryFailed,
         cacheLookupSettled,
+        translating,
+        hasPendingTail: appendedTailEllipsis,
       },
       allTranslatableResolved,
     };

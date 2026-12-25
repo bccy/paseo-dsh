@@ -63,7 +63,6 @@ import {
   MARQUEE_LEFT_FADE_PX,
   MARQUEE_RIGHT_FADE_PX,
   SMOOTH_MARQUEE_MIN_PX_PER_SEC,
-  advanceExpandedInkCursor,
   advanceLeftScrollCursor,
   advanceSmoothPixelOffset,
   buildExpandedBloomSegments,
@@ -79,6 +78,8 @@ import {
   normalizeMarqueeUpdate,
   reasoningPreview,
   splitNativeMarqueeChunks,
+  stepExpandedInkPacer,
+  stepLinearScrollGlide,
   streamingTail,
 } from "./thinking-text";
 import {
@@ -1739,7 +1740,34 @@ function useLeftScrollText(
 }
 
 /** Max unbroken single-paragraph tail size before bypassing per-frame ink-trail splits. */
-const EXPANDED_INK_MAX_ACTIVE_CHARS = 1600;
+const EXPANDED_INK_MAX_ACTIVE_CHARS = 3200;
+
+type ExpandedBodyContentKind = "placeholder" | "preview" | "raw" | "translated";
+
+const EXPANDED_ALPHA_LUT_MAX_BASES = 16;
+const expandedAlphaColorCache = new Map<string, readonly string[]>();
+
+function expandedColorWithAlpha(baseColor: string, alpha: number): string {
+  const idx = Math.max(0, Math.min(100, Math.round(alpha * 100)));
+  if (idx <= 0) return "transparent";
+  if (idx >= 100) return baseColor;
+  let table = expandedAlphaColorCache.get(baseColor);
+  if (table === undefined) {
+    if (expandedAlphaColorCache.size >= EXPANDED_ALPHA_LUT_MAX_BASES) {
+      const oldest = expandedAlphaColorCache.keys().next().value;
+      if (oldest !== undefined) expandedAlphaColorCache.delete(oldest);
+    }
+    const built = new Array<string>(101);
+    built[0] = "transparent";
+    built[100] = baseColor;
+    for (let step = 1; step < 100; step += 1) {
+      built[step] = withAlpha(baseColor, step / 100);
+    }
+    table = built;
+    expandedAlphaColorCache.set(baseColor, table);
+  }
+  return table[idx]!;
+}
 
 interface ExpandedBodyInkState {
   readonly active: boolean;
@@ -1767,24 +1795,26 @@ function commonUtf16PrefixLength(a: string, b: string): number {
 const EXPANDED_INK_FRAME_INTERVAL_MS = 33;
 
 /**
- * Streams newly arriving text inside an expanded thinking box with the same
- * 5.5-character soft ink-bloom trail used on the timeline (`renderInkTrailText`).
+ * Streams newly arriving text inside an expanded thinking box using fixed-grid
+ * 60Hz continuous ink-bloom (`buildExpandedBloomSegments`).
  *
  * - Text already present when the user expands appears immediately (0ms).
+ * - Transitioning from a loading placeholder (or timed-out raw text) into a
+ *   freshly arrived translation always blooms smoothly from char 0, even on
+ *   completed historical rows (`growing === false`).
+ * - Live-tail wording revisions preserve the already-visible coverage length
+ *   instead of rewinding back to `commonPrefix` and blanking out text.
  * - Completed paragraphs above the active ink tail freeze into a memoized
  *   static `<Text>` so even 30k+ character thoughts only re-layout the active
- *   trailing paragraph (~50–250 chars) at ~30fps (33ms).
- * - `settledFloor` guarantees already-settled trailing characters stay at
- *   opacity 1.0 when a new chunk arrives while new characters bloom cleanly
- *   from the very first appended glyph.
- * - Automatically snaps to plain selectable text when settled, collapsed,
- *   toggled between original/translation, or in headless Node harnesses.
+ *   trailing paragraph at 60Hz while hitting RN `TextMeasureCache`.
  */
 function useExpandedBodyInkReveal(
   text: string,
   growing: boolean,
   isPlaceholder: boolean,
   resetKey: string | number,
+  contentKind: ExpandedBodyContentKind = isPlaceholder ? "placeholder" : "raw",
+  jitterBuffered = false,
 ): ExpandedBodyInkState {
   const hasRaf =
     typeof globalThis.requestAnimationFrame === "function" &&
@@ -1793,11 +1823,14 @@ function useExpandedBodyInkReveal(
   const prevResetKeyRef = useRef<string | number>(resetKey);
   const prevTextRef = useRef<string>(text);
   const prevPlaceholderRef = useRef<boolean>(isPlaceholder);
+  const prevContentKindRef = useRef<ExpandedBodyContentKind>(contentKind);
+  const prevGrowingRef = useRef<boolean>(growing);
   const totalCpRef = useRef<number>(-1);
   if (totalCpRef.current === -1) {
     totalCpRef.current = countCodePoints(text);
   }
   const cursorRef = useRef<number>(totalCpRef.current + EXPANDED_BLOOM_WAVE_WIDTH);
+  const rateRef = useRef<number>(0);
   const settledFloorRef = useRef<number>(totalCpRef.current);
   const frozenRef = useRef<{
     text: string;
@@ -1814,6 +1847,7 @@ function useExpandedBodyInkReveal(
     const total = countCodePoints(nextText);
     totalCpRef.current = total;
     cursorRef.current = total + EXPANDED_BLOOM_WAVE_WIDTH;
+    rateRef.current = 0;
     settledFloorRef.current = total;
     frozenRef.current = {
       text: "",
@@ -1828,16 +1862,47 @@ function useExpandedBodyInkReveal(
     prevResetKeyRef.current = resetKey;
     prevTextRef.current = text;
     prevPlaceholderRef.current = isPlaceholder;
+    prevContentKindRef.current = contentKind;
+    prevGrowingRef.current = growing;
     snapSettled(text);
   } else if (text !== prevTextRef.current) {
     const prevText = prevTextRef.current;
     const wasPlaceholder = prevPlaceholderRef.current;
+    const prevKind = prevContentKindRef.current;
+    const wasGrowing = prevGrowingRef.current;
     prevTextRef.current = text;
     prevPlaceholderRef.current = isPlaceholder;
+    prevContentKindRef.current = contentKind;
+    prevGrowingRef.current = growing;
 
-    if (!hasRaf || isPlaceholder || (!growing && cursorRef.current >= totalCpRef.current + EXPANDED_BLOOM_WAVE_WIDTH)) {
+    const arrivedFromPlaceholderOrRaw =
+      (wasPlaceholder && !isPlaceholder) ||
+      (prevKind === "raw" && contentKind === "translated");
+    const arrivedFromPreview = prevKind === "preview" && contentKind === "translated";
+
+    if (!hasRaf || isPlaceholder || contentKind === "preview") {
       snapSettled(text);
-    } else if (wasPlaceholder && !isPlaceholder) {
+    } else if (arrivedFromPreview) {
+      // Transitioning from a visible translated preview (`preview\n\n…`) into
+      // the full translation preserves any shared leading prefix without
+      // flashing white, and blooms only the remaining unseen content.
+      const cleanPrev = prevText.endsWith("\n\n…") ? prevText.slice(0, -3) : prevText;
+      const commonUtf16 = commonUtf16PrefixLength(cleanPrev, text);
+      const commonCp = countCodePoints(text.slice(0, commonUtf16));
+      totalCpRef.current = countCodePoints(text);
+      settledFloorRef.current = commonCp;
+      cursorRef.current = commonCp;
+      frozenRef.current = {
+        text: "",
+        activeStartUtf16: 0,
+        activeCpOffset: 0,
+        gapLines: 0,
+        paragraphIndex: 1,
+      };
+    } else if (arrivedFromPlaceholderOrRaw) {
+      // Fresh translation arriving after a loading placeholder (or replacing
+      // timed-out raw fallback) always blooms cleanly from char 0, even on
+      // completed historical rows where `growing` is false.
       totalCpRef.current = countCodePoints(text);
       cursorRef.current = 0;
       settledFloorRef.current = 0;
@@ -1848,6 +1913,8 @@ function useExpandedBodyInkReveal(
         gapLines: 0,
         paragraphIndex: 1,
       };
+    } else if (!growing && !wasGrowing && cursorRef.current >= totalCpRef.current + EXPANDED_BLOOM_WAVE_WIDTH) {
+      snapSettled(text);
     } else if (text.startsWith(prevText)) {
       const prevTotal = totalCpRef.current;
       totalCpRef.current += countCodePoints(text.slice(prevText.length));
@@ -1875,14 +1942,37 @@ function useExpandedBodyInkReveal(
         };
       }
     } else {
+      // Non-prefix revision (e.g. live-tail Chinese wording polish or finalized
+      // closed sentence replacing draft translation): keep cursor monotonic
+      // without snapping unreached text opaque or blanking already-lit text.
+      const prevTotal = totalCpRef.current;
+      const prevCursor = cursorRef.current;
       const commonUtf16 = commonUtf16PrefixLength(prevText, text);
       const commonCp = countCodePoints(text.slice(0, commonUtf16));
-      totalCpRef.current = commonCp + countCodePoints(text.slice(commonUtf16));
-      if (cursorRef.current > commonCp) {
-        settledFloorRef.current = Math.min(commonCp, Math.max(settledFloorRef.current, commonCp));
-        cursorRef.current = commonCp;
+      const nextTotal = commonCp + countCodePoints(text.slice(commonUtf16));
+      totalCpRef.current = nextTotal;
+
+      if (prevCursor >= prevTotal + EXPANDED_BLOOM_WAVE_WIDTH) {
+        if (nextTotal <= prevTotal) {
+          cursorRef.current = nextTotal + EXPANDED_BLOOM_WAVE_WIDTH;
+          settledFloorRef.current = nextTotal;
+        } else {
+          const keepVisible = Math.min(nextTotal, prevTotal);
+          settledFloorRef.current = keepVisible;
+          cursorRef.current = keepVisible;
+        }
+      } else if (prevCursor > prevTotal) {
+        if (nextTotal <= prevTotal) {
+          cursorRef.current = Math.min(prevCursor, nextTotal + EXPANDED_BLOOM_WAVE_WIDTH);
+          settledFloorRef.current = Math.min(settledFloorRef.current, nextTotal);
+        } else {
+          settledFloorRef.current = Math.max(settledFloorRef.current, prevTotal);
+          cursorRef.current = prevTotal;
+        }
       } else {
-        settledFloorRef.current = Math.min(settledFloorRef.current, commonCp);
+        const keepCursor = Math.min(nextTotal, prevCursor);
+        settledFloorRef.current = Math.min(settledFloorRef.current, commonCp, keepCursor);
+        cursorRef.current = keepCursor;
       }
       if (frozenRef.current.activeStartUtf16 > commonUtf16) {
         frozenRef.current = {
@@ -1896,6 +1986,8 @@ function useExpandedBodyInkReveal(
     }
   } else {
     prevPlaceholderRef.current = isPlaceholder;
+    prevContentKindRef.current = contentKind;
+    prevGrowingRef.current = growing;
   }
 
   if (hasRaf && !isPlaceholder && cursorRef.current < totalCpRef.current + EXPANDED_BLOOM_WAVE_WIDTH) {
@@ -1933,6 +2025,7 @@ function useExpandedBodyInkReveal(
 
   if (!needsAnim && cursorRef.current < settledTarget) {
     cursorRef.current = settledTarget;
+    rateRef.current = 0;
     settledFloorRef.current = totalCpRef.current;
     frozenRef.current = {
       text: "",
@@ -1946,6 +2039,8 @@ function useExpandedBodyInkReveal(
   const appActive = useAppActive(needsAnim);
   const needsAnimRef = useRef<boolean>(needsAnim && appActive);
   needsAnimRef.current = needsAnim && appActive;
+  const jitterBufferedRef = useRef<boolean>(jitterBuffered);
+  jitterBufferedRef.current = jitterBuffered;
 
   useEffect(() => {
     return () => {
@@ -1954,6 +2049,7 @@ function useExpandedBodyInkReveal(
         rafRef.current = null;
       }
       lastFrameRef.current = 0;
+      rateRef.current = 0;
     };
   }, [resetKey]);
 
@@ -1964,6 +2060,7 @@ function useExpandedBodyInkReveal(
         rafRef.current = null;
       }
       lastFrameRef.current = 0;
+      rateRef.current = 0;
       return;
     }
     if (rafRef.current !== null) return;
@@ -1973,25 +2070,34 @@ function useExpandedBodyInkReveal(
       rafRef.current = null;
       if (!needsAnimRef.current) {
         lastFrameRef.current = 0;
+        rateRef.current = 0;
         budgetState = null;
         return;
       }
-      // Lock expanded thinking ink to exact 30.000Hz (`INDICATOR_STEP_MS = 1000/30`)
-      // via phase-anchor budget with deadline tolerance so 60Hz jitter never drops to 50ms.
-      const frame = advanceFrameBudget(budgetState, now, INDICATOR_STEP_MS);
+      // Drive expanded thinking fixed-grid ink at exact 60.000Hz (`1000/60`)
+      // via phase-anchor budget while hitting RN `TextMeasureCache`.
+      const frame = advanceFrameBudget(budgetState, now, MAX_60HZ_FRAME_INTERVAL_MS);
       if (!frame) {
         rafRef.current = globalThis.requestAnimationFrame(tick);
         return;
       }
       budgetState = frame.state;
-      const dt = lastFrameRef.current === 0 ? Math.round(INDICATOR_STEP_MS) : Math.max(1, now - lastFrameRef.current);
+      const dt =
+        lastFrameRef.current === 0
+          ? MAX_60HZ_FRAME_INTERVAL_MS
+          : Math.max(1, now - lastFrameRef.current);
       lastFrameRef.current = now;
       const target = totalCpRef.current;
-      const next = advanceExpandedInkCursor(cursorRef.current, target, dt, EXPANDED_BLOOM_WAVE_WIDTH);
-      cursorRef.current = next;
-      const done = next >= target + EXPANDED_BLOOM_WAVE_WIDTH - 0.05;
+      const step = stepExpandedInkPacer(cursorRef.current, rateRef.current, target, dt, {
+        waveWidth: EXPANDED_BLOOM_WAVE_WIDTH,
+        buffered: jitterBufferedRef.current,
+      });
+      cursorRef.current = step.cursor;
+      rateRef.current = step.rateCps;
+      const done = step.cursor >= target + EXPANDED_BLOOM_WAVE_WIDTH - 0.05;
       if (done) {
         cursorRef.current = target + EXPANDED_BLOOM_WAVE_WIDTH;
+        rateRef.current = 0;
         settledFloorRef.current = target;
         frozenRef.current = {
           text: "",
@@ -2066,7 +2172,7 @@ function renderExpandedBloomText(
         </Text>
       );
     }
-    const tinted = withAlpha(baseColor, seg.alpha);
+    const tinted = expandedColorWithAlpha(baseColor, seg.alpha);
     return (
       <Text
         key={idx}
@@ -2078,20 +2184,44 @@ function renderExpandedBloomText(
   });
 }
 
+const EXPANDED_INNER_ABS_STYLE: ViewStyle = {
+  position: "absolute",
+  top: 0,
+  left: 0,
+  right: 0,
+};
+const EXPANDED_NATIVE_HEIGHT_MIN_STEP_PT = 0.6;
+const EXPANDED_SCROLL_GLIDE_MAX_DELTA_PT = 360;
+
+function roundExpandedPhysicalPx(height: number): number {
+  return Math.round(height * 3) / 3;
+}
+
 function ExpandedThinkingBody({
   text,
   growing,
   isPlaceholder,
+  contentKind,
+  jitterBuffered = false,
+  trailingEllipsis = false,
+  maxHeight = 0,
   resetKey,
   style,
 }: {
   text: string;
   growing: boolean;
   isPlaceholder: boolean;
+  contentKind?: ExpandedBodyContentKind;
+  jitterBuffered?: boolean;
+  trailingEllipsis?: boolean;
+  maxHeight?: number;
   resetKey: string;
   style: TextStyle & { color: string; lineHeight: number };
 }) {
-  const ink = useExpandedBodyInkReveal(text, growing, isPlaceholder, resetKey);
+  const hasRaf =
+    typeof globalThis.requestAnimationFrame === "function" &&
+    typeof globalThis.cancelAnimationFrame === "function";
+  const ink = useExpandedBodyInkReveal(text, growing, isPlaceholder, resetKey, contentKind, jitterBuffered);
   const chars = useMemo(() => Array.from(ink.activeText), [ink.activeText]);
   const frozen = useMemo(
     () => ink.frozenText !== "" ? (
@@ -2101,23 +2231,232 @@ function ExpandedThinkingBody({
     ) : null,
     [ink.frozenText, style],
   );
+
+  // Smooth pixel-level height glider while the expanded box is still growing
+  // below `maxHeight` (e.g. 21pt -> 260pt): eliminates discrete +21pt/+42pt
+  // main-timeline jumps and hands off seamlessly at `maxHeight` to the
+  // ScrollView's 60Hz `scrollTo` glider with 0pt outer height jump.
+  const heightStateRef = useRef<{
+    resetKey: string;
+    everGrew: boolean;
+    reachedMax: boolean;
+    measuredHeight: number;
+    displayHeight: number;
+    lastRenderedHeight: number;
+    velocity: number;
+    rafId: number | null;
+    lastTs: number;
+    budget: FrameBudgetState | null;
+  }>({
+    resetKey,
+    everGrew: growing || ink.active || isPlaceholder,
+    reachedMax: false,
+    measuredHeight: 0,
+    displayHeight: 0,
+    lastRenderedHeight: 0,
+    velocity: 0,
+    rafId: null,
+    lastTs: 0,
+    budget: null,
+  });
+  const hs = heightStateRef.current;
+  const [, setHeightTick] = useState(0);
+
+  const stopHeightGlide = () => {
+    if (hs.rafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+      globalThis.cancelAnimationFrame(hs.rafId);
+      hs.rafId = null;
+    }
+    hs.velocity = 0;
+    hs.lastTs = 0;
+    hs.budget = null;
+  };
+
+  if (hs.resetKey !== resetKey) {
+    stopHeightGlide();
+    hs.resetKey = resetKey;
+    hs.everGrew = growing || ink.active || isPlaceholder;
+    hs.reachedMax = false;
+    hs.measuredHeight = 0;
+    hs.displayHeight = 0;
+    hs.lastRenderedHeight = 0;
+  } else if (growing || ink.active || isPlaceholder) {
+    hs.everGrew = true;
+  }
+
+  const heightTarget =
+    maxHeight > 0 && hs.measuredHeight > 0 ? Math.min(hs.measuredHeight, maxHeight) : 0;
+  const heightNeedsAnim =
+    hasRaf &&
+    maxHeight > 0 &&
+    hs.everGrew &&
+    !hs.reachedMax &&
+    heightTarget > 0 &&
+    hs.displayHeight > 0 &&
+    hs.displayHeight < heightTarget - 0.35;
+  const heightAppActive = useAppActive(heightNeedsAnim);
+  const heightActiveRef = useRef<boolean>(heightNeedsAnim && heightAppActive);
+  heightActiveRef.current = heightNeedsAnim && heightAppActive;
+  const maxHeightRef = useRef<number>(maxHeight);
+  maxHeightRef.current = maxHeight;
+
+  useEffect(() => {
+    return () => {
+      stopHeightGlide();
+    };
+  }, [resetKey]);
+
+  useEffect(() => {
+    if (!heightNeedsAnim || !heightAppActive) {
+      stopHeightGlide();
+      if (!heightAppActive && heightTarget > 0 && hs.displayHeight < heightTarget) {
+        hs.displayHeight = heightTarget;
+        hs.lastRenderedHeight = roundExpandedPhysicalPx(heightTarget);
+        if (maxHeight > 0 && heightTarget >= maxHeight - 0.5) hs.reachedMax = true;
+        setHeightTick((v) => (v + 1) & 0x7fffffff);
+      }
+      return;
+    }
+    if (hs.rafId !== null) return;
+
+    const tick = (now: number) => {
+      hs.rafId = null;
+      if (!heightActiveRef.current) {
+        stopHeightGlide();
+        return;
+      }
+      const frame = advanceFrameBudget(hs.budget, now, MAX_60HZ_FRAME_INTERVAL_MS);
+      if (!frame) {
+        hs.rafId = globalThis.requestAnimationFrame(tick);
+        return;
+      }
+      hs.budget = frame.state;
+      const dt =
+        hs.lastTs === 0 ? MAX_60HZ_FRAME_INTERVAL_MS : Math.max(1, now - hs.lastTs);
+      hs.lastTs = now;
+      const limitH = maxHeightRef.current;
+      const targetH = limitH > 0 ? Math.min(hs.measuredHeight, limitH) : hs.measuredHeight;
+      const step = stepLinearScrollGlide(hs.displayHeight, hs.velocity, targetH, dt);
+      hs.displayHeight = step.value;
+      hs.velocity = step.velocity;
+      const nextRounded = roundExpandedPhysicalPx(step.value);
+      const reachedCap = limitH > 0 && step.value >= limitH - 0.5;
+      if (reachedCap) {
+        hs.displayHeight = limitH;
+        hs.lastRenderedHeight = roundExpandedPhysicalPx(limitH);
+        hs.reachedMax = true;
+        stopHeightGlide();
+        setHeightTick((v) => (v + 1) & 0x7fffffff);
+        return;
+      }
+      const minStep = Platform?.OS === "web" ? 0.1 : EXPANDED_NATIVE_HEIGHT_MIN_STEP_PT;
+      const changed =
+        step.settled || Math.abs(nextRounded - hs.lastRenderedHeight) >= minStep;
+      if (changed) {
+        hs.lastRenderedHeight = nextRounded;
+        setHeightTick((v) => (v + 1) & 0x7fffffff);
+      }
+      if (step.settled) {
+        stopHeightGlide();
+        return;
+      }
+      hs.rafId = globalThis.requestAnimationFrame(tick);
+    };
+
+    hs.lastTs = 0;
+    hs.rafId = globalThis.requestAnimationFrame(tick);
+  }, [heightNeedsAnim, heightAppActive, heightTarget, maxHeight, resetKey]);
+
+  const handleInnerLayout = (event: { nativeEvent?: { layout?: { height?: number } } }) => {
+    const nextH = event?.nativeEvent?.layout?.height;
+    if (typeof nextH !== "number" || !Number.isFinite(nextH) || nextH <= 0) return;
+    if (Math.abs(nextH - hs.measuredHeight) < 0.25) return;
+    const prevMeasured = hs.measuredHeight;
+    hs.measuredHeight = nextH;
+    if (prevMeasured === 0) {
+      // First measurement on open: adopt immediately (no animation from 0).
+      const initialH = maxHeight > 0 ? Math.min(nextH, maxHeight) : nextH;
+      hs.displayHeight = initialH;
+      hs.lastRenderedHeight = roundExpandedPhysicalPx(initialH);
+      if (maxHeight > 0 && nextH >= maxHeight - 0.5) {
+        hs.reachedMax = true;
+      }
+      return;
+    }
+    if (hs.reachedMax) return;
+    if (nextH < hs.displayHeight) {
+      hs.displayHeight = nextH;
+      hs.lastRenderedHeight = roundExpandedPhysicalPx(nextH);
+      hs.velocity = 0;
+      setHeightTick((v) => (v + 1) & 0x7fffffff);
+      return;
+    }
+    if (maxHeight > 0 && nextH > hs.displayHeight + 0.35) {
+      setHeightTick((v) => (v + 1) & 0x7fffffff);
+    }
+  };
+
+  let bodyContent: ReactElement;
   if (!ink.active) {
-    return (
-      <Text style={style} selectable>
-        {text}
-      </Text>
+    if (trailingEllipsis && text !== "") {
+      const mutedEllipsis = expandedColorWithAlpha(style.color, 0.55);
+      bodyContent = (
+        <Text style={style} selectable>
+          {text}
+          <Text style={mutedEllipsis !== "transparent" ? { color: mutedEllipsis } : { opacity: 0.55 }}>
+            {"…"}
+          </Text>
+        </Text>
+      );
+    } else {
+      bodyContent = (
+        <Text style={style} selectable>
+          {text}
+        </Text>
+      );
+    }
+  } else {
+    bodyContent = (
+      <>
+        {frozen}
+        <Text
+          style={frozen && ink.gapLines > 0 ? [style, { marginTop: ink.gapLines * style.lineHeight }] : style}
+          selectable
+        >
+          {renderExpandedBloomText(chars, ink.localProgress, style.color, ink.localSettledFloor)}
+        </Text>
+      </>
     );
   }
+
+  const trackHeight = hasRaf && maxHeight > 0 && hs.everGrew;
+  const keepHeightClip =
+    trackHeight &&
+    !hs.reachedMax &&
+    hs.measuredHeight > 0 &&
+    (heightNeedsAnim || growing || ink.active || isPlaceholder);
+  if (!trackHeight) {
+    return bodyContent;
+  }
+  const clippedHeight =
+    hs.lastRenderedHeight > 0
+      ? hs.lastRenderedHeight
+      : roundExpandedPhysicalPx(hs.displayHeight);
   return (
-    <>
-      {frozen}
-      <Text
-        style={frozen && ink.gapLines > 0 ? [style, { marginTop: ink.gapLines * style.lineHeight }] : style}
-        selectable
+    <View
+      style={
+        keepHeightClip && clippedHeight > 0
+          ? { position: "relative", height: clippedHeight, overflow: "hidden" }
+          : undefined
+      }
+    >
+      <View
+        onLayout={handleInnerLayout}
+        style={keepHeightClip && clippedHeight > 0 ? EXPANDED_INNER_ABS_STYLE : undefined}
       >
-        {renderExpandedBloomText(chars, ink.localProgress, style.color, ink.localSettledFloor)}
-      </Text>
-    </>
+        {bodyContent}
+      </View>
+    </View>
   );
 }
 
@@ -2136,6 +2475,16 @@ interface BodyScrollTracker {
   awaitingMomentum: boolean;
   endDragTimer: ReturnType<typeof setTimeout> | null;
   pendingFollow: boolean;
+  viewportHeight: number;
+  contentHeight: number;
+  glideY: number | null;
+  glideVel: number;
+  glideTargetY: number;
+  glideRafId: number | null;
+  glideLastTs: number;
+  glideBudget: FrameBudgetState | null;
+  lastProgrammaticY: number | null;
+  initialOpenSnapPending: boolean;
 }
 
 function createBodyScrollTracker(): BodyScrollTracker {
@@ -2150,7 +2499,28 @@ function createBodyScrollTracker(): BodyScrollTracker {
     awaitingMomentum: false,
     endDragTimer: null,
     pendingFollow: false,
+    viewportHeight: 0,
+    contentHeight: 0,
+    glideY: null,
+    glideVel: 0,
+    glideTargetY: 0,
+    glideRafId: null,
+    glideLastTs: 0,
+    glideBudget: null,
+    lastProgrammaticY: null,
+    initialOpenSnapPending: true,
   };
+}
+
+function stopScrollGlide(tracker: BodyScrollTracker): void {
+  if (tracker.glideRafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+    globalThis.cancelAnimationFrame(tracker.glideRafId);
+    tracker.glideRafId = null;
+  }
+  tracker.glideY = null;
+  tracker.glideVel = 0;
+  tracker.glideLastTs = 0;
+  tracker.glideBudget = null;
 }
 
 function clearEndDragTimer(tracker: BodyScrollTracker): void {
@@ -2632,28 +3002,151 @@ export function InlineThinking({
   const prevScrollKeyRef = useRef<string | undefined>(durationKey);
   const continuedKeyShiftRef = useRef<boolean>(continuedKeyShift);
   continuedKeyShiftRef.current = continuedKeyShift;
+  const everStreamedWhileOpenRef = useRef<boolean>(false);
+  const activeStreamNowRef = useRef<boolean>(growing);
+  const expandedMaxHeightRef = useRef<number>(expandedMaxHeight);
+  expandedMaxHeightRef.current = expandedMaxHeight;
 
-  const scrollBodyToBottom = () => {
+  const startSmoothScrollGlide = (tracker: BodyScrollTracker, nextTargetY: number) => {
+    const currentY =
+      tracker.glideY ??
+      Math.max(tracker.lastScrollY ?? 0, tracker.lastProgrammaticY ?? 0);
+    tracker.glideTargetY = nextTargetY;
+    if (tracker.glideY === null) {
+      tracker.glideY = currentY;
+    }
+    if (tracker.glideRafId !== null) return;
+
+    const tick = (now: number) => {
+      tracker.glideRafId = null;
+      if (
+        scrollTrackerRef.current !== tracker ||
+        !tracker.stickToBottom ||
+        tracker.userDragging ||
+        tracker.userMomentum ||
+        tracker.awaitingMomentum
+      ) {
+        stopScrollGlide(tracker);
+        return;
+      }
+      const node = scrollRef.current;
+      if (node === null || typeof node.scrollTo !== "function") {
+        stopScrollGlide(tracker);
+        return;
+      }
+      if (!isAppActiveNow()) {
+        const finalY = roundExpandedPhysicalPx(tracker.glideTargetY);
+        stopScrollGlide(tracker);
+        tracker.lastProgrammaticY = finalY;
+        node.scrollTo({ y: finalY, animated: false });
+        return;
+      }
+      const frame = advanceFrameBudget(tracker.glideBudget, now, MAX_60HZ_FRAME_INTERVAL_MS);
+      if (!frame) {
+        tracker.glideRafId = globalThis.requestAnimationFrame(tick);
+        return;
+      }
+      tracker.glideBudget = frame.state;
+      const dt =
+        tracker.glideLastTs === 0
+          ? MAX_60HZ_FRAME_INTERVAL_MS
+          : Math.max(1, now - tracker.glideLastTs);
+      tracker.glideLastTs = now;
+      const step = stepLinearScrollGlide(
+        tracker.glideY ?? 0,
+        tracker.glideVel,
+        tracker.glideTargetY,
+        dt,
+      );
+      tracker.glideY = step.value;
+      tracker.glideVel = step.velocity;
+      const roundedY = roundExpandedPhysicalPx(step.value);
+      tracker.lastProgrammaticY = roundedY;
+      node.scrollTo({ y: roundedY, animated: false });
+      if (step.settled) {
+        stopScrollGlide(tracker);
+        return;
+      }
+      tracker.glideRafId = globalThis.requestAnimationFrame(tick);
+    };
+
+    tracker.glideLastTs = 0;
+    tracker.glideRafId = globalThis.requestAnimationFrame(tick);
+  };
+
+  const scrollBodyToBottom = (immediate = false) => {
     const tracker = scrollTrackerRef.current;
     if (!tracker.stickToBottom) {
       tracker.pendingFollow = false;
+      stopScrollGlide(tracker);
       return;
     }
     if (tracker.userDragging || tracker.userMomentum || tracker.awaitingMomentum) {
       tracker.pendingFollow = true;
+      stopScrollGlide(tracker);
       return;
     }
     const node = scrollRef.current;
-    if (node === null || typeof node.scrollToEnd !== "function") return;
+    if (node === null) return;
     tracker.pendingFollow = false;
     tracker.overscrollReturnFloorY = null;
     if (tracker.lastScrollY !== null) {
+      const clampedLastY =
+        tracker.lastMaxReachableY !== null
+          ? Math.min(tracker.lastScrollY, tracker.lastMaxReachableY)
+          : tracker.lastScrollY;
       tracker.stickyAnchorY =
         tracker.stickyAnchorY === null
-          ? tracker.lastScrollY
-          : Math.max(tracker.stickyAnchorY, tracker.lastScrollY);
+          ? clampedLastY
+          : Math.max(tracker.stickyAnchorY, clampedLastY);
     }
-    node.scrollToEnd({ animated: false });
+
+    const effectiveViewportH =
+      tracker.viewportHeight > 0 && expandedMaxHeightRef.current > 0
+        ? Math.max(
+            tracker.viewportHeight,
+            Math.min(tracker.contentHeight, expandedMaxHeightRef.current),
+          )
+        : tracker.viewportHeight;
+
+    const canSmooth =
+      !immediate &&
+      !tracker.initialOpenSnapPending &&
+      typeof globalThis.requestAnimationFrame === "function" &&
+      typeof globalThis.cancelAnimationFrame === "function" &&
+      typeof node.scrollTo === "function" &&
+      effectiveViewportH > 0 &&
+      tracker.contentHeight > effectiveViewportH &&
+      everStreamedWhileOpenRef.current;
+
+    if (canSmooth) {
+      const nextTargetY = Math.max(0, tracker.contentHeight - effectiveViewportH);
+      const currentY =
+        tracker.glideY ??
+        Math.max(tracker.lastScrollY ?? 0, tracker.lastProgrammaticY ?? 0);
+      const deltaY = nextTargetY - currentY;
+      if (deltaY > 0.5 && deltaY <= EXPANDED_SCROLL_GLIDE_MAX_DELTA_PT) {
+        startSmoothScrollGlide(tracker, nextTargetY);
+        return;
+      }
+      if (deltaY <= 0.5) {
+        if (tracker.glideY !== null && tracker.glideY > nextTargetY + 0.5) {
+          const clampedY = roundExpandedPhysicalPx(nextTargetY);
+          stopScrollGlide(tracker);
+          tracker.lastProgrammaticY = clampedY;
+          node.scrollTo({ y: clampedY, animated: false });
+        } else {
+          stopScrollGlide(tracker);
+        }
+        return;
+      }
+    }
+
+    stopScrollGlide(tracker);
+    tracker.lastProgrammaticY = null;
+    if (typeof node.scrollToEnd === "function") {
+      node.scrollToEnd({ animated: false });
+    }
   };
 
   const flushPendingFollow = () => {
@@ -2666,7 +3159,7 @@ export function InlineThinking({
       tracker.stickToBottom
     ) {
       tracker.pendingFollow = false;
-      scrollBodyToBottom();
+      scrollBodyToBottom(false);
     }
   };
 
@@ -2682,26 +3175,53 @@ export function InlineThinking({
 
     if (openChanged || keySwitched) {
       clearEndDragTimer(scrollTrackerRef.current);
+      stopScrollGlide(scrollTrackerRef.current);
       scrollTrackerRef.current = createBodyScrollTracker();
+      everStreamedWhileOpenRef.current = open && activeStreamNowRef.current;
       if (open) {
-        scrollBodyToBottom();
+        scrollBodyToBottom(true);
       }
     }
   }, [open, durationKey]);
 
-  useEffect(() => () => clearEndDragTimer(scrollTrackerRef.current), []);
+  useEffect(
+    () => () => {
+      clearEndDragTimer(scrollTrackerRef.current);
+      stopScrollGlide(scrollTrackerRef.current);
+    },
+    [],
+  );
 
-  const handleScrollLayout = () => {
-    scrollBodyToBottom();
+  const handleScrollLayout = (event?: { nativeEvent?: { layout?: { height?: number } } }) => {
+    const tracker = scrollTrackerRef.current;
+    const nextViewportH = event?.nativeEvent?.layout?.height;
+    if (typeof nextViewportH === "number" && Number.isFinite(nextViewportH) && nextViewportH > 0) {
+      tracker.viewportHeight = nextViewportH;
+    }
+    const wasInitialSnap = tracker.initialOpenSnapPending;
+    if (tracker.viewportHeight > 0 && tracker.contentHeight > 0) {
+      tracker.initialOpenSnapPending = false;
+    }
+    scrollBodyToBottom(wasInitialSnap);
   };
 
-  const handleContentSizeChange = () => {
-    scrollBodyToBottom();
+  const handleContentSizeChange = (_contentWidth?: number, nextContentH?: number) => {
+    const tracker = scrollTrackerRef.current;
+    if (typeof nextContentH === "number" && Number.isFinite(nextContentH) && nextContentH > 0) {
+      tracker.contentHeight = nextContentH;
+    }
+    const wasInitialSnap = tracker.initialOpenSnapPending;
+    if (tracker.viewportHeight > 0 && tracker.contentHeight > 0) {
+      tracker.initialOpenSnapPending = false;
+    }
+    scrollBodyToBottom(wasInitialSnap);
   };
 
   const handleScrollBeginDrag = () => {
     const tracker = scrollTrackerRef.current;
     clearEndDragTimer(tracker);
+    stopScrollGlide(tracker);
+    tracker.lastProgrammaticY = null;
     tracker.awaitingMomentum = false;
     tracker.userDragging = true;
     tracker.userMomentum = false;
@@ -2758,12 +3278,17 @@ export function InlineThinking({
   const handleMomentumScrollBegin = () => {
     const tracker = scrollTrackerRef.current;
     clearEndDragTimer(tracker);
+    stopScrollGlide(tracker);
+    tracker.lastProgrammaticY = null;
     tracker.awaitingMomentum = false;
     tracker.userMomentum = true;
   };
 
   const handleMomentumScrollEnd = () => {
     const tracker = scrollTrackerRef.current;
+    if (!tracker.userMomentum && !tracker.awaitingMomentum) {
+      return;
+    }
     clearEndDragTimer(tracker);
     tracker.awaitingMomentum = false;
     tracker.userMomentum = false;
@@ -2794,9 +3319,21 @@ export function InlineThinking({
     }
 
     const tracker = scrollTrackerRef.current;
+    if (viewportH > 0) tracker.viewportHeight = viewportH;
+    if (contentH > 0) tracker.contentHeight = contentH;
     const distanceFromBottom = contentH - (y + viewportH);
     const atBottom = distanceFromBottom <= STICK_TO_BOTTOM_THRESHOLD;
     const maxReachableY = Math.max(0, contentH - viewportH);
+    if (tracker.stickyAnchorY !== null && tracker.stickyAnchorY > maxReachableY) {
+      tracker.stickyAnchorY = maxReachableY;
+    }
+    if (tracker.lastProgrammaticY !== null) {
+      if (y < tracker.lastProgrammaticY - 1) {
+        tracker.lastProgrammaticY = null;
+      } else if (tracker.lastProgrammaticY > maxReachableY) {
+        tracker.lastProgrammaticY = maxReachableY;
+      }
+    }
     const overscrolledBottomNow = y > maxReachableY + 1;
     if (overscrolledBottomNow) {
       tracker.overscrollReturnFloorY =
@@ -2806,22 +3343,36 @@ export function InlineThinking({
     }
     const activeOverscrollFloor = tracker.overscrollReturnFloorY;
     const movedDown = tracker.lastScrollY !== null && y > tracker.lastScrollY;
+    const movedUp = tracker.lastScrollY !== null && y < tracker.lastScrollY;
     const inOverscrollBounce =
       activeOverscrollFloor !== null && !movedDown && y >= activeOverscrollFloor - 1;
     const effectiveY =
       overscrolledBottomNow || inOverscrollBounce
         ? Math.min(y, maxReachableY, activeOverscrollFloor ?? maxReachableY)
         : Math.min(y, maxReachableY);
+    // Never classify duplicate identical-y `onScroll` events (which iOS RN 0.86
+    // `_handleFinishedScrolling` emits after every non-animated `scrollTo`) as
+    // upward user scrolling against a stale `stickyAnchorY`.
     const scrolledUp = inOverscrollBounce
       ? false
       : tracker.lastScrollY !== null &&
         (y < tracker.lastScrollY - 1 ||
-          (!movedDown && tracker.stickyAnchorY !== null && y < tracker.stickyAnchorY - 1));
+          (movedUp && tracker.stickyAnchorY !== null && y < tracker.stickyAnchorY - 1));
 
-    if (scrolledUp && distanceFromBottom > 1) {
+    // On iOS/Android, genuine user scrolling always passes through drag/momentum
+    // lifecycle hooks; gating detachment prevents passive layout/clamp dips
+    // during 60Hz glide from permanently disabling auto-follow.
+    const isNativeTouchPlatform = Platform?.OS === "ios" || Platform?.OS === "android";
+    const userScrollGestureActive =
+      tracker.userDragging || tracker.userMomentum || tracker.awaitingMomentum;
+    const canDetachFromScroll = !isNativeTouchPlatform || userScrollGestureActive;
+
+    if (scrolledUp && distanceFromBottom > 1 && canDetachFromScroll) {
       // Any explicit upward movement off the bottom edge — including repeated
-      // small (-1px) wheel ticks — disengages auto-follow immediately, while
-      // iOS overscroll bounce back to `distanceFromBottom <= 1` stays sticky.
+      // small (-1px) wheel ticks on Web — disengages auto-follow immediately,
+      // while iOS overscroll bounce back to `distanceFromBottom <= 1` stays sticky.
+      stopScrollGlide(tracker);
+      tracker.lastProgrammaticY = null;
       tracker.stickToBottom = false;
       tracker.pendingFollow = false;
       tracker.stickyAnchorY = null;
@@ -2906,6 +3457,8 @@ export function InlineThinking({
     failedCount = 0,
     retryFailed,
     cacheLookupSettled = true,
+    translating: liveTranslating = false,
+    hasPendingTail: liveHasPendingTail = false,
   } = useStreamingTranslatedThinking(
     text,
     phase,
@@ -2949,18 +3502,39 @@ export function InlineThinking({
         ? "推理中…"
         : "正在加载译文…"
       : "";
-  const displayText =
-    effectiveFullTranslation !== "" && !showOriginal
-      ? effectiveFullTranslation
-      : pendingPlaceholder !== ""
-        ? fallbackTranslatedPreview !== ""
-          ? `${fallbackTranslatedPreview}\n\n…`
-          : pendingPlaceholder
-        : text;
+  const usingTranslatedBody = effectiveFullTranslation !== "" && !showOriginal;
+  const showTrailingEllipsis =
+    usingTranslatedBody &&
+    liveTranslatedFull !== "" &&
+    liveHasPendingTail;
+  const cleanTranslatedBody = (
+    showTrailingEllipsis && effectiveFullTranslation.endsWith("…")
+      ? effectiveFullTranslation.slice(0, -1)
+      : effectiveFullTranslation
+  ).replace(/(?:\r?\n)+$/, "");
+  const displayText = usingTranslatedBody
+    ? cleanTranslatedBody
+    : pendingPlaceholder !== ""
+      ? fallbackTranslatedPreview !== ""
+        ? `${fallbackTranslatedPreview}\n\n…`
+        : pendingPlaceholder
+      : text;
   const isBodyPlaceholder =
-    effectiveFullTranslation === "" &&
-    pendingPlaceholder !== "" &&
-    fallbackTranslatedPreview === "";
+    !usingTranslatedBody && pendingPlaceholder !== "" && fallbackTranslatedPreview === "";
+  const isBodyPreview =
+    !usingTranslatedBody && pendingPlaceholder !== "" && fallbackTranslatedPreview !== "";
+  const bodyContentKind: ExpandedBodyContentKind = isBodyPlaceholder
+    ? "placeholder"
+    : isBodyPreview
+      ? "preview"
+      : usingTranslatedBody
+        ? "translated"
+        : "raw";
+  const translationActive = !showOriginal && (translationPending || liveTranslating);
+  activeStreamNowRef.current = growing || translationActive;
+  if (open && activeStreamNowRef.current) {
+    everStreamedWhileOpenRef.current = true;
+  }
 
   // While streaming the collapsed line is a **tail window** advancing character
   // by character to the left — identical for both DSH native streams and
@@ -3483,8 +4057,12 @@ export function InlineThinking({
               <AnimatedBodyParagraph animate durationMs={260}>
                 <ExpandedThinkingBody
                   text={displayText}
-                  growing={growing}
+                  growing={growing || translationActive}
                   isPlaceholder={isBodyPlaceholder}
+                  contentKind={bodyContentKind}
+                  jitterBuffered={usingTranslatedBody && (growing || translationActive)}
+                  trailingEllipsis={showTrailingEllipsis}
+                  maxHeight={expandedMaxHeight}
                   resetKey={`${translateRowEpoch}:${showOriginal ? "orig" : "zh"}`}
                   style={styles.full}
                 />

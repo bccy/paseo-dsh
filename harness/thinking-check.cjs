@@ -306,7 +306,9 @@ console.log("the row wires the window in");
     .join("\n");
 
   // The measured row: it carries the row style *and* an onLayout handler.
-  const row = elementWithAttributes(code, ["style", "onLayout"]);
+  const row = elementsWithAttributes(code, ["style", "onLayout"]).find((element) =>
+    mentions(attributeOf(element, "onLayout").value, "setRowWidth"),
+  );
   const rowStyle = row === undefined ? "" : attributeOf(row, "style").value;
   const rowLayout = row === undefined ? "" : attributeOf(row, "onLayout").value;
   check(
