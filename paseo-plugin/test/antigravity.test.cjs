@@ -1857,15 +1857,24 @@ test("SubagentReader discovers swarm workers + subagents from members.json, suba
   assert.equal(auditorDetailAll.summary?.id, registrySubagentId);
   assert.equal(auditorDetailAll.report, "Repository audit passed.");
 
-  // Sorting: running worker first, its nested child immediately after it, then non-running reverse-chronological
+  // Sorting: running worker first (with its nested child immediately after),
+  // then semantic state priority (failed -> idle -> done -> stopped), ties broken reverse-chronologically.
   assert.equal(list.subagents[0].id, workingId);
   assert.equal(list.subagents[1].id, nestedChildId);
   assert.equal(list.subagents[1].depth, 2);
+  const stateRank = { running: 0, failed: 1, idle: 2, done: 3, stopped: 4 };
   const topLevelNonRunning = list.subagents.filter((s) => s.depth === 1 && s.state !== "running");
   for (let i = 1; i < topLevelNonRunning.length; i += 1) {
-    const prevTs = Date.parse(topLevelNonRunning[i - 1].updatedAt ?? topLevelNonRunning[i - 1].startedAt);
-    const currTs = Date.parse(topLevelNonRunning[i].updatedAt ?? topLevelNonRunning[i].startedAt);
-    assert.ok(prevTs >= currTs, "non-running top-level subagents must be sorted reverse-chronologically");
+    const prev = topLevelNonRunning[i - 1];
+    const curr = topLevelNonRunning[i];
+    const prevRank = stateRank[prev.state] ?? 5;
+    const currRank = stateRank[curr.state] ?? 5;
+    assert.ok(prevRank <= currRank, "non-running top-level subagents must follow semantic state priority");
+    if (prevRank === currRank) {
+      const prevTs = Date.parse(prev.updatedAt ?? prev.startedAt);
+      const currTs = Date.parse(curr.updatedAt ?? curr.startedAt);
+      assert.ok(prevTs >= currTs, "same-state top-level subagents must be sorted reverse-chronologically");
+    }
   }
 
   // Detail includes board report for swarm worker (preferring @coordinator / [done] post over interim post)
@@ -1873,13 +1882,16 @@ test("SubagentReader discovers swarm workers + subagents from members.json, suba
   agContracts.subagentDetailSchema.parse(uiDetail);
   assert.equal(uiDetail.report, "@coordinator [done] Popover ready and tested");
 
-  // Counts include swarm workers + their nested helpers (excluding top-level ordinary subagents)
+  // Counts include swarm workers + their nested helpers (excluding top-level ordinary subagents).
+  // `settledIds` only includes truly terminal states (excluding both `running` and standby `idle`).
   const counts = await reader.counts({}, ["agent-1"]);
   agContracts.subagentCountsRpc.output.parse({ counts });
   assert.equal(counts["agent-1"].total, 8);
   assert.equal(counts["agent-1"].running, 1);
   assert.equal(counts["agent-1"].failed, 1);
-  assert.equal(counts["agent-1"].settledIds.length, 7);
+  assert.equal(counts["agent-1"].settledIds.length, 5);
+  assert.equal(counts["agent-1"].settledIds.includes(waitingIdleId), false);
+  assert.equal(counts["agent-1"].settledIds.includes(nestedChildId), false);
   assert.deepEqual(counts["agent-1"].failedIds, ["66666666-6666-4666-8666-666666666666"]);
 
   // Backward-compatibility check: counts schema defaults missing `failed` to 0
@@ -3933,15 +3945,17 @@ test("subagentsArchive persists non-destructively, never hides running workers, 
   assert.equal(parts[0], "id-5");
   assert.equal(parts[parts.length - 1], `id-${MAX_ARCHIVED_SUBAGENT_IDS + 4}`);
 
-  // Running subagents/swarm workers are never treated as archived
-  const archivedSet = new Set(["s-run", "s-done", "s-fail"]);
+  // Live subagents/swarm workers (`running` and standby `idle`) are never treated as archived
+  const archivedSet = new Set(["s-run", "s-idle", "s-done", "s-fail"]);
   assert.equal(isSubagentArchived({ id: "s-run", state: "running" }, archivedSet), false);
+  assert.equal(isSubagentArchived({ id: "s-idle", state: "idle" }, archivedSet), false);
   assert.equal(isSubagentArchived({ id: "s-done", state: "done" }, archivedSet), true);
   assert.equal(isSubagentArchived({ id: "s-fail", state: "failed" }, archivedSet), true);
 
   const parted = partitionSubagents(
     [
       { id: "s-run", state: "running" },
+      { id: "s-idle", state: "idle" },
       { id: "s-done", state: "done" },
       { id: "s-fail", state: "failed" },
       { id: "s-keep", state: "done" },
@@ -3949,10 +3963,18 @@ test("subagentsArchive persists non-destructively, never hides running workers, 
     archivedSet,
   );
   assert.deepEqual(parted.live.map((s) => s.id), ["s-run"]);
+  assert.deepEqual(parted.idle.map((s) => s.id), ["s-idle"]);
   assert.deepEqual(parted.settled.map((s) => s.id), ["s-keep"]);
   assert.deepEqual(parted.archivedList.map((s) => s.id), ["s-done", "s-fail"]);
 
-  // Effective pill counts hide archived settled/failed items and drop to 0 when all settled are archived
+  // Effective pill counts hide archived terminal items while keeping live running & standby idle visible
+  assert.deepEqual(
+    effectiveSubagentCount(
+      { total: 4, running: 0, failed: 1, settledIds: ["s-done", "s-fail", "s-keep"], failedIds: ["s-fail"] },
+      new Set(["s-done", "s-fail", "s-idle"]),
+    ),
+    { total: 2, running: 0, failed: 0 },
+  );
   assert.deepEqual(
     effectiveSubagentCount(
       { total: 3, running: 0, failed: 1, settledIds: ["s-done", "s-fail", "s-keep"], failedIds: ["s-fail"] },
@@ -10075,4 +10097,267 @@ test("reset strategy prioritizes weekly quota reset, then active 5h reset, then 
   } finally {
     unstartedController.dispose();
   }
+});
+
+test("SubagentReader prevents board brief cross-mention misattribution, honors wake_mode='anything', and replaces English boot boilerplate", async (t) => {
+  const cliDir = makeTempDir(t, "paseo-ag-brief-");
+  const parentId = "10101010-1010-4010-8010-101010101010";
+  const modelDevId = "20202020-2020-4020-8020-202020202020";
+  const uiDevId = "30303030-3030-4030-8030-303030303030";
+  const verifierId = "40404040-4040-4040-8040-404040404040";
+  const monitorId = "50505050-5050-4050-8050-505050505050";
+  const now = Date.now();
+  const iso = (offsetMs) => new Date(now + offsetMs).toISOString();
+  const parentBrain = path.join(cliDir, "brain", parentId);
+
+  writeJson(path.join(parentBrain, ".system_generated", "swarm", "members.json"), {
+    title: "桌宠长按命令菜单重构",
+    members: {
+      coordinator: { conversation_id: parentId, role: "coordinator", wake_mode: "mentions", killed: false },
+      "model-dev": { conversation_id: modelDevId, role: "worker", wake_mode: "working", killed: false },
+      "ui-dev": { conversation_id: uiDevId, role: "worker", wake_mode: "mentions", killed: false },
+      verifier: { conversation_id: verifierId, role: "worker", wake_mode: "mentions", killed: false },
+      monitor: { conversation_id: monitorId, role: "worker", wake_mode: "anything", killed: false },
+    },
+  });
+
+  // Cross-mentions inside brief bodies: #1 mentions @ui-dev, #2 mentions @verifier.
+  writeJsonl(path.join(parentBrain, ".system_generated", "swarm", "board.jsonl"), [
+    {
+      seq: 1,
+      agent: "coordinator",
+      time: iso(-60_000),
+      text: "@model-dev 你是『命令模型工程师』。完成后请通知 @ui-dev 联调。",
+    },
+    {
+      seq: 2,
+      agent: "coordinator",
+      time: iso(-59_000),
+      text: "@ui-dev 你是『UI 与桌宠接入工程师』。联调完成后请通知 @verifier 验收。",
+    },
+    {
+      seq: 3,
+      agent: "coordinator",
+      time: iso(-58_000),
+      text: "@verifier 你是『独立验收审查员』。请独立审查全部改动。",
+    },
+    {
+      seq: 4,
+      agent: "coordinator",
+      time: iso(-57_000),
+      text: "@monitor 你是『蜂群停滞巡检员』。仅在停滞时推动。",
+    },
+    {
+      seq: 5,
+      agent: "verifier",
+      time: iso(-10_000),
+      text: "@coordinator [done] 独立验收通过。",
+    },
+  ]);
+
+  const writeWorkerLog = (id, rows) =>
+    writeJsonl(path.join(cliDir, "brain", id, ".system_generated", "logs", "transcript.jsonl"), rows);
+
+  writeWorkerLog(modelDevId, [
+    {
+      step_index: 0,
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: iso(-55_000),
+      content:
+        "<SYSTEM_MESSAGE>[Message] sender=" +
+        parentId +
+        " content=You have just started. Your assignment is on the swarm board.</SYSTEM_MESSAGE>",
+    },
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "RUNNING",
+      created_at: iso(-2_000),
+      model: "gemini-4-neon-high",
+      tool_calls: [{ name: "read_board", args: { since: "4" } }],
+    },
+  ]);
+
+  writeWorkerLog(uiDevId, [
+    {
+      step_index: 0,
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: iso(-54_000),
+      content:
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] sender=" +
+        parentId +
+        " content=You have just started. Your assignment (recorded on the board as #2 for @ui-dev)\n</SYSTEM_MESSAGE>",
+    },
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: iso(-20_000),
+      model: "gemini-4-neon-high",
+      tool_calls: [{ name: "swarm_wait", args: { mentions_only: "true", since: "5" } }],
+    },
+    { step_index: 2, type: "GENERIC", status: "DONE", created_at: iso(-19_000), content: "waiting" },
+    {
+      step_index: 3,
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: iso(-18_000),
+      content:
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[board] the latest message is #7 (you have read up to #6). Read anything you have missed.\n</SYSTEM_MESSAGE>",
+    },
+  ]);
+
+  writeWorkerLog(verifierId, [
+    {
+      step_index: 0,
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: iso(-53_000),
+      content:
+        "<SYSTEM_MESSAGE>[Message] sender=" +
+        parentId +
+        " content=You have just started. Your assignment is on the swarm board.</SYSTEM_MESSAGE>",
+    },
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: iso(-10_000),
+      model: "gemini-4-neon-high",
+      content: "Done.",
+    },
+  ]);
+
+  writeWorkerLog(monitorId, [
+    {
+      step_index: 0,
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: iso(-52_000),
+      content:
+        "<SYSTEM_MESSAGE>[Message] sender=" +
+        parentId +
+        " content=You have just started. Your assignment is on the swarm board.</SYSTEM_MESSAGE>",
+    },
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: iso(-15_000),
+      model: "gemini-4-neon-high",
+      tool_calls: [{ name: "schedule", args: { CronExpression: '"*/3 * * * *"', Prompt: '"[monitor] tick"' } }],
+    },
+    { step_index: 2, type: "GENERIC", status: "DONE", created_at: iso(-14_000), content: "scheduled" },
+  ]);
+
+  const reader = new SubagentReader(
+    makeFakeContextReader({
+      "agent-1": { conversationId: parentId, closed: false, model: "gemini-4-neon-high" },
+    }),
+    cliDir,
+  );
+
+  const list = await reader.list({}, "agent-1");
+  const byRole = new Map(list.subagents.map((s) => [s.role, s]));
+  assert.equal(byRole.get("model-dev")?.displayName, "命令模型工程师");
+  assert.equal(byRole.get("ui-dev")?.displayName, "UI 与桌宠接入工程师");
+  assert.equal(byRole.get("verifier")?.displayName, "独立验收审查员");
+  assert.equal(byRole.get("monitor")?.displayName, "蜂群停滞巡检员");
+
+  // wake_mode="anything" without a report resolves to standby `idle`
+  assert.equal(byRole.get("monitor")?.state, "idle");
+  assert.equal(byRole.get("ui-dev")?.state, "idle");
+  assert.equal(byRole.get("verifier")?.state, "done");
+  assert.equal(byRole.get("model-dev")?.state, "running");
+
+  // Order must be running -> idle (reverse-chronological) -> done
+  assert.deepEqual(
+    list.subagents.map((s) => s.role),
+    ["model-dev", "monitor", "ui-dev", "verifier"],
+  );
+
+  // detail() replaces English swarm boot boilerplate with the localized board brief, strips double <SYSTEM_MESSAGE>
+  // wrappers cleanly, and exposes structured tool summaries
+  const uiDetail = await reader.detail({}, "agent-1", uiDevId);
+  assert.equal(uiDetail.entries[0]?.kind, "task");
+  assert.equal(uiDetail.entries[0]?.text, "你是『UI 与桌宠接入工程师』。联调完成后请通知 @verifier 验收。");
+  assert.equal(uiDetail.entries[1]?.tools[0]?.summary, "mentions_only since=#5");
+  assert.equal(
+    uiDetail.entries[2]?.text,
+    "[board] the latest message is #7 (you have read up to #6). Read anything you have missed.",
+  );
+
+  const monitorDetail = await reader.detail({}, "agent-1", monitorId);
+  assert.equal(monitorDetail.entries[1]?.tools[0]?.summary, "cron=*/3 * * * *");
+});
+
+test("subagentsFormat & sortSubagentsForDisplay localize swarm entries/tools, order newest-first, and disambiguate duplicates", () => {
+  const { sortSubagentsForDisplay } = require("../client/antigravity/subagentsArchive.ts");
+  const {
+    findDuplicateDisplayNames,
+    formatSubagentDisambiguator,
+    localizeSwarmEntryText,
+    localizeSwarmRosterName,
+    localizeToolSummary,
+    orderActivityEntries,
+  } = require("../client/antigravity/subagentsFormat.ts");
+
+  // Swarm system notices localized in zh-CN; ordinary prose preserved
+  assert.equal(localizeSwarmEntryText("[swarm] new board message #7", "zh-CN"), "蜂群公告板有新消息 #7");
+  assert.equal(
+    localizeSwarmEntryText(
+      "[board] the latest message is #9 (you have read up to #8). Read anything you have missed, and wait for messages when you have nothing left to do.",
+      "zh-CN",
+    ),
+    "公告板最新消息 #9（已读至 #8），待查看未读消息",
+  );
+  assert.equal(
+    localizeSwarmEntryText("[monitor] tick: check the swarm for a stall", "zh-CN"),
+    "定时巡检：检查蜂群是否停滞",
+  );
+  assert.equal(
+    localizeSwarmEntryText("You have just started. Your assignment is on the swarm board.", "zh-CN"),
+    "已启动，正在从蜂群公告板读取任务分配",
+  );
+  assert.equal(localizeSwarmEntryText("独立验收通过，零阻断问题。", "zh-CN"), "独立验收通过，零阻断问题。");
+
+  // Swarm tool summaries localized in zh-CN
+  assert.equal(localizeToolSummary("swarm", "status", "zh-CN"), "查看状态");
+  assert.equal(localizeToolSummary("manage_task", "kill", "zh-CN"), "终止任务");
+  assert.equal(localizeToolSummary("read_board", "status", "zh-CN"), "查看成员状态");
+  assert.equal(localizeToolSummary("read_board", "since=#4", "zh-CN"), "自 #4 起");
+  assert.equal(localizeToolSummary("swarm_wait", "mentions_only since=#7", "zh-CN"), "仅 @提及（#7 后）");
+  assert.equal(localizeToolSummary("swarm_wait", "all since=#10", "zh-CN"), "全部动态（#10 后）");
+  assert.equal(localizeToolSummary("schedule", "cron=*/3 * * * *", "zh-CN"), "周期 */3 * * * *");
+  assert.equal(localizeSwarmRosterName("frontend-2", "zh-CN"), "前端开发 2");
+
+  // Timeline ordering: newest-first by default, reversible
+  assert.deepEqual(orderActivityEntries([1, 2, 3], true), [3, 2, 1]);
+  assert.deepEqual(orderActivityEntries([1, 2, 3], false), [1, 2, 3]);
+
+  // Disambiguator only shown for duplicate display names
+  const dupNames = findDuplicateDisplayNames(["命令模型工程师", "命令模型工程师", "复审员"]);
+  assert.equal(formatSubagentDisambiguator({ id: "aaaa1111", role: "model-dev" }, "命令模型工程师", dupNames), "model-dev");
+  assert.equal(formatSubagentDisambiguator({ id: "bbbb2222", role: "verifier" }, "复审员", dupNames), null);
+  const dupRoles = findDuplicateDisplayNames(["model-dev", "model-dev"]);
+  assert.equal(
+    formatSubagentDisambiguator({ id: "cccc3333", role: "model-dev" }, "命令模型工程师", dupNames, dupRoles),
+    "cccc33",
+  );
+
+  // Five-state sorting keeps nested children beneath their parent
+  const sorted = sortSubagentsForDisplay([
+    { id: "stopped-1", state: "stopped", updatedAt: "2026-12-25T10:05:00Z" },
+    { id: "done-1", state: "done", updatedAt: "2026-12-25T10:04:00Z" },
+    { id: "idle-1", state: "idle", updatedAt: "2026-12-25T10:03:00Z" },
+    { id: "failed-1", state: "failed", updatedAt: "2026-12-25T10:02:00Z" },
+    { id: "run-1", state: "running", updatedAt: "2026-12-25T10:01:00Z" },
+    { id: "child-1", parentId: "run-1", depth: 2, state: "done", updatedAt: "2026-12-25T10:01:30Z" },
+  ]);
+  assert.deepEqual(
+    sorted.map((item) => item.id),
+    ["run-1", "child-1", "failed-1", "idle-1", "done-1", "stopped-1"],
+  );
 });

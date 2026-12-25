@@ -94,21 +94,112 @@ export function unarchiveSubagentId(
 }
 
 /**
- * Running subagents/swarm workers are never treated as archived so active work
- * can never be hidden by stale archive state (e.g. a revived swarm worker).
+ * Only truly terminal states (`done`, `failed`, `stopped`) can be archived.
+ * Both `running` and `idle` (standing by on the swarm board) are live members
+ * and must never be hidden by archive state or batch-archived.
+ */
+export function isSubagentTerminalState(state: string): boolean {
+  return state !== "running" && state !== "idle" && state !== "starting";
+}
+
+/**
+ * Live subagents/swarm workers (`running` or `idle`) are never treated as
+ * archived so active or standby members can never be hidden by stale archive
+ * state (e.g. a revived or still-online swarm worker).
  */
 export function isSubagentArchived(
   subagent: { readonly id: string; readonly state: string },
   archived: ReadonlySet<string>,
 ): boolean {
-  if (subagent.state === "running") return false;
+  if (!isSubagentTerminalState(subagent.state)) return false;
   return archived.has(subagent.id);
+}
+
+const SUBAGENT_STATE_PRIORITY: Readonly<Record<string, number>> = {
+  running: 0,
+  starting: 0,
+  failed: 1,
+  idle: 2,
+  done: 3,
+  stopped: 4,
+};
+
+export function subagentStatePriority(state: string): number {
+  return SUBAGENT_STATE_PRIORITY[state] ?? 5;
+}
+
+function sortTimestamp(item: { readonly updatedAt?: string | null; readonly startedAt?: string | null }): number {
+  const raw = item.updatedAt ?? item.startedAt;
+  if (!raw) return -Infinity;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : -Infinity;
+}
+
+/**
+ * Sorts visible swarm/subagent rows by semantic state priority
+ * (`running -> failed -> idle -> done -> stopped`), breaking ties by latest
+ * activity descending while keeping nested helpers grouped beneath their parent.
+ */
+export function sortSubagentsForDisplay<
+  T extends {
+    readonly id: string;
+    readonly parentId?: string | null;
+    readonly depth?: number;
+    readonly state: string;
+    readonly updatedAt?: string | null;
+    readonly startedAt?: string | null;
+  },
+>(subagents: readonly T[]): T[] {
+  if (subagents.length <= 1) return [...subagents];
+  const byId = new Map<string, T>();
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < subagents.length; i += 1) {
+    const item = subagents[i]!;
+    byId.set(item.id, item);
+    indexById.set(item.id, i);
+  }
+  const childrenByParent = new Map<string, T[]>();
+  const roots: T[] = [];
+  for (const item of subagents) {
+    if (item.parentId && item.parentId !== item.id && byId.has(item.parentId)) {
+      const siblings = childrenByParent.get(item.parentId);
+      if (siblings) siblings.push(item);
+      else childrenByParent.set(item.parentId, [item]);
+    } else {
+      roots.push(item);
+    }
+  }
+  const compare = (a: T, b: T): number => {
+    const stateDelta = subagentStatePriority(a.state) - subagentStatePriority(b.state);
+    if (stateDelta !== 0) return stateDelta;
+    const timeDelta = sortTimestamp(b) - sortTimestamp(a);
+    if (timeDelta !== 0 && Number.isFinite(timeDelta)) return timeDelta;
+    return (indexById.get(a.id) ?? 0) - (indexById.get(b.id) ?? 0);
+  };
+  const ordered: T[] = [];
+  const visited = new Set<string>();
+  const visit = (nodes: T[]) => {
+    const sorted = [...nodes].sort(compare);
+    for (const node of sorted) {
+      if (visited.has(node.id)) continue;
+      visited.add(node.id);
+      ordered.push(node);
+      const children = childrenByParent.get(node.id);
+      if (children?.length) visit(children);
+    }
+  };
+  visit(roots);
+  for (const item of subagents) {
+    if (!visited.has(item.id)) ordered.push(item);
+  }
+  return ordered;
 }
 
 export interface PartitionedSubagents<T extends { readonly id: string; readonly state: string }> {
   readonly active: T[];
   readonly archivedList: T[];
   readonly live: T[];
+  readonly idle: T[];
   readonly settled: T[];
 }
 
@@ -119,6 +210,7 @@ export function partitionSubagents<T extends { readonly id: string; readonly sta
   const active: T[] = [];
   const archivedList: T[] = [];
   const live: T[] = [];
+  const idle: T[] = [];
   const settled: T[] = [];
   for (const subagent of subagents) {
     if (isSubagentArchived(subagent, archived)) {
@@ -127,9 +219,10 @@ export function partitionSubagents<T extends { readonly id: string; readonly sta
     }
     active.push(subagent);
     if (subagent.state === "running") live.push(subagent);
+    else if (subagent.state === "idle") idle.push(subagent);
     else settled.push(subagent);
   }
-  return { active, archivedList, live, settled };
+  return { active, archivedList, live, idle, settled };
 }
 
 export interface RawSubagentCount {
@@ -166,8 +259,9 @@ export function effectiveSubagentCount(
   } else {
     visibleFailed = Math.min(count.failed, visibleSettled);
   }
+  const nonSettled = Math.max(count.running, count.total - count.settledIds.length);
   return {
-    total: count.running + visibleSettled,
+    total: nonSettled + visibleSettled,
     running: count.running,
     failed: visibleFailed,
   };

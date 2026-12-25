@@ -42,6 +42,14 @@ const UUID_GLOBAL = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const CREATED_ID = /Created the following subagent:[\s\S]*?"conversationId"\s*:\s*"([0-9a-f-]{36})"/i;
 const SWARM_WORKER_ROLE = /^Swarm Worker \((.+)\)$/i;
 const SWARM_NUDGE_BODY = /^\[swarm\]\s+new board message\b/i;
+const SWARM_BOOT_BODY = /^You have just started\.\s+Your assignment\b/i;
+const STATE_SORT_ORDER: Readonly<Record<SubagentState, number>> = {
+  running: 0,
+  failed: 1,
+  idle: 2,
+  done: 3,
+  stopped: 4,
+};
 const TIME_HEADER = /^(?:(?:Created|Completed) At: [^\n]*\n)+/;
 /** A child with no new step for this long is no longer running, whatever its last step says. */
 const STALE_MS = 12 * 60_000;
@@ -265,6 +273,31 @@ const SUMMARY_KEYS = [
 ];
 
 export function describeCall(call: ToolCall): string {
+  if (call.name === "read_board") {
+    const status = argValue(call.args?.status);
+    if (status === true || status === "true") return "status";
+    const since = argText(call, "since") ?? argText(call, "since_seq");
+    return since ? `since=#${since}` : "";
+  }
+  if (call.name === "swarm_wait") {
+    const mentionsOnly = argValue(call.args?.mentions_only);
+    const mode = argText(call, "mode");
+    const since = argText(call, "since") ?? argText(call, "since_seq");
+    const modeTag =
+      mode ||
+      (mentionsOnly === true || mentionsOnly === "true"
+        ? "mentions_only"
+        : mentionsOnly === false || mentionsOnly === "false"
+          ? "all"
+          : "");
+    return [modeTag, since ? `since=#${since}` : ""].filter(Boolean).join(" ");
+  }
+  if (call.name === "schedule") {
+    const cron = argText(call, "CronExpression");
+    if (cron) return `cron=${cron}`;
+    const seconds = argText(call, "DurationSeconds");
+    if (seconds) return `in ${seconds}s`;
+  }
   const pathLike = new Set(["Path", "AbsolutePath", "TargetFile", "File", "DirectoryPath", "SearchPath"]);
   for (const key of SUMMARY_KEYS) {
     const value = argText(call, key);
@@ -302,14 +335,23 @@ function isHookRow(row: Row): boolean {
 
 /** The text of a message, without agy's `<SYSTEM_MESSAGE>` or `<USER_REQUEST>` wrapper. */
 function messageBody(content: string): string {
-  if (content.includes("<SYSTEM_MESSAGE>")) {
-    const inner = /content=([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/.exec(content)?.[1];
-    if (inner !== undefined) return inner.trim();
-    const unwrapped = /<SYSTEM_MESSAGE>([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/.exec(content)?.[1];
-    if (unwrapped !== undefined) return unwrapped.trim();
+  const sysTag = "<SYSTEM_MESSAGE>";
+  const sysIdx = content.lastIndexOf(sysTag);
+  if (sysIdx !== -1) {
+    const afterOpen = content.slice(sysIdx + sysTag.length);
+    const closeIdx = afterOpen.indexOf("</SYSTEM_MESSAGE>");
+    const block = (closeIdx === -1 ? afterOpen : afterOpen.slice(0, closeIdx)).trim();
+    const inner = /content=([\s\S]*)$/.exec(block)?.[1];
+    return (inner !== undefined ? inner : block).trim();
   }
-  const request = /<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|$)/.exec(content)?.[1];
-  return (request ?? content).trim();
+  const reqTag = "<USER_REQUEST>";
+  const reqIdx = content.lastIndexOf(reqTag);
+  if (reqIdx !== -1) {
+    const afterOpen = content.slice(reqIdx + reqTag.length);
+    const closeIdx = afterOpen.indexOf("</USER_REQUEST>");
+    return (closeIdx === -1 ? afterOpen : afterOpen.slice(0, closeIdx)).trim();
+  }
+  return content.trim();
 }
 
 /**
@@ -472,6 +514,10 @@ function matchesSwarmKillTarget(role: string | null, targetName: string): boolea
 
 function mentionsAgent(text: string, name: string): boolean {
   return new RegExp(`@${escapeRegExp(name)}(?=$|[^a-zA-Z0-9_-])`, "i").test(text);
+}
+
+function startsWithMention(text: string, name: string): boolean {
+  return new RegExp(`^\\s*@${escapeRegExp(name)}(?=$|[^a-zA-Z0-9_-])`, "i").test(text);
 }
 
 function stripLeadingMention(text: string, name: string): string {
@@ -661,8 +707,15 @@ async function readSwarmBoard(cliDir: string, conversationId: string): Promise<B
 
 function findBoardBrief(posts: readonly BoardPost[], workerName: string | null): string | null {
   if (!workerName || posts.length === 0) return null;
+  // Prefer the coordinator's assignment post explicitly addressed to `@<workerName>` at the start
+  // of the post; never match an unrelated worker's brief that merely mentions `@<workerName>` in its body.
   for (const post of posts) {
-    if (mentionsAgent(post.text, workerName)) {
+    if (post.agent === "coordinator" && startsWithMention(post.text, workerName)) {
+      return stripLeadingMention(post.text, workerName);
+    }
+  }
+  for (const post of posts) {
+    if (post.agent !== workerName && startsWithMention(post.text, workerName)) {
       return stripLeadingMention(post.text, workerName);
     }
   }
@@ -1141,7 +1194,7 @@ export class SubagentReader {
     const isSwarmWaiting =
       child.origin === "swarm" &&
       !isKilled &&
-      (wakeMode === "waiting" || wakeMode === "mentions" || wakeMode === "all");
+      (wakeMode === "waiting" || wakeMode === "mentions" || wakeMode === "all" || wakeMode === "anything");
     const parkedOnSwarmWait =
       child.origin === "swarm" &&
       lastCall?.name === "swarm_wait" &&
@@ -1205,7 +1258,10 @@ export class SubagentReader {
         .slice(0, 5)
         .map((row) => messageBody(row.content ?? ""))
         .filter(Boolean);
-      const substantiveInitial = initialBodies.find((body) => !SWARM_NUDGE_BODY.test(body)) ?? initialBodies[0] ?? "";
+      const substantiveInitial =
+        initialBodies.find((body) => !SWARM_NUDGE_BODY.test(body) && !SWARM_BOOT_BODY.test(body)) ??
+        initialBodies[0] ??
+        "";
       taskText = boardBrief || child.task || substantiveInitial;
     } else {
       // The child's own first delegation message holds the whole task; skip leading hook injections.
@@ -1323,10 +1379,12 @@ export class SubagentReader {
       nodes.push({ summary, descendants: nested.summaries, index });
     }
 
-    // Running first, then reverse-chronological (`updatedAt ?? startedAt` descending), keeping nested children grouped.
+    // Sort by semantic priority (running -> failed -> idle -> done -> stopped),
+    // then reverse-chronological (`updatedAt ?? startedAt` descending), keeping nested children grouped.
     nodes.sort((a, b) => {
-      const runningDelta = (a.summary.state === "running" ? 0 : 1) - (b.summary.state === "running" ? 0 : 1);
-      if (runningDelta !== 0) return runningDelta;
+      const stateDelta =
+        (STATE_SORT_ORDER[a.summary.state] ?? 5) - (STATE_SORT_ORDER[b.summary.state] ?? 5);
+      if (stateDelta !== 0) return stateDelta;
       const timeDelta = summarySortTime(b.summary) - summarySortTime(a.summary);
       if (timeDelta !== 0 && Number.isFinite(timeDelta)) return timeDelta;
       return a.index - b.index;
@@ -1417,13 +1475,16 @@ export class SubagentReader {
       [...new Set(agentIds)].map(async (agentId) => {
         const list = await this.list(paseo, agentId, { skipCost: true }).catch(() => null);
         if (!list) return;
-        const settled = list.subagents.filter((subagent) => subagent.state !== "running");
-        const failed = settled.filter((subagent) => subagent.state === "failed");
+        const runningCount = list.subagents.filter((subagent) => subagent.state === "running").length;
+        const archivable = list.subagents.filter(
+          (subagent) => subagent.state !== "running" && subagent.state !== "idle",
+        );
+        const failed = archivable.filter((subagent) => subagent.state === "failed");
         result[agentId] = {
           total: list.subagents.length,
-          running: list.subagents.length - settled.length,
+          running: runningCount,
           failed: failed.length,
-          settledIds: settled.map((subagent) => subagent.id),
+          settledIds: archivable.map((subagent) => subagent.id),
           failedIds: failed.map((subagent) => subagent.id),
         };
       }),
@@ -1514,8 +1575,19 @@ export class SubagentReader {
         });
       }
     }
+    const boardBrief = summary.origin === "swarm" ? findBoardBrief(boardPosts, summary.role) : null;
     const boardReport = summary.origin === "swarm" ? findBoardReport(boardPosts, summary.role)?.content ?? null : null;
     const inboxReport = inbox.get(subagentId)?.content ?? null;
+    if (
+      summary.origin === "swarm" &&
+      entries[0]?.kind === "task" &&
+      (!entries[0].text || SWARM_BOOT_BODY.test(entries[0].text) || SWARM_NUDGE_BODY.test(entries[0].text))
+    ) {
+      const preferredTask = clip(boardBrief ?? summary.task, 4000);
+      if (preferredTask && !SWARM_BOOT_BODY.test(preferredTask) && !SWARM_NUDGE_BODY.test(preferredTask)) {
+        entries[0] = { ...entries[0], text: preferredTask };
+      }
+    }
     const limit = options?.full ? 5000 : MAX_ENTRIES;
     const truncated = entries.length > limit;
     const task = entries[0]?.kind === "task" ? entries[0] : null;

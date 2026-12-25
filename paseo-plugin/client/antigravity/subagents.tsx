@@ -11,7 +11,6 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import {
   Image,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -63,7 +62,6 @@ import {
   MARK_DOT_SIZE,
   TITLE_FONT_SIZE,
   chevronColorToken,
-  chevronRotation,
   popoverRootBox,
   ringColorFor,
   rowActiveFill,
@@ -75,7 +73,6 @@ import {
   POPOVER_DETAIL_TITLE_SIZE,
   PopoverHairline,
   PopoverPill,
-  PopoverSectionHeader,
   type PopoverPillTone,
   type PopoverTheme,
 } from "../popover-ui";
@@ -87,16 +84,26 @@ import { errorMessage, useAntigravityTranslation } from "./messages";
 import {
   createSubagentsArchiveStore,
   isSubagentArchived,
+  isSubagentTerminalState,
   partitionSubagents,
+  sortSubagentsForDisplay,
   type SubagentsArchiveStore,
 } from "./subagentsArchive";
+import {
+  findDuplicateDisplayNames,
+  formatSubagentDisambiguator,
+  localizeSwarmEntryText,
+  localizeSwarmRosterName,
+  localizeToolSummary,
+  orderActivityEntries,
+} from "./subagentsFormat";
 import { font, mono, radius, space, tabular, tint, toneColor, type Colors, type Tone } from "./theme";
 
 export const SUBAGENT_PANEL_ID = "subagents";
 export const SUBAGENT_SCREEN_ID = "antigravity-subagents";
 
 type ShownState = SubagentState | "starting";
-type ListFilter = "all" | "running" | "failed" | "archived";
+type ListFilter = "all" | "running" | "idle" | "failed" | "archived";
 type ActivityFilter = "all" | "tools" | "errors";
 type HoverState = PressableStateCallbackType & { hovered?: boolean };
 
@@ -278,53 +285,20 @@ function metaLine(
   return parts.join(" · ");
 }
 
-const SWARM_ACTION_LABELS_ZH: ReadonlyMap<string, string> = new Map([
-  ["add", "添加成员"],
-  ["kill", "停止成员"],
-  ["kill_all", "停止全部"],
-  ["status", "查看状态"],
-  ["title", "设置主题"],
-  ["model", "切换模型"],
-  ["models", "查看模型"],
-  ["list", "查看列表"],
-]);
-
-const SWARM_ROLE_LABELS_ZH: ReadonlyMap<string, string> = new Map([
-  ["monitor", "监工"],
-  ["verifier", "复审员"],
-  ["reviewer", "复审员"],
-  ["auditor", "审查员"],
-  ["audit", "审查员"],
-  ["researcher", "调研员"],
-  ["research", "调研员"],
-  ["implementer", "实现员"],
-  ["builder", "实现员"],
-  ["coder", "实现员"],
-  ["developer", "开发员"],
-  ["fixer", "修复员"],
-  ["tester", "测试员"],
-  ["qa", "测试员"],
-  ["planner", "规划员"],
-  ["writer", "文档员"],
-  ["docs", "文档员"],
-  ["worker", "蜂群成员"],
-  ["coordinator", "协调者"],
-]);
-
-function localizeSwarmRosterName(name: string | null | undefined, locale: string): string | null {
-  if (!name) return null;
-  const trimmed = name.trim();
-  if (!trimmed) return null;
-  if (!locale.toLowerCase().startsWith("zh")) return trimmed;
-  const lower = trimmed.toLowerCase();
-  const exact = SWARM_ROLE_LABELS_ZH.get(lower);
-  if (exact) return exact;
-  const numbered = /^([a-z][a-z0-9_-]*?)[-_](\d+)$/.exec(lower);
-  if (numbered) {
-    const base = SWARM_ROLE_LABELS_ZH.get(numbered[1]!);
-    if (base) return `${base} ${numbered[2]}`;
+function sumSubagentCosts(
+  subagents: readonly SubagentSummary[],
+  pricing?: PricingState,
+): { cost: number; currency: Currency } | null {
+  let total = 0;
+  let currency: Currency | null = null;
+  for (const subagent of subagents) {
+    const est = estimateSubagentCost(subagent, pricing);
+    if (!est || est.cost <= 0) continue;
+    if (currency === null) currency = est.currency;
+    else if (currency !== est.currency) return null;
+    total += est.cost;
   }
-  return trimmed;
+  return currency && total > 0 ? { cost: total, currency } : null;
 }
 
 function displaySubagentName(
@@ -348,12 +322,8 @@ function localizeActivity(activity: string | null, locale: string): string | nul
   if (idx === -1) return toolLabel(activity);
   const head = activity.slice(0, idx);
   const rawTail = activity.slice(idx + sep.length);
-  const mappedTail =
-    locale.toLowerCase().startsWith("zh") && (head === "swarm" || head === "manage_subagents")
-      ? SWARM_ACTION_LABELS_ZH.get(rawTail.toLowerCase())
-      : undefined;
-  const tail = mappedTail ?? rawTail;
-  return `${toolLabel(head)}${sep}${tail}`;
+  const tail = localizeToolSummary(head, rawTail, locale);
+  return tail ? `${toolLabel(head)}${sep}${tail}` : toolLabel(head);
 }
 
 const KNOWN_SUBAGENT_TYPES = new Set(["research", "self", "image-generator", "worker", "monitor", "swarm"]);
@@ -550,7 +520,10 @@ export function createSubagentViews(
       refetchInterval: expanded && state === "running" && detailPollActive ? 3000 : false,
     });
     const detail = detailQuery.data;
-    const fullTask = detail?.entries.find((entry) => entry.kind === "task")?.text || summary?.task || card.task;
+    const fullTask = localizeSwarmEntryText(
+      detail?.entries.find((entry) => entry.kind === "task")?.text || summary?.task || card.task,
+      locale,
+    );
     const reportText = detail?.report?.trim() ?? "";
     const metaText = summary ? metaLine(summary, t, locale, pricing.data) : "";
     const summaryLine = [activity, metaText].filter((part): part is string => Boolean(part)).join(" · ");
@@ -964,34 +937,34 @@ export function createSubagentViews(
       const pricing = useUnifiedPricing();
       const archived = useArchivedSubagents(agentId);
       const [selectedId, setSelectedId] = useState<string | null>(null);
-      const [settledOpen, setSettledOpen] = useState<boolean | undefined>(undefined);
       const compact = layout.compact;
       const subagents = query.data?.subagents ?? [];
-      const { active, archivedList, live, settled } = useMemo(
+      const { active, archivedList, live, idle } = useMemo(
         () => partitionSubagents(subagents, archived),
         [subagents, archived],
       );
+      const orderedActive = useMemo(() => sortSubagentsForDisplay(active), [active]);
+      const { duplicateNames, duplicateRoles } = useMemo(() => {
+        const names = orderedActive.map((subagent) => displaySubagentName(subagent, t, locale));
+        const roles = orderedActive
+          .map((subagent) => subagent.role?.trim() ?? "")
+          .filter(Boolean);
+        return {
+          duplicateNames: findDuplicateDisplayNames(names),
+          duplicateRoles: findDuplicateDisplayNames(roles),
+        };
+      }, [orderedActive, t, locale]);
       const selected = selectedId ? subagents.find((subagent) => subagent.id === selectedId) : undefined;
       const failedCount = active.filter((subagent) => subagent.state === "failed").length;
       const doneCount = active.filter((subagent) => subagent.state === "done").length;
+      const stoppedCount = active.filter((subagent) => subagent.state === "stopped").length;
+      const totalCost = useMemo(() => sumSubagentCosts(active, pricing.data), [active, pricing.data]);
       const headlineTitle = query.data?.swarmTitle?.trim() || t("subagents.title");
-      const expanded = settledOpen ?? live.length === 0;
       const root = { ...popoverRootBox(), flex: 1, minHeight: 0, paddingBottom: 6 };
 
       const handleOpenInTab = (subagentId?: string) => {
         close();
         open(agentId, workspaceId, subagentId);
-      };
-
-      const handleArchiveFinished = () => {
-        if (settled.length === 0) return;
-        archiveStore.archive(
-          agentId,
-          settled.map((subagent) => subagent.id),
-        );
-        if (live.length === 0) {
-          close();
-        }
       };
 
       if (selected) {
@@ -1008,7 +981,7 @@ export function createSubagentViews(
             onBack={() => setSelectedId(null)}
             onOpenInTab={workspaceId ? () => handleOpenInTab(selected.id) : undefined}
             onToggleArchive={
-              selected.state !== "running"
+              isSubagentTerminalState(selected.state)
                 ? () => {
                     if (selectedArchived) {
                       archiveStore.unarchive(agentId, selected.id);
@@ -1029,18 +1002,26 @@ export function createSubagentViews(
         );
       }
 
-      const renderRow = (subagent: SubagentSummary) => (
-        <PopoverSubagentRow
-          key={subagent.id}
-          subagent={subagent}
-          theme={theme}
-          compact={compact}
-          t={t}
-          locale={locale}
-          pricing={pricing.data}
-          onPress={() => setSelectedId(subagent.id)}
-        />
-      );
+      const renderRow = (subagent: SubagentSummary) => {
+        const name = displaySubagentName(subagent, t, locale);
+        const disambiguator = formatSubagentDisambiguator(subagent, name, duplicateNames, duplicateRoles);
+        return (
+          <PopoverSubagentRow
+            key={subagent.id}
+            subagent={subagent}
+            disambiguator={disambiguator}
+            theme={theme}
+            compact={compact}
+            t={t}
+            locale={locale}
+            pricing={pricing.data}
+            onPress={() => setSelectedId(subagent.id)}
+          />
+        );
+      };
+
+      const hasSummaryChips =
+        live.length > 0 || failedCount > 0 || idle.length > 0 || doneCount > 0 || stoppedCount > 0;
 
       return (
         <View style={root}>
@@ -1048,75 +1029,131 @@ export function createSubagentViews(
             accessible
             accessibilityRole="header"
             style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 8,
+              gap: 6,
               paddingHorizontal: 12,
               paddingTop: 10,
               paddingBottom: 8,
             }}
           >
-            <Icon icon={{ svg: antigravityLogoSvg("popover") }} size={16} color={theme.colors.foregroundMuted} />
-            <Text
-              numberOfLines={1}
-              style={{
-                flexGrow: 1,
-                flexShrink: 1,
-                minWidth: 0,
-                fontSize: TITLE_FONT_SIZE,
-                fontWeight: "600",
-                color: theme.colors.foreground,
-              }}
-            >
-              {headlineTitle}
-            </Text>
-            {live.length > 0 || failedCount > 0 || doneCount > 0 ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                {live.length > 0 ? (
-                  <PopoverPill
-                    theme={theme}
-                    label={t("subagents.chipRunning", { count: live.length })}
-                    tone="running"
-                    compact
-                    leading={
-                      <View style={{ width: 12, height: 12, alignItems: "center", justifyContent: "center" }}>
-                        <StatusRingMark size={12} color={ringColorFor(theme.colors.surface0)} />
-                      </View>
-                    }
-                  />
-                ) : null}
-                {failedCount > 0 ? (
-                  <PopoverPill
-                    theme={theme}
-                    label={t("subagents.chipFailed", { count: failedCount })}
-                    tone="danger"
-                    compact
-                    leading={
-                      <View style={{ width: 12, height: 12, alignItems: "center", justifyContent: "center" }}>
-                        <View
-                          style={{
-                            width: 6,
-                            height: 6,
-                            borderRadius: 3,
-                            backgroundColor: theme.colors.statusDanger,
-                          }}
-                        />
-                      </View>
-                    }
-                  />
-                ) : null}
-                {doneCount > 0 ? (
-                  <PopoverPill
-                    theme={theme}
-                    label={t("subagents.chipDone", { count: doneCount })}
-                    tone="success"
-                    compact
-                    leading={
-                      <View style={{ width: 12, height: 12, alignItems: "center", justifyContent: "center" }}>
-                        <Icon name="CircleCheck" size={12} color={theme.colors.statusSuccess} />
-                      </View>
-                    }
-                  />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Icon icon={{ svg: antigravityLogoSvg("popover") }} size={16} color={theme.colors.foregroundMuted} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  flexGrow: 1,
+                  flexShrink: 1,
+                  minWidth: 0,
+                  fontSize: TITLE_FONT_SIZE,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                }}
+              >
+                {headlineTitle}
+              </Text>
+            </View>
+            {hasSummaryChips || totalCost ? (
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 4, flex: 1, minWidth: 0 }}>
+                  {live.length > 0 ? (
+                    <PopoverPill
+                      theme={theme}
+                      label={t("subagents.chipRunning", { count: live.length })}
+                      tone="running"
+                      compact
+                      leading={
+                        <View style={{ width: 11, height: 11, alignItems: "center", justifyContent: "center" }}>
+                          <StatusRingMark size={11} color={ringColorFor(theme.colors.surface0)} />
+                        </View>
+                      }
+                    />
+                  ) : null}
+                  {failedCount > 0 ? (
+                    <PopoverPill
+                      theme={theme}
+                      label={t("subagents.chipFailed", { count: failedCount })}
+                      tone="danger"
+                      compact
+                      leading={
+                        <View style={{ width: 10, height: 10, alignItems: "center", justifyContent: "center" }}>
+                          <View
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: 3,
+                              backgroundColor: theme.colors.statusDanger,
+                            }}
+                          />
+                        </View>
+                      }
+                    />
+                  ) : null}
+                  {idle.length > 0 ? (
+                    <PopoverPill
+                      theme={theme}
+                      label={t("subagents.chipIdle", { count: idle.length })}
+                      tone="warning"
+                      compact
+                      leading={
+                        <View style={{ width: 10, height: 10, alignItems: "center", justifyContent: "center" }}>
+                          <View
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: 3,
+                              backgroundColor: theme.colors.statusWarning,
+                            }}
+                          />
+                        </View>
+                      }
+                    />
+                  ) : null}
+                  {doneCount > 0 ? (
+                    <PopoverPill
+                      theme={theme}
+                      label={t("subagents.chipDone", { count: doneCount })}
+                      tone="success"
+                      compact
+                      leading={
+                        <View style={{ width: 11, height: 11, alignItems: "center", justifyContent: "center" }}>
+                          <Icon name="CircleCheck" size={11} color={theme.colors.statusSuccess} />
+                        </View>
+                      }
+                    />
+                  ) : null}
+                  {stoppedCount > 0 ? (
+                    <PopoverPill
+                      theme={theme}
+                      label={t("subagents.chipStopped", { count: stoppedCount })}
+                      tone="neutral"
+                      compact
+                      leading={
+                        <View style={{ width: 10, height: 10, alignItems: "center", justifyContent: "center" }}>
+                          <View
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: 3,
+                              backgroundColor: theme.colors.foregroundMuted,
+                            }}
+                          />
+                        </View>
+                      }
+                    />
+                  ) : null}
+                </View>
+                {totalCost ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: FACTS_FONT_SIZE,
+                      lineHeight: 16,
+                      color: theme.colors.foregroundMuted,
+                      flexShrink: 0,
+                      ...tabular,
+                    }}
+                  >
+                    {`~${money(totalCost.cost, totalCost.currency, locale)}`}
+                  </Text>
                 ) : null}
               </View>
             ) : null}
@@ -1153,81 +1190,20 @@ export function createSubagentViews(
                   {t("subagents.empty")}
                 </Text>
               </View>
-            ) : active.length === 0 ? (
+            ) : orderedActive.length === 0 ? (
               <View style={rowBox({ compact })}>
                 <Text style={{ fontSize: FACTS_FONT_SIZE, color: theme.colors.foregroundMuted }}>
                   {t("subagents.allArchived")}
                 </Text>
               </View>
             ) : (
-              <>
-                {live.length > 0 ? (
-                  <View>
-                    <PopoverSectionHeader
-                      theme={theme}
-                      label={t("subagents.runningSection")}
-                      count={live.length}
-                      paddingTop={6}
-                    />
-                    {live.map(renderRow)}
-                  </View>
-                ) : null}
-
-                {live.length > 0 && settled.length > 0 ? <PopoverHairline theme={theme} marginVertical={4} /> : null}
-
-                {settled.length > 0 ? (
-                  <View>
-                    <SettledSectionHeader
-                      theme={theme}
-                      label={t("subagents.settledSection")}
-                      count={settled.length}
-                      expanded={expanded}
-                      compact={compact}
-                      onToggle={() => setSettledOpen(!expanded)}
-                    />
-                    {expanded ? settled.map(renderRow) : null}
-                  </View>
-                ) : null}
-              </>
+              <View style={{ paddingVertical: 2 }}>
+                {orderedActive.map(renderRow)}
+              </View>
             )}
           </ScrollView>
 
           <PopoverHairline theme={theme} marginVertical={4} />
-
-          {settled.length > 0 ? (
-            <Pressable
-              onPress={handleArchiveFinished}
-              accessibilityRole="button"
-              accessibilityLabel={t("subagents.archiveFinishedCount", { count: settled.length })}
-              style={({ hovered = false, pressed }: HoverState) => {
-                const fill = rowActiveFill(hovered, pressed);
-                return [rowBox({ compact }), fill === undefined ? undefined : { backgroundColor: theme.colors[fill] }];
-              }}
-            >
-              {({ hovered = false, pressed }: HoverState) => (
-                <>
-                  <View style={{ width: MARK_BOX, height: MARK_BOX, alignItems: "center", justifyContent: "center" }}>
-                    <Icon
-                      name="Archive"
-                      size={MARK_BOX}
-                      color={theme.colors[chevronColorToken(hovered, pressed)]}
-                    />
-                  </View>
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      ...rowTextColumn(),
-                      fontSize: TITLE_FONT_SIZE,
-                      fontWeight: "500",
-                      color: theme.colors.foreground,
-                    }}
-                  >
-                    {t("subagents.archiveFinishedCount", { count: settled.length })}
-                  </Text>
-                </>
-              )}
-            </Pressable>
-          ) : null}
 
           <Pressable
             onPress={() => handleOpenInTab()}
@@ -1292,7 +1268,7 @@ export function createSubagentViews(
 
   function SubagentsScreen({ theme, layout, host, navigation, params }: PluginScreenProps) {
     const { colors } = theme;
-    const { t } = useAntigravityTranslation();
+    const { t, locale } = useAntigravityTranslation();
     const agentId = typeof params.agentId === "string" ? params.agentId : "";
     const paramSubagentId = typeof params.subagentId === "string" && params.subagentId ? params.subagentId : null;
     const agent = useAgent(agentId, (snapshot) => ({ provider: snapshot.provider, title: snapshot.title }));
@@ -1300,10 +1276,12 @@ export function createSubagentViews(
     const query = useSubagents(agentId, antigravity);
     const archived = useArchivedSubagents(agentId);
     const list = query.data?.subagents ?? [];
-    const { active, archivedList, live, settled } = useMemo(
+    const { active, archivedList, live, idle, settled } = useMemo(
       () => partitionSubagents(list, archived),
       [list, archived],
     );
+    const orderedActive = useMemo(() => sortSubagentsForDisplay(active), [active]);
+    const orderedArchived = useMemo(() => sortSubagentsForDisplay(archivedList), [archivedList]);
     const swarmTitle = query.data?.swarmTitle?.trim() || null;
     const [selected, setSelected] = useState<string | null>(() => {
       if (!agentId) return null;
@@ -1331,15 +1309,18 @@ export function createSubagentViews(
     const effectiveFilter: ListFilter =
       filter === "archived" && archivedList.length === 0
         ? "all"
-        : filter === "all" && active.length === 0 && archivedList.length > 0
-          ? "archived"
-          : filter;
+        : filter === "idle" && idle.length === 0
+          ? "all"
+          : filter === "all" && active.length === 0 && archivedList.length > 0
+            ? "archived"
+            : filter;
 
     const filtered = useMemo(() => {
       const q = search.trim().toLowerCase();
-      const base = effectiveFilter === "archived" ? archivedList : active;
+      const base = effectiveFilter === "archived" ? orderedArchived : orderedActive;
       return base.filter((subagent) => {
         if (effectiveFilter === "running" && subagent.state !== "running") return false;
+        if (effectiveFilter === "idle" && subagent.state !== "idle") return false;
         if (effectiveFilter === "failed" && subagent.state !== "failed") return false;
         if (!q) return true;
         return (
@@ -1350,13 +1331,23 @@ export function createSubagentViews(
           subagent.task.toLowerCase().includes(q)
         );
       });
-    }, [active, archivedList, effectiveFilter, search, t]);
+    }, [orderedActive, orderedArchived, effectiveFilter, search, t]);
+
+    const { duplicateNames, duplicateRoles } = useMemo(() => {
+      const names = filtered.map((subagent) => displaySubagentName(subagent, t, locale));
+      const roles = filtered.map((subagent) => subagent.role?.trim() ?? "").filter(Boolean);
+      return {
+        duplicateNames: findDuplicateDisplayNames(names),
+        duplicateRoles: findDuplicateDisplayNames(roles),
+      };
+    }, [filtered, t, locale]);
 
     const current =
       filtered.find((subagent) => subagent.id === selected) ??
       list.find((subagent) => subagent.id === selected) ??
-      (layout.compact ? undefined : filtered[0] ?? active[0] ?? list[0]);
+      (layout.compact ? undefined : filtered[0] ?? orderedActive[0] ?? list[0]);
     const running = live.length;
+    const idleCount = idle.length;
     const failedCount = active.filter((subagent) => subagent.state === "failed").length;
 
     const backFab = backToAgent ? (
@@ -1457,7 +1448,9 @@ export function createSubagentViews(
           <Text style={{ ...font.small, ...tabular, color: colors.foregroundMuted, flexShrink: 0 }}>
             {running
               ? t("subagents.summary", { total: active.length, running })
-              : t("subagents.summaryIdle", { total: active.length })}
+              : idleCount
+                ? t("subagents.summaryStandby", { total: active.length, idle: idleCount })
+                : t("subagents.summaryIdle", { total: active.length })}
           </Text>
         </View>
         {list.length > 1 || archivedList.length > 0 || settled.length > 0 ? (
@@ -1475,6 +1468,14 @@ export function createSubagentViews(
                   label={`${t("subagents.filter.running")} (${running})`}
                   active={effectiveFilter === "running"}
                   onPress={() => setFilter("running")}
+                />
+              ) : null}
+              {idleCount > 0 ? (
+                <FilterChip
+                  colors={colors}
+                  label={`${t("subagents.filter.idle")} (${idleCount})`}
+                  active={effectiveFilter === "idle"}
+                  onPress={() => setFilter("idle")}
                 />
               ) : null}
               {failedCount > 0 ? (
@@ -1553,24 +1554,29 @@ export function createSubagentViews(
             <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("subagents.noMatches")}</Text>
           </View>
         ) : (
-          filtered.map((subagent) => (
-            <ListRow
-              key={subagent.id}
-              colors={colors}
-              subagent={subagent}
-              parent={list.find((other) => other.id === subagent.parentId)}
-              active={!layout.compact && current?.id === subagent.id}
-              onPress={() => setSelected(subagent.id)}
-              t={t}
-            />
-          ))
+          filtered.map((subagent) => {
+            const name = displaySubagentName(subagent, t, locale);
+            const disambiguator = formatSubagentDisambiguator(subagent, name, duplicateNames, duplicateRoles);
+            return (
+              <ListRow
+                key={subagent.id}
+                colors={colors}
+                subagent={subagent}
+                disambiguator={disambiguator}
+                parent={list.find((other) => other.id === subagent.parentId)}
+                active={!layout.compact && current?.id === subagent.id}
+                onPress={() => setSelected(subagent.id)}
+                t={t}
+              />
+            );
+          })
         )}
       </ScrollView>
     );
 
     const currentArchived = current ? isSubagentArchived(current, archived) : false;
     const toggleCurrentArchive =
-      current && current.state !== "running"
+      current && isSubagentTerminalState(current.state)
         ? () => {
             if (currentArchived) {
               archiveStore.unarchive(agentId, current.id);
@@ -1692,6 +1698,7 @@ function PopoverSubagentMark({ state, theme }: { state: SubagentState; theme: Po
 
 function PopoverSubagentRow({
   subagent,
+  disambiguator,
   theme,
   compact,
   t,
@@ -1700,6 +1707,7 @@ function PopoverSubagentRow({
   onPress,
 }: {
   subagent: SubagentSummary;
+  disambiguator?: string | null;
   theme: PopoverTheme;
   compact: boolean;
   t: Translate;
@@ -1708,6 +1716,7 @@ function PopoverSubagentRow({
   onPress: () => void;
 }) {
   const isRunning = subagent.state === "running";
+  const isStopped = subagent.state === "stopped";
   const isSwarm = subagent.origin === "swarm";
   const typeLabel = subagentTypeLabel(subagent.type, t);
   const title = displaySubagentName(subagent, t, locale);
@@ -1715,15 +1724,22 @@ function PopoverSubagentRow({
   const thinking = isRunning && subagent.phase === "thinking";
   const fact = isRunning && activity ? activity : metaLine(subagent, t, locale, pricing);
   const isToolActivity = isRunning && Boolean(activity) && !thinking;
+  const nestIndent = subagent.depth > 1 ? Math.min(28, (subagent.depth - 1) * 14) : 0;
+  const stateLabel = t(`subagents.state.${subagent.state}`);
+  const pillTone = popoverStatePillTone(subagent.state);
 
   return (
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityLabel={`${title} · ${t(`subagents.state.${subagent.state}`)}`}
+      accessibilityLabel={`${title} · ${stateLabel}`}
       style={({ hovered = false, pressed }: HoverState) => {
         const fill = rowActiveFill(hovered, pressed);
-        return [rowBox({ compact }), fill === undefined ? undefined : { backgroundColor: theme.colors[fill] }];
+        const base = rowBox({ compact });
+        return [
+          nestIndent > 0 ? { ...base, paddingLeft: (typeof base.paddingHorizontal === "number" ? base.paddingHorizontal : 12) + nestIndent } : base,
+          fill === undefined ? undefined : { backgroundColor: theme.colors[fill] },
+        ];
       }}
     >
       {({ hovered = false, pressed }: HoverState) => (
@@ -1736,14 +1752,27 @@ function PopoverSubagentRow({
                 style={{
                   fontSize: TITLE_FONT_SIZE,
                   lineHeight: 20,
-                  fontWeight: isRunning ? "500" : "400",
-                  color: theme.colors.foreground,
+                  fontWeight: isRunning ? "600" : "500",
+                  color: isStopped ? theme.colors.foregroundMuted : theme.colors.foreground,
                   flexShrink: 1,
                 }}
               >
                 {title}
               </Text>
-              {!isSwarm && typeLabel && subagent.role ? (
+              {disambiguator ? (
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 11,
+                    lineHeight: 16,
+                    fontFamily: mono,
+                    color: theme.colors.foregroundMuted,
+                    flexShrink: 2,
+                  }}
+                >
+                  {disambiguator}
+                </Text>
+              ) : !isSwarm && typeLabel && subagent.role ? (
                 <Text
                   numberOfLines={1}
                   style={{
@@ -1770,72 +1799,8 @@ function PopoverSubagentRow({
               {fact}
             </Text>
           </View>
+          <PopoverPill theme={theme} label={stateLabel} tone={pillTone} compact />
           <View style={{ width: CHEVRON_BOX, height: CHEVRON_BOX, alignItems: "center", justifyContent: "center" }}>
-            <Icon
-              name="ChevronRight"
-              size={CHEVRON_BOX}
-              color={theme.colors[chevronColorToken(hovered, pressed)]}
-            />
-          </View>
-        </>
-      )}
-    </Pressable>
-  );
-}
-
-function SettledSectionHeader({
-  theme,
-  label,
-  count,
-  expanded,
-  compact,
-  onToggle,
-}: {
-  theme: PopoverTheme;
-  label: string;
-  count: number;
-  expanded: boolean;
-  compact: boolean;
-  onToggle: () => void;
-}) {
-  return (
-    <Pressable
-      onPress={onToggle}
-      accessibilityRole="button"
-      accessibilityLabel={`${label}, ${String(count)}`}
-      accessibilityState={{ expanded }}
-      {...(Platform.OS === "web" ? { "aria-expanded": expanded } : null)}
-      style={({ hovered = false, pressed }: HoverState) => {
-        const fill = rowActiveFill(hovered, pressed);
-        return [rowBox({ compact }), fill === undefined ? undefined : { backgroundColor: theme.colors[fill] }];
-      }}
-    >
-      {({ hovered = false, pressed }: HoverState) => (
-        <>
-          <Text numberOfLines={1} style={{ ...rowTextColumn(), fontSize: TITLE_FONT_SIZE, color: theme.colors.foreground }}>
-            {label}
-          </Text>
-          <Text
-            numberOfLines={1}
-            style={{
-              ...tabular,
-              flexShrink: 2,
-              minWidth: 0,
-              fontSize: FACTS_FONT_SIZE,
-              color: theme.colors.foregroundMuted,
-            }}
-          >
-            {String(count)}
-          </Text>
-          <View
-            style={{
-              width: CHEVRON_BOX,
-              height: CHEVRON_BOX,
-              alignItems: "center",
-              justifyContent: "center",
-              transform: chevronRotation(expanded),
-            }}
-          >
             <Icon
               name="ChevronRight"
               size={CHEVRON_BOX}
@@ -1860,6 +1825,7 @@ function Empty({ colors, icon, text }: { colors: Colors; icon: string; text: str
 function ListRow({
   colors,
   subagent,
+  disambiguator,
   parent,
   active,
   onPress,
@@ -1867,6 +1833,7 @@ function ListRow({
 }: {
   colors: Colors;
   subagent: SubagentSummary;
+  disambiguator?: string | null;
   parent: SubagentSummary | undefined;
   active: boolean;
   onPress(): void;
@@ -1880,6 +1847,7 @@ function ListRow({
   const typeLabel = subagentTypeLabel(subagent.type, t);
   const displayName = displaySubagentName(subagent, t, locale);
   const parentDisplayName = parent ? displaySubagentName(parent, t, locale) : null;
+  const stateLabel = t(`subagents.state.${subagent.state}`);
   return (
     <Pressable
       accessibilityRole="button"
@@ -1908,14 +1876,33 @@ function ListRow({
       </View>
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-          <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              ...font.small,
+              fontWeight: "600",
+              color: subagent.state === "stopped" ? colors.foregroundMuted : colors.foreground,
+              flexShrink: 1,
+            }}
+          >
             {displayName}
           </Text>
-          {!isSwarm && typeLabel && subagent.role ? (
-            <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+          {disambiguator ? (
+            <Text numberOfLines={1} style={{ ...font.caption, fontFamily: mono, color: colors.foregroundMuted, flexShrink: 2 }}>
+              {disambiguator}
+            </Text>
+          ) : !isSwarm && typeLabel && subagent.role ? (
+            <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, flexShrink: 2 }}>
               {typeLabel}
             </Text>
           ) : null}
+          <View style={{ flex: 1 }} />
+          <Badge
+            colors={colors}
+            label={stateLabel}
+            tone={STATE_TONE[subagent.state]}
+            style={{ height: 18, paddingHorizontal: 6, flexShrink: 0 }}
+          />
         </View>
         {parent && parentDisplayName ? (
           <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
@@ -2063,7 +2050,7 @@ function Detail({
   const scrollRef = useRef<NativeScrollView | null>(null);
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>("all");
   const [activitySearch, setActivitySearch] = useState("");
-  const [follow, setFollow] = useState(false);
+  const [newestFirst, setNewestFirst] = useState(true);
   const [openArtifact, setOpenArtifact] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
@@ -2091,7 +2078,7 @@ function Detail({
 
   const activity = useMemo(() => {
     const q = activitySearch.trim().toLowerCase();
-    return rawActivity.filter((entry) => {
+    const matched = rawActivity.filter((entry) => {
       if (activityFilter === "tools" && entry.tools.length === 0) return false;
       if (
         activityFilter === "errors" &&
@@ -2101,22 +2088,20 @@ function Detail({
         return false;
       }
       if (!q) return true;
-      if ((entry.text ?? "").toLowerCase().includes(q)) return true;
+      const localizedText = localizeSwarmEntryText(entry.text, locale);
+      if (localizedText.toLowerCase().includes(q) || (entry.text ?? "").toLowerCase().includes(q)) return true;
       if ((entry.thinking ?? "").toLowerCase().includes(q)) return true;
       return entry.tools.some(
         (tool) =>
           tool.name.toLowerCase().includes(q) ||
+          toolLabel(tool.name).toLowerCase().includes(q) ||
           tool.summary.toLowerCase().includes(q) ||
+          localizeToolSummary(tool.name, tool.summary, locale).toLowerCase().includes(q) ||
           (tool.output ?? "").toLowerCase().includes(q),
       );
     });
-  }, [rawActivity, activityFilter, activitySearch]);
-
-  useEffect(() => {
-    if (follow && summary.state === "running") {
-      scrollRef.current?.scrollToEnd({ animated: true });
-    }
-  }, [follow, summary.state, activity.length]);
+    return orderActivityEntries(matched, newestFirst);
+  }, [rawActivity, activityFilter, activitySearch, locale, newestFirst]);
 
   const pad = compact ? space.lg : space.xxl;
   const end =
@@ -2250,11 +2235,11 @@ function Detail({
         </View>
       ) : null}
 
-      {task?.text ? (
+      {task?.text || summary.task ? (
         <Section colors={colors} title={t("subagents.task")}>
           <Expandable colors={colors} height={6 * font.small.lineHeight} background={colors.surface0} t={t}>
             <Text selectable style={{ ...font.small, color: colors.foreground }}>
-              {task.text}
+              {localizeSwarmEntryText(task?.text || summary.task, locale)}
             </Text>
           </Expandable>
         </Section>
@@ -2358,17 +2343,27 @@ function Detail({
           title={t("subagents.activity")}
           trailing={
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-              {summary.state === "running" ? (
-                <FilterChip colors={colors} label={t("subagents.follow")} active={follow} onPress={() => setFollow(!follow)} />
-              ) : null}
               <Pressable
                 accessibilityRole="button"
-                onPress={() => scrollRef.current?.scrollToEnd({ animated: true })}
+                accessibilityLabel={newestFirst ? t("subagents.orderNewest") : t("subagents.orderOldest")}
+                onPress={() => setNewestFirst((prev) => !prev)}
                 style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: space.xs, height: 24 }}
               >
-                <Icon name="ArrowDown" size={12} color={colors.accent} />
-                <Text style={{ ...font.caption, color: colors.accent }}>{t("subagents.jumpBottom")}</Text>
+                <Icon name="ArrowDownUp" size={12} color={colors.accent} />
+                <Text style={{ ...font.caption, color: colors.accent }}>
+                  {newestFirst ? t("subagents.orderNewest") : t("subagents.orderOldest")}
+                </Text>
               </Pressable>
+              {!newestFirst ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => scrollRef.current?.scrollToEnd({ animated: true })}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: space.xs, height: 24 }}
+                >
+                  <Icon name="ArrowDown" size={12} color={colors.accent} />
+                  <Text style={{ ...font.caption, color: colors.accent }}>{t("subagents.jumpBottom")}</Text>
+                </Pressable>
+              ) : null}
             </View>
           }
         >
@@ -2532,6 +2527,7 @@ function Expandable({
 function EntryRow({ colors, entry, t, locale }: { colors: Colors; entry: TranscriptEntry; t: Translate; locale: string }) {
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const time = clock(entry.at, locale);
+  const displayMessage = entry.kind === "message" ? localizeSwarmEntryText(entry.text, locale) : entry.text;
   return (
     <View style={{ flexDirection: "row", gap: space.md }}>
       <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, width: 58, paddingTop: 1 }}>{time}</Text>
@@ -2540,7 +2536,7 @@ function EntryRow({ colors, entry, t, locale }: { colors: Colors; entry: Transcr
           <View style={{ flexDirection: "row", gap: space.sm }}>
             <Icon name="MessageSquare" size={13} color={colors.foregroundMuted} />
             <Text selectable numberOfLines={4} style={{ ...font.small, color: colors.foreground, flex: 1 }}>
-              {entry.text}
+              {displayMessage}
             </Text>
           </View>
         ) : null}
@@ -2568,17 +2564,28 @@ function EntryRow({ colors, entry, t, locale }: { colors: Colors; entry: Transcr
           </Text>
         ) : null}
         {entry.tools.map((tool, index) => (
-          <ToolRow key={index} colors={colors} tool={tool} t={t} />
+          <ToolRow key={index} colors={colors} tool={tool} t={t} locale={locale} />
         ))}
       </View>
     </View>
   );
 }
 
-function ToolRow({ colors, tool, t }: { colors: Colors; tool: TranscriptEntry["tools"][number]; t: Translate }) {
+function ToolRow({
+  colors,
+  tool,
+  t,
+  locale,
+}: {
+  colors: Colors;
+  tool: TranscriptEntry["tools"][number];
+  t: Translate;
+  locale: string;
+}) {
   const [open, setOpen] = useState(false);
   const color = tool.failed ? colors.statusDanger : colors.foregroundMuted;
   const icon = useMemo(() => toolIcon(tool.name), [tool.name]);
+  const summaryText = localizeToolSummary(tool.name, tool.summary, locale);
   return (
     <View style={{ gap: space.xs }}>
       <Pressable
@@ -2602,7 +2609,7 @@ function ToolRow({ colors, tool, t }: { colors: Colors; tool: TranscriptEntry["t
           {toolLabel(tool.name)}
         </Text>
         <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, flex: 1 }}>
-          {tool.summary}
+          {summaryText}
         </Text>
         {tool.output ? <Icon name={open ? "ChevronDown" : "ChevronRight"} size={13} color={colors.foregroundMuted} /> : null}
       </Pressable>
@@ -2685,9 +2692,9 @@ function PopoverSubagentDetail({
   const detail = query.data;
   const entries = detail?.entries ?? [];
   const artifacts = detail?.artifacts ?? [];
-  const taskText = entries.find((entry) => entry.kind === "task")?.text || summary.task;
+  const taskText = localizeSwarmEntryText(entries.find((entry) => entry.kind === "task")?.text || summary.task, locale);
   const rawActivity = entries.filter((entry) => entry.kind !== "task");
-  const recentActivity = rawActivity.slice(-20);
+  const recentActivity = orderActivityEntries(rawActivity.slice(-20), true);
   const reportText = detail?.report?.trim() ?? "";
 
   const end =
