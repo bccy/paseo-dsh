@@ -55,6 +55,7 @@ async function runGit(
       cwd,
       maxBuffer: 8 * 1024 * 1024,
       timeout: 10_000,
+      windowsHide: true,
     });
     return { ok: true, stdout };
   } catch (cause) {
@@ -893,7 +894,7 @@ export async function readProjectPullRequest(
         "number,title,url,state,isDraft,baseRefName,headRefName,reviewDecision,reviewRequests,mergeStateStatus,statusCheckRollup,updatedAt,autoMergeRequest",
       ],
       // A named repository is read without the workspace, which may be gone.
-      { cwd: named ? undefined : (cwd ?? undefined), timeout: 10_000 },
+      { cwd: named ? undefined : (cwd ?? undefined), timeout: 10_000, windowsHide: true },
     );
     const pr = JSON.parse(stdout) as Record<string, unknown>;
     const rawState = String(pr.state ?? "OPEN").toUpperCase();

@@ -299,3 +299,52 @@ test("RPC handlers check_ui, render_markdown, load_data, and append_demo execute
   assert.equal(appended[0].item.data.phase, "complete");
   assert.equal(seenContexts.length, 4);
 });
+
+test("GenUI data-source supports Windows temp root, backslash storage prefix, and ~\\ home expansion", async (t) => {
+  const { agentStorageDir, expandHome, loadAgentFile } = require("../server/genui/data-source.ts");
+
+  assert.equal(expandHome("~"), os.homedir());
+  assert.equal(expandHome("~/docs/a.json"), path.join(os.homedir(), "docs/a.json"));
+  assert.equal(expandHome("~\\docs\\a.json"), path.join(os.homedir(), "docs\\a.json"));
+
+  const winStorage = agentStorageDir("ag-win-test", "win32");
+  assert.equal(winStorage, path.resolve(os.tmpdir(), "opencode", "genui-storage", "ag-win-test"));
+
+  const posixStorage = agentStorageDir("ag-win-test", "linux");
+  assert.equal(posixStorage, path.resolve("/tmp/opencode/genui-storage", "ag-win-test"));
+
+  // Allow loading a file in os.tmpdir() even when the agent's workspace cwd is elsewhere
+  const tmpFile = path.join(os.tmpdir(), `paseo-genui-tmp-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+  fs.writeFileSync(tmpFile, JSON.stringify({ ok: "sys-tmp" }));
+  t.after(() => fs.rmSync(tmpFile, { force: true }));
+
+  const agentId = `ag-win-prefix-${Date.now()}`;
+  const storageDir = agentStorageDir(agentId);
+  fs.mkdirSync(storageDir, { recursive: true });
+  fs.writeFileSync(path.join(storageDir, "nested.json"), JSON.stringify({ from: "backslash" }));
+  t.after(() => fs.rmSync(storageDir, { recursive: true, force: true }));
+
+  const unrelatedCwd = path.resolve(os.homedir());
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          current: () => ({ cwd: unrelatedCwd }),
+          refresh: async () => ({ agent: { cwd: unrelatedCwd } }),
+        };
+      },
+    },
+  };
+
+  const fromSysTmp = await loadAgentFile(paseo, agentId, tmpFile);
+  assert.equal(fromSysTmp.ok, true);
+  assert.deepEqual(fromSysTmp.value, { ok: "sys-tmp" });
+
+  const fromBackslashBb = await loadAgentFile(paseo, agentId, "$BB_THREAD_STORAGE\\nested.json");
+  assert.equal(fromBackslashBb.ok, true);
+  assert.deepEqual(fromBackslashBb.value, { from: "backslash" });
+
+  const fromBackslashPaseo = await loadAgentFile(paseo, agentId, "$PASEO_THREAD_STORAGE\\nested.json");
+  assert.equal(fromBackslashPaseo.ok, true);
+  assert.deepEqual(fromBackslashPaseo.value, { from: "backslash" });
+});

@@ -13,8 +13,15 @@ export const MAX_DATA_BYTES = 2 * 1024 * 1024;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 
-const BB_STORAGE_PREFIX = "$BB_THREAD_STORAGE/";
-const PASEO_STORAGE_PREFIX = "$PASEO_THREAD_STORAGE/";
+const BB_STORAGE_PREFIXES = ["$BB_THREAD_STORAGE/", "$BB_THREAD_STORAGE\\"] as const;
+const PASEO_STORAGE_PREFIXES = ["$PASEO_THREAD_STORAGE/", "$PASEO_THREAD_STORAGE\\"] as const;
+
+function stripPrefix(requested: string, prefixes: readonly string[]): string | null {
+  for (const prefix of prefixes) {
+    if (requested.startsWith(prefix)) return requested.slice(prefix.length);
+  }
+  return null;
+}
 
 const IMAGE_TYPES: Readonly<Record<string, string>> = {
   png: "image/png",
@@ -59,8 +66,12 @@ export function setExtraLoadFolders(folders: readonly string[]): void {
   extraRoots = folders.map(expandHome).filter((folder) => path.isAbsolute(folder));
 }
 
-function expandHome(requested: string): string {
-  return requested === "~" || requested.startsWith("~/") ? path.join(os.homedir(), requested.slice(1)) : requested;
+export function expandHome(requested: string): string {
+  if (requested === "~") return os.homedir();
+  if (requested.startsWith("~/") || requested.startsWith("~\\")) {
+    return path.join(os.homedir(), requested.slice(2));
+  }
+  return requested;
 }
 
 const GALLERY_REFUSAL = "gallery specs can only load files in gallery/";
@@ -73,8 +84,11 @@ function contains(root: string, target: string): boolean {
   return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-export function agentStorageDir(agentId: string): string {
+export function agentStorageDir(agentId: string, platform: NodeJS.Platform = process.platform): string {
   const safeId = agentId.replace(/[^A-Za-z0-9._-]/g, "_");
+  if (platform === "win32") {
+    return path.resolve(os.tmpdir(), "opencode", "genui-storage", safeId);
+  }
   // resolve: on Windows a bare "/tmp/..." has no drive and binds to each process's own current drive.
   return path.resolve("/tmp/opencode/genui-storage", safeId);
 }
@@ -178,11 +192,15 @@ async function readConfinedFile(
 
 function tempAttempts(target: string): Attempt[] {
   if (contains("/private/tmp", target)) return [{ root: "/private/tmp", target }];
-  if (!contains("/tmp", target)) return [];
-  return [
-    { root: "/private/tmp", target: path.join("/private", target) },
-    { root: "/tmp", target },
-  ];
+  if (contains("/tmp", target)) {
+    return [
+      { root: "/private/tmp", target: path.join("/private", target) },
+      { root: "/tmp", target },
+    ];
+  }
+  const sysTmp = path.resolve(os.tmpdir());
+  if (contains(sysTmp, target)) return [{ root: sysTmp, target }];
+  return [];
 }
 
 async function readAgentFile(
@@ -199,12 +217,12 @@ async function readAgentFile(
     root !== null && contains(root, target) ? [{ root, target }] : [];
 
   let attempts: Attempt[];
-  if (requested.startsWith(BB_STORAGE_PREFIX)) {
-    const rel = requested.slice(BB_STORAGE_PREFIX.length);
-    attempts = inside(storageRoot, path.resolve(storageRoot, rel));
-  } else if (requested.startsWith(PASEO_STORAGE_PREFIX)) {
-    const rel = requested.slice(PASEO_STORAGE_PREFIX.length);
-    attempts = inside(storageRoot, path.resolve(storageRoot, rel));
+  const bbRel = stripPrefix(requested, BB_STORAGE_PREFIXES);
+  const paseoRel = bbRel === null ? stripPrefix(requested, PASEO_STORAGE_PREFIXES) : null;
+  if (bbRel !== null) {
+    attempts = inside(storageRoot, path.resolve(storageRoot, bbRel));
+  } else if (paseoRel !== null) {
+    attempts = inside(storageRoot, path.resolve(storageRoot, paseoRel));
   } else if (path.isAbsolute(expandHome(requested))) {
     const target = path.resolve(expandHome(requested));
     attempts = [...inside(storageRoot, target), ...inside(workspaceCwd, target)].slice(0, 1);
@@ -394,9 +412,7 @@ export async function readGallerySpec(name: string): Promise<string> {
 
 async function readGalleryFile(requested: string, maxBytes: number): Promise<FileContent> {
   const root = galleryDir();
-  const clean = requested.startsWith(BB_STORAGE_PREFIX)
-    ? requested.slice(BB_STORAGE_PREFIX.length)
-    : requested;
+  const clean = stripPrefix(requested, BB_STORAGE_PREFIXES) ?? requested;
   const target = path.resolve(root, clean);
   if (path.isAbsolute(clean) || !contains(root, target)) {
     return { ok: false, error: GALLERY_REFUSAL };
