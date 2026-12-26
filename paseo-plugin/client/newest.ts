@@ -695,6 +695,12 @@ export function markRowAnimated(agentId: string, at: number, rowKey?: string): v
   rememberAnimatedKey(agentId, rowAnimationKey(at, rowKey));
 }
 
+/** Read-only check whether a row key has already committed an entrance before. */
+export function hasRowAnimated(agentId: string, at: number, rowKey?: string): boolean {
+  if (agentId === "") return false;
+  return animatedKeys.get(agentId)?.has(rowAnimationKey(at, rowKey)) === true;
+}
+
 /**
  * Register a mounting row in the current render pass so commit-phase entrance
  * checks (`commitMountEntrance`) can detect multi-row batch mounts before any

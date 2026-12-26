@@ -385,6 +385,10 @@ export function registerThinkingCacheLookup(fn: ThinkingCacheLookupFn): () => vo
   };
 }
 
+export function hasThinkingTranslator(): boolean {
+  return activeTranslator !== null;
+}
+
 export function registerThinkingTranslator(fn: ThinkingTranslatorFn): () => void {
   ensureStorageHydrated();
   activeTranslator = fn;
@@ -631,15 +635,14 @@ export interface StreamingThinkingTranslationOptions {
    */
   readonly cacheOnly?: boolean;
   /**
-   * How long a finished thought holds its loading placeholder before showing the
-   * source text. Rows that translate on their own on mount pass a longer wait,
-   * so a queued request does not flash English first.
+   * How long a finished thought holds its expanded loading placeholder before
+   * falling back to the source text with a retry action.
    */
   readonly pendingFallbackMs?: number;
   /**
    * `useTranslatedThinking` only: called when no translation is coming (no live
-   * translator, cooling down, or an empty result), so a caller holding a
-   * placeholder can release it at once.
+   * translator, cooling down, or an empty result), so a caller holding a blank
+   * live-burst summary can release it at once.
    */
   readonly onUnavailable?: () => void;
 }

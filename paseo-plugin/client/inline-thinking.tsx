@@ -40,7 +40,14 @@ import { notifyAntigravityReplyActivity } from "./antigravity/background-tasks";
 import { isAppActiveNow, useAppActive } from "./app-active";
 import { animateNativeValue, nativeFrameTime as nowMonotonicMs } from "./native-frames";
 import { subscribeDurationTick } from "./shared-duration-ticker";
-import { normalizeRowTimestamp, noteRender, useIsPulseOwner } from "./newest";
+import {
+  getAgentRunningState,
+  hasRowAnimated,
+  normalizeRowTimestamp,
+  noteRender,
+  useIsPulseOwner,
+} from "./newest";
+import { hasRecentLiveActivity } from "./row-cascade";
 import {
   AnimatedBodyParagraph,
   RowEntrance,
@@ -53,6 +60,7 @@ import { RowStatusIcon, resolveThinkingIconStatus } from "./row-status-icon";
 import { TextShimmer } from "./text-shimmer";
 import { currentLocale } from "./locale";
 import {
+  hasThinkingTranslator,
   prefetchThinkingTranslation,
   useStreamingTranslatedThinking,
   useTranslatedThinking,
@@ -2629,11 +2637,23 @@ function resolveDurationKey(
   return `${baseKey}\0#${slotIndex}`;
 }
 
+const seenBurstKeys = new Set<string>();
+
+function rememberSeenBurstKey(key: string): void {
+  if (seenBurstKeys.has(key)) return;
+  if (seenBurstKeys.size >= MAX_DURATION_RECORDS) {
+    const oldest = seenBurstKeys.values().next().value;
+    if (oldest !== undefined) seenBurstKeys.delete(oldest);
+  }
+  seenBurstKeys.add(key);
+}
+
 /** Clear cached thinking durations; test-only helper. */
 export function resetThinkingDurationsForTests(): void {
   durationRecords.clear();
   collisionSlotsByBaseKey.clear();
   collisionSlotToBaseKey.clear();
+  seenBurstKeys.clear();
 }
 
 /**
@@ -2927,8 +2947,12 @@ function useThinkingDuration(
 const RECENT_THOUGHT_WINDOW_MS = 24 * 60 * 60 * 1000;
 /** Longer recent thoughts translate only their collapsed preview until opened. */
 const RECENT_FULL_TRANSLATE_MAX_CHARS = 1_500;
-/** Placeholder budget for a translation the row started on its own. */
+/** Expanded-body loading budget for a recent settled translation started on mount. */
 const RECENT_PENDING_FALLBACK_MS = 6_000;
+/** Max age for a single-shot completed thought (e.g. Claude) to enter with live fade & ink bloom. */
+const LIVE_BURST_FRESH_MS = 60_000;
+/** Max wait while a live single-shot English thought holds its collapsed summary blank for Chinese translation. */
+const LIVE_BURST_HOLD_MS = 2_200;
 
 export function InlineThinking({
   theme,
@@ -3464,17 +3488,52 @@ export function InlineThinking({
     };
   }
   const recentRow = recentRowRef.current.recent;
+  // Detect a fresh single-shot completed thought arriving during an active turn
+  // (e.g. Claude, where Paseo holds thinking deltas until the completed block):
+  // let it fade and ink-bloom smoothly like a live tool row instead of popping in.
+  // Remounted rows (already committed once) never re-enter the blank hold.
+  const burstSeenKey =
+    typeof agentId === "string" && agentId !== "" && rowAt !== 0
+      ? `${durationKey ?? `${agentId}\0${rowAt}`}\0${text.slice(0, 64)}`
+      : undefined;
+  const liveBurstRef = useRef<{ epoch: number; live: boolean } | null>(null);
+  if (liveBurstRef.current?.epoch !== translateRowEpoch) {
+    const alreadyMounted =
+      (burstSeenKey !== undefined && seenBurstKeys.has(burstSeenKey)) ||
+      (typeof agentId === "string" &&
+        agentId !== "" &&
+        typeof hasRowAnimated === "function" &&
+        hasRowAnimated(agentId, rowAt, rowKey));
+    const live =
+      !alreadyMounted &&
+      phase === "complete" &&
+      !growing &&
+      !wasStreamingTranslateRef.current &&
+      typeof agentId === "string" &&
+      agentId !== "" &&
+      rowAt !== 0 &&
+      Math.abs(Date.now() - rowAt) <= LIVE_BURST_FRESH_MS &&
+      ((typeof getAgentRunningState === "function" && getAgentRunningState(agentId) === true) ||
+        (typeof hasRecentLiveActivity === "function" && hasRecentLiveActivity(agentId)));
+    liveBurstRef.current = { epoch: translateRowEpoch, live };
+  }
+  useEffect(() => {
+    if (burstSeenKey !== undefined) {
+      rememberSeenBurstKey(burstSeenKey);
+    }
+  }, [burstSeenKey]);
+  const liveBurstArrival = liveBurstRef.current.live && !wasStreamingTranslateRef.current;
   // Live/just-streamed, expanded and short recent thoughts translate upstream
   // immediately. Older collapsed thoughts are strictly cache-only (zero upstream
   // model requests across full text, preview, hover, and press-in); upstream
   // translation starts only when the user actually expands the row.
   const allowUpstreamFull =
     isZhLocale &&
-    (phase === "streaming" ||
+    (effectivePhase === "streaming" ||
       open ||
       wasStreamingTranslateRef.current ||
       (recentRow && text.length <= RECENT_FULL_TRANSLATE_MAX_CHARS));
-  const cacheOnlyFull = isZhLocale && !allowUpstreamFull && phase === "complete";
+  const cacheOnlyFull = isZhLocale && !allowUpstreamFull && effectivePhase === "complete";
   const {
     translated: liveTranslatedFull,
     marqueeTranslated,
@@ -3487,7 +3546,7 @@ export function InlineThinking({
     hasPendingTail: liveHasPendingTail = false,
   } = useStreamingTranslatedThinking(
     text,
-    phase,
+    effectivePhase,
     allowUpstreamFull || cacheOnlyFull,
     translateRowKey,
     translationAppActive,
@@ -3497,22 +3556,20 @@ export function InlineThinking({
         recentRow && !wasStreamingTranslateRef.current ? RECENT_PENDING_FALLBACK_MS : undefined,
     },
   );
-  // A long recent row translates only its preview, which reports no pending
-  // state of its own: the collapsed line is held until it lands or gives up.
-  const [previewGaveUpEpoch, setPreviewGaveUpEpoch] = useState(-1);
+  const [burstHoldTimedOutEpoch, setBurstHoldTimedOutEpoch] = useState(-1);
   const previewReady =
     isZhLocale &&
     !allowUpstreamFull &&
     liveTranslatedFull === "" &&
     (!cacheOnlyFull || cacheLookupSettled) &&
-    isPreviewReadyForTranslation(text, settledPreview, phase);
+    isPreviewReadyForTranslation(text, settledPreview, effectivePhase);
   const fallbackTranslatedPreview = useTranslatedThinking(
     settledPreview,
     previewReady,
     translationAppActive,
     {
       cacheOnly: cacheOnlyFull && !recentRow,
-      onUnavailable: () => setPreviewGaveUpEpoch(translateRowEpoch),
+      onUnavailable: () => setBurstHoldTimedOutEpoch(translateRowEpoch),
     },
   );
   const translatedPreview = useMemo(
@@ -3532,19 +3589,30 @@ export function InlineThinking({
   useEffect(() => {
     setShowOriginal(false);
   }, [translateRowEpoch]);
-  const awaitingRecentPreview =
-    recentRow &&
-    cacheOnlyFull &&
+  // For a live single-shot English thought arriving mid-turn, briefly keep the
+  // collapsed summary blank while the translation is in flight (showing only
+  // the softly faded icon + "思考" label, never "正在加载译文…"), then ink-bloom
+  // the Chinese summary as soon as it lands (or release at once on failure / 2.2s timeout).
+  const burstTranslationActive = allowUpstreamFull
+    ? translationPending
+    : !cacheLookupSettled || previewReady;
+  const holdingBurstSummary =
+    liveBurstArrival &&
+    isZhLocale &&
     !open &&
     !showOriginal &&
+    !growing &&
     translatedPreview === "" &&
-    previewGaveUpEpoch !== translateRowEpoch &&
+    burstTranslationActive &&
+    burstHoldTimedOutEpoch !== translateRowEpoch &&
+    typeof hasThinkingTranslator === "function" &&
+    hasThinkingTranslator() &&
     needsChineseTranslation(settledPreview);
   useEffect(() => {
-    if (!awaitingRecentPreview || !translationAppActive) return;
-    const timer = setTimeout(() => setPreviewGaveUpEpoch(translateRowEpoch), RECENT_PENDING_FALLBACK_MS);
+    if (!holdingBurstSummary || !translationAppActive) return;
+    const timer = setTimeout(() => setBurstHoldTimedOutEpoch(translateRowEpoch), LIVE_BURST_HOLD_MS);
     return () => clearTimeout(timer);
-  }, [awaitingRecentPreview, translationAppActive, translateRowEpoch]);
+  }, [holdingBurstSummary, translationAppActive, translateRowEpoch]);
   const pendingPlaceholder =
     translationPending && !showOriginal
       ? effectivePhase === "streaming"
@@ -3620,15 +3688,14 @@ export function InlineThinking({
     (translationPending || (liveTranslatedFull !== "" && marqueeTranslated === ""));
   const hasCollapsedZhFallback =
     !showOriginal && (latestTranslatedLine !== "" || translatedPreview !== "");
-  const collapsedPlaceholder = awaitingRecentPreview
-    ? "正在加载译文…"
-    : !open && !showOriginal && translationPending && !hasCollapsedZhFallback
-      ? effectivePhase === "streaming"
-        ? "推理中…"
-        : "正在加载译文…"
-      : !hasCollapsedZhFallback
-        ? pendingPlaceholder
-        : "";
+  const collapsedPlaceholder =
+    !open &&
+    !showOriginal &&
+    effectivePhase === "streaming" &&
+    translationPending &&
+    !hasCollapsedZhFallback
+      ? "推理中…"
+      : "";
   const lastScroll = useRef<{
     epoch: number;
     kind: "zh" | "raw";
@@ -3764,9 +3831,11 @@ export function InlineThinking({
         ? streamingTranslatedFallback
         : translatedPreview !== "" && !showOriginal
           ? translatedPreview
-          : collapsedPlaceholder !== ""
-            ? collapsedPlaceholder
-            : rawLine;
+          : holdingBurstSummary
+            ? ""
+            : collapsedPlaceholder !== ""
+              ? collapsedPlaceholder
+              : rawLine;
   const tailSliding =
     growing &&
     lineWidth > 0 &&
@@ -3777,7 +3846,8 @@ export function InlineThinking({
     agentId,
     timestamp,
     rowKey,
-    liveHint: phase === "streaming",
+    liveHint: phase === "streaming" || liveBurstArrival,
+    snapOnSettle: !liveBurstArrival,
     label: copy.thinking,
     summary: !open && !tailSliding ? line : "",
     streamSummary: !open && !tailSliding,
@@ -3982,7 +4052,7 @@ export function InlineThinking({
       agentId={agentId}
       timestamp={timestamp}
       rowKey={rowKey}
-      liveHint={phase === "streaming" || growing}
+      liveHint={phase === "streaming" || growing || liveBurstArrival}
     >
       <View style={styles.root}>
         {styleSync}

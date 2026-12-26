@@ -184,7 +184,7 @@ function loadHarness({ platformOS = "ios", reducedMotion = false } = {}) {
       if (req === "react") return hooks.reactStub;
       if (req === "react/jsx-runtime") return jsxRuntime;
       if (req === "react-native") return rnStub;
-      if (req === "./app-active") return { useAppActive: () => true };
+      if (req === "./app-active") return { isAppActiveNow: () => true, useAppActive: () => true };
       if (req === "./native-frames") return {
         animateNativeValue(val, from, to, duration) {
           timingCalls.push({ val, cfg: { ...val.options, from, toValue: to, duration } });
@@ -335,5 +335,184 @@ test("expanded panels reuse fade styles and only restart on reopen", () => {
     } finally {
       runtime.restore();
     }
+  }
+});
+
+test("useInkStreamReveal blooms a late-arriving summary once while keeping the already-revealed label still", () => {
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  const origPerf = globalThis.performance;
+  let now = 10_000;
+  const rafQueue = new Map();
+  let nextRaf = 1;
+  globalThis.performance = { now: () => now };
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRaf++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+  const h = loadHarness({ platformOS: "ios" });
+  const stepRaf = (dtMs) => {
+    now += dtMs;
+    const pending = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of pending) cb(now);
+  };
+  try {
+    let summary = "";
+    const render = () =>
+      h.hooks.renderToStable(() =>
+        h.mod.useInkStreamReveal({
+          agentId: "agent-late-sum",
+          timestamp: 1_700_000_001_000,
+          rowKey: "tool:late-sum-1",
+          liveHint: true,
+          snapOnSettle: false,
+          label: "运行命令",
+          summary,
+        }),
+      );
+
+    // Mount with blank summary while translation is held: label blooms first.
+    let state = render();
+    assert.equal(state.active, true);
+    assert.equal(Number.isFinite(state.labelProgress), true);
+
+    // Advance past label reveal duration so initial animation settles completely.
+    stepRaf(800);
+    state = render();
+    assert.equal(state.active, false);
+    assert.equal(state.labelProgress, Number.POSITIVE_INFINITY);
+    assert.equal(state.summaryProgress, Number.POSITIVE_INFINITY);
+
+    // Chinese summary arrives ~1s later: label stays settled, only summary blooms from 0.
+    now += 400;
+    summary = "查看目录结构";
+    state = render();
+    assert.equal(state.active, true, "late summary must engage ink reveal");
+    assert.equal(state.labelProgress, Number.POSITIVE_INFINITY, "label must stay fully settled");
+    assert.equal(state.summaryProgress, 0, "summary starts blooming from char 0");
+    assert.equal(state.showSeparator, true);
+
+    stepRaf(120);
+    state = render();
+    assert.equal(state.labelProgress, Number.POSITIVE_INFINITY);
+    assert.ok(
+      Number.isFinite(state.summaryProgress) && state.summaryProgress > 0,
+      `expected partial summary progress, got ${state.summaryProgress}`,
+    );
+
+    stepRaf(800);
+    state = render();
+    assert.equal(state.active, false);
+    assert.equal(state.summaryProgress, Number.POSITIVE_INFINITY);
+
+    // Subsequent summary update must not replay a second time.
+    summary = "查看目录结构（已更新）";
+    state = render();
+    assert.equal(state.active, false);
+    assert.equal(state.summaryProgress, Number.POSITIVE_INFINITY);
+  } finally {
+    h.restore();
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+    globalThis.performance = origPerf;
+  }
+});
+
+test("useInkStreamReveal never triggers late-summary bloom for replayed history rows", () => {
+  const h = loadHarness({ platformOS: "ios" });
+  try {
+    let summary = "";
+    const render = () =>
+      h.hooks.renderToStable(() =>
+        h.mod.useInkStreamReveal({
+          agentId: "agent-hist-sum",
+          timestamp: 1_700_000_001_000,
+          rowKey: "tool:hist-1",
+          liveHint: false,
+          snapOnSettle: false,
+          label: "运行命令",
+          summary,
+        }),
+      );
+    let state = render();
+    assert.equal(state.active, false);
+    summary = "历史命令译文";
+    state = render();
+    assert.equal(state.active, false);
+    assert.equal(state.summaryProgress, Number.POSITIVE_INFINITY);
+  } finally {
+    h.restore();
+  }
+});
+
+test("useInkStreamReveal never replays summary bloom after expand and collapse", () => {
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  const origPerf = globalThis.performance;
+  let now = 20_000;
+  const rafQueue = new Map();
+  let nextRaf = 1;
+  globalThis.performance = { now: () => now };
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRaf++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+  const h = loadHarness({ platformOS: "ios" });
+  const stepRaf = (dtMs) => {
+    now += dtMs;
+    const pending = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of pending) cb(now);
+  };
+  try {
+    let summary = "列出项目文件";
+    let streamSummary = true;
+    const render = () =>
+      h.hooks.renderToStable(() =>
+        h.mod.useInkStreamReveal({
+          agentId: "agent-expand-collapse",
+          timestamp: 1_700_000_001_000,
+          rowKey: "tool:expand-collapse-1",
+          liveHint: true,
+          snapOnSettle: false,
+          label: "运行命令",
+          summary,
+          streamSummary,
+        }),
+      );
+
+    // Mount with a visible summary and let the initial entrance settle.
+    let state = render();
+    assert.equal(state.active, true);
+    stepRaf(900);
+    state = render();
+    assert.equal(state.active, false);
+    assert.equal(state.summaryProgress, Number.POSITIVE_INFINITY);
+
+    // Expand hides the summary, then collapse restores it: must stay static (no replay).
+    summary = "";
+    streamSummary = false;
+    state = render();
+    assert.equal(state.active, false);
+
+    summary = "列出项目文件";
+    streamSummary = true;
+    state = render();
+    assert.equal(state.active, false, "collapsing back must not replay late-summary bloom");
+    assert.equal(state.summaryProgress, Number.POSITIVE_INFINITY);
+  } finally {
+    h.restore();
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+    globalThis.performance = origPerf;
   }
 });

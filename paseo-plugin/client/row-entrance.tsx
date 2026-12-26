@@ -25,7 +25,7 @@ import {
   useState,
 } from "react";
 import { Animated, Easing, Platform, Text, View } from "react-native";
-import { useAppActive } from "./app-active";
+import { isAppActiveNow, useAppActive } from "./app-active";
 import { animateNativeValue, subscribeNativeFrames } from "./native-frames";
 import {
   commitMountEntrance,
@@ -873,9 +873,15 @@ export function useInkStreamReveal({
   const [animate, setAnimate] = useState(false);
   const [delayMs, setDelayMs] = useState(0);
   const [cursor, setCursor] = useState<number>(Number.POSITIVE_INFINITY);
+  const [runNonce, setRunNonce] = useState(0);
   const prevLiveHintRef = useRef<boolean>(live);
   const prevSnapNowRef = useRef<boolean>(snapNow);
+  const prevRowKeyRef = useRef<string | undefined>(rowKey);
+  const prevSummaryRef = useRef<string>(summary);
   const settledRef = useRef<boolean>(false);
+  const eligibleForLateSummaryRef = useRef<boolean>(false);
+  const lateSummaryPlayedRef = useRef<boolean>(false);
+  const summaryOnlyRef = useRef<boolean>(false);
   const cancelPendingRef = useRef<(() => void) | null>(null);
   const targetRef = useRef({ label, summary, streamSummary, trailWidth, leadDelayMs });
   targetRef.current = { label, summary, streamSummary, trailWidth, leadDelayMs };
@@ -887,11 +893,59 @@ export function useInkStreamReveal({
     const allowed = commitMountEntrance(agentId, at, live, rowKey, undefined, live);
     if (allowed && !prefersReducedMotion()) {
       const slotDelay = claimCascadeDelay(agentId, cascadeKey);
+      // Only rows that mounted with an empty summary (holding for a late
+      // translation) qualify for a one-shot late-summary bloom; rows that
+      // mounted with a visible summary must never replay after expand/collapse.
+      eligibleForLateSummaryRef.current =
+        targetRef.current.summary === "" && targetRef.current.streamSummary;
+      summaryOnlyRef.current = false;
       setDelayMs(slotDelay);
       setAnimate(true);
       setCursor(0);
     }
   }, [enabled]);
+
+  // When a live row mounted with a blank summary (e.g. holding a shell command
+  // or recent settled thought while waiting for its Chinese translation) and
+  // the summary arrives later, bloom only the newly arrived summary from left
+  // to right while keeping the already-revealed icon and label completely still.
+  useCommitEffect(() => {
+    if (prevRowKeyRef.current !== rowKey) {
+      prevRowKeyRef.current = rowKey;
+      prevSummaryRef.current = summary;
+      eligibleForLateSummaryRef.current = false;
+      lateSummaryPlayedRef.current = false;
+      summaryOnlyRef.current = false;
+      return;
+    }
+    const prevSummary = prevSummaryRef.current;
+    prevSummaryRef.current = summary;
+    if (prevSummary !== "" || !streamSummary) {
+      eligibleForLateSummaryRef.current = false;
+      return;
+    }
+    if (
+      !enabled ||
+      snapNow ||
+      summary === "" ||
+      !eligibleForLateSummaryRef.current ||
+      lateSummaryPlayedRef.current ||
+      prefersReducedMotion() ||
+      (typeof isAppActiveNow === "function" && !isAppActiveNow())
+    ) {
+      return;
+    }
+    eligibleForLateSummaryRef.current = false;
+    lateSummaryPlayedRef.current = true;
+    if (settledRef.current) {
+      settledRef.current = false;
+      summaryOnlyRef.current = true;
+      setDelayMs(0);
+      setAnimate(true);
+      setCursor(0);
+      setRunNonce((n) => (n + 1) & 0x7fffffff);
+    }
+  }, [enabled, summary, streamSummary, snapNow, rowKey]);
 
   // Immediately snap to `Infinity` when required (error/cancel via `snapNow`,
   // or terminal transition when `snapOnSettle` is enabled). Normal fast tool
@@ -904,6 +958,8 @@ export function useInkStreamReveal({
     const shouldSnap = !enabled || (snapOnSettle && wasLive && !live) || (!wasSnapNow && snapNow);
     if (shouldSnap) {
       settledRef.current = true;
+      eligibleForLateSummaryRef.current = false;
+      summaryOnlyRef.current = false;
       cancelPendingRef.current?.();
       cancelPendingRef.current = null;
       setAnimate(false);
@@ -919,17 +975,20 @@ export function useInkStreamReveal({
       // Backgrounding mid-reveal settles immediately instead of pausing and
       // replaying from character 0 when the user switches back to the app.
       settledRef.current = true;
+      eligibleForLateSummaryRef.current = false;
+      summaryOnlyRef.current = false;
       cancelPendingRef.current?.();
       cancelPendingRef.current = null;
       setAnimate(false);
       setCursor(Number.POSITIVE_INFINITY);
       return;
     }
+    const summaryOnly = summaryOnlyRef.current;
     let cancelled = false;
     let rafId: number | null = null;
     let unsubscribeFrame: (() => void) | null = null;
     let timerId: ReturnType<typeof setTimeout> | null = null;
-    let startAt = nowMs() + delayMs + targetRef.current.leadDelayMs;
+    let startAt = nowMs() + delayMs + (summaryOnly ? 0 : targetRef.current.leadDelayMs);
     let rafDomainAligned = false;
     let budgetState: FrameBudgetState | null = null;
     let cachedLabel = "";
@@ -1026,7 +1085,7 @@ export function useInkStreamReveal({
         cachedLabel = current.label;
         cachedSummary = current.summary;
         cachedStreamSummary = current.streamSummary;
-        const labelChars = Array.from(current.label);
+        const labelChars = summaryOnly ? [] : Array.from(current.label);
         const summaryChars = current.streamSummary ? visibleSummaryCodePoints(current.summary) : [];
         cachedTotalChars = labelChars.length + summaryChars.length;
         cachedStreamMs =
@@ -1038,6 +1097,7 @@ export function useInkStreamReveal({
       if (cachedTotalChars === 0) {
         cancelScheduled();
         settledRef.current = true;
+        summaryOnlyRef.current = false;
         setAnimate(false);
         setCursor(Number.POSITIVE_INFINITY);
         return;
@@ -1046,6 +1106,7 @@ export function useInkStreamReveal({
       if (elapsed >= cachedStreamMs + STREAM_TAIL_SETTLE_MS) {
         cancelScheduled();
         settledRef.current = true;
+        summaryOnlyRef.current = false;
         setAnimate(false);
         setCursor(Number.POSITIVE_INFINITY);
         return;
@@ -1079,7 +1140,7 @@ export function useInkStreamReveal({
         cancelPendingRef.current = null;
       }
     };
-  }, [enabled, animate, delayMs, appActive]);
+  }, [enabled, animate, delayMs, appActive, runNonce]);
 
   if (!enabled || !Number.isFinite(cursor)) {
     return {
@@ -1094,6 +1155,20 @@ export function useInkStreamReveal({
   const snapped =
     (snapOnSettle && prevLiveHintRef.current && !live) || (!prevSnapNowRef.current && snapNow);
   const effectiveCursor = snapped ? Number.POSITIVE_INFINITY : cursor;
+  if (summaryOnlyRef.current && Number.isFinite(effectiveCursor)) {
+    const effectiveSummaryLen = streamSummary ? visibleSummaryCodePoints(summary).length : 0;
+    const summaryProgress =
+      !streamSummary || effectiveCursor >= effectiveSummaryLen + trailWidth
+        ? Number.POSITIVE_INFINITY
+        : effectiveCursor;
+    return {
+      active: Number.isFinite(summaryProgress),
+      labelProgress: Number.POSITIVE_INFINITY,
+      summaryProgress,
+      showSeparator: true,
+      showStat: effectiveSummaryLen === 0 || effectiveCursor >= effectiveSummaryLen * 0.88,
+    };
+  }
   const split = splitRowStreamProgress(
     label,
     summary,

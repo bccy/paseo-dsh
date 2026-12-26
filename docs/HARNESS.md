@@ -429,8 +429,13 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   展开墨迹帧只更新正文，收起后取消待执行帧，重开时已有文字立即显示。思考、工具、子代理共用的
   淡入容器在正文更新时复用样式，保持每次展开只启动一次动画。模拟不覆盖真机合成与耗电。
 - 思考自动翻译的范围由 `thinking-marquee.test.cjs` 覆盖：24 小时内的已完成思考即使首次挂载就是
-  `complete`，也先查守护进程缓存，未命中再发上游。1500 字以内翻全文，更长的只翻折叠预览，
-  等待期间显示占位，6 秒后回退原文。更早或没有时间戳的行只查缓存。窗口按首次挂载锁定。
+  `complete`，也先查守护进程缓存，未命中再发上游。1500 字以内翻全文，更长的只翻折叠预览；
+  折叠行不显示「正在加载译文…」占位，译文返回后静默替换（展开区保留加载占位，近期行等待预算 6 秒后回退原文）。
+  若活跃回合实时单帧到达整块思考（如 Claude），`InlineThinking` 与工具行对齐走 `RowEntrance` 柔和淡入 +
+  `useInkStreamReveal` 晚到副标题墨水渐显（等待译文期间折叠首行留空最多 2.2 秒，到达或失败即释放，重挂载不再留空）；
+  工具行防闪英文留空后晚到的中文副标题也复用同一套 `useInkStreamReveal` 续播机制（由 `row-entrance-expand.test.cjs` 覆盖，展开再收起不重播）。
+  若行以 `phase="complete"` 挂载后继续分块增长，传给翻译 hook 的 `effectivePhase` 切回流式增量模式，
+  已闭合译句立即驱动跑马灯。更早或没有时间戳的行只查缓存。窗口按首次挂载锁定。
 - Claude 与外部 shell 命令防闪英文由 `claude-command-summary-anti-flash.test.cjs` 覆盖（`offline-checks.cjs`
   自动纳入）：中文界面下，规则中文摘要不被未译好的英文 `description` 覆盖；复合命令在首轮
   `claude.tool_summaries` 与快模型翻译期间留空副标题，2.2 秒超时或失败后回退裸命令；Web 的

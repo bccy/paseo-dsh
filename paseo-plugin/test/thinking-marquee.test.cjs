@@ -163,6 +163,7 @@ function createNativeThinkingHarness(translation, options = {}) {
   const sweepNativePath = require.resolve("../client/sweep-native.tsx");
   const textShimmerPath = require.resolve("../client/text-shimmer.tsx");
   const translatePath = require.resolve("../client/thinking-translate.ts");
+  const rowEntrancePath = require.resolve("../client/row-entrance.tsx");
 
   let nowMs = 1_000;
   let nextTimerId = 1;
@@ -435,7 +436,7 @@ function createNativeThinkingHarness(translation, options = {}) {
   }
 
   const originalLoad = Module._load;
-  for (const p of [inlineThinkingPath, sweepNativePath, textShimmerPath, translatePath]) {
+  for (const p of [inlineThinkingPath, sweepNativePath, textShimmerPath, translatePath, ...(options.realRowEntrance ? [rowEntrancePath] : [])]) {
     delete require.cache[p];
   }
   Module._load = function load(req, parent, isMain) {
@@ -508,13 +509,15 @@ function createNativeThinkingHarness(translation, options = {}) {
       };
     }
     if (req === "./newest") {
+      const realNewest = originalLoad.call(this, req, parent, isMain);
       return {
+        ...realNewest,
         normalizeRowTimestamp: (t) => (t instanceof Date ? t.getTime() : Number(t) || 0),
         noteRender: () => {},
         useIsPulseOwner: () => pulseOwnerFlag,
       };
     }
-    if (req === "./row-entrance") {
+    if (req === "./row-entrance" && !options.realRowEntrance) {
       return {
         AnimatedBodyParagraph: ({ children }) => children,
         RowEntrance: ({ children }) => children,
@@ -2033,15 +2036,24 @@ async function mountSettledRow(text, { timestamp, clockMs = 0, cacheHit } = {}) 
   };
 }
 
-test("a recent thought that mounts already finished translates on its own without flashing English", async () => {
+test("a recent thought that mounts already finished translates quietly without holding a collapsed placeholder", async () => {
   const text = "Reasoning delivered in one block while another session was open.\nSecond line of it.";
   const row = await mountSettledRow(text, { timestamp: new Date(1_000) });
   try {
     assert.deepEqual(row.upstream, [text], "short recent row translates the whole thought");
     assert.deepEqual(row.order.slice(0, 2), ["lookup", "upstream"], "daemon cache is asked first");
-    await row.settle(3_000);
-    assert.match(row.screen(), /正在加载译文/, "placeholder outlives the 2.2s settled fallback");
-    assert.doesNotMatch(row.screen(), /Reasoning delivered/);
+    assert.doesNotMatch(row.screen(), /正在加载译文/, "collapsed row must not show loading placeholder");
+    assert.match(row.screen(), /Reasoning delivered/, "collapsed row shows source line while waiting");
+
+    // Expanding while translation is still in flight keeps the loading placeholder inside the body.
+    const head = row.h.findHost("Pressable").find((p) => p.props.onPress);
+    head.props.onPress();
+    row.h.rerenderIfDirty();
+    const expandedBody = renderedStrings(row.h.findHost("ScrollView")[0]).join("\n");
+    assert.match(expandedBody, /正在加载译文/, "expanded body keeps loading placeholder while translating");
+    head.props.onPress();
+    row.h.rerenderIfDirty();
+
     await row.answer("另一个会话打开时整块送达的推理。");
     assert.match(row.screen(), /另一个会话打开时整块送达的推理/);
   } finally {
@@ -2049,15 +2061,15 @@ test("a recent thought that mounts already finished translates on its own withou
   }
 });
 
-test("a long recent thought translates only its collapsed preview and holds the line meanwhile", async () => {
+test("a long recent thought translates only its collapsed preview quietly and swaps in Chinese when ready", async () => {
   const text = `Preview sentence for a very long recent thought.\n${"Further analysis of the failing case continues here.\n".repeat(40)}`;
   const row = await mountSettledRow(text, { timestamp: new Date(1_000) });
   try {
     assert.ok(text.length > 1_500);
     assert.equal(row.upstream.length, 1);
     assert.ok(row.upstream[0].length < 200, "only the preview goes upstream");
-    assert.match(row.screen(), /正在加载译文/);
-    assert.doesNotMatch(row.screen(), /Preview sentence/);
+    assert.doesNotMatch(row.screen(), /正在加载译文/);
+    assert.match(row.screen(), /Preview sentence/);
     await row.answer("很长的近期思考的预览句。");
     assert.match(row.screen(), /很长的近期思考的预览句/);
   } finally {
@@ -2065,28 +2077,51 @@ test("a long recent thought translates only its collapsed preview and holds the 
   }
 });
 
-test("a long recent thought falls back to its source line when the preview never arrives", async () => {
-  const text = `Stalled preview sentence for a very long recent thought.\n${"Another stalled line of analysis goes here.\n".repeat(40)}`;
-  const row = await mountSettledRow(text, { timestamp: new Date(1_000) });
+test("a recent thought that mounts with phase=complete and keeps growing switches to incremental translation and runs marquee", async () => {
+  const h = createNativeThinkingHarness(undefined, { nativeTiming: true });
+  const translateMod = require("../client/thinking-translate.ts");
+  const upstream = [];
+  const unregisterLookup = translateMod.registerThinkingCacheLookup(async (texts) =>
+    texts.map(() => ({ hit: false })),
+  );
+  const unregisterTrans = translateMod.registerThinkingTranslator(async (source) => {
+    upstream.push(source);
+    if (source.includes("First sentence")) return "第一句已经闭合。";
+    if (source.includes("Second sentence")) return "第二句也在继续流入。";
+    return `译:${source}`;
+  });
   try {
-    await row.settle(6_100);
-    assert.match(row.screen(), /Stalled preview sentence/);
-    assert.doesNotMatch(row.screen(), /正在加载译文/);
-  } finally {
-    row.cleanup();
-  }
-});
+    const ts = new Date(1_000);
+    // Frame 1: arrives with phase="complete" (non-streaming host status on chunk 1).
+    h.render({ ...makeProps({ text: "First sentence closed.", phase: "complete" }), timestamp: ts });
+    h.layoutChrome({ rowWidth: 320, labelWidth: 28 });
+    await h.flushMicrotasks();
+    await h.advanceTime(40);
 
-test("a long recent thought releases the line as soon as its preview translation fails", async () => {
-  const text = `Failing preview sentence for a very long recent thought.\n${"One more line of analysis follows here.\n".repeat(45)}`;
-  const row = await mountSettledRow(text, { timestamp: new Date(1_000) });
-  try {
-    assert.match(row.screen(), /正在加载译文/);
-    await row.answer("");
-    assert.match(row.screen(), /Failing preview sentence/);
-    assert.doesNotMatch(row.screen(), /正在加载译文/);
+    // Frame 2: text grows while host still reports phase="complete" -> growing=true, effectivePhase="streaming".
+    h.render({
+      ...makeProps({
+        text: "First sentence closed. Second sentence continues streaming here.",
+        phase: "complete",
+      }),
+      timestamp: ts,
+    });
+    await h.flushMicrotasks();
+    await h.advanceTime(40);
+
+    const screen = renderedStrings(h.findHost("Pressable")[0]).join("\n");
+    assert.doesNotMatch(screen, /正在加载译文/, "growing row must never lock onto settled loading placeholder");
+    const marqueeTexts = h
+      .findHost("Text")
+      .filter((t) => typeof t.props?.onLayout === "function" && typeof t.props.children === "string")
+      .map((t) => t.props.children)
+      .join("");
+    assert.match(marqueeTexts, /第一句已经闭合/, "closed translated sentence must drive the native marquee");
+    assert.ok(upstream.some((s) => s.includes("First sentence")), "upstream incremental translation should run");
   } finally {
-    row.cleanup();
+    unregisterLookup();
+    unregisterTrans();
+    h.cleanup();
   }
 });
 
@@ -2110,10 +2145,253 @@ test("thoughts older than a day, or without a timestamp, stay cache-only", async
   ]) {
     const row = await mountSettledRow(text, options);
     try {
-      await row.settle(6_100);
+      await row.settle(3_000);
       assert.equal(row.upstream.length, 0, text);
     } finally {
       row.cleanup();
     }
+  }
+});
+
+test("a live single-shot completed thought during a running turn holds summary blank briefly then shows Chinese without loading placeholder", async () => {
+  const h = createNativeThinkingHarness(undefined, { nativeTiming: true });
+  const translateMod = require("../client/thinking-translate.ts");
+  const newestMod = require("../client/newest.ts");
+  const release = [];
+  const unregisterLookup = translateMod.registerThinkingCacheLookup(async (texts) =>
+    texts.map(() => ({ hit: false })),
+  );
+  const unregisterTrans = translateMod.registerThinkingTranslator(
+    () => new Promise((resolve) => release.push(resolve)),
+  );
+  try {
+    newestMod.setAgentRunningState("agent-claude-burst", true);
+    const text = "Checking the repository layout before proposing a patch.\nSecond detail line.";
+    h.render({
+      ...makeProps({ agentId: "agent-claude-burst", text, phase: "complete" }),
+      timestamp: new Date(1_000),
+    });
+    h.layoutChrome({ rowWidth: 320, labelWidth: 28 });
+    await h.flushMicrotasks();
+    await h.advanceTime(60);
+
+    const screenWhileWaiting = renderedStrings(h.findHost("Pressable")[0]).join("\n");
+    assert.doesNotMatch(screenWhileWaiting, /正在加载译文/, "must not show loading placeholder");
+    assert.doesNotMatch(screenWhileWaiting, /Checking the repository/, "live burst holds summary blank while waiting");
+
+    // Once translation arrives, Chinese summary appears cleanly.
+    for (const resolve of release.splice(0)) resolve("在提出补丁前先检查仓库布局。\n第二行细节。");
+    await h.flushMicrotasks();
+    await h.advanceTime(60);
+    const screenAfter = renderedStrings(h.findHost("Pressable")[0]).join("\n");
+    assert.match(screenAfter, /在提出补丁前先检查仓库布局/);
+  } finally {
+    newestMod.setAgentRunningState("agent-claude-burst", false);
+    unregisterLookup();
+    unregisterTrans();
+    h.cleanup();
+  }
+});
+
+test("a live single-shot completed thought releases its blank hold cleanly after 2.2s timeout", async () => {
+  const h = createNativeThinkingHarness(undefined, { nativeTiming: true });
+  const translateMod = require("../client/thinking-translate.ts");
+  const newestMod = require("../client/newest.ts");
+  const unregisterLookup = translateMod.registerThinkingCacheLookup(async (texts) =>
+    texts.map(() => ({ hit: false })),
+  );
+  const unregisterTrans = translateMod.registerThinkingTranslator(() => new Promise(() => {}));
+  try {
+    newestMod.setAgentRunningState("agent-claude-timeout", true);
+    const text = "Timed out single-shot reasoning block from Claude.\nMore lines follow.";
+    h.render({
+      ...makeProps({ agentId: "agent-claude-timeout", text, phase: "complete" }),
+      timestamp: new Date(1_000),
+    });
+    h.layoutChrome({ rowWidth: 320, labelWidth: 28 });
+    await h.flushMicrotasks();
+    await h.advanceTime(60);
+    assert.doesNotMatch(renderedStrings(h.findHost("Pressable")[0]).join("\n"), /Timed out single-shot/);
+
+    await h.advanceTime(2_300);
+    await h.flushMicrotasks();
+    const afterTimeout = renderedStrings(h.findHost("Pressable")[0]).join("\n");
+    assert.match(afterTimeout, /Timed out single-shot/);
+    assert.doesNotMatch(afterTimeout, /正在加载译文/);
+  } finally {
+    newestMod.setAgentRunningState("agent-claude-timeout", false);
+    unregisterLookup();
+    unregisterTrans();
+    h.cleanup();
+  }
+});
+
+test("expanded body of a recent settled thought keeps loading placeholder for 6s without premature retry button", async () => {
+  const text = "Recent settled reasoning whose translation takes three seconds.\nSecond detail line.";
+  const row = await mountSettledRow(text, { timestamp: new Date(1_000) });
+  try {
+    await row.settle(3_000);
+    const head = row.h.findHost("Pressable").find((p) => p.props.onPress);
+    head.props.onPress();
+    row.h.rerenderIfDirty();
+    const expandedBody = renderedStrings(row.h.findHost("ScrollView")[0]).join("\n");
+    const headerRow = renderedStrings(row.h.findHost("Pressable")[0]).join("\n");
+    assert.match(expandedBody, /正在加载译文/, "expanded body must still wait at 3s under 6s recent budget");
+    assert.doesNotMatch(headerRow, /重试/, "must not show retry button before 6s budget expires");
+  } finally {
+    row.cleanup();
+  }
+});
+
+test("a live single-shot completed thought releases blank hold immediately when translation fails", async () => {
+  for (const [label, text] of [
+    ["short", "Immediate failure reasoning block from Claude.\nSecond line."],
+    [
+      "long",
+      `Immediate failure long preview from Claude.\n${"Extra detail line for long reasoning.\n".repeat(45)}`,
+    ],
+  ]) {
+    const h = createNativeThinkingHarness(undefined, { nativeTiming: true });
+    const translateMod = require("../client/thinking-translate.ts");
+    const newestMod = require("../client/newest.ts");
+    const agentId = `agent-claude-fail-${label}`;
+    const unregisterLookup = translateMod.registerThinkingCacheLookup(async (texts) =>
+      texts.map(() => ({ hit: false })),
+    );
+    const unregisterTrans = translateMod.registerThinkingTranslator(async () => "");
+    try {
+      newestMod.setAgentRunningState(agentId, true);
+      h.render({
+        ...makeProps({ agentId, text, phase: "complete" }),
+        timestamp: new Date(1_000),
+      });
+      h.layoutChrome({ rowWidth: 320, labelWidth: 28 });
+      await h.flushMicrotasks();
+      await h.advanceTime(60);
+
+      const screen = renderedStrings(h.findHost("Pressable")[0]).join("\n");
+      assert.match(
+        screen,
+        label === "short" ? /Immediate failure reasoning/ : /Immediate failure long preview/,
+        `${label}: failed translation must release blank hold immediately instead of waiting 2.2s`,
+      );
+      assert.doesNotMatch(screen, /正在加载译文/);
+    } finally {
+      newestMod.setAgentRunningState(agentId, false);
+      unregisterLookup();
+      unregisterTrans();
+      h.cleanup();
+    }
+  }
+});
+
+test("remounting a live single-shot thought after unmount never re-enters the blank summary hold", async () => {
+  const h1 = createNativeThinkingHarness(undefined, { nativeTiming: true });
+  const translateMod = require("../client/thinking-translate.ts");
+  const newestMod = require("../client/newest.ts");
+  const agentId = "agent-claude-remount";
+  const text = "Remounted Claude reasoning block that already failed once.\nSecond line.";
+  const ts = new Date(1_000);
+  const unregisterLookup = translateMod.registerThinkingCacheLookup(async (texts) =>
+    texts.map(() => ({ hit: false })),
+  );
+  const unregisterTrans = translateMod.registerThinkingTranslator(() => new Promise(() => {}));
+  try {
+    newestMod.setAgentRunningState(agentId, true);
+    h1.render({ ...makeProps({ agentId, text, phase: "complete" }), timestamp: ts });
+    h1.layoutChrome({ rowWidth: 320, labelWidth: 28 });
+    await h1.flushMicrotasks();
+    await h1.advanceTime(60);
+    assert.doesNotMatch(renderedStrings(h1.findHost("Pressable")[0]).join("\n"), /Remounted Claude/);
+    h1.unmount();
+
+    // Remounting the exact same thought row (same instance module state, e.g. virtual-list scroll-back).
+    h1.render({ ...makeProps({ agentId, text, phase: "complete" }), timestamp: ts });
+    h1.layoutChrome({ rowWidth: 320, labelWidth: 28 });
+    await h1.flushMicrotasks();
+    await h1.advanceTime(60);
+    assert.match(
+      renderedStrings(h1.findHost("Pressable")[0]).join("\n"),
+      /Remounted Claude/,
+      "remounted row must display text immediately instead of blanking again",
+    );
+  } finally {
+    newestMod.setAgentRunningState(agentId, false);
+    unregisterLookup();
+    unregisterTrans();
+    h1.cleanup();
+  }
+});
+
+test("end-to-end live single-shot thought with real useInkStreamReveal blooms Chinese summary once and stays still on expand/collapse", async () => {
+  const h = createNativeThinkingHarness(undefined, { nativeTiming: true, realRowEntrance: true });
+  const rafQueue = new Map();
+  let nextRaf = 1;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRaf++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+  const translateMod = require("../client/thinking-translate.ts");
+  const newestMod = require("../client/newest.ts");
+  const agentId = "agent-claude-e2e-bloom";
+  const release = [];
+  const unregisterLookup = translateMod.registerThinkingCacheLookup(async (texts) =>
+    texts.map(() => ({ hit: false })),
+  );
+  const unregisterTrans = translateMod.registerThinkingTranslator(
+    () => new Promise((resolve) => release.push(resolve)),
+  );
+  const flushRaf = async (dtMs) => {
+    await h.advanceTime(dtMs);
+    const pending = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of pending) cb(Date.now());
+    h.rerenderIfDirty();
+  };
+  try {
+    newestMod.resetNewestForTests(agentId);
+    newestMod.setAgentRunningState(agentId, true);
+    const text = "Analyzing the timeline entrance reveal before making edits.\nSecond line.";
+    h.render({
+      ...makeProps({ agentId, text, phase: "complete" }),
+      timestamp: new Date(1_000),
+    });
+    h.layoutChrome({ rowWidth: 320, labelWidth: 28 });
+    await h.flushMicrotasks();
+
+    // Label blooms first while summary is held blank.
+    await flushRaf(60);
+    await flushRaf(800);
+    assert.equal(rafQueue.size, 0, "initial label bloom should settle cleanly");
+    assert.doesNotMatch(renderedStrings(h.findHost("Pressable")[0]).join("\n"), /Analyzing the timeline/);
+
+    // Translation lands -> late-summary ink bloom schedules rAF for the Chinese summary.
+    for (const resolve of release.splice(0)) resolve("在修改前先分析时间线入场渐显。\n第二行。");
+    await h.flushMicrotasks();
+    await h.advanceTime(20);
+    assert.ok(rafQueue.size >= 1, "late-arriving Chinese summary must start ink-bloom rAF");
+
+    await flushRaf(120);
+    await flushRaf(800);
+    assert.equal(rafQueue.size, 0, "late-summary bloom should settle cleanly");
+    assert.match(renderedStrings(h.findHost("Pressable")[0]).join("\n"), /在修改前先分析时间线入场渐显/);
+
+    // Expand and collapse must not trigger another ink-bloom rAF.
+    const head = h.findHost("Pressable").find((p) => p.props.onPress);
+    head.props.onPress();
+    h.rerenderIfDirty();
+    head.props.onPress();
+    h.rerenderIfDirty();
+    assert.equal(rafQueue.size, 0, "expand/collapse must not replay summary bloom");
+  } finally {
+    newestMod.setAgentRunningState(agentId, false);
+    newestMod.resetNewestForTests(agentId);
+    unregisterLookup();
+    unregisterTrans();
+    h.cleanup();
   }
 });
