@@ -719,10 +719,10 @@ try {
     const ver = JSON.parse(readFileSync(join(meterDir, 'package.json'), 'utf8')).version ?? '?';
     const { tokenUsageProjectionDefinition: def } = await import(pathToFileURL(projPath).href);
     if (def == null) throw new Error('tokenUsageProjectionDefinition export is missing');
-    const metaOk = def.key === 'tokenUsage' && def.stateVersion === 2
+    const metaOk = def.key === 'tokenUsage' && def.stateVersion === 3
       && typeof def.init === 'function' && typeof def.apply === 'function';
     check(
-      `dsh-token-meter@${ver} tokenUsageProjectionDefinition keeps key="tokenUsage" and stateVersion=2`,
+      `dsh-token-meter@${ver} tokenUsageProjectionDefinition keeps key="tokenUsage" and stateVersion=3`,
       metaOk,
       metaOk ? undefined : `got key=${JSON.stringify(def.key)}, stateVersion=${JSON.stringify(def.stateVersion)}; ${HINT}`,
     );
@@ -733,14 +733,17 @@ try {
         { type: 'assistant/attempt', data: { turn: 1, step: 1, stream: stream(usage(1, 1, 1, 1), usage(120, 15, 30, 7)) } },
         { type: 'llm/retry-started', data: { turn: 1, step: 1 } },
         { type: 'assistant/message', data: { turn: 1, step: 1, usage: usage(40, 12, 8, 3) } },
+        // v3 (0.4.0-rc.1+): an assistant/attempt with a finish chunk closes the slot without llm/retry-started.
+        { type: 'assistant/attempt', data: { turn: 1, step: 2, stream: [...stream(usage(50, 5, 4, 2)), { type: 'chunk', chunk: { type: 'finish' } }] } },
+        { type: 'assistant/message', data: { turn: 1, step: 2, usage: usage(10, 3, 2, 1) } },
       ];
-      const expected = { uncachedInputTokens: 160, outputTokens: 27, cacheReadTokens: 38, cacheWriteTokens: 10 };
+      const expected = { uncachedInputTokens: 220, outputTokens: 35, cacheReadTokens: 44, cacheWriteTokens: 13 };
       let state = def.init();
       for (const event of sample) state = def.apply(state, event);
       const actual = typeof def.wire?.view === 'function' ? def.wire.view(state) : state?.totals;
       const ok = actual != null && Object.entries(expected).every(([k, v]) => actual[k] === v);
       check(
-        `dsh-token-meter@${ver} tokenUsage fold matches attempt→replace→retry-started→final buckets`,
+        `dsh-token-meter@${ver} tokenUsage fold matches attempt→replace→retry-started→finish-attempt→final buckets`,
         ok,
         ok ? JSON.stringify(actual) : `got=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}; ${HINT}`,
       );

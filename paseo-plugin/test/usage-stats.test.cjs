@@ -2299,6 +2299,44 @@ test("parseSessionJsonl aligns assistant/attempt, retry boundaries, same-step re
   assert.equal(mismatchedRetry.calls.length, 1);
   assert.equal(sumTokens(mismatchedRetry.calls), 50);
 
+  // 2b. DSH token-meter v3 (0.4.0-rc.1+): an assistant/attempt with a `finish` chunk
+  // closes the replacement slot even without `llm/retry-started`, so the next message adds.
+  const finishedAttemptLines = [
+    sessionHeader({ id: "retry-finished-attempt" }),
+    { type: "request/context", seq: 0, time: base, data: { provider: "configured", model: "requested-model" } },
+    {
+      type: "assistant/attempt",
+      seq: 1,
+      time: base + 1_000,
+      data: {
+        turn: 1,
+        step: 1,
+        stream: [
+          textChunk(base + 500, "partial"),
+          usageChunk(base + 900, attemptUsage),
+          { type: "chunk", time: base + 1_000, chunk: { type: "finish" } },
+        ],
+      },
+    },
+    {
+      type: "assistant/message",
+      seq: 2,
+      time: base + 2_000,
+      data: {
+        turn: 1,
+        step: 1,
+        message: { role: "assistant", id: "a2", source: { provider: "configured", model: "requested-model" }, content: [{ type: "text", text: "OK" }] },
+        usage: finalUsage,
+      },
+    },
+  ];
+  const finishedAttempt = parseSessionJsonl(
+    finishedAttemptLines.map((l) => JSON.stringify(l)).join("\n"),
+    base,
+  );
+  assert.equal(finishedAttempt.calls.length, 2);
+  assert.equal(sumTokens(finishedAttempt.calls), 170);
+
   // 3. Multiple retries, no-usage attempt, legacy attempt top-level usage, and message stream usage fallback.
   const multiLines = [
     sessionHeader({ id: "retry-multi" }),

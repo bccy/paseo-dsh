@@ -564,4 +564,27 @@ test("DshTurnMeter accumulates retried attempts without duplicating step counts 
   const replaced = metricMap(meter.finish(4_000, null, "en"));
   assert.equal(replaced.Steps, undefined);
   assert.equal(replaced.Tokens.value, "45 ↑ · 12 ↓");
+
+  // DSH token-meter v3 (0.4.0-rc.1+): an assistant/attempt whose stream reached
+  // a `finish` chunk closes the replacement slot even without llm/retry-started.
+  meter.begin(5_000);
+  meter.recordAttempt(
+    {
+      turn: 1,
+      step: 1,
+      stream: [{ type: "chunk", chunk: { type: "finish" } }],
+    },
+    { input: 60, output: 5, cacheRead: 0, cacheWrite: 0 },
+  );
+  meter.recordStep({
+    turn: 1,
+    step: 1,
+    model: "fixture-model",
+    tokens: { input: 40, output: 10, cacheRead: 0, cacheWrite: 0 },
+    modelMs: 300,
+    ttftMs: 100,
+    decodeMs: 150,
+  });
+  const finishedAttempt = metricMap(meter.finish(6_000, null, "en"));
+  assert.equal(finishedAttempt.Tokens.value, "100 ↑ · 15 ↓");
 });

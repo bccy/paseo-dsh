@@ -69,6 +69,7 @@ import {
 } from "./stats-bins";
 import {
   extractAssistantUsageRecord,
+  streamHasFinishChunk,
   TokenUsageFold,
   totalUsageTokens,
   usageBucketsFromRecord,
@@ -584,7 +585,8 @@ export function parseSessionJsonl(
 
     const buckets = usageBucketsFromRecord(extractAssistantUsageRecord(type, data));
     const stepKey = usageStepKeyOf(data);
-    const step = usageFold.applyBuckets(stepKey, buckets);
+    const closeSlot = type === "assistant/attempt" && streamHasFinishChunk(data.stream);
+    const step = usageFold.applyBuckets(stepKey, buckets, { closeSlot });
     if (step.mode === "none" || buckets === null) return;
 
     const { input, cacheRead: cached, cacheWrite, output } = buckets;
@@ -683,7 +685,7 @@ export function parseSessionJsonl(
     }
     if (record !== null) {
       calls.push(record);
-      activeCallIndex = calls.length - 1;
+      activeCallIndex = closeSlot ? null : calls.length - 1;
     }
   }
 

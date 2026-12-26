@@ -75,7 +75,11 @@ function archiveFixture(rows) {
     if (agents.get(sessionId)?.status === 'running') return [{ kind: 'agent' }, ...rest];
     return sessionId === 'timer' ? [{ kind: 'schedule' }, ...rest] : rest;
   });
-  ctx.on('workspace/session-stop', ({ sessionId }) => stops.push(`stop ${sessionId}`));
+  ctx.on('workspace/session-stop', ({ sessionIds, sessionId }) => {
+    for (const id of Array.isArray(sessionIds) ? sessionIds : [sessionId]) {
+      if (id !== undefined) stops.push(`stop ${id}`);
+    }
+  });
   registerSubagentArchiveTool(ctx);
   assert.equal(tool.host, 'independent', 'archive_subagents must declare host: independent');
   const run = (args, extraExec = {}) => tool.execute(args, { agent: { session: { header: { id: 'root' } } }, ...extraExec });

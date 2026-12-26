@@ -53,6 +53,23 @@ function streamLastUsage(stream: unknown): Record<string, unknown> | undefined {
   return undefined;
 }
 
+/**
+ * True when an assistant stream contains a `finish` chunk.
+ * In DSH `dsh-token-meter` v3 (`0.4.0-rc.1+`), an `assistant/attempt` that
+ * reached a `finish` chunk closes the `(turn, step)` replacement slot so the
+ * next attempt for the same step adds to totals rather than replacing.
+ */
+export function streamHasFinishChunk(stream: unknown): boolean {
+  if (!Array.isArray(stream)) return false;
+  for (let index = stream.length - 1; index >= 0; index -= 1) {
+    const record = stream[index];
+    if (!isRecord(record) || record.type !== "chunk") continue;
+    const chunk = record.chunk;
+    if (isRecord(chunk) && chunk.type === "finish") return true;
+  }
+  return false;
+}
+
 /** Total billed tokens across all four buckets. */
 export function totalUsageTokens(buckets: TokenUsageBuckets): number {
   return buckets.input + buckets.output + buckets.cacheRead + buckets.cacheWrite;
@@ -164,6 +181,7 @@ export class TokenUsageFold {
   applyBuckets(
     key: UsageStepKey | null,
     buckets: TokenUsageBuckets | null,
+    options?: { closeSlot?: boolean },
   ): { mode: "none" | "append" | "replace"; changed: boolean } {
     if (buckets === null) {
       return { mode: "none", changed: false };
@@ -172,15 +190,18 @@ export class TokenUsageFold {
       this.#totals = addReplacing(this.#totals, undefined, buckets);
       return { mode: "append", changed: totalUsageTokens(buckets) > 0 };
     }
+    const closeSlot = options?.closeSlot === true;
     const previous =
       this.#last !== null && this.#last.turn === key.turn && this.#last.step === key.step
         ? this.#last.buckets
         : undefined;
+    const nextLast = closeSlot ? null : { turn: key.turn, step: key.step, buckets };
     if (previous !== undefined && bucketsEqual(previous, buckets)) {
+      this.#last = nextLast;
       return { mode: "replace", changed: false };
     }
     this.#totals = addReplacing(this.#totals, previous, buckets);
-    this.#last = { turn: key.turn, step: key.step, buckets };
+    this.#last = nextLast;
     return {
       mode: previous !== undefined ? "replace" : "append",
       changed: previous !== undefined ? true : totalUsageTokens(buckets) > 0,

@@ -66,6 +66,7 @@ import {
   extractAssistantUsageRecord,
   isSafeNonNegInt,
   isValidUsageRecord,
+  streamHasFinishChunk,
   TokenUsageFold,
   usageBucketsFromRecord,
   usageStepKeyOf,
@@ -2168,7 +2169,9 @@ export class DshSession {
       if (event.type === "assistant/attempt") {
         const buckets = usageBucketsFromRecord(extractAssistantUsageRecord("assistant/attempt", data));
         if (buckets !== null) {
-          this.#usageFold.applyBuckets(usageStepKeyOf(data), buckets);
+          this.#usageFold.applyBuckets(usageStepKeyOf(data), buckets, {
+            closeSlot: streamHasFinishChunk(data.stream),
+          });
           if (replayTurnOpen) replayMeter.recordAttempt(data, buckets);
         }
         continue;
@@ -4187,7 +4190,9 @@ export class DshSession {
       const data = isRecord(event.data) ? event.data : {};
       const buckets = usageBucketsFromRecord(extractAssistantUsageRecord("assistant/attempt", data));
       if (buckets !== null) {
-        const step = this.#usageFold.applyBuckets(usageStepKeyOf(data), buckets);
+        const step = this.#usageFold.applyBuckets(usageStepKeyOf(data), buckets, {
+          closeSlot: streamHasFinishChunk(data.stream),
+        });
         this.#turnMeter.recordAttempt(data, buckets);
         if (step.changed) this.#emitSessionMetrics();
       }

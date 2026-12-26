@@ -60,7 +60,7 @@ export const MINIMUM_DSH = "0.3.0-rc.2";
 /**
  * DSH major.minor lines verified with this plugin.
  */
-export const SUPPORTED_DSH_LINES = ["0.3"];
+export const SUPPORTED_DSH_LINES = ["0.3", "0.4"];
 
 /**
  * Full semver comparison including prerelease identifiers (numeric segments

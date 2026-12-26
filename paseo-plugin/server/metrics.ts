@@ -11,6 +11,7 @@
 import type { ProviderMetric } from "@getpaseo/plugin/server/provider";
 import { LOCALE, metricsLabels, type Locale, type MetricsCopy } from "./locale";
 import {
+  streamHasFinishChunk,
   TokenUsageFold,
   usageBucketsFromRecord,
   usageStepKeyOf,
@@ -200,7 +201,9 @@ export class DshTurnMeter {
 
   recordAttempt(data: Record<string, unknown>, tokens: MeasuredTokens | null): void {
     if (tokens === null) return;
-    this.#usageFold.applyBuckets(usageStepKeyOf(data), tokens);
+    this.#usageFold.applyBuckets(usageStepKeyOf(data), tokens, {
+      closeSlot: streamHasFinishChunk(data.stream),
+    });
   }
 
   recordStep(step: MeasuredStep): void {

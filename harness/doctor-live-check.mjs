@@ -394,7 +394,7 @@ const check = (name, pass, detail) => {
   }
   check(
     "DSH's own parser refuses a ref name outside the grammar",
-    refused !== undefined && refused.includes("must match"),
+    refused !== undefined && /must match|is not a credential reference/.test(refused),
     refused ?? "(parsed without an error)",
   );
   const run = doctor(makeHome({ credentials: badName }));
