@@ -15,6 +15,7 @@ import { languageSettings, timelineStyleSettings } from "./shared/settings";
 import {
   lookupThinkingCacheRpc,
   translateCommandSummaryRpc,
+  translateErrorRpc,
   translateThinkingRpc,
   translateToolLabelRpc,
 } from "./shared/translate";
@@ -450,6 +451,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(translateCommandSummaryRpc, async ({ mode, text, target }, context) => {
     capture(context);
     return thinkingTranslator.translateCommandSummary(mode, text, target);
+  });
+  server.handle(translateErrorRpc, async ({ text, target }, context) => {
+    capture(context);
+    return thinkingTranslator.translateError(text, target);
   });
 
   const MAX_IMAGE_BYTES = 12 * 1024 * 1024;

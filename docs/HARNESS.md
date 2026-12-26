@@ -440,6 +440,15 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   自动纳入）：中文界面下，规则中文摘要不被未译好的英文 `description` 覆盖；复合命令在首轮
   `claude.tool_summaries` 与快模型翻译期间留空副标题，2.2 秒超时或失败后回退裸命令；Web 的
   `localStorage` 首帧同步命中；英文界面和无翻译器时不占位。
+- 四端运行时报错中文化由 `paseo-plugin/test/error-translate-rules.test.cjs` 与
+  `error-translate-integration.test.cjs` 覆盖（自动纳入 `offline-checks.cjs`）：AGY/Claude/Codex/DSH/MCP
+  规则矩阵、前缀与 JSON envelope 解包、脱敏与 `<PATH_N>` 占位符往返、堆栈尾分离与换行拼接、同模板并发
+  请求隔离、服务端私有缓存 `0o600` 与 fail-closed 校验、客户端 `error.translate` Hook 的本地同步/远程
+  兜底/2.2 秒防闪/失败冷却/en 零请求，以及 `assistant_message`/`error`/`notification` 分类。
+  **动了 `shared/error-translate.ts`、`shared/translate.ts` 的 `error.translate`、`server/translate.ts` 的
+  `translateError`、`client/error-translate.ts`、`client/error-notice.tsx` 或 `index.client.tsx` 的错误
+  转换器/渲染器必跑；`error-notice` 也登记在 `timeline-kind-check.cjs`，通知转换器与 NoteLine 的源码
+  断言在 `rewind-notice-check.cjs` / `jobs-stop-ui-check.cjs`。**
 - 手机端节能回归可运行 `node --test paseo-plugin/test/{app-active,assistant-stream,thinking-marquee,translate}.test.cjs`。
   已完成的历史思考行首次挂载不启动落定计时器，续写仍能开始滚动。原生接力和移出窗口的计时器
   在截止毫秒相同时复用，切换行、暂停、卸载都应取消。后台新增的翻译工作延至前台按最新内容处理，

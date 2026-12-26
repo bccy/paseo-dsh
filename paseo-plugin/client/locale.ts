@@ -60,6 +60,7 @@
  * @module dsh-paseo/client/locale
  */
 import type { FailureCode } from "../shared/dsh-plugins-api";
+import { translateLocalError } from "../shared/error-translate";
 
 export type Locale = "en" | "zh-CN";
 
@@ -384,6 +385,8 @@ export interface UiText {
   planTitle: string;
   /** Appended to a body cut at the client's size limit. */
   truncated: string;
+  /** Copy for the plugin-drawn runtime error notice rows. */
+  errorNotice: ErrorNoticeText;
   /** Copy for the goal tools' timeline rows (result card and refusals). */
   goalCard: GoalCardText;
   /** Copy for the composer's background-jobs pill and its popover. */
@@ -412,6 +415,18 @@ export interface UiText {
   settings: DisplaySettingsText;
   /** Copy for the unified DSH Console screen, tabs, and Settings tab sections. */
   console: ConsoleText;
+}
+
+/** Copy shared by the plugin's error notice rows and error headlines. */
+export interface ErrorNoticeText {
+  /** Overline for host `[System Error]` assistant messages. */
+  systemError: string;
+  /** Toggle that reveals the verbatim English diagnostic. */
+  original: string;
+  /** Toggle that hides the verbatim diagnostic again. */
+  hideOriginal: string;
+  /** Anti-flash placeholder while the fast model translates an unknown error. */
+  translating: string;
 }
 
 /**
@@ -1013,6 +1028,8 @@ export function translateCommonToolError(raw: string, locale: Locale = currentLo
   if (/^Tool call failed$/i.test(trimmed)) return "工具调用失败";
   if (/^Sub-agent failed$/i.test(trimmed)) return "子智能体执行失败";
   if (/^(?:User rejected tool use|Tool use rejected)$/i.test(trimmed)) return "已拒绝执行该工具";
+  const local = translateLocalError(trimmed);
+  if (local !== undefined) return local.short;
   return undefined;
 }
 
@@ -1446,6 +1463,12 @@ const TEXT: Record<Locale, UiText> = {
     rowStatus: { running: "Running", completed: "Completed", failed: "Failed" },
     planTitle: "Plan",
     truncated: "\n… (truncated)",
+    errorNotice: {
+      systemError: "System error",
+      original: "Original",
+      hideOriginal: "Hide original",
+      translating: "Translating error…",
+    },
     goalCard: {
       status: "Status",
       rounds: "Rounds",
@@ -2400,6 +2423,12 @@ const TEXT: Record<Locale, UiText> = {
     rowStatus: { running: "运行中", completed: "已完成", failed: "失败" },
     planTitle: "计划",
     truncated: "\n…（已截断）",
+    errorNotice: {
+      systemError: "系统错误",
+      original: "原文",
+      hideOriginal: "收起原文",
+      translating: "正在翻译错误信息…",
+    },
     goalCard: {
       status: "状态",
       rounds: "执行轮次",

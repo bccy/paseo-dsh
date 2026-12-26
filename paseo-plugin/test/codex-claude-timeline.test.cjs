@@ -117,6 +117,47 @@ test("common command failure exit codes localize in zh-CN and preserve raw error
   }
 });
 
+test("Claude failed tool_result error objects extract their text content", () => {
+  try {
+    setLocale("zh-CN");
+    const stringRow = toolCallData(
+      {
+        name: "Bash",
+        status: "failed",
+        detail: { type: "shell", command: "exit 7", exitCode: 7 },
+        error: {
+          type: "tool_result",
+          content: "Exit code 7",
+          is_error: true,
+          tool_use_id: "toolu_demo",
+        },
+      },
+      "complete",
+    );
+    assert.equal(stringRow.error, "Exit code 7", "error content is extracted instead of stringifying the block");
+    assert.equal(stringRow.errorShort, "命令退出（状态码 7）");
+
+    const arrayRow = toolCallData(
+      {
+        name: "Read",
+        status: "failed",
+        detail: { type: "read", filePath: "/tmp/x" },
+        error: {
+          type: "tool_result",
+          content: [{ type: "text", text: "File does not exist." }],
+          is_error: true,
+          tool_use_id: "toolu_demo2",
+        },
+      },
+      "complete",
+    );
+    assert.equal(arrayRow.error, "File does not exist.");
+    assert.equal(arrayRow.errorShort, "文件不存在");
+  } finally {
+    setLocale(undefined);
+  }
+});
+
 test("Codex leading # comment summary extraction and shell rule fallback", () => {
   try {
     setLocale("zh-CN");

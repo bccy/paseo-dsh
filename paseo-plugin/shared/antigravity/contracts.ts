@@ -1689,6 +1689,8 @@ export const subagentCardSchema = z.object({
   type: z.string().nullable(),
   origin: subagentOriginSchema.optional(),
   task: z.string(),
+  /** Failure reason when `status === "failed"` (raw provider text). */
+  error: z.string().nullable().optional(),
   status: z.enum(["running", "completed", "failed", "canceled"]),
 });
 export type SubagentCard = z.infer<typeof subagentCardSchema>;
@@ -1823,6 +1825,8 @@ export const compactToolCardSchema = z.object({
   subtitle: z.string().nullable(),
   detail: z.string().nullable(),
   output: z.string().nullable(),
+  /** Failure reason when `status === "failed"` (raw provider text). */
+  error: z.string().nullable().optional(),
   status: z.enum(["running", "completed", "failed", "canceled"]),
 });
 export type CompactToolCard = z.infer<typeof compactToolCardSchema>;

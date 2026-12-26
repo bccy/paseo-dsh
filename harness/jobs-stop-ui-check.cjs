@@ -365,7 +365,7 @@ console.log("\nthe popover's wiring (source pins)");
   assert("the hover fill is the popover's existing one", /rowActiveFill\(hot, pressed\)/.test(pill));
   assert("the hover tint is the theme's danger token", /theme\.colors\.statusDanger/.test(pill));
   // The note under the row.
-  assert("the note uses the NoteLine", /<NoteLine[^>]*tone=\{note\.tone\}/.test(pill));
+  assert("the note uses the NoteLine", /<(?:Translated)?NoteLine[^>]*tone=\{note\.tone\}/.test(pill));
   assert("a runtime error note is truncated to one line", /numberOfLines=\{1\}/.test(pill));
   // Nothing fabricated: the stop path never writes a job's status into the store.
   const stopSection = pill.slice(pill.indexOf("const stopJob = (job: Job)"), pill.indexOf("const unavailableNote"));

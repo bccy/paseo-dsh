@@ -55,6 +55,7 @@ import {
   useCommandSummaryTranslationState,
   type CommandSummaryTranslateTarget,
 } from "./command-summary-translate";
+import { errorHeadline as errorHeadlineText, useErrorTranslation } from "./error-translate";
 import { highlightModeFor, tokenizeCodeLines, type CodeToken, type HighlightMode } from "./code-highlight";
 import { HighlightedCode, HighlightedLine } from "./highlighted-code";
 import { ringColorFor } from "./jobs-popover-layout";
@@ -160,7 +161,7 @@ import {
   webUrlTextStyle,
   type TokenColors,
 } from "./tokens";
-import { useLocaleText } from "./use-locale";
+import { useCurrentLocale, useLocaleText } from "./use-locale";
 
 /* -------------------------------------------------------------------------- */
 /* Shared helpers                                                             */
@@ -627,6 +628,12 @@ function ImagePreviewBlock({
     load(false);
   }, [load]);
 
+  const locale = useCurrentLocale();
+  const rawDetail = state.status === "error" ? (state.detail ?? "") : "";
+  const detailTranslation = useErrorTranslation(rawDetail, locale, {
+    enabled: rawDetail !== "",
+  });
+
   if (state.status === "loading") {
     return (
       <View style={styles.block}>
@@ -666,6 +673,14 @@ function ImagePreviewBlock({
   }
 
   if (state.status === "error") {
+    const translatedDetail =
+      detailTranslation.remote ??
+      detailTranslation.local?.message ??
+      (detailTranslation.pending
+        ? isZh
+          ? "正在翻译错误信息…"
+          : "Translating error…"
+        : rawDetail);
     const reason =
       state.code === "too-large-hard"
         ? isZh ? "图片超过最大预览限制（64 MB）" : "Image exceeds hard preview limit (64 MB)"
@@ -673,7 +688,7 @@ function ImagePreviewBlock({
           ? isZh ? "不支持的图片格式" : "Unsupported image format"
           : state.code === "not-file"
             ? isZh ? "目标路径不是普通文件" : "Path is not a file"
-            : state.detail || (isZh ? "无法读取图片" : "Could not read image");
+            : translatedDetail || (isZh ? "无法读取图片" : "Could not read image");
     return (
       <View style={styles.block}>
         <Text style={{ fontSize: 12, color: colors.foregroundMuted, paddingVertical: 4 }}>{reason}</Text>
@@ -1914,7 +1929,31 @@ function InlineToolCall({
   }
   const liveErrorShort = resolveRowErrorShort(data, activeLocale);
   const liveErrorHint = resolveRowErrorHint(data, activeLocale);
-  const headSummary = errorHeadline ? (liveErrorShort !== "" ? liveErrorShort : errorLine) : effectiveSummary;
+  // Layer 1 rules already feed `liveErrorShort` through `translateCommonToolError`;
+  // only errors no table or local rule recognizes reach the async fast model.
+  const errorTranslation = useErrorTranslation(data.error, activeLocale, {
+    enabled: data.failed && data.error !== "" && liveErrorHint === "",
+  });
+  const translatedError =
+    liveErrorHint !== ""
+      ? undefined
+      : (errorTranslation.remote ?? errorTranslation.local?.message);
+  const remoteErrorHeadline =
+    errorTranslation.remote !== undefined ? errorHeadlineText(errorTranslation.remote) : "";
+  const translatedErrorShort =
+    errorTranslation.local?.complete === false && remoteErrorHeadline !== ""
+      ? remoteErrorHeadline
+      : liveErrorShort !== ""
+        ? liveErrorShort
+        : (errorTranslation.local?.short ?? remoteErrorHeadline);
+  const errorTranslating = errorTranslation.pending && translatedErrorShort === "";
+  const headSummary = errorHeadline
+    ? (translatedErrorShort !== ""
+        ? translatedErrorShort
+        : errorTranslating
+          ? text.errorNotice.translating
+          : errorLine)
+    : effectiveSummary;
   // Once expanded the block carries the subject in full, so a row whose title
   // *is* that subject does not repeat a compact copy of it above.
   const showSummary = headSummary !== "" && !(expanded && !effectiveTitled && data.headline !== "");
@@ -2164,7 +2203,24 @@ function InlineToolCall({
                     <Text style={styles.hintCode}>{`${data.errorCode}（${data.errorName}）`}</Text>
                   </Text>
                 ) : null}
-                {errorBlock !== "" ? (
+                {translatedError !== undefined && translatedError.trim() !== data.error.trim() ? (
+                  <ScrollView
+                    style={styles.expandedScroll}
+                    nestedScrollEnabled
+                    testID={SCROLL_BOX_TEST_ID}
+                  >
+                    <Pressable onPress={collapseBody}>
+                      <Text style={styles.errorText} selectable>
+                        {translatedError}
+                      </Text>
+                      {errorBlock !== "" ? (
+                        <Text style={[styles.hintText, { marginTop: 6 }]} selectable>
+                          {errorBlock}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+                  </ScrollView>
+                ) : errorBlock !== "" ? (
                   <ScrollView
                     style={styles.expandedScroll}
                     nestedScrollEnabled

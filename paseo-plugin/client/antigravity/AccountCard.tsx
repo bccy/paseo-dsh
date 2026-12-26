@@ -1,6 +1,7 @@
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { Platform, Pressable, Text, View } from "react-native";
 import type { AccountSummary, QuotaBucket, QuotaGroup } from "../../shared/antigravity/contracts";
+import { translateLocalError } from "../../shared/error-translate";
 import { percent, relative, upper } from "./format";
 import { displayLabel } from "./labels";
 import { antigravityLogoSvg } from "./logo";
@@ -260,6 +261,10 @@ export function AccountCard({
   onAction(account: AccountSummary, action: CardAction): void;
 }) {
   const { t, locale } = useAntigravityTranslation();
+  const statusDetailDisplay =
+    account.statusDetail && locale === "zh-CN"
+      ? (translateLocalError(account.statusDetail)?.message ?? account.statusDetail)
+      : (account.statusDetail ?? "");
   const isProfile = account.kind === "profile";
   const signedIn = account.status === "signed-in";
   const tone = statusTone(account);
@@ -397,7 +402,7 @@ export function AccountCard({
 
         {!account.usable ? (
           <Callout colors={colors} tone="warning" icon="ShieldAlert" title={t("callout.unusableTitle")}>
-            {account.statusDetail ? <Muted colors={colors}>{account.statusDetail}</Muted> : null}
+            {account.statusDetail ? <Muted colors={colors}>{statusDetailDisplay}</Muted> : null}
           </Callout>
         ) : account.status === "signed-out" ? (
           <Callout
@@ -423,7 +428,7 @@ export function AccountCard({
           </Callout>
         ) : account.status === "error" ? (
           <Callout colors={colors} tone="danger" icon="CircleAlert" title={t("callout.errorTitle")}>
-            {account.statusDetail ? <Muted colors={colors}>{account.statusDetail}</Muted> : null}
+            {account.statusDetail ? <Muted colors={colors}>{statusDetailDisplay}</Muted> : null}
           </Callout>
         ) : null}
 

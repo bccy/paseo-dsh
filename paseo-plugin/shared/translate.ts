@@ -110,3 +110,25 @@ export const translateCommandSummaryRpc = defineRpc({
     provider: z.string(),
   }),
 });
+
+/**
+ * Runtime error translation (tool failures, host error/notification rows and
+ * standalone English system-error assistant messages) across every provider.
+ * The server strips credentials, normalizes volatile entities into
+ * placeholders and translates with the configured fast model; the original
+ * error text never leaves the client for rendering.
+ */
+export const translateErrorRpc = defineRpc({
+  name: "error.translate",
+  input: z
+    .object({
+      text: z.string().min(1).max(4000),
+      target: z.enum(["zh-CN"]).default("zh-CN"),
+    })
+    .strict(),
+  output: z.object({
+    translated: z.string(),
+    cached: z.boolean(),
+    provider: z.string(),
+  }),
+});

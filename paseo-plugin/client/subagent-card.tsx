@@ -39,6 +39,7 @@ import {
   type Tone,
 } from "./console-theme";
 import { Badge, Expandable } from "./console-ui";
+import { errorHeadline as errorHeadlineText, useErrorTranslation } from "./error-translate";
 import type { Locale } from "./locale";
 import { AnimatedBodyParagraph, SCROLL_BOX_TEST_ID } from "./row-entrance";
 import { StatusRingMark } from "./status-ring";
@@ -58,7 +59,7 @@ import {
   type SubagentCardData,
   type SubagentStatusChipsData,
 } from "./tool-call-data";
-import { useCurrentLocale } from "./use-locale";
+import { useCurrentLocale, useLocaleText } from "./use-locale";
 
 /** Deterministic testID hooks for offline assertions. */
 export const SUBAGENT_CARD_TEST_ID = "dsh-subagent-card";
@@ -623,6 +624,7 @@ function SubagentCard({
   enableLive = true,
 }: SubagentCardProps) {
   const locale = useCurrentLocale();
+  const localeText = useLocaleText();
   const copy = SUBAGENT_COPY[locale];
   const { style: timelineStyle, sync: styleSync } = useTimelineStyle();
   const spacing = resolveTimelineRowSpacing(timelineStyle);
@@ -700,11 +702,28 @@ function SubagentCard({
   const errorFirstLine = trimmedError === "" ? "" : trimmedError.split("\n")[0] ?? "";
   const liveErrorShort = resolveRowErrorShort({ error, errorCode, errorShort }, locale);
   const liveErrorHint = resolveRowErrorHint({ error, errorCode, errorHint }, locale);
+  const errorTranslation = useErrorTranslation(error, locale, {
+    enabled: liveSubagent.status === "failed" && error !== "" && liveErrorHint === "",
+  });
+  const translatedError =
+    liveErrorHint !== ""
+      ? undefined
+      : (errorTranslation.remote ?? errorTranslation.local?.message);
+  const remoteErrorHeadline =
+    errorTranslation.remote !== undefined ? errorHeadlineText(errorTranslation.remote) : "";
+  const translatedErrorShort =
+    errorTranslation.local?.complete === false && remoteErrorHeadline !== ""
+      ? remoteErrorHeadline
+      : liveErrorShort !== ""
+        ? liveErrorShort
+        : (errorTranslation.local?.short ?? remoteErrorHeadline);
   const errorPreview =
     liveSubagent.status === "failed"
-      ? liveErrorShort !== ""
-        ? liveErrorShort
-        : errorFirstLine
+      ? translatedErrorShort !== ""
+        ? translatedErrorShort
+        : errorTranslation.pending
+          ? localeText.errorNotice.translating
+          : errorFirstLine
       : "";
   const hasErrorBlock = trimmedError !== "" || liveErrorHint !== "" || errorCode !== "";
 
@@ -927,10 +946,27 @@ function SubagentCard({
                         .join("  ")}
                     </Text>
                   ) : null}
-                  {trimmedError !== "" ? (
+                  {translatedError !== undefined &&
+                  translatedError.trim() !== trimmedError ? (
                     <Text
                       selectable
                       style={{ ...font.caption, lineHeight: 18, color: colors.statusDanger }}
+                    >
+                      {translatedError}
+                    </Text>
+                  ) : null}
+                  {trimmedError !== "" ? (
+                    <Text
+                      selectable
+                      style={{
+                        ...font.caption,
+                        lineHeight: 18,
+                        color:
+                          translatedError !== undefined &&
+                          translatedError.trim() !== trimmedError
+                            ? colors.foregroundMuted
+                            : colors.statusDanger,
+                      }}
                     >
                       {trimmedError}
                     </Text>

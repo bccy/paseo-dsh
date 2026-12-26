@@ -17,6 +17,8 @@ import {
   View,
   type PressableStateCallbackType,
   type ScrollView as NativeScrollView,
+  type StyleProp,
+  type TextStyle,
 } from "react-native";
 import {
   extractSwarmBriefLabel,
@@ -77,6 +79,8 @@ import {
   type PopoverTheme,
 } from "../popover-ui";
 import { StatusRingMark } from "../status-ring";
+import { errorHeadline as errorHeadlineText, useErrorTranslation } from "../error-translate";
+import { useCurrentLocale, useLocaleText } from "../use-locale";
 import { SUBAGENTS_ARCHIVED_METADATA_KEY } from "../../shared/pill-metadata";
 import { clockTime, duration, money, tokens, upper } from "./format";
 import { antigravityLogoSvg } from "./logo";
@@ -101,6 +105,34 @@ import { font, mono, radius, space, tabular, tint, toneColor, type Colors, type 
 
 export const SUBAGENT_PANEL_ID = "subagents";
 export const SUBAGENT_SCREEN_ID = "antigravity-subagents";
+
+/**
+ * Query/transcript error text rendered in the panel's language. Layer 1 local
+ * rules show immediately; unknown English falls back to the shared fast-model
+ * translation hook, and the raw text returns if translation fails.
+ */
+function TranslatedErrorText({
+  text,
+  style,
+  numberOfLines,
+  selectable = true,
+}: {
+  text: string;
+  style?: StyleProp<TextStyle>;
+  numberOfLines?: number;
+  selectable?: boolean;
+}) {
+  const locale = useCurrentLocale();
+  const localeText = useLocaleText();
+  const translation = useErrorTranslation(text, locale, { enabled: text !== "" });
+  const translated = translation.remote ?? translation.local?.message;
+  const shown = translated ?? (translation.pending ? localeText.errorNotice.translating : text);
+  return (
+    <Text selectable={selectable} numberOfLines={numberOfLines} style={style}>
+      {shown}
+    </Text>
+  );
+}
 
 type ShownState = SubagentState | "starting";
 type ListFilter = "all" | "running" | "idle" | "failed" | "archived";
@@ -520,6 +552,41 @@ export function createSubagentViews(
       refetchInterval: expanded && state === "running" && detailPollActive ? 3000 : false,
     });
     const detail = detailQuery.data;
+    const detailErrorText =
+      detailQuery.error && !detail ? errorMessage(detailQuery.error) : "";
+    const detailErrorTranslation = useErrorTranslation(detailErrorText, locale, {
+      enabled: detailErrorText !== "",
+    });
+    const detailErrorDisplay =
+      detailErrorTranslation.remote ??
+      detailErrorTranslation.local?.message ??
+      (detailErrorTranslation.pending ? t("loading") : detailErrorText);
+    const cardErrorText = state === "failed" ? (card.error ?? "").trim() : "";
+    const cardErrorTranslation = useErrorTranslation(cardErrorText, locale, {
+      enabled: cardErrorText !== "",
+    });
+    const cardErrorRemoteHeadline =
+      cardErrorTranslation.remote !== undefined
+        ? errorHeadlineText(cardErrorTranslation.remote)
+        : "";
+    const cardErrorShort =
+      cardErrorTranslation.local?.complete === false && cardErrorRemoteHeadline !== ""
+        ? cardErrorRemoteHeadline
+        : (cardErrorTranslation.local?.short ?? cardErrorRemoteHeadline);
+    const cardErrorDisplay =
+      cardErrorTranslation.remote ??
+      cardErrorTranslation.local?.message ??
+      (cardErrorTranslation.pending ? t("loading") : cardErrorText);
+    const cardErrorLine =
+      cardErrorText.split(/\r?\n/u).map((line) => line.trim()).find((line) => line !== "") ?? "";
+    const errorPreview =
+      state === "failed" && cardErrorText !== ""
+        ? cardErrorShort !== ""
+          ? cardErrorShort
+          : cardErrorTranslation.pending
+            ? t("loading")
+            : cardErrorLine
+        : "";
     const fullTask = localizeSwarmEntryText(
       detail?.entries.find((entry) => entry.kind === "task")?.text || summary?.task || card.task,
       locale,
@@ -528,7 +595,7 @@ export function createSubagentViews(
     const metaText = summary ? metaLine(summary, t, locale, pricing.data) : "";
     const summaryLine = [activity, metaText].filter((part): part is string => Boolean(part)).join(" · ");
     const fallbackTaskLine = !expanded && !summaryLine ? card.task.replace(/\s+/g, " ").trim() : "";
-    const sublineText = summaryLine || fallbackTaskLine;
+    const sublineText = errorPreview || summaryLine || fallbackTaskLine;
     const isActiveState = state === "running" || state === "starting";
 
     return (
@@ -647,7 +714,9 @@ export function createSubagentViews(
               <Text
                 numberOfLines={1}
                 style={
-                  metaText
+                  errorPreview
+                    ? { ...font.caption, color: colors.statusDanger }
+                    : metaText
                     ? { ...font.caption, ...tabular, color: colors.foregroundMuted }
                     : activity
                       ? thinking
@@ -674,6 +743,34 @@ export function createSubagentViews(
           >
             <AnimatedBodyParagraph animate durationMs={260}>
               <View style={{ gap: space.sm }}>
+                {cardErrorText !== "" ? (
+                  <View style={{ gap: 4 }}>
+                    <Text style={{ ...font.overline, color: colors.statusDanger }}>
+                      {t("subagents.state.failed")}
+                    </Text>
+                    {cardErrorDisplay !== cardErrorText && cardErrorDisplay !== "" ? (
+                      <Text
+                        selectable
+                        style={{ ...font.caption, color: colors.statusDanger, lineHeight: 18 }}
+                      >
+                        {cardErrorDisplay}
+                      </Text>
+                    ) : null}
+                    <Text
+                      selectable
+                      style={{
+                        ...font.caption,
+                        color:
+                          cardErrorDisplay !== cardErrorText
+                            ? colors.foregroundMuted
+                            : colors.statusDanger,
+                        lineHeight: 18,
+                      }}
+                    >
+                      {cardErrorText}
+                    </Text>
+                  </View>
+                ) : null}
                 {fullTask ? (
                   <View style={{ gap: 4 }}>
                     <Text style={{ ...font.overline, color: colors.foregroundMuted }}>
@@ -692,7 +789,7 @@ export function createSubagentViews(
                 ) : detailQuery.error && !detail ? (
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
                     <Text selectable style={{ ...font.caption, color: colors.statusDanger, flex: 1 }}>
-                      {errorMessage(detailQuery.error)}
+                      {detailErrorDisplay}
                     </Text>
                     <Pressable
                       accessibilityRole="button"
@@ -1170,9 +1267,10 @@ export function createSubagentViews(
               </View>
             ) : query.error && !query.data ? (
               <View style={[rowBox({ compact }), { justifyContent: "space-between", gap: 8 }]}>
-                <Text selectable style={{ fontSize: FACTS_FONT_SIZE, color: theme.colors.statusDanger, flex: 1 }}>
-                  {errorMessage(query.error)}
-                </Text>
+                <TranslatedErrorText
+                  text={errorMessage(query.error)}
+                  style={{ fontSize: FACTS_FONT_SIZE, color: theme.colors.statusDanger, flex: 1 }}
+                />
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={t("retry")}
@@ -1406,9 +1504,10 @@ export function createSubagentViews(
         <View style={{ flex: 1, backgroundColor: colors.surface0 }}>
           <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.sm, padding: space.xl }}>
             <Icon name="CircleAlert" size={22} color={colors.statusDanger} />
-            <Text selectable style={{ ...font.small, color: colors.statusDanger, textAlign: "center" }}>
-              {errorMessage(query.error)}
-            </Text>
+            <TranslatedErrorText
+              text={errorMessage(query.error)}
+              style={{ ...font.small, color: colors.statusDanger, textAlign: "center" }}
+            />
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("retry")}
@@ -1953,7 +2052,12 @@ function ArtifactPreview({
     return <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("subagents.artifactLoading")}</Text>;
   }
   if (query.error) {
-    return <Text style={{ ...font.caption, color: colors.statusDanger }}>{errorMessage(query.error)}</Text>;
+    return (
+      <TranslatedErrorText
+        text={errorMessage(query.error)}
+        style={{ ...font.caption, color: colors.statusDanger }}
+      />
+    );
   }
   const data = query.data;
   if (!data) return null;
@@ -2220,9 +2324,10 @@ function Detail({
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1 }}>
             <Icon name="CircleAlert" size={15} color={colors.statusDanger} />
-            <Text selectable style={{ ...font.small, color: colors.statusDanger, flex: 1 }}>
-              {errorMessage(query.error)}
-            </Text>
+            <TranslatedErrorText
+              text={errorMessage(query.error)}
+              style={{ ...font.small, color: colors.statusDanger, flex: 1 }}
+            />
           </View>
           <Pressable
             accessibilityRole="button"
@@ -2543,9 +2648,10 @@ function EntryRow({ colors, entry, t, locale }: { colors: Colors; entry: Transcr
         {entry.kind === "error" ? (
           <View style={{ flexDirection: "row", gap: space.sm }}>
             <Icon name="CircleAlert" size={13} color={colors.statusDanger} />
-            <Text selectable style={{ ...font.small, color: colors.statusDanger, flex: 1 }}>
-              {entry.text}
-            </Text>
+            <TranslatedErrorText
+              text={entry.text ?? ""}
+              style={{ ...font.small, color: colors.statusDanger, flex: 1 }}
+            />
           </View>
         ) : null}
         {entry.thinking ? (
@@ -2913,9 +3019,10 @@ function PopoverSubagentDetail({
         <>
           <PopoverHairline theme={theme} inset={12} marginVertical={10} />
           <View style={{ paddingHorizontal: 12, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <Text selectable style={{ fontSize: FACTS_FONT_SIZE, color: colors.statusDanger, flex: 1 }}>
-              {errorMessage(query.error)}
-            </Text>
+            <TranslatedErrorText
+              text={errorMessage(query.error)}
+              style={{ fontSize: FACTS_FONT_SIZE, color: colors.statusDanger, flex: 1 }}
+            />
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("retry")}

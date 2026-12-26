@@ -3,6 +3,7 @@ import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { CompactToolCard } from "../../shared/antigravity/contracts";
+import { errorHeadline, useErrorTranslation } from "../error-translate";
 import { AnimatedBodyParagraph, SCROLL_BOX_TEST_ID } from "../row-entrance";
 import { memoHostComponent, resolveTimelineRowSpacing, useTimelineStyle } from "../timeline-style-store";
 import {
@@ -15,6 +16,7 @@ import {
   separatorStyle,
   type TokenColors,
 } from "../tokens";
+import { useLocaleText } from "../use-locale";
 import { useAntigravityTranslation } from "./messages";
 import { font } from "./theme";
 
@@ -27,14 +29,38 @@ const COMPACT_ICON: Record<CompactToolCard["tool"], string> = {
 /** One-line localized expandable summary row for Antigravity's `schedule`, `run_workflow`, and `send_message`. */
 function CompactToolRow({ item, theme }: PluginTimelineItemProps<CompactToolCard>) {
   const { colors } = theme;
-  const { t } = useAntigravityTranslation();
+  const { t, locale } = useAntigravityTranslation();
+  const localeText = useLocaleText();
   const { style: timelineStyle, sync: styleSync } = useTimelineStyle();
   const spacing = resolveTimelineRowSpacing(timelineStyle);
   const [open, setOpen] = useState(false);
   const data = item.data;
-  const hasBody = Boolean(data.detail || data.output);
   const failed = data.status === "failed";
+  const errorText = failed ? (data.error ?? "").trim() : "";
+  const errorInOutput = errorText !== "" && (data.output ?? "").includes(errorText);
+  const hasBody = Boolean(data.detail || data.output || errorText);
   const running = data.status === "running";
+  const errorTranslation = useErrorTranslation(errorText, locale, {
+    enabled: failed && errorText !== "",
+  });
+  const translatedError =
+    errorTranslation.remote ?? errorTranslation.local?.message;
+  const remoteErrorHeadline =
+    errorTranslation.remote !== undefined ? errorHeadline(errorTranslation.remote) : "";
+  const errorShort =
+    errorTranslation.local?.complete === false && remoteErrorHeadline !== ""
+      ? remoteErrorHeadline
+      : (errorTranslation.local?.short ?? remoteErrorHeadline);
+  const errorLine = errorText.split(/\r?\n/u)[0]?.trim() ?? "";
+  const errorPreview =
+    failed && errorText !== ""
+      ? errorShort !== ""
+        ? errorShort
+        : errorTranslation.pending
+          ? localeText.errorNotice.translating
+          : errorLine
+      : "";
+  const headSubtitle = errorPreview !== "" ? errorPreview : data.subtitle;
   const iconColor = failed ? colors.statusDanger : running ? colors.accent : colors.foregroundMuted;
   const tokenColors = colors as unknown as TokenColors;
 
@@ -97,7 +123,7 @@ function CompactToolRow({ item, theme }: PluginTimelineItemProps<CompactToolCard
           >
             {localizedTitle}
           </Text>
-          {data.subtitle ? (
+          {headSubtitle ? (
             <>
               <View style={separatorStyle(tokenColors)} />
               <Text
@@ -105,12 +131,12 @@ function CompactToolRow({ item, theme }: PluginTimelineItemProps<CompactToolCard
                 style={{
                   fontSize: ROW_FONT_SIZE,
                   lineHeight: spacing.lineHeight,
-                  color: colors.foregroundMuted,
+                  color: errorPreview !== "" ? colors.statusDanger : colors.foregroundMuted,
                   flex: 1,
                   minWidth: 0,
                 }}
               >
-                {data.subtitle}
+                {headSubtitle}
               </Text>
             </>
           ) : null}
@@ -138,6 +164,39 @@ function CompactToolRow({ item, theme }: PluginTimelineItemProps<CompactToolCard
                 nestedScrollEnabled
                 testID={SCROLL_BOX_TEST_ID}
               >
+                {errorText !== "" ? (
+                  <View style={{ gap: 4 }}>
+                    {translatedError !== undefined &&
+                    translatedError.trim() !== errorText ? (
+                      <Text
+                        selectable
+                        style={{
+                          fontSize: ROW_FONT_SIZE,
+                          lineHeight: 20,
+                          color: colors.statusDanger,
+                        }}
+                      >
+                        {translatedError}
+                      </Text>
+                    ) : null}
+                    {!errorInOutput ? (
+                      <Text
+                        selectable
+                        style={{
+                          fontSize: ROW_FONT_SIZE,
+                          lineHeight: 20,
+                          color:
+                            translatedError !== undefined &&
+                            translatedError.trim() !== errorText
+                              ? colors.foregroundMuted
+                              : colors.statusDanger,
+                        }}
+                      >
+                        {errorText}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
                 {data.detail ? (
                   <Text
                     selectable

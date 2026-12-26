@@ -52,6 +52,7 @@ import {
 import type { GoalState } from "../shared/goal";
 import { tabular } from "./console-theme";
 import { DeepSeekMark } from "./deepseek-mark";
+import { useErrorTranslation } from "./error-translate";
 import {
   GOAL_FACTS_LINE_HEIGHT,
   GOAL_HINT_PADDING_HORIZONTAL,
@@ -88,6 +89,7 @@ import {
   type PopoverTheme,
 } from "./popover-ui";
 import { StatusRingMark } from "./status-ring";
+import { useCurrentLocale, useLocaleText } from "./use-locale";
 
 /** The host's hover/press callback state, as `jobs-pill.tsx` reads it. */
 type HoverState = PressableStateCallbackType & { hovered?: boolean };
@@ -277,15 +279,27 @@ function Hint({ theme, children }: { theme: PopoverTheme; children: string }) {
  * reader hears both.
  */
 function ControlError({ theme, text, error }: { theme: PopoverTheme; text: GoalText; error: string }) {
+  const locale = useCurrentLocale();
+  const localeText = useLocaleText();
   const shown = goalControlErrorDisplay(error, text);
+  const unknown = shown.original === undefined;
+  const translation = useErrorTranslation(error, locale, { enabled: unknown });
+  const translated = unknown ? (translation.remote ?? translation.local?.message) : undefined;
+  const message =
+    unknown && translated === undefined && translation.pending
+      ? localeText.errorNotice.translating
+      : (translated ?? shown.message);
+  const detail =
+    shown.original ??
+    (translated !== undefined && translated.trim() !== error.trim() ? error.trim() : undefined);
   return (
     <View style={{ marginVertical: 4 }}>
       <PopoverAlertRow
         theme={theme}
         tone="danger"
         icon="CircleAlert"
-        message={shown.message}
-        detail={shown.original}
+        message={message}
+        detail={detail}
       />
     </View>
   );

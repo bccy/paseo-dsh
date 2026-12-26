@@ -96,8 +96,10 @@ import {
   type JobStatus,
 } from "./jobs-popover-layout";
 import { JobsPillIcon, JobsSpinner } from "./jobs-spinner";
+import { useErrorTranslation } from "./error-translate";
 import { localeText, type JobsText } from "./locale";
 import { PopoverSectionHeader } from "./popover-ui";
+import { useCurrentLocale, useLocaleText } from "./use-locale";
 
 /** One agent's latest answer, plus the listeners the popover subscribes with. */
 interface AgentJobs {
@@ -424,6 +426,38 @@ function NoteLine({
 }
 
 /**
+ * NoteLine for runtime text that may be an English RPC/runtime error: Layer 1
+ * local rules render immediately, Layer 2 fast-model translation fills in long
+ * tails, and a neutral tip stays verbatim.
+ */
+function TranslatedNoteLine({
+  theme,
+  compact,
+  tone,
+  numberOfLines,
+  text,
+  translate = true,
+}: {
+  theme: PopoverTheme;
+  compact: boolean;
+  tone?: "neutral" | "error";
+  numberOfLines?: number;
+  text: string;
+  translate?: boolean;
+}) {
+  const locale = useCurrentLocale();
+  const localeText = useLocaleText();
+  const translation = useErrorTranslation(text, locale, { enabled: translate });
+  const translated = translation.remote ?? translation.local?.message;
+  const shown = translated ?? (translation.pending ? localeText.errorNotice.translating : text);
+  return (
+    <NoteLine theme={theme} compact={compact} tone={tone} numberOfLines={numberOfLines}>
+      {shown}
+    </NoteLine>
+  );
+}
+
+/**
  * The disclosure row's style callback state.
  *
  * `PressableStateCallbackType` carries only `pressed` in both the plugin's and
@@ -725,9 +759,11 @@ function makeJobsPopover(client: PluginClientContext, store: JobStore, agentId: 
      */
     const unavailableNote =
       entry !== undefined && !entry.available ? (
-        <NoteLine theme={theme} compact={layout.compact}>
-          {entry.error ?? text.unavailable}
-        </NoteLine>
+        <TranslatedNoteLine
+          theme={theme}
+          compact={layout.compact}
+          text={entry.error ?? text.unavailable}
+        />
       ) : null;
 
     // The transient guard for a popover whose store row is missing or empty:
@@ -796,9 +832,14 @@ function makeJobsPopover(client: PluginClientContext, store: JobStore, agentId: 
                 }
               />
               {note === undefined ? null : (
-                <NoteLine theme={theme} compact={layout.compact} tone={note.tone} numberOfLines={1}>
-                  {note.message}
-                </NoteLine>
+                <TranslatedNoteLine
+                  theme={theme}
+                  compact={layout.compact}
+                  tone={note.tone}
+                  numberOfLines={1}
+                  text={note.message}
+                  translate={note.tone === "error"}
+                />
               )}
             </Fragment>
           );

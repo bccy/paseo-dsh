@@ -820,8 +820,14 @@ async function main() {
     const indexClient = fs.readFileSync(path.join(here, "..", "paseo-plugin", "index.client.tsx"), "utf8");
     check(
       "the notification transformer removes legacy rewind notices",
-      /itemType:\s*"notification"[\s\S]*?isLegacyRewindNotice\(item\.message\)\s*\?\s*\{\s*items:\s*\[\]\s*\}/u.test(indexClient),
+      /itemType:\s*"notification"[\s\S]*?if\s*\(isLegacyRewindNotice\(item\.message\)\)\s*return\s*\{\s*items:\s*\[\]\s*\}/u.test(indexClient),
       "the legacy-notice transformer is missing",
+    );
+    check(
+      "other error/English notifications route through the error notice",
+      indexClient.includes("notificationErrorNotice(item.level, item.message)") &&
+        indexClient.includes('kind: "dsh-error-notice"'),
+      "error notice routing missing",
     );
     check(
       "the renderer is registered under the shared kind and version",

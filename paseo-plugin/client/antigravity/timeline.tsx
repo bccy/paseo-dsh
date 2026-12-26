@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { FallbackEvent } from "../../shared/antigravity/contracts";
 import { AnimatedBodyParagraph } from "../row-entrance";
+import { useErrorTranslation } from "../error-translate";
 import { memoHostComponent, resolveTimelineRowSpacing, useTimelineStyle } from "../timeline-style-store";
 import {
   BODY_INDENT,
@@ -42,6 +43,11 @@ function FallbackNote({ item, theme }: PluginTimelineItemProps<FallbackEvent>) {
   const tone = exhausted ? colors.statusWarning : colors.foregroundMuted;
   const tokenColors = colors as unknown as TokenColors;
   const detail = event.message.trim();
+  const detailTranslation = useErrorTranslation(detail, locale, { enabled: detail !== "" });
+  const detailDisplay =
+    detailTranslation.remote ??
+    detailTranslation.local?.message ??
+    (detailTranslation.pending ? t("loading") : detail);
   const showDetail = detail.length > 0 && (event.event !== "switch" || event.reason !== "quota");
   const decision = event.decision;
   const hasDecision = Boolean(decision && decision.candidates.length > 0);
@@ -94,7 +100,7 @@ function FallbackNote({ item, theme }: PluginTimelineItemProps<FallbackEvent>) {
         <View style={{ marginLeft: BODY_INDENT }}>
           <View style={{ ...railStyle, paddingVertical: 2 }}>
             <Text numberOfLines={2} selectable style={{ ...font.caption, color: colors.foregroundMuted }}>
-              {detail}
+              {detailDisplay}
             </Text>
           </View>
         </View>

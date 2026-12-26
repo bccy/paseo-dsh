@@ -35,6 +35,7 @@ import { Platform, Pressable, Text, View, type PressableStateCallbackType } from
 import type { TeamMember, TeamTask, TeamView } from "../shared/team";
 import { mono, tint } from "./console-theme";
 import { DeepSeekMark } from "./deepseek-mark";
+import { useErrorTranslation } from "./error-translate";
 import {
   CHEVRON_BOX,
   FACTS_FONT_SIZE,
@@ -61,6 +62,7 @@ import {
   type PopoverTheme,
 } from "./popover-ui";
 import { StatusRingMark } from "./status-ring";
+import { useCurrentLocale, useLocaleText } from "./use-locale";
 import {
   TEAM_HEAD_LEVELS,
   TEAM_TASK_ICONS,
@@ -464,9 +466,17 @@ function NoteLine({ theme, compact, children }: { theme: PopoverTheme; compact: 
 
 /** DSH's projection failure: a danger alert row, the sentence verbatim and selectable. */
 function FailureRow({ theme, text, failure }: { theme: PopoverTheme; text: TeamText; failure: string }) {
+  const locale = useCurrentLocale();
+  const localeText = useLocaleText();
+  const translation = useErrorTranslation(failure, locale, { enabled: true });
+  const translated = translation.remote ?? translation.local?.message;
+  const message =
+    translated ?? (translation.pending ? localeText.errorNotice.translating : failure);
+  const detail =
+    translated !== undefined && translated.trim() !== failure.trim() ? failure : undefined;
   return (
     <View style={{ paddingTop: 8, paddingBottom: 2 }}>
-      <PopoverAlertRow theme={theme} tone="danger" icon="CircleAlert" message={text.failure(failure)} />
+      <PopoverAlertRow theme={theme} tone="danger" icon="CircleAlert" message={text.failure(message)} detail={detail} />
     </View>
   );
 }

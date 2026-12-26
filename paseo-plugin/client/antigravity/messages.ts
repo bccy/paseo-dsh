@@ -2,6 +2,7 @@ import { defineTranslations } from "@getpaseo/plugin/client";
 import { useCallback } from "react";
 import { currentLocale, type Locale } from "../locale";
 import { useCurrentLocale } from "../use-locale";
+import { translateLocalError } from "../../shared/error-translate";
 import en from "./locales/en";
 import zhCN from "./locales/zh-CN";
 
@@ -90,5 +91,7 @@ export function useAntigravityTranslation(): {
 }
 
 export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  const raw = error instanceof Error ? error.message : String(error);
+  if (currentLocale() !== "zh-CN") return raw;
+  return translateLocalError(raw)?.message ?? raw;
 }

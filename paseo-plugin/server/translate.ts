@@ -33,6 +33,13 @@ import {
   splitTranslationChunks,
   type StreamingThinkingSegment,
 } from "../shared/translate-text";
+import {
+  needsErrorTranslation,
+  prepareErrorForTranslation,
+  restoreErrorPlaceholders,
+  splitErrorForTranslation,
+  validateTranslatedError,
+} from "../shared/error-translate";
 import type { ThinkingCacheLookupItem } from "../shared/translate";
 
 const MAX_CACHE_ENTRIES = 1_000;
@@ -75,6 +82,14 @@ const MAX_CMD_SUMMARY_QUEUE = 64;
 const CMD_SUMMARY_TIMEOUT_MS = 6_000;
 const MAX_CMD_SUMMARY_INPUT_CHARS = 600;
 const MAX_CMD_SUMMARY_OUTPUT_CHARS = 64;
+const ERROR_SYSTEM_PROMPT =
+  "把下面的英文报错翻译为简洁准确的简体中文。保留代码、路径、URL、命令、错误码、字段名、占位符（如 <PATH_1>）、星号脱敏标记和专有名词原文；保留原有换行和分段；只输出译文，不要解释、不要添加建议。";
+const ERROR_CACHE_VERSION = "v1";
+const MAX_ERROR_CACHE_ENTRIES = 1_000;
+const MAX_ERROR_CONCURRENT = 3;
+const MAX_ERROR_QUEUE = 64;
+const ERROR_TIMEOUT_MS = 8_000;
+const MAX_ERROR_OUTPUT_CHARS = 8_000;
 const CJK_RE = /[\u3400-\u9fff]/u;
 export const TRANSLATION_AGENT_ID = "dsh-paseo-translate";
 const TRANSLATION_USER_AGENT = `${TRANSLATION_AGENT_ID}/1.0`;
@@ -185,6 +200,7 @@ export interface ThinkingTranslatorOptions {
   cacheFile?: string;
   toolLabelCacheFile?: string;
   commandSummaryCacheFile?: string;
+  errorCacheFile?: string;
   fetchImpl?: typeof fetch;
   /** Override `$DSH_HOME` (mainly for offline tests). Pass `null` to disable DSH discovery. */
   dshHomeDir?: string | null;
@@ -472,6 +488,7 @@ export class ThinkingTranslator {
   private readonly cacheFile: string;
   private readonly toolLabelCacheFile: string;
   private readonly commandSummaryCacheFile: string;
+  private readonly errorCacheFile: string;
   private readonly fetchImpl: typeof fetch;
   private readonly dshHomeDir: string | null;
   private readonly profile: string;
@@ -479,25 +496,33 @@ export class ThinkingTranslator {
   private readonly cache = new Map<string, string>();
   private readonly toolLabelCache = new Map<string, string>();
   private readonly commandSummaryCache = new Map<string, string>();
+  private readonly errorCache = new Map<string, string>();
   private readonly inflight = new Map<string, Promise<TranslateResult>>();
+  private readonly errorInflight = new Map<string, Promise<string>>();
   private readonly queue: QueuedTranslationWaiter[] = [];
   private activeRequests = 0;
   private readonly toolLabelQueue: QueuedTranslationWaiter[] = [];
   private activeToolLabelRequests = 0;
   private readonly commandSummaryQueue: QueuedTranslationWaiter[] = [];
   private activeCommandSummaryRequests = 0;
+  private readonly errorQueue: QueuedTranslationWaiter[] = [];
+  private activeErrorRequests = 0;
   private flushChain: Promise<void> = Promise.resolve();
   private toolLabelFlushChain: Promise<void> = Promise.resolve();
   private commandSummaryFlushChain: Promise<void> = Promise.resolve();
+  private errorFlushChain: Promise<void> = Promise.resolve();
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
   private toolLabelLoaded = false;
   private toolLabelLoadPromise: Promise<void> | null = null;
   private commandSummaryLoaded = false;
   private commandSummaryLoadPromise: Promise<void> | null = null;
+  private errorLoaded = false;
+  private errorLoadPromise: Promise<void> | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private toolLabelSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private commandSummarySaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private errorSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private endpointCache: { at: number; value: DshEndpoint | null } | null = null;
   private readonly lifetime = new AbortController();
 
@@ -510,6 +535,7 @@ export class ThinkingTranslator {
     this.toolLabelCacheFile = options.toolLabelCacheFile ?? path.join(this.cacheDir, "mcp-tool-labels.json");
     this.commandSummaryCacheFile =
       options.commandSummaryCacheFile ?? path.join(this.cacheDir, "command-summaries.json");
+    this.errorCacheFile = options.errorCacheFile ?? path.join(this.cacheDir, "error-translations.json");
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.dshHomeDir = options.dshHomeDir === undefined ? dshHome() : options.dshHomeDir;
     this.profile = options.profile ?? profileName();
@@ -1425,6 +1451,216 @@ export class ThinkingTranslator {
     return promise;
   }
 
+  private async ensureErrorLoaded(): Promise<void> {
+    if (this.errorLoaded) return;
+    if (!this.errorLoadPromise) {
+      this.errorLoadPromise = readPrivateCache(
+        this.errorCacheFile,
+        path.dirname(this.errorCacheFile) === this.cacheDir,
+      )
+        .then((raw) => {
+          const parsed = JSON.parse(raw) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+              if (typeof value === "string" && value.trim() && CJK_RE.test(value)) {
+                this.errorCache.set(key, value);
+              }
+            }
+            while (this.errorCache.size > MAX_ERROR_CACHE_ENTRIES) {
+              const oldest = this.errorCache.keys().next().value;
+              if (oldest === undefined) break;
+              this.errorCache.delete(oldest);
+            }
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.errorLoaded = true;
+          this.errorLoadPromise = null;
+        });
+    }
+    await this.errorLoadPromise;
+  }
+
+  private rememberError(cacheKey: string, translatedTemplate: string): void {
+    this.errorCache.delete(cacheKey);
+    this.errorCache.set(cacheKey, translatedTemplate);
+    while (this.errorCache.size > MAX_ERROR_CACHE_ENTRIES) {
+      const oldest = this.errorCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.errorCache.delete(oldest);
+    }
+    if (this.disposed || this.errorSaveTimer !== null) return;
+    this.errorSaveTimer = setTimeout(() => {
+      this.errorSaveTimer = null;
+      void this.flushErrorCache().catch(() => undefined);
+    }, SAVE_DEBOUNCE_MS);
+    this.errorSaveTimer.unref?.();
+  }
+
+  flushErrorCache(): Promise<void> {
+    const next = this.errorFlushChain.then(() =>
+      savePrivateCache(
+        this.errorCacheFile,
+        path.dirname(this.errorCacheFile) === this.cacheDir,
+        this.errorCache,
+      ));
+    this.errorFlushChain = next.catch(() => undefined);
+    return next;
+  }
+
+  private async runWithErrorSlot<T>(task: () => Promise<T>): Promise<T> {
+    if (this.disposed) {
+      throw new Error("ThinkingTranslator disposed");
+    }
+    if (this.activeErrorRequests >= MAX_ERROR_CONCURRENT) {
+      if (this.errorQueue.length >= MAX_ERROR_QUEUE) {
+        throw new Error("Error translation queue full");
+      }
+      await new Promise<void>((resolve, reject) => {
+        const waiter: QueuedTranslationWaiter = {
+          resolve,
+          reject,
+          priority: false,
+          timer: setTimeout(() => {
+            const idx = this.errorQueue.indexOf(waiter);
+            if (idx >= 0) this.errorQueue.splice(idx, 1);
+            reject(new Error("Error translation queue wait timed out"));
+          }, QUEUE_WAIT_TIMEOUT_MS),
+        };
+        waiter.timer.unref?.();
+        this.errorQueue.push(waiter);
+      });
+    } else {
+      this.activeErrorRequests += 1;
+    }
+    try {
+      checkActive(this.lifetime.signal);
+      return await task();
+    } finally {
+      const next = this.errorQueue.shift();
+      if (next) {
+        clearTimeout(next.timer);
+        next.resolve();
+      } else {
+        this.activeErrorRequests -= 1;
+      }
+    }
+  }
+
+  private async translateErrorTemplateWithDsh(
+    endpoint: DshEndpoint,
+    text: string,
+  ): Promise<string> {
+    const requestBody = JSON.stringify({
+      model: endpoint.model,
+      temperature: 0,
+      max_tokens: Math.min(MAX_ERROR_OUTPUT_CHARS, Math.max(160, Math.ceil(text.length * 1.8))),
+      messages: [
+        { role: "system", content: ERROR_SYSTEM_PROMPT },
+        { role: "user", content: text },
+      ],
+    });
+    const choice = await this.requestDshTranslation(
+      endpoint,
+      requestBody,
+      ERROR_TIMEOUT_MS,
+      "DSH error translation",
+    );
+    if (choice?.finish_reason === "length") {
+      throw new Error("DSH error translation truncated by max_tokens");
+    }
+    const content = choice?.message?.content;
+    if (typeof content !== "string" || !content.trim()) {
+      throw new Error("DSH error translation returned empty content");
+    }
+    const cleaned = content.trim();
+    if (cleaned.length > MAX_ERROR_OUTPUT_CHARS) {
+      throw new Error("DSH error translation output too long");
+    }
+    return cleaned;
+  }
+
+  /**
+   * Translate one runtime error into Chinese. Credentials are redacted and
+   * volatile entities become placeholders before the request/cache key; the
+   * model's template is validated, cached, and restored with this call's
+   * original entities. Stack frames and code tails stay verbatim.
+   */
+  async translateError(
+    rawText: string,
+    target: "zh-CN" = "zh-CN",
+  ): Promise<TranslateResult> {
+    const raw = rawText.trim();
+    if (raw === "" || !needsErrorTranslation(raw)) {
+      return { translated: rawText, cached: true, provider: "skip" };
+    }
+    await this.ensureErrorLoaded();
+    const { head, tail } = splitErrorForTranslation(raw);
+    // A stack-only error has no translatable explanatory head; returning the
+    // raw text avoids translating (and then duplicating) the stack frames.
+    if (head.trim() === "") {
+      return { translated: rawText, cached: true, provider: "skip" };
+    }
+    const joinTail = (translatedHead: string): string =>
+      tail !== "" ? `${translatedHead}\n${tail}` : translatedHead;
+    const prepared = prepareErrorForTranslation(head);
+    if (!needsErrorTranslation(prepared.text)) {
+      return { translated: rawText, cached: true, provider: "skip" };
+    }
+    const scopedKey = crypto
+      .createHash("sha256")
+      .update(`${ERROR_CACHE_VERSION}\0${target}\0${prepared.text}`)
+      .digest("hex")
+      .slice(0, 32);
+    const cachedTemplate = this.errorCache.get(scopedKey);
+    if (cachedTemplate !== undefined) {
+      const restored = restoreErrorPlaceholders(cachedTemplate, prepared.placeholders);
+      if (restored !== undefined) {
+        this.errorCache.delete(scopedKey);
+        this.errorCache.set(scopedKey, cachedTemplate);
+        return { translated: joinTail(restored), cached: true, provider: "cache" };
+      }
+    }
+
+    const pendingTemplate = this.errorInflight.get(scopedKey);
+    if (pendingTemplate !== undefined) {
+      const template = await pendingTemplate;
+      const restored = restoreErrorPlaceholders(template, prepared.placeholders);
+      if (restored === undefined) {
+        throw new Error("Translated error lost a placeholder");
+      }
+      return { translated: joinTail(restored), cached: true, provider: "dsh" };
+    }
+
+    const originalHead = head;
+    const templatePromise = this.runWithErrorSlot(async () => {
+      const endpoint = await this.getDshEndpoint();
+      if (endpoint === null) {
+        throw new Error("No DSH translation endpoint configured");
+      }
+      const template = await this.translateErrorTemplateWithDsh(endpoint, prepared.text);
+      const restored = restoreErrorPlaceholders(template, prepared.placeholders);
+      if (restored === undefined) {
+        throw new Error("Translated error lost a placeholder");
+      }
+      if (!validateTranslatedError(originalHead, restored)) {
+        throw new Error("Invalid translated error");
+      }
+      this.rememberError(scopedKey, template);
+      return template;
+    }).finally(() => {
+      this.errorInflight.delete(scopedKey);
+    });
+    this.errorInflight.set(scopedKey, templatePromise);
+    const template = await templatePromise;
+    const restored = restoreErrorPlaceholders(template, prepared.placeholders);
+    if (restored === undefined) {
+      throw new Error("Translated error lost a placeholder");
+    }
+    return { translated: joinTail(restored), cached: false, provider: "dsh" };
+  }
+
   async dispose(): Promise<void> {
     this.lifetime.abort();
     while (this.queue.length > 0) {
@@ -1448,6 +1684,13 @@ export class ThinkingTranslator {
         waiter.reject(new Error("ThinkingTranslator disposed"));
       }
     }
+    while (this.errorQueue.length > 0) {
+      const waiter = this.errorQueue.shift();
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error("ThinkingTranslator disposed"));
+      }
+    }
     if (this.saveTimer !== null) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
@@ -1463,11 +1706,18 @@ export class ThinkingTranslator {
       this.commandSummarySaveTimer = null;
       void this.flushCommandSummaryCache().catch(() => undefined);
     }
+    if (this.errorSaveTimer !== null) {
+      clearTimeout(this.errorSaveTimer);
+      this.errorSaveTimer = null;
+      void this.flushErrorCache().catch(() => undefined);
+    }
     await Promise.allSettled([
       ...this.inflight.values(),
+      ...this.errorInflight.values(),
       this.flushChain,
       this.toolLabelFlushChain,
       this.commandSummaryFlushChain,
+      this.errorFlushChain,
     ]);
   }
 }

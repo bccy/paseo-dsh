@@ -2546,6 +2546,25 @@ function errorTextOf(value: unknown): string {
   if (isRecord(value) && typeof value.message === "string") {
     if (value.message.trim() !== "" || Object.keys(value).length === 1) return value.message;
   }
+  // Claude's provider settles a failed tool with the SDK's `tool_result` block
+  // itself (`{ type: "tool_result", content, is_error: true, tool_use_id }`),
+  // not `{ message }`. Extract its text so the error headline/rules see the
+  // actual diagnostic instead of a JSON stringified block.
+  if (isRecord(value) && (value.type === "tool_result" || value.is_error === true)) {
+    const content = value.content;
+    if (typeof content === "string") return content;
+    if (isRecord(content) && typeof content.text === "string") return content.text;
+    if (Array.isArray(content)) {
+      const parts = content
+        .map((block) => {
+          if (typeof block === "string") return block;
+          if (isRecord(block) && typeof block.text === "string") return block.text;
+          return "";
+        })
+        .filter((part) => part !== "");
+      if (parts.length > 0) return parts.join("\n");
+    }
+  }
   return stringifyValue(value, true);
 }
 
@@ -4714,7 +4733,10 @@ export function resolveRowErrorShort(
     return teamRes.message;
   }
   const firstLine = data.error === "" ? "" : (data.error.split("\n")[0] ?? "");
-  if (firstLine !== "") {
+  // A row carrying an unknown `errorCode` keeps DSH's verbatim head (the code
+  // tables only ever add words for codes upstream defines); the renderer's
+  // local/remote error hook still translates the literal sentence on screen.
+  if (firstLine !== "" && data.errorCode === "") {
     const translated = translateCommonToolError(firstLine, locale);
     if (translated !== undefined) return translated;
     // If `errorShort` was baked in zh-CN before switching to en, drop the stale zh string.
@@ -5714,6 +5736,7 @@ export function toolCallData(
     refusal === undefined &&
     teamError === undefined &&
     toolFailure === undefined &&
+    errorCode === "" &&
     failureText !== ""
       ? (translateCommonToolError(failureText.split("\n")[0] ?? "") ?? "")
       : "";

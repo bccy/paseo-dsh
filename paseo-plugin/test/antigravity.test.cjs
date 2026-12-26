@@ -631,6 +631,27 @@ test("Antigravity tool_call transforms handle invoke_subagent (sub_agent/plain_t
   assert.equal(subagentPlain.items[0].data.type, "research");
   assert.equal(subagentPlain.items[0].data.origin, "subagent");
   assert.equal(subagentPlain.items[0].data.task, "请读取 package.json 汇报版本号");
+  assert.equal("error" in subagentPlain.items[0].data, false, "completed cards omit error");
+
+  // Failed invoke_subagent keeps the raw provider reason on the card payload.
+  const subagentFailed = transforms.transformToolCall({
+    type: "tool_call",
+    callId: "call-1c",
+    name: "invoke_subagent",
+    status: "failed",
+    error: 'subagent "nonexistent_type" not found or not allowed to be invoked',
+    detail: {
+      type: "plain_text",
+      icon: "bot",
+      label: "报错测试子代理",
+      text: "Role: 报错测试子代理\nType: nonexistent_type\n\n测试",
+    },
+  });
+  assert.equal(subagentFailed?.items[0].kind, agContracts.SUBAGENT_TIMELINE_KIND);
+  assert.equal(
+    subagentFailed.items[0].data.error,
+    'subagent "nonexistent_type" not found or not allowed to be invoked',
+  );
 
   // 4a-3. invoke_subagent generic ACP unknown fallback
   const subagentUnknown = transforms.transformToolCall({

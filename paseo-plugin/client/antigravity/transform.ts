@@ -294,6 +294,7 @@ export function createAntigravityTimelineTransforms(): AntigravityTimelineTransf
         type: detail.subAgentType ?? null,
         origin: "subagent",
         task: cut((detail.description ?? "").trim(), 600),
+        ...subagentErrorFields(item.error, status),
         status,
       };
       return { items: [{ type: "plugin", kind: SUBAGENT_TIMELINE_KIND, version: 1, data }] };
@@ -307,6 +308,7 @@ export function createAntigravityTimelineTransforms(): AntigravityTimelineTransf
         type: parsed.type,
         origin: "subagent",
         task: parsed.task,
+        ...subagentErrorFields(item.error, status),
         status,
       };
       return { items: [{ type: "plugin", kind: SUBAGENT_TIMELINE_KIND, version: 1, data }] };
@@ -324,6 +326,7 @@ export function createAntigravityTimelineTransforms(): AntigravityTimelineTransf
         type: typeName,
         origin: "subagent",
         task: cut(prompt, 600),
+        ...subagentErrorFields(item.error, status),
         status,
       };
       return { items: [{ type: "plugin", kind: SUBAGENT_TIMELINE_KIND, version: 1, data }] };
@@ -355,6 +358,7 @@ export function createAntigravityTimelineTransforms(): AntigravityTimelineTransf
                 type: "swarm",
                 origin: "swarm",
                 task: cut(taskText, 600),
+                ...subagentErrorFields(item.error, status),
                 status,
               };
               return { type: "plugin", kind: SUBAGENT_TIMELINE_KIND, version: 1, data };
@@ -367,6 +371,7 @@ export function createAntigravityTimelineTransforms(): AntigravityTimelineTransf
           type: "swarm",
           origin: "swarm",
           task: cut(brief || tasks[0] || "", 600),
+          ...subagentErrorFields(item.error, status),
           status,
         };
         return { items: [{ type: "plugin", kind: SUBAGENT_TIMELINE_KIND, version: 1, data }] };
@@ -417,7 +422,13 @@ export function createAntigravityTimelineTransforms(): AntigravityTimelineTransf
       (item.name === "schedule" || item.name === "run_workflow" || item.name === "send_message") &&
       item.detail.type === "unknown"
     ) {
-      const data = buildCompactTool(item.name, item.detail.input, item.detail.output, status);
+      const data = buildCompactTool(
+        item.name,
+        item.detail.input,
+        item.detail.output,
+        status,
+        toolErrorText(item.error),
+      );
       if (!data) return undefined;
       return { items: [{ type: "plugin", kind: COMPACT_TOOL_TIMELINE_KIND, version: 1, data }] };
     }
@@ -443,11 +454,13 @@ function buildCompactTool(
   input: unknown,
   output: unknown,
   status: CompactToolCard["status"],
+  error: string,
 ): CompactToolCard | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
   const record = input as Record<string, unknown>;
   const rawOutput = extractToolOutput(output);
   const clippedOutput = rawOutput ? (rawOutput.trim().length > 1200 ? `${rawOutput.trim().slice(0, 1199)}…` : rawOutput.trim()) : null;
+  const errorText = status === "failed" && error.trim() !== "" ? error.trim() : null;
 
   if (name === "schedule") {
     const prompt = typeof record.Prompt === "string" ? record.Prompt.trim() : "";
@@ -466,6 +479,7 @@ function buildCompactTool(
       subtitle: compactOneLine(prompt, 100),
       detail: prompt.length > 1200 ? `${prompt.slice(0, 1199)}…` : prompt,
       output: clippedOutput,
+      error: errorText,
       status,
     };
   }
@@ -488,6 +502,7 @@ function buildCompactTool(
         (script ? (script.length > 1600 ? `${script.slice(0, 1599)}…` : script) : null) ||
         (desc ? (desc.length > 1000 ? `${desc.slice(0, 999)}…` : desc) : null),
       output: clippedOutput,
+      error: errorText,
       status,
     };
   }
@@ -506,9 +521,23 @@ function buildCompactTool(
       subtitle: compactOneLine(message, 100),
       detail: message.length > 1600 ? `${message.slice(0, 1599)}…` : message,
       output: clippedOutput,
+      error: errorText,
       status,
     };
   }
 
   return null;
+}
+
+function toolErrorText(error: unknown): string {
+  if (error && typeof error === "object" && typeof (error as { message?: unknown }).message === "string") {
+    return (error as { message: string }).message;
+  }
+  return typeof error === "string" ? error : "";
+}
+
+function subagentErrorFields(error: unknown, status: SubagentCard["status"]): { error?: string } {
+  if (status !== "failed") return {};
+  const text = toolErrorText(error).trim();
+  return text === "" ? {} : { error: text };
 }

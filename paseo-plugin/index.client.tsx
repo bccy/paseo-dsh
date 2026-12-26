@@ -61,6 +61,13 @@ import { registerAntigravityBackgroundTasksReader } from "./client/antigravity/b
 import { registerAntigravityToolSummariesReader } from "./client/antigravity/tool-summaries";
 import { registerClaudeToolSummariesReader } from "./client/claude-tool-summaries";
 import { registerCommandSummaryTranslator } from "./client/command-summary-translate";
+import { registerErrorTranslator } from "./client/error-translate";
+import { ErrorNotice } from "./client/error-notice";
+import {
+  assistantErrorNotice,
+  notificationErrorNotice,
+  timelineErrorNotice,
+} from "./client/error-timeline";
 import { registerMcpLabelTranslator } from "./client/mcp-label-translate";
 import {
   registerThinkingCacheLookup,
@@ -71,6 +78,7 @@ import { claudeToolSummariesRpc } from "./shared/claude-tool-summaries";
 import {
   lookupThinkingCacheRpc,
   translateCommandSummaryRpc,
+  translateErrorRpc,
   translateThinkingRpc,
   translateToolLabelRpc,
 } from "./shared/translate";
@@ -355,6 +363,32 @@ function buildContributions(client: PluginClientContext): () => void {
         yieldRowPulse(ctxAgentId);
       }
       return undefined;
+    },
+  });
+
+  // Failed turns arrive as an `assistant_message` starting with `[System Error]`
+  // (Claude, Codex, Antigravity and Paseo's own manager), and some providers
+  // release an API-error reply as plain assistant text. Intercept both BEFORE
+  // the streaming renderer so the unified error notice can show Chinese with
+  // the raw diagnostic behind a toggle. Non-prefixed messages are only
+  // intercepted once complete and only when the whole message is a standalone
+  // English error — ordinary English prose and code blocks stay untouched.
+  const unregisterErrorMessageTransformer = client.addTimelineTransformer({
+    id: "dsh-error-message",
+    query: { itemType: "assistant_message" },
+    transform: ({ item, phase }) => {
+      const data = assistantErrorNotice(item.text, phase);
+      if (data === undefined) return undefined;
+      return {
+        items: [
+          {
+            type: "plugin",
+            kind: "dsh-error-notice",
+            version: 1,
+            data,
+          },
+        ],
+      };
     },
   });
 
@@ -764,12 +798,45 @@ function buildContributions(client: PluginClientContext): () => void {
   // implementation wrote into the provider history are rebuilt into the
   // timeline by every conversation rewind and used to stack up there. The
   // report is recognised from the shared copy table and removed; every other
-  // notification (the `撤回已生效` canary, open warnings, other providers'
-  // notices) is left to the host's own renderer.
-  client.addTimelineTransformer({
+  // notification is either routed through the plugin's error notice (English
+  // errors and warnings, so all four providers translate uniformly) or left to
+  // the host's own renderer (already-Chinese info/warning notices such as the
+  // `撤回已生效` canary).
+  const unregisterRewindNoticeTransformer = client.addTimelineTransformer({
     id: "dsh-rewind-notice",
     query: { itemType: "notification" },
-    transform: ({ item }) => (isLegacyRewindNotice(item.message) ? { items: [] } : undefined),
+    transform: ({ item }) => {
+      if (isLegacyRewindNotice(item.message)) return { items: [] };
+      const data = notificationErrorNotice(item.level, item.message);
+      if (data === undefined) return undefined;
+      return {
+        items: [
+          {
+            type: "plugin",
+            kind: "dsh-error-notice",
+            version: 1,
+            data,
+          },
+        ],
+      };
+    },
+  });
+
+  // Host `error` timeline items (DSH turn failures, Paseo's own stream errors,
+  // provider error notices) all share one shape: `{ type: "error", message }`.
+  const unregisterErrorTimelineTransformer = client.addTimelineTransformer({
+    id: "dsh-error-timeline",
+    query: { itemType: "error" },
+    transform: ({ item }) => ({
+      items: [
+        {
+          type: "plugin",
+          kind: "dsh-error-notice",
+          version: 1,
+          data: timelineErrorNotice(item.message),
+        },
+      ],
+    }),
   });
 
   client.addTimelineRenderer({
@@ -777,6 +844,17 @@ function buildContributions(client: PluginClientContext): () => void {
     version: REWIND_NOTICE_VERSION,
     schema: rewindNoticeSchema,
     Component: RewindNotice,
+  });
+
+  const unregisterErrorNoticeRenderer = client.addTimelineRenderer({
+    kind: "dsh-error-notice",
+    version: 1,
+    schema: z.object({
+      level: z.enum(["info", "warning", "error"]),
+      message: z.string(),
+      origin: z.enum(["error", "notification", "system"]),
+    }),
+    Component: ErrorNotice,
   });
 
   // The stats row under an answer. Upstream's own contribution, kept whole: it
@@ -910,6 +988,10 @@ function buildContributions(client: PluginClientContext): () => void {
     const res = await client.rpc(translateCommandSummaryRpc, request);
     return res.translated;
   });
+  const unregisterErrorTranslator = registerErrorTranslator(async (request) => {
+    const res = await client.rpc(translateErrorRpc, request);
+    return res.translated;
+  });
   const unregisterClaudeToolSummaries = registerClaudeToolSummariesReader(
     (agentId) => client.rpc(claudeToolSummariesRpc, { agentId }),
     { isAppActiveNow, subscribeAppActive },
@@ -917,14 +999,19 @@ function buildContributions(client: PluginClientContext): () => void {
 
   const cleanups = [
     unregisterReplyActivity,
+    unregisterErrorMessageTransformer,
     unregisterAssistantStreamTransformer,
     unregisterAssistantStreamRenderer,
+    unregisterRewindNoticeTransformer,
+    unregisterErrorTimelineTransformer,
+    unregisterErrorNoticeRenderer,
     disposeGenUi,
     () => liveAssistantStreams.clear(),
     unregisterThinkingTranslator,
     unregisterThinkingCacheLookup,
     unregisterMcpLabelTranslator,
     unregisterCommandSummaryTranslator,
+    unregisterErrorTranslator,
     unregisterClaudeToolSummaries,
     () => {
       disposed = true;
