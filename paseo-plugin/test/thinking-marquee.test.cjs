@@ -1976,3 +1976,144 @@ test("iOS duplicate onScroll from _handleFinishedScrolling after a content shrin
     h.cleanup();
   }
 });
+
+function renderedStrings(node, out = []) {
+  if (typeof node === "string") out.push(node);
+  else if (Array.isArray(node)) for (const child of node) renderedStrings(child, out);
+  else if (node && typeof node === "object") {
+    if ("tree" in node) renderedStrings(node.tree, out);
+    if (node.props) renderedStrings(node.props.children, out);
+  }
+  return out;
+}
+
+// Mounts one already-finished collapsed row against the real translation hooks,
+// with upstream requests held open until the test releases them.
+async function mountSettledRow(text, { timestamp, clockMs = 0, cacheHit } = {}) {
+  const h = createNativeThinkingHarness(undefined, { nativeTiming: true });
+  const translateMod = require("../client/thinking-translate.ts");
+  const order = [];
+  const upstream = [];
+  const release = [];
+  const unregisterLookup = translateMod.registerThinkingCacheLookup(async (texts) => {
+    order.push("lookup");
+    return texts.map(() => (cacheHit ? { hit: true, translated: cacheHit, skipped: false } : { hit: false }));
+  });
+  const unregisterTrans = translateMod.registerThinkingTranslator(
+    (source) =>
+      new Promise((resolve) => {
+        order.push("upstream");
+        upstream.push(source);
+        release.push(resolve);
+      }),
+  );
+  if (clockMs > 0) await h.advanceTime(clockMs);
+  const settle = async (ms = 60) => {
+    await h.flushMicrotasks();
+    await h.advanceTime(ms);
+  };
+  h.render({ ...makeProps({ text, phase: "complete" }), timestamp });
+  h.layoutChrome({ rowWidth: 320, labelWidth: 28 });
+  await settle();
+  return {
+    h,
+    order,
+    upstream,
+    settle,
+    screen: () => renderedStrings(h.findHost("Pressable")[0]).join("\n"),
+    async answer(translated) {
+      for (const resolve of release.splice(0)) resolve(translated);
+      await settle();
+    },
+    cleanup() {
+      unregisterLookup();
+      unregisterTrans();
+      h.cleanup();
+    },
+  };
+}
+
+test("a recent thought that mounts already finished translates on its own without flashing English", async () => {
+  const text = "Reasoning delivered in one block while another session was open.\nSecond line of it.";
+  const row = await mountSettledRow(text, { timestamp: new Date(1_000) });
+  try {
+    assert.deepEqual(row.upstream, [text], "short recent row translates the whole thought");
+    assert.deepEqual(row.order.slice(0, 2), ["lookup", "upstream"], "daemon cache is asked first");
+    await row.settle(3_000);
+    assert.match(row.screen(), /正在加载译文/, "placeholder outlives the 2.2s settled fallback");
+    assert.doesNotMatch(row.screen(), /Reasoning delivered/);
+    await row.answer("另一个会话打开时整块送达的推理。");
+    assert.match(row.screen(), /另一个会话打开时整块送达的推理/);
+  } finally {
+    row.cleanup();
+  }
+});
+
+test("a long recent thought translates only its collapsed preview and holds the line meanwhile", async () => {
+  const text = `Preview sentence for a very long recent thought.\n${"Further analysis of the failing case continues here.\n".repeat(40)}`;
+  const row = await mountSettledRow(text, { timestamp: new Date(1_000) });
+  try {
+    assert.ok(text.length > 1_500);
+    assert.equal(row.upstream.length, 1);
+    assert.ok(row.upstream[0].length < 200, "only the preview goes upstream");
+    assert.match(row.screen(), /正在加载译文/);
+    assert.doesNotMatch(row.screen(), /Preview sentence/);
+    await row.answer("很长的近期思考的预览句。");
+    assert.match(row.screen(), /很长的近期思考的预览句/);
+  } finally {
+    row.cleanup();
+  }
+});
+
+test("a long recent thought falls back to its source line when the preview never arrives", async () => {
+  const text = `Stalled preview sentence for a very long recent thought.\n${"Another stalled line of analysis goes here.\n".repeat(40)}`;
+  const row = await mountSettledRow(text, { timestamp: new Date(1_000) });
+  try {
+    await row.settle(6_100);
+    assert.match(row.screen(), /Stalled preview sentence/);
+    assert.doesNotMatch(row.screen(), /正在加载译文/);
+  } finally {
+    row.cleanup();
+  }
+});
+
+test("a long recent thought releases the line as soon as its preview translation fails", async () => {
+  const text = `Failing preview sentence for a very long recent thought.\n${"One more line of analysis follows here.\n".repeat(45)}`;
+  const row = await mountSettledRow(text, { timestamp: new Date(1_000) });
+  try {
+    assert.match(row.screen(), /正在加载译文/);
+    await row.answer("");
+    assert.match(row.screen(), /Failing preview sentence/);
+    assert.doesNotMatch(row.screen(), /正在加载译文/);
+  } finally {
+    row.cleanup();
+  }
+});
+
+test("a recent thought already in the daemon cache never goes upstream", async () => {
+  const row = await mountSettledRow("A recent thought the daemon already translated once.", {
+    timestamp: new Date(1_000),
+    cacheHit: "守护进程已经翻过的思考。",
+  });
+  try {
+    assert.equal(row.upstream.length, 0);
+    assert.match(row.screen(), /守护进程已经翻过的思考/);
+  } finally {
+    row.cleanup();
+  }
+});
+
+test("thoughts older than a day, or without a timestamp, stay cache-only", async () => {
+  for (const [text, options] of [
+    ["A two day old thought nobody translated before.", { timestamp: new Date(1_000), clockMs: 48 * 3_600_000 }],
+    ["A thought row that carries no timestamp at all.", { timestamp: undefined }],
+  ]) {
+    const row = await mountSettledRow(text, options);
+    try {
+      await row.settle(6_100);
+      assert.equal(row.upstream.length, 0, text);
+    } finally {
+      row.cleanup();
+    }
+  }
+});

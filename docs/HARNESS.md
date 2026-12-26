@@ -428,6 +428,13 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   前缀相同，等到分歧或结束再显示。短行、不同数字、切换会话、展开正文与原始时间线分别验证。
   展开墨迹帧只更新正文，收起后取消待执行帧，重开时已有文字立即显示。思考、工具、子代理共用的
   淡入容器在正文更新时复用样式，保持每次展开只启动一次动画。模拟不覆盖真机合成与耗电。
+- 思考自动翻译的范围由 `thinking-marquee.test.cjs` 覆盖：24 小时内的已完成思考即使首次挂载就是
+  `complete`，也先查守护进程缓存，未命中再发上游。1500 字以内翻全文，更长的只翻折叠预览，
+  等待期间显示占位，6 秒后回退原文。更早或没有时间戳的行只查缓存。窗口按首次挂载锁定。
+- Claude 与外部 shell 命令防闪英文由 `claude-command-summary-anti-flash.test.cjs` 覆盖（`offline-checks.cjs`
+  自动纳入）：中文界面下，规则中文摘要不被未译好的英文 `description` 覆盖；复合命令在首轮
+  `claude.tool_summaries` 与快模型翻译期间留空副标题，2.2 秒超时或失败后回退裸命令；Web 的
+  `localStorage` 首帧同步命中；英文界面和无翻译器时不占位。
 - 手机端节能回归可运行 `node --test paseo-plugin/test/{app-active,assistant-stream,thinking-marquee,translate}.test.cjs`。
   已完成的历史思考行首次挂载不启动落定计时器，续写仍能开始滚动。原生接力和移出窗口的计时器
   在截止毫秒相同时复用，切换行、暂停、卸载都应取消。后台新增的翻译工作延至前台按最新内容处理，

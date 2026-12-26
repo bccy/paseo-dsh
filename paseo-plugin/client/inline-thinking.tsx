@@ -57,7 +57,7 @@ import {
   useStreamingTranslatedThinking,
   useTranslatedThinking,
 } from "./thinking-translate";
-import { isPreviewReadyForTranslation } from "../shared/translate-text";
+import { isPreviewReadyForTranslation, needsChineseTranslation } from "../shared/translate-text";
 import {
   EXPANDED_BLOOM_WAVE_WIDTH,
   MARQUEE_LEFT_FADE_PX,
@@ -2918,6 +2918,18 @@ function useThinkingDuration(
   return cached?.elapsedMs ?? 0;
 }
 
+/**
+ * A thought this young translates on its own even when it first mounts already
+ * finished: Claude and Codex deliver reasoning in one block, and a background or
+ * unopened session only mounts its rows after the fact. Older rows stay
+ * cache-only so reopening a long history costs no model requests.
+ */
+const RECENT_THOUGHT_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** Longer recent thoughts translate only their collapsed preview until opened. */
+const RECENT_FULL_TRANSLATE_MAX_CHARS = 1_500;
+/** Placeholder budget for a translation the row started on its own. */
+const RECENT_PENDING_FALLBACK_MS = 6_000;
+
 export function InlineThinking({
   theme,
   host,
@@ -3441,13 +3453,27 @@ export function InlineThinking({
   }
   const translateRowEpoch = translateRowEpochRef.current;
   const translateRowKey = durationKey !== undefined ? `${translateRowEpoch}` : undefined;
-  // Live/just-streamed and expanded thoughts translate upstream immediately.
-  // Historical collapsed thoughts are strictly cache-only (zero upstream model
-  // requests across full text, preview, hover, and press-in); upstream
+  // Decided once per row, so a row cannot age out while its translation is in
+  // flight. A row with no timestamp counts as old. The difference is absolute:
+  // small daemon/client clock skew stays recent, a wildly wrong stamp does not.
+  const recentRowRef = useRef<{ epoch: number; recent: boolean } | null>(null);
+  if (recentRowRef.current?.epoch !== translateRowEpoch) {
+    recentRowRef.current = {
+      epoch: translateRowEpoch,
+      recent: rowAt !== 0 && Math.abs(Date.now() - rowAt) < RECENT_THOUGHT_WINDOW_MS,
+    };
+  }
+  const recentRow = recentRowRef.current.recent;
+  // Live/just-streamed, expanded and short recent thoughts translate upstream
+  // immediately. Older collapsed thoughts are strictly cache-only (zero upstream
+  // model requests across full text, preview, hover, and press-in); upstream
   // translation starts only when the user actually expands the row.
   const allowUpstreamFull =
     isZhLocale &&
-    (phase === "streaming" || open || wasStreamingTranslateRef.current);
+    (phase === "streaming" ||
+      open ||
+      wasStreamingTranslateRef.current ||
+      (recentRow && text.length <= RECENT_FULL_TRANSLATE_MAX_CHARS));
   const cacheOnlyFull = isZhLocale && !allowUpstreamFull && phase === "complete";
   const {
     translated: liveTranslatedFull,
@@ -3465,8 +3491,15 @@ export function InlineThinking({
     allowUpstreamFull || cacheOnlyFull,
     translateRowKey,
     translationAppActive,
-    { cacheOnly: cacheOnlyFull },
+    {
+      cacheOnly: cacheOnlyFull,
+      pendingFallbackMs:
+        recentRow && !wasStreamingTranslateRef.current ? RECENT_PENDING_FALLBACK_MS : undefined,
+    },
   );
+  // A long recent row translates only its preview, which reports no pending
+  // state of its own: the collapsed line is held until it lands or gives up.
+  const [previewGaveUpEpoch, setPreviewGaveUpEpoch] = useState(-1);
   const previewReady =
     isZhLocale &&
     !allowUpstreamFull &&
@@ -3477,7 +3510,10 @@ export function InlineThinking({
     settledPreview,
     previewReady,
     translationAppActive,
-    { cacheOnly: cacheOnlyFull },
+    {
+      cacheOnly: cacheOnlyFull && !recentRow,
+      onUnavailable: () => setPreviewGaveUpEpoch(translateRowEpoch),
+    },
   );
   const translatedPreview = useMemo(
     () =>
@@ -3496,6 +3532,19 @@ export function InlineThinking({
   useEffect(() => {
     setShowOriginal(false);
   }, [translateRowEpoch]);
+  const awaitingRecentPreview =
+    recentRow &&
+    cacheOnlyFull &&
+    !open &&
+    !showOriginal &&
+    translatedPreview === "" &&
+    previewGaveUpEpoch !== translateRowEpoch &&
+    needsChineseTranslation(settledPreview);
+  useEffect(() => {
+    if (!awaitingRecentPreview || !translationAppActive) return;
+    const timer = setTimeout(() => setPreviewGaveUpEpoch(translateRowEpoch), RECENT_PENDING_FALLBACK_MS);
+    return () => clearTimeout(timer);
+  }, [awaitingRecentPreview, translationAppActive, translateRowEpoch]);
   const pendingPlaceholder =
     translationPending && !showOriginal
       ? effectivePhase === "streaming"
@@ -3571,8 +3620,9 @@ export function InlineThinking({
     (translationPending || (liveTranslatedFull !== "" && marqueeTranslated === ""));
   const hasCollapsedZhFallback =
     !showOriginal && (latestTranslatedLine !== "" || translatedPreview !== "");
-  const collapsedPlaceholder =
-    !open && !showOriginal && translationPending && !hasCollapsedZhFallback
+  const collapsedPlaceholder = awaitingRecentPreview
+    ? "正在加载译文…"
+    : !open && !showOriginal && translationPending && !hasCollapsedZhFallback
       ? effectivePhase === "streaming"
         ? "推理中…"
         : "正在加载译文…"

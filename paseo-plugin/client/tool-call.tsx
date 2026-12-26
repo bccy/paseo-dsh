@@ -48,11 +48,11 @@ import {
   useAntigravityBackgroundTaskForRow,
 } from "./antigravity/background-tasks";
 import { useAntigravityCommandSummary } from "./antigravity/tool-summaries";
-import { useClaudeCommandSummary } from "./claude-tool-summaries";
+import { useClaudeCommandSummaryState } from "./claude-tool-summaries";
 import {
   getCachedCommandSummary,
   needsCommandDescriptionTranslation,
-  useCommandSummaryTranslation,
+  useCommandSummaryTranslationState,
   type CommandSummaryTranslateTarget,
 } from "./command-summary-translate";
 import { highlightModeFor, tokenizeCodeLines, type CodeToken, type HighlightMode } from "./code-highlight";
@@ -1718,13 +1718,14 @@ function InlineToolCall({
     typeof agentId === "string" &&
     agentId !== "" &&
     data.callId !== "";
-  const claudeSummary = useClaudeCommandSummary(
+  const claudeSummaryState = useClaudeCommandSummaryState(
     agentId,
     data.callId,
     data.status,
     rowKey,
     needsClaudeSummary,
   );
+  const claudeSummary = claudeSummaryState.summary;
   const needsAgBackgroundTask =
     !silenced &&
     normalizedName === "run_command" &&
@@ -1769,48 +1770,72 @@ function InlineToolCall({
       data.name === "Bash" ||
       normalizedName === "bash");
   const isAnyShellRow = isExternalShellRow || normalizedName === "run_command";
+  // Compute Layer 1 rule summary regardless of whether `claudeSummary` /
+  // `agSummary` has arrived so an untranslated English `description` never
+  // replaces an already-visible Chinese rule summary (preventing `中文 -> 英文 -> 中文`
+  // flicker while Layer 2 translates the English description).
   const ruleShellSummary =
     !silenced &&
     isExternalShellRow &&
     !data.titled &&
     !errorHeadline &&
-    agSummary === "" &&
-    claudeSummary === "" &&
-    (agBgTask?.summary ?? "") === "" &&
     data.headline !== ""
       ? inferShellCommandSummary(data.headline, activeLocale)
       : "";
 
-  const baseSummary =
+  const nativeSummary =
     agSummary !== ""
       ? agSummary
       : claudeSummary !== ""
         ? claudeSummary
         : (agBgTask?.summary ?? "") !== ""
           ? (agBgTask?.summary ?? "")
-          : ruleShellSummary !== ""
-            ? ruleShellSummary
-            : data.summary;
-  const baseTitled =
-    data.titled ||
-    agSummary !== "" ||
-    claudeSummary !== "" ||
-    (agBgTask?.summary ?? "") !== "" ||
-    ruleShellSummary !== "";
+          : data.titled
+            ? data.summary
+            : "";
+  const nativeNeedsZh =
+    !silenced &&
+    !errorHeadline &&
+    activeLocale === "zh-CN" &&
+    isAnyShellRow &&
+    nativeSummary !== "" &&
+    needsCommandDescriptionTranslation(nativeSummary);
+
+  const summaryHoldKey = `${rowKey}\0${data.callId}`;
+  const [summaryHoldTimedOutKey, setSummaryHoldTimedOutKey] = useState("");
+  const summaryHoldTimedOut = summaryHoldTimedOutKey === summaryHoldKey;
+
+  // Wait for Claude's initial `claude.tool_summaries` lookup to settle before
+  // firing Layer 2 raw-command summarization so completed Claude rows don't
+  // jump twice (Layer 2 raw summary -> Claude's native Chinese description).
+  const waitingForClaudeNative =
+    !silenced &&
+    !errorHeadline &&
+    activeLocale === "zh-CN" &&
+    needsClaudeSummary &&
+    nativeSummary === "" &&
+    ruleShellSummary === "" &&
+    claudeSummaryState.pending &&
+    !summaryHoldTimedOut;
 
   const displayLabel = resolveRowDisplayLabel(data);
   const mcpTranslationTarget = silenced ? undefined : resolveMcpTranslationTarget(data);
   let commandSummaryTarget: CommandSummaryTranslateTarget | undefined;
   let commandSummaryDelayMs = 0;
   if (!silenced && !errorHeadline && activeLocale === "zh-CN" && isAnyShellRow) {
-    if (baseTitled && ruleShellSummary === "" && needsCommandDescriptionTranslation(baseSummary)) {
-      const trimmedDesc = baseSummary.replace(/\s+/gu, " ").trim().slice(0, 240);
+    if (nativeNeedsZh) {
+      const trimmedDesc = nativeSummary.replace(/\s+/gu, " ").trim().slice(0, 240);
       commandSummaryTarget = {
         cacheKey: `desc:${trimmedDesc}`,
         mode: "description",
         text: trimmedDesc,
       };
-    } else if (!baseTitled && data.headline.trim() !== "") {
+    } else if (
+      nativeSummary === "" &&
+      ruleShellSummary === "" &&
+      !waitingForClaudeNative &&
+      data.headline.trim() !== ""
+    ) {
       const trimmedCmd = data.headline.trim().slice(0, 600);
       commandSummaryTarget = {
         cacheKey: `cmd:${trimmedCmd}`,
@@ -1831,14 +1856,62 @@ function InlineToolCall({
     commandSummaryTarget !== undefined && getCachedCommandSummary(commandSummaryTarget.cacheKey) === undefined;
   const appActive = useAppActive(needsMcpAppActive || needsCmdSummaryAppActive);
   const translatedMcpLabel = useMcpToolLabelTranslation(mcpTranslationTarget, appActive);
-  const translatedCommandSummary = useCommandSummaryTranslation(
+  const commandSummaryState = useCommandSummaryTranslationState(
     commandSummaryTarget,
     appActive,
     commandSummaryDelayMs,
   );
+  const translatedCommandSummary = commandSummaryState.summary;
+
+  // Hold the shell header summary blank briefly (showing only the main label
+  // `运行命令`) while a Chinese native description or Layer 2 Chinese summary
+  // is actively loading and no Layer 1 Chinese rule summary is available.
+  // Once timed out or failed, fall back to the raw command (never an
+  // untranslated English description) so a late translation doesn't jump twice.
+  const holdingSummary =
+    !silenced &&
+    !errorHeadline &&
+    activeLocale === "zh-CN" &&
+    isAnyShellRow &&
+    translatedCommandSummary === undefined &&
+    ruleShellSummary === "" &&
+    (nativeSummary === "" || nativeNeedsZh) &&
+    (waitingForClaudeNative || commandSummaryState.pending) &&
+    !summaryHoldTimedOut;
+
+  useEffect(() => {
+    if (!holdingSummary) return undefined;
+    const timer = setTimeout(() => {
+      setSummaryHoldTimedOutKey(summaryHoldKey);
+    }, 2_200);
+    return () => clearTimeout(timer);
+  }, [holdingSummary, summaryHoldKey]);
+
   const effectiveLabel = translatedMcpLabel ?? displayLabel;
-  const effectiveSummary = translatedCommandSummary ?? baseSummary;
-  const effectiveTitled = baseTitled || translatedCommandSummary !== undefined;
+  let effectiveSummary: string;
+  let effectiveTitled: boolean;
+  if (translatedCommandSummary !== undefined) {
+    effectiveSummary = translatedCommandSummary;
+    effectiveTitled = true;
+  } else if (nativeSummary !== "" && !nativeNeedsZh) {
+    effectiveSummary = nativeSummary;
+    effectiveTitled = true;
+  } else if (ruleShellSummary !== "") {
+    effectiveSummary = ruleShellSummary;
+    effectiveTitled = true;
+  } else if (holdingSummary) {
+    effectiveSummary = "";
+    effectiveTitled = false;
+  } else if (nativeNeedsZh && commandSummaryState.translatorRegistered) {
+    const rawFallback = data.titled
+      ? (data.headline.trim().split(/\r?\n/u)[0] ?? data.summary)
+      : data.summary;
+    effectiveSummary = rawFallback;
+    effectiveTitled = false;
+  } else {
+    effectiveSummary = nativeSummary !== "" ? nativeSummary : data.summary;
+    effectiveTitled = data.titled || nativeSummary !== "";
+  }
   const liveErrorShort = resolveRowErrorShort(data, activeLocale);
   const liveErrorHint = resolveRowErrorHint(data, activeLocale);
   const headSummary = errorHeadline ? (liveErrorShort !== "" ? liveErrorShort : errorLine) : effectiveSummary;

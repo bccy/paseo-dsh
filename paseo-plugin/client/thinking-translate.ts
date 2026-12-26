@@ -462,6 +462,7 @@ export function useTranslatedThinking(
   }));
 
   useEffect(() => {
+    if (enabled && !cacheOnly && translator === null) options?.onUnavailable?.();
     if (!appActive || !eligible) return;
     const hit = getClientCachedTranslation(text);
     if (hit !== undefined) {
@@ -482,9 +483,16 @@ export function useTranslatedThinking(
       }
       if (cacheOnly || translator === null) return;
       const request = requestCachedTranslation(translator, text);
-      if (!request) return;
+      if (!request) {
+        options?.onUnavailable?.();
+        return;
+      }
       void request.then((translated) => {
-        if (cancelled || !translated) return;
+        if (cancelled) return;
+        if (!translated) {
+          options?.onUnavailable?.();
+          return;
+        }
         setResolved((prev) =>
           prev.source === text && prev.translated === translated
             ? prev
@@ -505,7 +513,7 @@ export function useTranslatedThinking(
     return () => {
       cancelled = true;
     };
-  }, [appActive, eligible, cacheOnly, translator, text, lookupProviderGen]);
+  }, [appActive, eligible, enabled, cacheOnly, translator, text, lookupProviderGen]);
 
   if (!eligible) return "";
   if (cached !== "") return cached;
@@ -622,6 +630,18 @@ export interface StreamingThinkingTranslationOptions {
    * disk cache (`thinking.lookup_cache`), never firing upstream model requests.
    */
   readonly cacheOnly?: boolean;
+  /**
+   * How long a finished thought holds its loading placeholder before showing the
+   * source text. Rows that translate on their own on mount pass a longer wait,
+   * so a queued request does not flash English first.
+   */
+  readonly pendingFallbackMs?: number;
+  /**
+   * `useTranslatedThinking` only: called when no translation is coming (no live
+   * translator, cooling down, or an empty result), so a caller holding a
+   * placeholder can release it at once.
+   */
+  readonly onUnavailable?: () => void;
 }
 
 export interface StreamingThinkingTranslation {
@@ -687,6 +707,7 @@ export function useStreamingTranslatedThinking(
   ensureStorageHydrated();
   const lookupProviderGen = useCacheLookupGeneration();
   const cacheOnly = options?.cacheOnly === true;
+  const settledFallbackMs = options?.pendingFallbackMs ?? PENDING_FALLBACK_SETTLED_MS;
   const translator = activeTranslator;
   const canLookup = activeCacheLookup !== null;
   const startingEnglish =
@@ -1463,12 +1484,12 @@ export function useStreamingTranslatedThinking(
   // drop `pending` so the user gracefully sees the original text.
   useEffect(() => {
     if (cacheOnly || !appActive || !result.pending) return;
-    const waitMs = phase === "streaming" ? PENDING_FALLBACK_STREAMING_MS : PENDING_FALLBACK_SETTLED_MS;
+    const waitMs = phase === "streaming" ? PENDING_FALLBACK_STREAMING_MS : settledFallbackMs;
     const timer = setTimeout(() => {
       setPlaceholderTimedOutState({ epoch: rowEpoch, timedOut: true });
     }, waitMs);
     return () => clearTimeout(timer);
-  }, [cacheOnly, appActive, result.pending, phase, rowEpoch]);
+  }, [cacheOnly, appActive, result.pending, phase, rowEpoch, settledFallbackMs]);
 
   // Safety timeout 2: when a thought has completed in incremental mode and some
   // segments are still unresolved (even though earlier segments resolved and
@@ -1479,9 +1500,9 @@ export function useStreamingTranslatedThinking(
     if (!needsSettledFallbackTimer) return;
     const timer = setTimeout(() => {
       setSettledTimedOutState({ epoch: rowEpoch, timedOut: true });
-    }, PENDING_FALLBACK_SETTLED_MS);
+    }, settledFallbackMs);
     return () => clearTimeout(timer);
-  }, [needsSettledFallbackTimer, rowEpoch]);
+  }, [needsSettledFallbackTimer, rowEpoch, settledFallbackMs]);
 
   return result;
 }

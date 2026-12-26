@@ -157,7 +157,11 @@ export function registerCommandSummaryTranslator(fn: CommandSummaryTranslatorFn)
   translatorVersion += 1;
   notifyListeners();
   return () => {
-    if (activeTranslator === fn) activeTranslator = null;
+    if (activeTranslator === fn) {
+      activeTranslator = null;
+      translatorVersion += 1;
+      notifyListeners();
+    }
   };
 }
 
@@ -165,6 +169,19 @@ export function registerCommandSummaryTranslator(fn: CommandSummaryTranslatorFn)
 export function getCachedCommandSummary(cacheKey: string): string | undefined {
   ensureStorageHydrated();
   return summaryCache.get(cacheKey);
+}
+
+/** True when a live Layer 2 translator is registered. */
+export function isCommandSummaryTranslatorRegistered(): boolean {
+  return activeTranslator !== null;
+}
+
+function isInFailureCooldown(cacheKey: string, now = Date.now()): boolean {
+  const failedAt = failureCooldown.get(cacheKey);
+  if (failedAt === undefined) return false;
+  if (now - failedAt < FAILURE_COOLDOWN_MS) return true;
+  failureCooldown.delete(cacheKey);
+  return false;
 }
 
 async function runWithClientSlot<T>(task: () => Promise<T>): Promise<T> {
@@ -193,8 +210,7 @@ export function requestCommandSummaryTranslation(
   const translator = activeTranslator;
   if (translator === null) return Promise.resolve(undefined);
 
-  const failedAt = failureCooldown.get(target.cacheKey);
-  if (failedAt !== undefined && Date.now() - failedAt < FAILURE_COOLDOWN_MS) {
+  if (isInFailureCooldown(target.cacheKey)) {
     return Promise.resolve(undefined);
   }
 
@@ -219,10 +235,12 @@ export function requestCommandSummaryTranslation(
         return clean;
       }
       failureCooldown.set(target.cacheKey, Date.now());
+      notifyListeners();
       return undefined;
     })
     .catch(() => {
       failureCooldown.set(target.cacheKey, Date.now());
+      notifyListeners();
       return undefined;
     })
     .finally(() => {
@@ -233,23 +251,33 @@ export function requestCommandSummaryTranslation(
   return promise;
 }
 
+export interface CommandSummaryTranslationState {
+  readonly summary: string | undefined;
+  /**
+   * True when a Layer 2 summary/translation is actively pending (or awaiting
+   * its short `delayMs` window) for `target`, with a live translator registered,
+   * foreground active, uncached, and not in failure cooldown.
+   */
+  readonly pending: boolean;
+  /** True when a live Layer 2 translator is registered. */
+  readonly translatorRegistered: boolean;
+}
+
 /**
- * Subscribe a shell timeline row to Layer 2 Chinese command summary translation.
- *
- * When `delayMs > 0` (used while a running command may still receive its native
- * `description` or `toolSummary` from Claude/Antigravity RPCs), defers sending
- * the fallback command-summarization RPC so native descriptions always win
- * without redundant calls.
+ * Subscribe a shell timeline row to Layer 2 Chinese command summary translation
+ * and report whether translation is currently pending so the row can avoid
+ * flashing untranslated English while waiting.
  */
-export function useCommandSummaryTranslation(
+export function useCommandSummaryTranslationState(
   target: CommandSummaryTranslateTarget | undefined,
   appActive = true,
   delayMs = 0,
-): string | undefined {
+): CommandSummaryTranslationState {
   const cacheKey = target?.cacheKey ?? "";
   const [cached, setCached] = useState(() => ({
     cacheKey,
     summary: cacheKey === "" ? undefined : getCachedCommandSummary(cacheKey),
+    failed: cacheKey === "" ? false : isInFailureCooldown(cacheKey),
   }));
   const [regVersion, setRegVersion] = useState<number>(() => translatorVersion);
 
@@ -257,8 +285,11 @@ export function useCommandSummaryTranslation(
     if (cacheKey === "") return undefined;
     const sync = () => {
       const summary = getCachedCommandSummary(cacheKey);
+      const failed = summary === undefined && isInFailureCooldown(cacheKey);
       setCached((prev) =>
-        prev.cacheKey === cacheKey && prev.summary === summary ? prev : { cacheKey, summary },
+        prev.cacheKey === cacheKey && prev.summary === summary && prev.failed === failed
+          ? prev
+          : { cacheKey, summary, failed },
       );
       setRegVersion(translatorVersion);
     };
@@ -266,7 +297,13 @@ export function useCommandSummaryTranslation(
     listeners.add(sync);
 
     let timer: ReturnType<typeof setTimeout> | null = null;
-    if (appActive && target !== undefined && getCachedCommandSummary(cacheKey) === undefined) {
+    if (
+      appActive &&
+      target !== undefined &&
+      activeTranslator !== null &&
+      getCachedCommandSummary(cacheKey) === undefined &&
+      !isInFailureCooldown(cacheKey)
+    ) {
       if (delayMs > 0) {
         timer = setTimeout(() => {
           timer = null;
@@ -284,8 +321,40 @@ export function useCommandSummaryTranslation(
     };
   }, [cacheKey, appActive, delayMs, regVersion]);
 
-  if (cacheKey === "") return undefined;
-  return cached.cacheKey === cacheKey ? cached.summary : getCachedCommandSummary(cacheKey);
+  const translatorRegistered = activeTranslator !== null;
+  if (cacheKey === "") {
+    return { summary: undefined, pending: false, translatorRegistered };
+  }
+  const summary =
+    cached.cacheKey === cacheKey ? cached.summary : getCachedCommandSummary(cacheKey);
+  const failed =
+    summary === undefined &&
+    (cached.cacheKey === cacheKey ? cached.failed : isInFailureCooldown(cacheKey));
+  const boundedText = target?.text.trim().slice(0, MAX_RPC_TEXT) ?? "";
+  const pending =
+    summary === undefined &&
+    !failed &&
+    appActive &&
+    translatorRegistered &&
+    boundedText !== "";
+
+  return { summary, pending, translatorRegistered };
+}
+
+/**
+ * Subscribe a shell timeline row to Layer 2 Chinese command summary translation.
+ *
+ * When `delayMs > 0` (used while a running command may still receive its native
+ * `description` or `toolSummary` from Claude/Antigravity RPCs), defers sending
+ * the fallback command-summarization RPC so native descriptions always win
+ * without redundant calls.
+ */
+export function useCommandSummaryTranslation(
+  target: CommandSummaryTranslateTarget | undefined,
+  appActive = true,
+  delayMs = 0,
+): string | undefined {
+  return useCommandSummaryTranslationState(target, appActive, delayMs).summary;
 }
 
 /** Test-only reset helper. */
