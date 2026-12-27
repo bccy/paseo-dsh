@@ -37,7 +37,7 @@ import {
   requestUsageConversationFocus,
   type ConsoleTabRenderContext,
 } from "./client/console-screen";
-import { DEEPSEEK_MARK_SVG } from "./client/deepseek-mark-svg";
+import { PASEO_MARK_SVG } from "./client/paseo-mark-svg";
 import { guardCleanup, installFatalGuard, report } from "./client/dsh-plugins-guard";
 import { startAgentActivityMonitor } from "./client/agent-activity-monitor";
 import { isAppActiveNow, subscribeAppActive } from "./client/app-active";
@@ -138,7 +138,7 @@ import { languageSettings } from "./shared/settings";
  * The sidebar header row that opens the unified Console on its default tab
  * (`usage` when DSH or Antigravity is detected; `settings` when neither CLI is installed).
  *
- * Uses host 0.16+'s `addSidebarHeaderItem` + `SidebarRow` with the DeepSeek whale
+ * Uses host 0.16+'s `addSidebarHeaderItem` + `SidebarRow` with Paseo's
  * mark and a live-localized label from `useLocaleText()`.
  */
 function createConsoleSidebarItem(
@@ -151,7 +151,7 @@ function createConsoleSidebarItem(
     const targetTab = defaultConsoleTab(caps);
     return (
       <SidebarRow
-        icon={{ svg: DEEPSEEK_MARK_SVG }}
+        icon={{ svg: PASEO_MARK_SVG }}
         label={title}
         active={currentScreen?.screenId === CONSOLE_SCREEN_ID}
         onPress={() => {

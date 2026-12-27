@@ -120,7 +120,7 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   拦截实际 `addTimelineRenderer` 的全部 kind（含 DSH 与 Antigravity 渲染器），按 `^[a-z][a-z0-9-]*$` 校验。UI 组件不挂载，
   `requireClient` 桩掉控制台壳、各 Tab 模块与 Antigravity 的 RN 界面模块（`./client/console-screen`、`./client/console-diagnostics`、
   `./client/console-usage`、`./client/console-pricing`、`./client/console-heatmap`、
-  `./client/deepseek-mark-svg`、`./client/use-locale`、`./client/subagent-live`、`DshPluginsContent`、
+  `./client/paseo-mark-svg`、`./client/use-locale`、`./client/subagent-live`、`DshPluginsContent`、
   `registerWithLiveTitle`，以及 `client/antigravity` 下的 `./switchingFooter` 等界面组件）；
   在内存里把实际注册的 kind 改为大写字符串，必须拒绝（负向变异控制）。新增 renderer 或改动
   `index.client.tsx` / `client/antigravity/index.ts` 的顶层 client 导入必跑。

@@ -25,6 +25,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import type { CapabilitiesSnapshot } from "../shared/capabilities";
+import { antigravityMark } from "./antigravity/logo";
 import type { Currency, PricingState } from "../shared/pricing";
 import { PricingDialog, pricingReadOnly, pricingWarning, readPricing, updatePricing } from "./console-pricing";
 import {
@@ -35,7 +36,7 @@ import {
 import { font, radius, space, tint, type Colors } from "./console-theme";
 import { Avatar, Badge, Button, Callout, Card, Divider, Muted, SegmentedControl } from "./console-ui";
 import { ConsoleUsageTab } from "./console-usage";
-import { DEEPSEEK_MARK_SVG } from "./deepseek-mark-svg";
+import { PASEO_MARK_SVG } from "./paseo-mark-svg";
 import { PluginsBoundary, PluginsFailedCard, formatBoundaryError, report } from "./dsh-plugins-guard";
 import { DshPluginsContent } from "./dsh-plugins-page";
 import { GenUiSettingsContent } from "./genui/settings";
@@ -454,9 +455,9 @@ function DshConsoleBody({
   const horizontalPadding = compact ? space.lg : space.xxl;
   const contentWidth = width > 0 ? Math.min(Math.max(width - horizontalPadding * 2, 0), 980) : 0;
 
-  const allTabOptions: ReadonlyArray<{ value: ConsoleTabId; label: string; icon: string }> = [
+  const allTabOptions: ReadonlyArray<{ value: ConsoleTabId; label: string; icon: string | { svg: string } }> = [
     { value: "usage", label: copy.tabs.usage, icon: "Activity" },
-    { value: "antigravity", label: copy.tabs.antigravity, icon: "Sparkles" },
+    { value: "antigravity", label: copy.tabs.antigravity, icon: { svg: antigravityMark } },
     { value: "plugins", label: copy.tabs.plugins, icon: "Puzzle" },
     { value: "genui", label: copy.tabs.genui, icon: "LayoutGrid" },
     { value: "settings", label: copy.tabs.settings, icon: "Wrench" },
@@ -510,7 +511,7 @@ function DshConsoleBody({
               <Avatar
                 colors={colors}
                 label="DSH"
-                logo={DEEPSEEK_MARK_SVG}
+                logo={PASEO_MARK_SVG}
                 size={42}
               />
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>

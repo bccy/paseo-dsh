@@ -38,10 +38,15 @@ type PressState = { pressed: boolean; hovered?: boolean };
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "sm" | "md";
 
-function renderIcon(icon: string | ReactNode | undefined, size: number, color: string): ReactNode {
+type SvgIconSource = { readonly svg: string };
+
+function renderIcon(icon: string | SvgIconSource | ReactNode | undefined, size: number, color: string): ReactNode {
   if (icon === undefined || icon === null || icon === false || icon === "") return null;
   if (typeof icon === "string") {
     return <Icon name={icon} size={size} color={color} />;
+  }
+  if (typeof icon === "object" && "svg" in icon) {
+    return <Icon icon={icon} size={size} color={color} />;
   }
   return icon;
 }
@@ -483,7 +488,7 @@ export function TokenBar({
 export interface SegmentedOption<T extends string> {
   readonly value: T;
   readonly label: string;
-  readonly icon?: string | ReactNode;
+  readonly icon?: string | SvgIconSource | ReactNode;
   readonly disabled?: boolean;
 }
 

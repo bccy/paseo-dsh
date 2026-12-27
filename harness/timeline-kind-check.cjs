@@ -138,10 +138,10 @@ function readKinds(source) {
         requestConsoleTab: noop,
       };
     }
-    if (id === './client/deepseek-mark-svg') return { DEEPSEEK_MARK_SVG: '<svg/>' };
+    if (id === './client/paseo-mark-svg') return { PASEO_MARK_SVG: '<svg/>' };
     if (id === './client/use-locale') {
       return {
-        useLocaleText: () => ({ console: { title: 'DSH Console' } }),
+        useLocaleText: () => ({ console: { title: 'Console' } }),
         useCurrentLocale: () => 'zh-CN',
       };
     }

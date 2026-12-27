@@ -1930,9 +1930,9 @@ const TEXT: Record<Locale, UiText> = {
       renderFailed: "This screen could not be rendered.",
     },
     console: {
-      title: "DSH Console",
+      title: "Console",
       subtitle: "Usage, Antigravity, plugins, diagnostics, and display preferences",
-      renderFailed: "The DSH Console could not be rendered. Reopen it; if the issue persists, check the daemon log.",
+      renderFailed: "The Console could not be rendered. Reopen it; if the issue persists, check the daemon log.",
       antigravityUnavailable: "Antigravity CLI (agy) and account data were not detected on this host.",
       tabs: {
         usage: "Usage",
@@ -2889,9 +2889,9 @@ const TEXT: Record<Locale, UiText> = {
       renderFailed: "这个页面渲染失败。",
     },
     console: {
-      title: "DSH 控制台",
+      title: "控制台",
       subtitle: "用量统计、Antigravity、插件管理、环境诊断与显示偏好",
-      renderFailed: "DSH 控制台渲染失败。重新打开试试；如果反复出现，请检查 daemon 日志。",
+      renderFailed: "控制台渲染失败。重新打开试试；如果反复出现，请检查 daemon 日志。",
       antigravityUnavailable: "当前主机未检测到 Antigravity CLI (agy) 或账号数据。",
       tabs: {
         usage: "用量",

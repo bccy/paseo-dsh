@@ -326,7 +326,7 @@ export const COMPONENT_DEMOS_ZH: Readonly<Record<ComponentName, string>> = {
   Diff("--- a/config.ts\\n+++ b/config.ts\\n@@ -1,3 +1,3 @@\\n-export const fps = 120;\\n+export const fps = 60;\\n export const smooth = true;")
 ])`,
   Diagram: `Card("流程图示例", [
-  Diagram("flowchart LR\\n  A[DSH 控制台] --> B[GenUI Tab]\\n  B --> C[偏好设置]\\n  B --> D[组件画廊]\\n  B --> E[在线调试]")
+  Diagram("flowchart LR\\n  A[控制台] --> B[GenUI Tab]\\n  B --> C[偏好设置]\\n  B --> D[组件画廊]\\n  B --> E[在线调试]")
 ])`,
   Calendar: `Card("月历日程示例", [
   Calendar([
@@ -376,7 +376,7 @@ Card("紧凑单选示例", [
   Radio: `$target = "统一控制台"
 Card("带说明单选列表示例", [
   Radio($target, [
-    {value: "统一控制台", detail: "全部设置与画廊集中到 DSH 控制台单一入口"},
+    {value: "统一控制台", detail: "全部设置与画廊集中到 控制台单一入口"},
     {value: "分散入口", detail: "拆分为多个独立侧边栏和设置页"}
   ], label: "入口组织方式")
 ])`,
@@ -463,7 +463,7 @@ Card("可编辑表格示例", [
 ])`,
   Quiz: `Card("互动测验示例", [
   Quiz([
-    {q: "在控制台哪一处可以关闭 GenUI 联网搜图与地图？", options: ["DSH 控制台 → GenUI → 偏好设置", "必须手动修改源码"], answer: 0, why: "在偏好设置关闭「允许联网查询」即可立即生效。"}
+    {q: "在控制台哪一处可以关闭 GenUI 联网搜图与地图？", options: ["控制台 → GenUI → 偏好设置", "必须手动修改源码"], answer: 0, why: "在偏好设置关闭「允许联网查询」即可立即生效。"}
   ])
 ])`,
   Flashcards: `Card("记忆闪卡示例", [
@@ -876,7 +876,7 @@ Card("Editable Table", [
 ])`,
   Quiz: `Card("Interactive Quiz", [
   Quiz([
-    {q: "Where can you disable GenUI web lookups?", options: ["DSH Console -> GenUI -> Settings", "Only by editing source code"], answer: 0, why: "Toggle Web lookups directly inside the GenUI tab."}
+    {q: "Where can you disable GenUI web lookups?", options: ["Console -> GenUI -> Settings", "Only by editing source code"], answer: 0, why: "Toggle Web lookups directly inside the GenUI tab."}
   ])
 ])`,
   Flashcards: `Card("Flashcards", [
