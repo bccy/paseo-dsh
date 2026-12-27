@@ -23,6 +23,7 @@ import {
   type DefaultAccountId,
   type FallbackStrategy,
   type KeepalivePool,
+  type KeepaliveStaggerMode,
 } from "../../shared/antigravity/contracts";
 import { AccountCard, type CardAction } from "./AccountCard";
 import { useAppActive } from "../app-active";
@@ -735,6 +736,7 @@ export function AntigravityTabContent({
                 enabled: false,
                 pools: ["gemini", "third-party"] as KeepalivePool[],
                 autoClean: true,
+                stagger: "off" as KeepaliveStaggerMode,
               };
               const keepaliveStatus = data.quotaKeepaliveStatus;
               const isKeepaliveRunning = runningKeepalive || keepaliveStatus?.running === true;
@@ -742,8 +744,34 @@ export function AntigravityTabContent({
               const hasThirdParty = keepalive.pools.includes("third-party");
               const poolSelection =
                 hasGemini && hasThirdParty ? "both" : hasThirdParty ? "third-party" : "gemini";
+              const staggerSelection: KeepaliveStaggerMode = keepalive.stagger ?? "off";
               const lastAttempt = keepaliveStatus?.recentAttempts[0] ?? null;
               const progress = keepaliveStatus?.progress ?? null;
+              const deferredList = keepaliveStatus?.deferred ?? [];
+              const nextDeferred = deferredList[0] ?? null;
+              const deferredText =
+                keepalive.enabled && nextDeferred
+                  ? deferredList.length > 1
+                    ? t("settings.quotaKeepaliveDeferredMore", {
+                        label: displayLabel(
+                          nextDeferred.label,
+                          t,
+                          nextDeferred.accountId === SYSTEM_ACCOUNT_ID ? "system" : "profile",
+                        ),
+                        pool: t(`cooldownPool.${nextDeferred.pool}`),
+                        time: relative(nextDeferred.scheduledAt, now, locale),
+                        more: deferredList.length - 1,
+                      })
+                    : t("settings.quotaKeepaliveDeferred", {
+                        label: displayLabel(
+                          nextDeferred.label,
+                          t,
+                          nextDeferred.accountId === SYSTEM_ACCOUNT_ID ? "system" : "profile",
+                        ),
+                        pool: t(`cooldownPool.${nextDeferred.pool}`),
+                        time: relative(nextDeferred.scheduledAt, now, locale),
+                      })
+                  : null;
               const nextCheckText =
                 keepalive.enabled && keepaliveStatus?.nextCheckAt
                   ? t("settings.quotaKeepaliveNextCheck", {
@@ -812,7 +840,7 @@ export function AntigravityTabContent({
               }
               const runHint =
                 progressText ||
-                [lastSummary, nextCheckText].filter(Boolean).join(" · ") ||
+                [deferredText, lastSummary, nextCheckText].filter(Boolean).join(" · ") ||
                 t("settings.quotaKeepaliveRunHint");
               return (
                 <>
@@ -843,6 +871,24 @@ export function AntigravityTabContent({
                             ? ["third-party"]
                             : ["gemini"];
                       void setQuotaKeepalive({ pools })
+                        .then(accept)
+                        .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                    }}
+                  />
+                  <SettingsSelect
+                    label={t("settings.quotaKeepaliveStagger")}
+                    hint={t("settings.quotaKeepaliveStaggerHint")}
+                    disabled={!keepalive.enabled}
+                    value={staggerSelection}
+                    options={[
+                      { value: "off", label: t("settings.quotaKeepaliveStaggerOff") },
+                      { value: "weekly", label: t("settings.quotaKeepaliveStaggerWeekly") },
+                      { value: "all", label: t("settings.quotaKeepaliveStaggerAll") },
+                    ]}
+                    onValueChange={(value) => {
+                      const stagger: KeepaliveStaggerMode =
+                        value === "all" || value === "weekly" ? value : "off";
+                      void setQuotaKeepalive({ stagger })
                         .then(accept)
                         .catch((reason: unknown) => toast.error(errorMessage(reason)));
                     }}
@@ -890,6 +936,13 @@ export function AntigravityTabContent({
                               const firstDetail = result.attempts.find((a) => a.status === "failed")?.detail;
                               toast.error(
                                 firstDetail || t("settings.quotaKeepaliveRunFailed", { count: failedCount }),
+                              );
+                            } else if ((result.state.quotaKeepaliveStatus?.deferred?.length ?? 0) > 0) {
+                              toast.show(
+                                t("settings.quotaKeepaliveRunDeferred", {
+                                  count: result.state.quotaKeepaliveStatus?.deferred?.length ?? 0,
+                                }),
+                                { variant: "success" },
                               );
                             } else {
                               toast.show(t("settings.quotaKeepaliveRunNone"), { variant: "success" });

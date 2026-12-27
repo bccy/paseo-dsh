@@ -282,11 +282,17 @@ const en = {
     backgroundRefreshManual: "Manual and on-demand only",
     quotaKeepalive: "Auto quota keepalive (5h / 7d)",
     quotaKeepaliveHint:
-      "Automatically sends a minimal prompt via agy CLI across all signed-in accounts after a quota window resets to start the next countdown.",
+      "Automatically sends a minimal prompt via agy CLI across signed-in accounts after a quota window resets (weekly only for Claude / GPT to avoid burning weekly quota on 5h pings).",
     quotaKeepalivePools: "Keepalive quota pools",
     quotaKeepalivePoolsBoth: "Gemini + Claude / GPT",
     quotaKeepalivePoolsGemini: "Gemini only",
     quotaKeepalivePoolsThirdParty: "Claude / GPT only",
+    quotaKeepaliveStagger: "Auto-stagger resets",
+    quotaKeepaliveStaggerHint:
+      "Spreads unstarted resets into the largest gap across accounts instead of activating them together; bypasses automatically if pool quota runs low.",
+    quotaKeepaliveStaggerOff: "Off (activate immediately)",
+    quotaKeepaliveStaggerWeekly: "Weekly window only",
+    quotaKeepaliveStaggerAll: "Weekly + 5h windows",
     quotaKeepaliveAutoClean: "Auto-clean temporary conversation",
     quotaKeepaliveAutoCleanHint:
       "Runs agy conversations clean after each keepalive ping so temporary conversations do not accumulate.",
@@ -300,6 +306,8 @@ const en = {
     quotaKeepaliveProgressCleaning: "Cleaning {{label}} · {{pool}} temp chat ({{completed}}/{{total}} done)…",
     quotaKeepaliveProgressParallel_other: "{{count}} accounts in parallel",
     quotaKeepaliveNextCheck: "Next reset check {{time}}",
+    quotaKeepaliveDeferred: "Staggered: {{label}} · {{pool}} {{time}}",
+    quotaKeepaliveDeferredMore: "Staggered: {{label}} · {{pool}} {{time}} (+{{more}} more)",
     quotaKeepaliveLastOk: "Last: {{label}} · {{pool}} activated ({{time}})",
     quotaKeepaliveLastOkCleaned: "Last: {{label}} · {{pool}} activated & cleaned ({{time}})",
     quotaKeepaliveLastFailed: "Last failed: {{label}} · {{pool}} ({{detail}})",
@@ -309,6 +317,8 @@ const en = {
     quotaKeepaliveRunPartial: "Activated {{ok}} pool(s); {{failed}} failed",
     quotaKeepaliveRunFailed_one: "Keepalive failed for {{count}} quota pool",
     quotaKeepaliveRunFailed_other: "Keepalive failed for {{count}} quota pools",
+    quotaKeepaliveRunDeferred_one: "{{count}} quota pool is waiting for its staggered activation slot",
+    quotaKeepaliveRunDeferred_other: "{{count}} quota pools are waiting for their staggered activation slots",
     quotaKeepaliveRunNone: "All target quota windows on signed-in accounts are already active",
   },
   fallback: {

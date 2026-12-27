@@ -270,11 +270,17 @@ const zhCN = {
     backgroundRefreshManual: "仅手动与按需刷新",
     quotaKeepalive: "额度自动保活（5 小时 / 7 天）",
     quotaKeepaliveHint:
-      "全部已登录账号的额度重置后，自动通过 agy CLI 发送极简消息启动新周期倒计时。",
+      "全部已登录账号的额度重置后，自动通过 agy CLI 发送极简消息启动新周期倒计时（Claude / GPT 仅保活每周窗口，避免 5 小时保活消耗周额度）。",
     quotaKeepalivePools: "保活额度池",
     quotaKeepalivePoolsBoth: "Gemini + Claude / GPT",
     quotaKeepalivePoolsGemini: "仅 Gemini",
     quotaKeepalivePoolsThirdParty: "仅 Claude / GPT",
+    quotaKeepaliveStagger: "自动错峰预热",
+    quotaKeepaliveStaggerHint:
+      "将未启动的账号分散排入多号最大重置空窗，避免同时激活扎堆；池内可用余量不足时自动放行。",
+    quotaKeepaliveStaggerOff: "关闭（重置后立即激活）",
+    quotaKeepaliveStaggerWeekly: "仅每周窗口错峰",
+    quotaKeepaliveStaggerAll: "每周 + 5 小时双错峰",
     quotaKeepaliveAutoClean: "激活后自动清理临时会话",
     quotaKeepaliveAutoCleanHint:
       "保活消息发出后自动调用 agy conversations clean 删除该次会话，避免留存无用记录。",
@@ -288,6 +294,8 @@ const zhCN = {
     quotaKeepaliveProgressCleaning: "正在清理「{{label}}」· {{pool}} 临时会话（已完成 {{completed}}/{{total}}）…",
     quotaKeepaliveProgressParallel_other: "{{count}} 个账号并行中",
     quotaKeepaliveNextCheck: "下次到期检测：{{time}}",
+    quotaKeepaliveDeferred: "错峰待激活：{{label}} · {{pool}}（{{time}}）",
+    quotaKeepaliveDeferredMore: "错峰待激活：{{label}} · {{pool}}（{{time}}，另有 {{more}} 项）",
     quotaKeepaliveLastOk: "最近：{{label}} · {{pool}} 已激活（{{time}}）",
     quotaKeepaliveLastOkCleaned: "最近：{{label}} · {{pool}} 已激活并清理（{{time}}）",
     quotaKeepaliveLastFailed: "最近失败：{{label}} · {{pool}}（{{detail}}）",
@@ -295,6 +303,7 @@ const zhCN = {
     quotaKeepaliveRunDone_other: "已为 {{count}} 个未激活额度池发送保活消息",
     quotaKeepaliveRunPartial: "已激活 {{ok}} 个额度池，另有 {{failed}} 个失败",
     quotaKeepaliveRunFailed_other: "保活失败（{{count}} 个额度池出错）",
+    quotaKeepaliveRunDeferred_other: "{{count}} 个额度池正在错峰等待激活槽位",
     quotaKeepaliveRunNone: "所有已登录账号的目标额度窗口均已激活，无需触发",
   },
   fallback: {

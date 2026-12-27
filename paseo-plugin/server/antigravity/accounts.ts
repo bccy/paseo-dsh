@@ -1359,6 +1359,7 @@ export class AccountService {
       enabled: current.enabled,
       pools: [...current.pools],
       autoClean: current.autoClean,
+      stagger: current.stagger,
     };
   }
 
@@ -1369,11 +1370,13 @@ export class AccountService {
       const prev = data.quotaKeepalive;
       const nextEnabled = patch.enabled !== undefined ? patch.enabled : prev.enabled;
       const nextAutoClean = patch.autoClean !== undefined ? patch.autoClean : prev.autoClean;
+      const nextStagger = patch.stagger !== undefined ? patch.stagger : prev.stagger;
       const nextPools =
         patch.pools !== undefined ? [...new Set(patch.pools)] : [...prev.pools];
       const same =
         prev.enabled === nextEnabled &&
         prev.autoClean === nextAutoClean &&
+        prev.stagger === nextStagger &&
         prev.pools.length === nextPools.length &&
         prev.pools.every((pool, index) => pool === nextPools[index]);
       if (same) return false;
@@ -1381,6 +1384,7 @@ export class AccountService {
         enabled: nextEnabled,
         pools: nextPools,
         autoClean: nextAutoClean,
+        stagger: nextStagger,
       };
       return true;
     });

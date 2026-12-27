@@ -71,6 +71,7 @@ import { OrchestratorSettings } from "./orchestrator";
 import { syncAntigravityOpenVikingHook } from "./openviking-hook";
 import {
   detectAntigravityPresence,
+  keepaliveStaggerFile,
   legacyPricingFile,
   shouldRegisterAntigravityOpenHookSync,
   type AntigravityPresence,
@@ -174,7 +175,9 @@ export function registerAntigravityServer(
     null;
 
   const fallback = new FallbackController(service, pending, orchestrator, opts.notifications);
-  const keepalive = new QuotaKeepaliveController(service, orchestrator);
+  const keepalive = new QuotaKeepaliveController(service, orchestrator, {
+    staggerStatePath: keepaliveStaggerFile(),
+  });
   service.setModelProvider((accountId) => orchestrator.supportedModelIds(accountId));
   service.setKeepaliveStatusProvider(() => keepalive.status());
   service.setDefaultResolver((accounts, strategy) => fallback.pickBestSync(accounts, null, strategy));
@@ -352,11 +355,11 @@ export function registerAntigravityServer(
       return accountState();
     });
 
-    server.handle(runQuotaKeepaliveRpc, async ({ accountId, pool }, ctx) => {
+    server.handle(runQuotaKeepaliveRpc, async ({ accountId, pool, ignoreStagger }, ctx) => {
       onContext?.(ctx);
       await ready;
       if (accountId) service.requireAccount(accountId);
-      const result = await keepalive.runNow({ accountId, pool });
+      const result = await keepalive.runNow({ accountId, pool, ignoreStagger });
       return { ...result, state: await accountState() };
     });
 
@@ -689,6 +692,7 @@ export {
 } from "./hooks";
 export {
   QuotaKeepaliveController,
+  computeKeepaliveStaggerPlan,
   evaluatePoolKeepaliveState,
   selectKeepaliveModel,
 } from "./keepalive";

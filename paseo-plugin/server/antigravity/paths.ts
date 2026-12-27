@@ -128,6 +128,10 @@ export function storeFile(): string {
   return path.join(dataDir(), "accounts.json");
 }
 
+export function keepaliveStaggerFile(): string {
+  return path.join(dataDir(), "keepalive-stagger.json");
+}
+
 export function profileRoot(accountId: string): string {
   return path.join(dataDir(), "profiles", accountId);
 }

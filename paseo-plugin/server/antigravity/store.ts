@@ -8,6 +8,7 @@ import {
   defaultAccountIdSchema,
   fallbackStrategySchema,
   keepalivePoolSchema,
+  keepaliveStaggerModeSchema,
   orchestratorChoiceSchema,
   quotaKeepaliveSettingsSchema,
 } from "../../shared/antigravity/contracts";
@@ -53,6 +54,7 @@ const storeSchema = z.object({
     enabled: false,
     pools: ["gemini", "third-party"],
     autoClean: true,
+    stagger: "off",
   }),
   /** Optional per-workspace default account overrides keyed by workspaceId. */
   workspaceDefaults: z.record(z.string(), defaultAccountIdSchema).default({}),
@@ -198,6 +200,11 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
   if (kaRaw.autoClean !== undefined && typeof kaRaw.autoClean !== "boolean") {
     warnings.push("quotaKeepalive.autoClean was invalid and reset");
   }
+  const keepaliveStaggerResult = keepaliveStaggerModeSchema.safeParse(kaRaw.stagger);
+  if (kaRaw.stagger !== undefined && !keepaliveStaggerResult.success) {
+    warnings.push("quotaKeepalive.stagger was invalid and reset");
+  }
+  const keepaliveStagger = keepaliveStaggerResult.success ? keepaliveStaggerResult.data : "off";
   let keepalivePools: Array<z.infer<typeof keepalivePoolSchema>> = ["gemini", "third-party"];
   if (kaRaw.pools !== undefined) {
     if (Array.isArray(kaRaw.pools)) {
@@ -250,6 +257,7 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
       enabled: keepaliveEnabled,
       pools: keepalivePools,
       autoClean: keepaliveAutoClean,
+      stagger: keepaliveStagger,
     },
     workspaceDefaults,
   });

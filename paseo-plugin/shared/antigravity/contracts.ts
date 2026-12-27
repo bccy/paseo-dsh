@@ -422,14 +422,29 @@ export type BackgroundRefreshMode = z.infer<typeof backgroundRefreshModeSchema>;
 export const keepalivePoolSchema = z.enum(["gemini", "third-party"]);
 export type KeepalivePool = z.infer<typeof keepalivePoolSchema>;
 
+/** Stagger mode for spreading keepalive pings across accounts instead of firing them all at once. */
+export const keepaliveStaggerModeSchema = z.enum(["off", "weekly", "all"]);
+export type KeepaliveStaggerMode = z.infer<typeof keepaliveStaggerModeSchema>;
+
 /** Global settings for keeping 5-hour and 7-day rolling quota windows active after reset. */
 export const quotaKeepaliveSettingsSchema = z.object({
   enabled: z.boolean().default(false),
   pools: z.array(keepalivePoolSchema).default(["gemini", "third-party"]),
   /** Automatically remove the temporary keepalive conversation via `agy conversations clean`. */
   autoClean: z.boolean().default(true),
+  /** Spread unstarted window activations across accounts: off, weekly only, or weekly + 5h. */
+  stagger: keepaliveStaggerModeSchema.default("off"),
 });
 export type QuotaKeepaliveSettings = z.infer<typeof quotaKeepaliveSettingsSchema>;
+
+export const keepaliveDeferredSchema = z.object({
+  accountId: accountIdSchema,
+  label: z.string(),
+  pool: keepalivePoolSchema,
+  window: z.enum(["weekly", "5h"]),
+  scheduledAt: z.string(),
+});
+export type KeepaliveDeferred = z.infer<typeof keepaliveDeferredSchema>;
 
 export const keepaliveAttemptSchema = z.object({
   accountId: accountIdSchema,
@@ -460,6 +475,7 @@ export const quotaKeepaliveStatusSchema = z.object({
   nextCheckAt: z.string().nullable(),
   recentAttempts: z.array(keepaliveAttemptSchema),
   progress: keepaliveProgressSchema.nullable().optional(),
+  deferred: z.array(keepaliveDeferredSchema).optional(),
 });
 export type QuotaKeepaliveStatus = z.infer<typeof quotaKeepaliveStatusSchema>;
 
@@ -1250,9 +1266,27 @@ export const usageDailyRpc = defineRpc({
   output: usageDailySchema,
 });
 
+export const quotaKeepalivePatchSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    pools: z.array(keepalivePoolSchema).optional(),
+    autoClean: z.boolean().optional(),
+    stagger: keepaliveStaggerModeSchema.optional(),
+  })
+  .strict();
+
+export const fallbackPatchSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    retries: z.number().int().min(0).max(3).optional(),
+    strategy: fallbackStrategySchema.optional(),
+    preemptiveThreshold: z.number().min(0).max(0.5).optional(),
+  })
+  .strict();
+
 export const setFallbackRpc = defineRpc({
   name: "accounts.set-fallback",
-  input: fallbackSettingsSchema.partial().strict(),
+  input: fallbackPatchSchema,
   output: accountsStateSchema,
 });
 
@@ -1264,7 +1298,7 @@ export const setBackgroundRefreshRpc = defineRpc({
 
 export const setQuotaKeepaliveRpc = defineRpc({
   name: "accounts.set-quota-keepalive",
-  input: quotaKeepaliveSettingsSchema.partial().strict(),
+  input: quotaKeepalivePatchSchema,
   output: accountsStateSchema,
 });
 
@@ -1274,6 +1308,7 @@ export const runQuotaKeepaliveRpc = defineRpc({
     .object({
       accountId: accountIdSchema.optional(),
       pool: keepalivePoolSchema.optional(),
+      ignoreStagger: z.boolean().optional(),
     })
     .strict(),
   output: z.object({
