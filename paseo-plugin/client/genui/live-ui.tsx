@@ -4,6 +4,7 @@ import { Icon, Markdown, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import React, { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Animated, Easing, PixelRatio, Platform, Pressable, StyleSheet, View, type LayoutChangeEvent } from "react-native";
 import { useAppActive } from "../app-active";
+import { useAgentTabVisible } from "../agent-visibility";
 import {
   quantizeNativeScrollHeight,
   stepLinearHeight,
@@ -92,11 +93,15 @@ function readStoredValues(storageKey: string): Record<string, Value> {
 export function GenUiBuildingRow({
   language,
   theme,
+  agentId,
 }: {
   language: GenUiLanguage;
   theme: PluginTheme;
+  agentId?: string | null;
 }) {
-  const appActive = useAppActive(true);
+  const fgActive = useAppActive(true);
+  const tabVisible = useAgentTabVisible(agentId ?? undefined, fgActive);
+  const appActive = fgActive && tabVisible;
   const label = genUiBuildStatusLabel(language);
   const iconName = language === "app" ? "AppWindow" : "LayoutGrid";
 
@@ -252,11 +257,13 @@ export function GenUiSmoothReveal({
   live,
   complete,
   initialHeight = GENUI_STATUS_ROW_HEIGHT,
+  agentId,
   children,
 }: {
   live: boolean;
   complete: boolean;
   initialHeight?: number;
+  agentId?: string | null;
   children: ReactNode;
 }) {
   const canAnimate = canUseSmoothHeightRaf();
@@ -266,7 +273,10 @@ export function GenUiSmoothReveal({
 
   const [released, setReleased] = useState<boolean>(() => !isLiveSession || !canAnimate);
   const [displayHeight, setDisplayHeight] = useState<number>(() => roundGenUiPixel(initialHeight));
-  const appActive = useAppActive(isLiveSession && !released);
+  const revealWatch = isLiveSession && !released;
+  const fgActive = useAppActive(revealWatch);
+  const tabVisible = useAgentTabVisible(agentId ?? undefined, revealWatch && fgActive);
+  const appActive = fgActive && tabVisible;
 
   const targetHeightRef = useRef<number>(0);
   const currentHeightRef = useRef<number>(initialHeight);
@@ -287,6 +297,7 @@ export function GenUiSmoothReveal({
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+    velocityRef.current = 0;
     budgetRef.current = null;
   }, []);
 
@@ -832,11 +843,13 @@ export function AppBlockView({
   complete,
   phase = "complete",
   theme,
+  agentId,
 }: {
   html: string;
   complete: boolean;
   phase?: GenUiMessagePhase;
   theme: PluginTheme;
+  agentId?: string | null;
 }) {
   const locale = useCurrentLocale();
   const isZh = locale === "zh-CN";
@@ -862,7 +875,7 @@ export function AppBlockView({
 
   if (!complete) {
     if (phase !== "complete") {
-      return <GenUiBuildingRow language="app" theme={theme} />;
+      return <GenUiBuildingRow language="app" theme={theme} agentId={agentId} />;
     }
     return (
       <TypographyProvider value={typography}>
@@ -906,7 +919,7 @@ export function AppBlockView({
 
   return (
     <TypographyProvider value={typography}>
-      <GenUiSmoothReveal live={animateReveal} complete={complete}>
+      <GenUiSmoothReveal live={animateReveal} complete={complete} agentId={agentId}>
         <View style={genUiBlockWrapperStyle()}>
           <View
             style={{
@@ -956,9 +969,12 @@ function useThrottledStreamingCompile(
   code: string,
   complete: boolean,
   phase: GenUiMessagePhase,
+  agentId?: string | null,
 ): CompiledSpec | null {
   const streamingActive = phase !== "complete" && shouldStreamCompileGenUi(complete, code);
-  const appActive = useAppActive(streamingActive);
+  const fgActive = useAppActive(streamingActive);
+  const tabVisible = useAgentTabVisible(agentId ?? undefined, streamingActive && fgActive);
+  const appActive = fgActive && tabVisible;
   const [streamCompiled, setStreamCompiled] = useState<CompiledSpec | null>(null);
   const lastCompileAtRef = useRef<number>(0);
   const lastCodeRef = useRef<string>("");
@@ -1052,6 +1068,7 @@ export function SpecBlockView({
   const wasIncompleteRef = useRef(!complete);
   if (!complete) wasIncompleteRef.current = true;
 
+  const agentId = scope === "gallery" ? null : scope.agentId;
   const truncated = !complete && phase === "complete";
   // Authoritative full compile once the fence closes; throttled (~200ms)
   // progressive `compileStreaming` while open so cards unfold smoothly.
@@ -1059,7 +1076,7 @@ export function SpecBlockView({
     () => (shouldCompileGenUiBlock(complete) ? compile(code) : null),
     [complete, code],
   );
-  const streamingCompiled = useThrottledStreamingCompile(code, complete, phase);
+  const streamingCompiled = useThrottledStreamingCompile(code, complete, phase, agentId);
   const activeCompiled = complete ? finalCompiled : streamingCompiled;
 
   const data = useLoadedData(scope, activeCompiled?.program ?? null, stateKey);
@@ -1069,7 +1086,7 @@ export function SpecBlockView({
 
   if (activeCompiled === null) {
     if (!truncated) {
-      return <GenUiBuildingRow language="ui" theme={theme} />;
+      return <GenUiBuildingRow language="ui" theme={theme} agentId={agentId} />;
     }
     return (
       <View
@@ -1102,7 +1119,7 @@ export function SpecBlockView({
   if (activeCompiled.program === null) {
     const displayDiagnostics = summarizeDisplayDiagnostics(activeCompiled.diagnostics);
     return (
-      <GenUiSmoothReveal live={animateReveal} complete={complete}>
+      <GenUiSmoothReveal live={animateReveal} complete={complete} agentId={agentId}>
         <View
           style={{
             ...genUiBlockWrapperStyle(),
@@ -1148,7 +1165,6 @@ export function SpecBlockView({
     );
   }
 
-  const agentId = scope === "gallery" ? null : scope.agentId;
   const liveContent = (
     <LiveUi
       program={activeCompiled.program}
@@ -1185,7 +1201,7 @@ export function SpecBlockView({
   }
 
   return (
-    <GenUiSmoothReveal live={animateReveal} complete={complete}>
+    <GenUiSmoothReveal live={animateReveal} complete={complete} agentId={agentId}>
       {liveContent}
     </GenUiSmoothReveal>
   );
@@ -1229,7 +1245,7 @@ export function TimelineBlockItem({
   );
 
   if (language === "app") {
-    return <AppBlockView html={code} complete={complete} phase={phase} theme={theme} />;
+    return <AppBlockView html={code} complete={complete} phase={phase} theme={theme} agentId={agentId} />;
   }
 
   return (

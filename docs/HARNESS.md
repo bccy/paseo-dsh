@@ -98,7 +98,7 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
 | `antigravity-accounts.test.cjs`、`antigravity-runtime.test.cjs`、`antigravity-fallback.test.cjs` | 合成 CLI、配额前后独立取样、销毁等待、切换确认和批量迁移复核、元数据恢复、延迟重定向及自动重试与人工切换交错 |
 | `openviking-capture.test.cjs`、`openviking-hook.test.cjs` | 回环服务验证落盘前断连、落盘后丢回执、持续拒收、会话过期和队首隔离。核对长回合的停止边界、同文输入、未完成行、大文件及 POSIX 特殊路径 |
 | `console-pricing.test.cjs`、`pricing.test.cjs`、`usage-stats.test.cjs`、`antigravity.test.cjs` | 草稿和币种切换、区域覆盖价、模型变体、损坏日志、数据库序号复用及早期步骤时间修正。跨切价边界用实际统计读取器核对周估算和逐条总计 |
-| `agent-directory.test.cjs`、`subagent-live.test.cjs` | 共享订阅、首读失败恢复、分页期间增删、最后一个消费者卸载、订阅断流以及超过缓存上限时的活跃引用 |
+| `agent-directory.test.cjs`、`agent-visibility.test.cjs`、`subagent-live.test.cjs` | 共享订阅、首读失败恢复、分页期间增删、隐藏保留标签页可见性门控（防锁死退避、活跃映射淘汰保护、轮询桥恢复合并 inflight）、最后一个消费者卸载、订阅断流以及超过缓存上限时的活跃引用 |
 | `install.test.cjs`、`diagnostics.test.cjs`、`dsh-plugins.test.cjs` | 相对安装路径、错误输入零写入、版本和凭据结构、竞争接管锁、页面销毁以及跨分块脱敏 |
 
 以下专项使用本机安装的包，单列于 portable CI 之外。替换 `HOME` 时先设置
@@ -449,10 +449,11 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   `translateError`、`client/error-translate.ts`、`client/error-notice.tsx` 或 `index.client.tsx` 的错误
   转换器/渲染器必跑；`error-notice` 也登记在 `timeline-kind-check.cjs`，通知转换器与 NoteLine 的源码
   断言在 `rewind-notice-check.cjs` / `jobs-stop-ui-check.cjs`。**
-- 手机端节能回归可运行 `node --test paseo-plugin/test/{app-active,assistant-stream,thinking-marquee,translate}.test.cjs`。
+- 手机端节能回归可运行 `node --test paseo-plugin/test/{app-active,agent-visibility,assistant-stream,thinking-marquee,translate}.test.cjs`。
   已完成的历史思考行首次挂载不启动落定计时器，续写仍能开始滚动。原生接力和移出窗口的计时器
   在截止毫秒相同时复用，切换行、暂停、卸载都应取消。后台新增的翻译工作延至前台按最新内容处理，
   已发出的请求仍可写入缓存。长摘要的渐显只扫描可见前缀，最终显示交回完整原文。
+  **动了 `client/agent-visibility.ts`、`client/visibility-gate.ts` 或轮询桥/时间线可见性门控必跑 `paseo-plugin/test/agent-visibility.test.cjs`、`assistant-stream.test.cjs`、`thinking-marquee.test.cjs` 与 `timeline-kind-check.cjs`。**
   原生回复只复用完全透明且已完整预排版的段落，光标进入、尾波续写、主题或测量条件改变时重新绘制。
   验证动画截图时需统一输入、布局回调和帧时间；计时器注册次数与真机唤醒次数应分开报告。
 - 手机端折叠思考行限帧用 `node --test paseo-plugin/test/{shared-native-clock,app-active,thinking-marquee,row-entrance-expand}.test.cjs`

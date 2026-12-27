@@ -148,6 +148,8 @@ export interface RowStatusIconProps {
   colors: RowStatusIconColors;
   /** Smoothly rotate the base glyph while running (used for thinking petals). */
   spinBase?: boolean;
+  /** Pause continuous running animations when hosted in a hidden tab (default `true`). */
+  active?: boolean;
   /** Optional localized screen-reader status label for the icon slot. */
   accessibilityLabel?: string;
   children: ReactNode;
@@ -183,19 +185,21 @@ const PULSE_CLOCK_PROFILE = { periodMs: ROW_ICON_PULSE_MS, easing: PULSE_EASING 
 function RunningBase({
   size,
   spin,
+  active = true,
   children,
 }: {
   size: number;
   spin: boolean;
+  active?: boolean;
   children: ReactNode;
 }): ReactElement {
   const web = isWebPlatform();
   const canNative = hasNativeAnimation();
-  const appActive = useAppActive(!web && canNative);
+  const appActive = useAppActive(!web && canNative && active);
   // One shared native loop per profile: N running rows (or N corner rings)
   // share a single phase instead of re-arming N loops every period.
   const phase = useNativeClock(
-    !web && canNative && appActive,
+    !web && canNative && active && appActive,
     spin ? "row-icon-spin" : "row-icon-pulse",
     spin ? SPIN_CLOCK_PROFILE : PULSE_CLOCK_PROFILE,
   );
@@ -203,8 +207,8 @@ function RunningBase({
   // Web still needs the keyframes stylesheet; native no longer starts a loop
   // here (the shared clock owns it).
   useEffect(() => {
-    if (web) ensureRowStatusIconStyles();
-  }, [web]);
+    if (web && active) ensureRowStatusIconStyles();
+  }, [web, active]);
 
   const baseStyle = {
     width: size,
@@ -242,6 +246,9 @@ function RunningBase({
   const animatedStyle = animCacheRef.current.style;
 
   if (web) {
+    if (!active) {
+      return <View style={baseStyle}>{children}</View>;
+    }
     return (
       <View testID={spin ? ROW_ICON_SPIN_TEST_ID : ROW_ICON_PULSE_TEST_ID} style={baseStyle}>
         {children}
@@ -340,6 +347,7 @@ export function RowStatusIcon({
   size,
   colors,
   spinBase = false,
+  active = true,
   accessibilityLabel,
   children,
 }: RowStatusIconProps): ReactElement {
@@ -398,6 +406,7 @@ export function RowStatusIcon({
           ring={metrics.ring}
           color={ringColorFor(colors.surface0)}
           backdrop={colors.surface0}
+          active={active}
         />
       </View>
     );
@@ -465,7 +474,7 @@ export function RowStatusIcon({
       }}
     >
       {status === "running" ? (
-        <RunningBase size={size} spin={spinBase}>
+        <RunningBase size={size} spin={spinBase} active={active}>
           {children}
         </RunningBase>
       ) : (

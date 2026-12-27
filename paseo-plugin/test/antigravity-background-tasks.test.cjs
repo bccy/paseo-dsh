@@ -409,7 +409,7 @@ test("useAntigravityBackgroundTasks shares single-flight RPC, skips idle agents,
   const visListeners = new Set();
   const visibility = {
     isAppActiveNow: () => active,
-    subscribeAppActive(listener) {
+    subscribeAgentActive(_agentId, listener) {
       visListeners.add(listener);
       return () => visListeners.delete(listener);
     },

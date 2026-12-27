@@ -811,7 +811,9 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
   };
 
   const originalLoad = Module._load;
+  const agentVisPath = path.resolve(__dirname, "../client/agent-visibility.ts");
   delete require.cache[streamPath];
+  delete require.cache[agentVisPath];
   Module._load = function load(request, parent, isMain) {
     if (request === "react") return hooks;
     if (request === "react/jsx-runtime") {
@@ -1942,6 +1944,7 @@ test("StreamingAssistantMessage cancels old rAF and starts new loop on same-leng
   } finally {
     Module._load = originalLoad;
     delete require.cache[streamPath];
+    delete require.cache[agentVisPath];
     globalThis.requestAnimationFrame = prevRaf;
     globalThis.cancelAnimationFrame = prevCancelRaf;
   }
@@ -2992,7 +2995,9 @@ test("StreamingProseBody and StreamingAssistantMessage support optional GenUI st
   };
 
   const originalLoad = Module._load;
+  const agentVisPath = path.resolve(__dirname, "../client/agent-visibility.ts");
   delete require.cache[streamPath];
+  delete require.cache[agentVisPath];
   Module._load = function load(request, parent, isMain) {
     if (request === "react") return hooks;
     if (request === "react/jsx-runtime") {
@@ -3114,6 +3119,7 @@ test("StreamingProseBody and StreamingAssistantMessage support optional GenUI st
   } finally {
     Module._load = originalLoad;
     delete require.cache[streamPath];
+    delete require.cache[agentVisPath];
   }
 });
 
@@ -3203,7 +3209,9 @@ test("StreamingProseBody caps height glide at 60Hz lockstep during fast native b
   };
 
   const originalLoad = Module._load;
+  const agentVisPath = path.resolve(__dirname, "../client/agent-visibility.ts");
   delete require.cache[streamPath];
+  delete require.cache[agentVisPath];
   Module._load = function load(request, parent, isMain) {
     if (request === "react") return hooks;
     if (request === "react/jsx-runtime") {
@@ -3299,5 +3307,199 @@ test("StreamingProseBody caps height glide at 60Hz lockstep during fast native b
     globalThis.cancelAnimationFrame = prevCancelRaf;
     Module._load = originalLoad;
     delete require.cache[streamPath];
+    delete require.cache[agentVisPath];
+  }
+});
+
+test("StreamingProseBody pauses rAF when agent tab hides and resumes cleanly when tab returns", () => {
+  const Module = require("node:module");
+  const path = require("node:path");
+  require("./register-typescript.cjs");
+
+  const streamPath = path.resolve(__dirname, "../client/assistant-stream.tsx");
+  const agentVisPath = path.resolve(__dirname, "../client/agent-visibility.ts");
+  const states = [];
+  const refs = [];
+  const memos = [];
+  const effects = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  let memoIdx = 0;
+  let effectIdx = 0;
+  let renderRequested = false;
+  const hooks = {
+    memo: (fn) => fn,
+    useState(init) {
+      const i = stateIdx++;
+      if (i >= states.length) states.push(typeof init === "function" ? init() : init);
+      return [
+        states[i],
+        (v) => {
+          const next = typeof v === "function" ? v(states[i]) : v;
+          if (!Object.is(states[i], next)) {
+            states[i] = next;
+            renderRequested = true;
+          }
+        },
+      ];
+    },
+    useRef(init) {
+      const i = refIdx++;
+      if (i >= refs.length) refs.push({ current: init });
+      return refs[i];
+    },
+    useMemo(fn, deps) {
+      const i = memoIdx++;
+      const prev = memos[i];
+      if (!prev || !deps || deps.length !== prev.deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]))) {
+        const value = fn();
+        memos[i] = { value, deps: deps ? deps.slice() : [] };
+        return value;
+      }
+      return prev.value;
+    },
+    useCallback(fn) { return fn; },
+    useEffect(fn, deps) {
+      const i = effectIdx++;
+      const prev = effects[i];
+      const changed =
+        !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, k) => !Object.is(d, prev.deps[k]));
+      if (changed) {
+        effects[i] = { fn, deps: deps ? deps.slice() : null, cleanup: prev?.cleanup ?? null, pending: true };
+      }
+    },
+  };
+  const flushEffects = () => {
+    for (const e of effects) {
+      if (e && e.pending) {
+        e.pending = false;
+        if (typeof e.cleanup === "function") e.cleanup();
+        e.cleanup = e.fn() ?? null;
+      }
+    }
+  };
+  const unmountEffects = () => {
+    for (const e of effects) {
+      if (e && typeof e.cleanup === "function") {
+        e.cleanup();
+        e.cleanup = null;
+      }
+    }
+  };
+
+  let nextRafId = 1;
+  const activeRafs = new Map();
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    activeRafs.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    activeRafs.delete(id);
+  };
+
+  const originalLoad = Module._load;
+  delete require.cache[streamPath];
+  delete require.cache[agentVisPath];
+  Module._load = function load(request, parent, isMain) {
+    if (request === "react") return hooks;
+    if (request === "react/jsx-runtime") {
+      return {
+        jsx: (type, props, key) => ({ type, props, key }),
+        jsxs: (type, props, key) => ({ type, props, key }),
+        Fragment: "Fragment",
+      };
+    }
+    if (request === "react-native") {
+      return {
+        Platform: { OS: "ios" },
+        View: "View",
+        Text: "Text",
+        Animated: { View: "Animated.View", Value: class {}, timing: () => ({ start() {}, stop() {} }) },
+        Easing: { out: () => () => 1, cubic: () => 1 },
+      };
+    }
+    if (request === "@getpaseo/plugin/client/ui") return { Markdown: "Markdown" };
+    if (request === "./app-active") return { useAppActive: () => true };
+    if (request === "./row-cascade") return { claimCascadeDelay: () => 0 };
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const vis = require(agentVisPath);
+    const { StreamingProseBody } = require(streamPath);
+    let layoutState = {
+      panes: [{ id: "p1", kind: "main", activeTabId: "t1" }],
+      tabs: [
+        { id: "t1", paneId: "p1", panelId: "paseo/agent", params: { agentId: "ag-tab-a" } },
+        { id: "t2", paneId: "p1", panelId: "paseo/agent", params: { agentId: "ag-tab-b" } },
+      ],
+      focusedPaneId: "p1",
+      focusedTabId: "t1",
+    };
+    const layoutListeners = new Set();
+    const unregisterHost = vis.registerAgentVisibilityHost({
+      getWorkspaceLayout: () => ({
+        get: () => layoutState,
+        subscribe: (fn) => {
+          layoutListeners.add(fn);
+          return () => layoutListeners.delete(fn);
+        },
+      }),
+    });
+    vis.recordAgentWorkspace("ag-tab-a", "ws-stream");
+    vis.recordAgentWorkspace("ag-tab-b", "ws-stream");
+
+    const theme = { colors: { foreground: "#eee", foregroundMuted: "#999", surface1: "#111", surface2: "#222", border: "#333" } };
+    const props = {
+      text: "这是一段用于测试隐藏标签休眠与恢复的长流式中文输出。".repeat(6),
+      phase: "streaming",
+      messageId: "m-tab-pause",
+      agentId: "ag-tab-a",
+      timestamp: 1_700_000_000_000,
+      theme,
+    };
+    const renderBody = (nextProps) => {
+      let guard = 0;
+      let tree;
+      do {
+        renderRequested = false;
+        stateIdx = 0;
+        refIdx = 0;
+        memoIdx = 0;
+        effectIdx = 0;
+        tree = StreamingProseBody(nextProps);
+        flushEffects();
+        guard += 1;
+      } while (renderRequested && guard < 6);
+      return tree;
+    };
+
+    renderBody(props);
+    assert.equal(activeRafs.size, 1, "visible tab runs one rAF loop");
+
+    // Switch active tab to ag-tab-b -> ag-tab-a must cancel its rAF loop immediately.
+    layoutState = { ...layoutState, panes: [{ id: "p1", kind: "main", activeTabId: "t2" }], focusedTabId: "t2" };
+    for (const fn of layoutListeners) fn();
+    renderBody(props);
+    assert.equal(activeRafs.size, 0, "hidden tab must cancel rAF loop");
+
+    // Switch back to ag-tab-a with fresh streaming chunk -> exactly one rAF loop resumes.
+    layoutState = { ...layoutState, panes: [{ id: "p1", kind: "main", activeTabId: "t1" }], focusedTabId: "t1" };
+    for (const fn of layoutListeners) fn();
+    renderBody({ ...props, text: props.text + "切回标签页后继续流式输出的新段落内容。" });
+    assert.equal(activeRafs.size, 1, "returning to tab resumes a single rAF loop");
+
+    unmountEffects();
+    unregisterHost();
+    vis.resetAgentVisibilityForTests();
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    Module._load = originalLoad;
+    delete require.cache[streamPath];
+    delete require.cache[agentVisPath];
   }
 });

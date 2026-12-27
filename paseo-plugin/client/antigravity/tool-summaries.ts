@@ -8,6 +8,7 @@
  *
  * @module dsh-paseo/client/antigravity/tool-summaries
  */
+import { createVisibilityGate, type AgentVisibilityBridge } from "../visibility-gate";
 import { useEffect, useRef, useState } from "react";
 
 export interface AntigravityToolSummaries {
@@ -17,10 +18,7 @@ export interface AntigravityToolSummaries {
 
 export type AntigravityToolSummariesReader = (agentId: string) => Promise<AntigravityToolSummaries>;
 
-export interface ToolSummariesAppActiveBridge {
-  isAppActiveNow: () => boolean;
-  subscribeAppActive: (listener: (active: boolean) => void) => () => void;
-}
+export type ToolSummariesAppActiveBridge = AgentVisibilityBridge;
 
 interface AgentCacheEntry {
   data: AntigravityToolSummaries | null;
@@ -37,6 +35,7 @@ interface AgentCacheEntry {
   listeners: Set<() => void>;
   runningWatchers: number;
   pollTimer: ReturnType<typeof setInterval> | null;
+  unsubscribeVisibility: (() => void) | null;
 }
 
 const STALE_MS = 1_500;
@@ -45,75 +44,34 @@ const SETTLED_RETRY_MS = 1_500;
 const MAX_AGENT_ENTRIES = 40;
 
 let activeReader: AntigravityToolSummariesReader | null = null;
-let appActiveBridge: ToolSummariesAppActiveBridge | null = null;
-let unsubscribeAppActiveBridge: (() => void) | null = null;
 const readerListeners = new Set<() => void>();
 const agentCache = new Map<string, AgentCacheEntry>();
 
-function isSummariesAppActive(): boolean {
-  return appActiveBridge ? appActiveBridge.isAppActiveNow() : true;
-}
-
-function detachAppActiveBridge(): void {
-  if (unsubscribeAppActiveBridge !== null) {
-    const detach = unsubscribeAppActiveBridge;
-    unsubscribeAppActiveBridge = null;
-    detach();
-  }
-}
-
-function hasAnyActiveWork(): boolean {
-  for (const entry of agentCache.values()) {
-    if (entry.runningWatchers > 0 || entry.pendingRefresh) return true;
-  }
-  return false;
-}
-
-function ensureAppActiveBridgeSubscription(): void {
-  if (unsubscribeAppActiveBridge !== null || appActiveBridge === null || !hasAnyActiveWork()) return;
-  unsubscribeAppActiveBridge = appActiveBridge.subscribeAppActive((active) => {
-    if (!active) {
-      for (const entry of agentCache.values()) {
-        if (entry.pollTimer !== null) {
-          clearInterval(entry.pollTimer);
-          entry.pollTimer = null;
-        }
-      }
-      return;
+const visibility = createVisibilityGate<AgentCacheEntry>({
+  entries: agentCache,
+  isWatched: (entry) => entry.runningWatchers > 0,
+  pause: (entry) => {
+    if (entry.pollTimer !== null) {
+      clearInterval(entry.pollTimer);
+      entry.pollTimer = null;
     }
-    // Snapshot before refreshing: `fetchSummaries` -> `getEntry` deletes and
-    // re-inserts the touched entry to refresh its LRU position, and iterating a
-    // live Map while it is being reordered can visit the same entries forever
-    // (the P0 foreground-resume hang).
-    for (const [agentId, entry] of Array.from(agentCache.entries())) {
-      const pendingRefresh = entry.pendingRefresh;
-      const force = entry.pendingForce;
-      entry.pendingRefresh = false;
-      entry.pendingForce = false;
-      if (entry.runningWatchers > 0) {
-        if (entry.pollTimer === null) {
-          entry.pollTimer = setInterval(() => fetchSummaries(agentId, false), RUNNING_POLL_MS);
-        }
-        fetchSummaries(agentId, force);
-        continue;
-      }
-      // A refresh deferred while backgrounded still has to run once, but a
-      // finished tool must not resurrect a poll timer.
-      if (pendingRefresh) fetchSummaries(agentId, force);
+  },
+  resume: (agentId, entry, refresh) => {
+    if (activeReader === null) return;
+    // A finished tool still gets its deferred fetch, but never a new timer.
+    if (entry.runningWatchers > 0 && entry.pollTimer === null) {
+      entry.pollTimer = setInterval(() => fetchSummaries(agentId, false), RUNNING_POLL_MS);
     }
-    // Once deferred work is done and no watcher is left there is nothing to
-    // listen for; releasing here keeps the bridge from staying attached after
-    // a tool that finished in the background.
-    if (!hasAnyActiveWork()) detachAppActiveBridge();
-  });
-}
+    if (refresh) fetchSummaries(agentId, true);
+  },
+});
 
 function notifyReaderListeners(): void {
   for (const listener of Array.from(readerListeners)) listener();
 }
 
 function clearAgentCache(): void {
-  detachAppActiveBridge();
+  visibility.releaseAll();
   for (const entry of agentCache.values()) {
     if (entry.pollTimer !== null) {
       clearInterval(entry.pollTimer);
@@ -128,17 +86,15 @@ function clearAgentCache(): void {
 
 export function registerAntigravityToolSummariesReader(
   reader: AntigravityToolSummariesReader,
-  visibility?: ToolSummariesAppActiveBridge,
+  bridge?: ToolSummariesAppActiveBridge,
 ): () => void {
-  detachAppActiveBridge();
   activeReader = reader;
-  appActiveBridge = visibility ?? null;
-  ensureAppActiveBridgeSubscription();
+  visibility.attach(bridge ?? null);
   notifyReaderListeners();
   return () => {
     if (activeReader === reader) {
       activeReader = null;
-      appActiveBridge = null;
+      visibility.attach(null);
       clearAgentCache();
       notifyReaderListeners();
     }
@@ -162,17 +118,19 @@ function getEntry(agentId: string): AgentCacheEntry {
     listeners: new Set(),
     runningWatchers: 0,
     pollTimer: null,
+    unsubscribeVisibility: null,
   };
   agentCache.set(agentId, entry);
   if (agentCache.size > MAX_AGENT_ENTRIES) {
     for (const [candidateId, candidate] of agentCache) {
       if (agentCache.size <= MAX_AGENT_ENTRIES) break;
       if (candidateId === agentId) continue;
-      if (candidate.listeners.size > 0 || candidate.runningWatchers > 0) continue;
+      if (candidate.listeners.size > 0 || candidate.runningWatchers > 0 || candidate.pendingRefresh) continue;
       if (candidate.pollTimer !== null) {
         clearInterval(candidate.pollTimer);
         candidate.pollTimer = null;
       }
+      visibility.release(candidate);
       agentCache.delete(candidateId);
     }
   }
@@ -208,13 +166,13 @@ function fetchSummaries(agentId: string, force = false): void {
   const reader = activeReader;
   if (!reader) return;
   const entry = getEntry(agentId);
-  if (!isSummariesAppActive()) {
+  if (!visibility.isActive(agentId)) {
     // Backgrounded: remember the work instead of the old silent drop, and keep
     // the visibility bridge alive so the resume callback can run it. A tool
     // that finished in the background has already released its watcher.
     entry.pendingRefresh = true;
     if (force) entry.pendingForce = true;
-    ensureAppActiveBridgeSubscription();
+    visibility.sync(agentId);
     return;
   }
   if (entry.inflight) {
@@ -249,8 +207,8 @@ function fetchSummaries(agentId: string, force = false): void {
 function retainRunningPoll(agentId: string): () => void {
   const entry = getEntry(agentId);
   entry.runningWatchers += 1;
-  ensureAppActiveBridgeSubscription();
-  if (entry.pollTimer === null && isSummariesAppActive()) {
+  visibility.sync(agentId);
+  if (entry.pollTimer === null && visibility.isActive(agentId)) {
     entry.pollTimer = setInterval(() => fetchSummaries(agentId, false), RUNNING_POLL_MS);
   }
   return () => {
@@ -259,7 +217,7 @@ function retainRunningPoll(agentId: string): () => void {
       clearInterval(entry.pollTimer);
       entry.pollTimer = null;
     }
-    if (!hasAnyActiveWork()) detachAppActiveBridge();
+    visibility.sync(agentId);
   };
 }
 

@@ -9074,7 +9074,7 @@ function createAppActiveBridgeStub() {
   return {
     bridge: {
       isAppActiveNow: () => active,
-      subscribeAppActive(listener) {
+      subscribeAgentActive(_agentId, listener) {
         listeners.add(listener);
         return () => {
           listeners.delete(listener);
@@ -9185,14 +9185,14 @@ test("tool-summaries foreground resume walks a cache snapshot: single/multi/in-f
   inflightRow.unmount();
   assert.equal(listenerCount(), 0);
 
-  // 4) Cache still inside STALE_MS: resume keeps it without a fetch.
+  // 4) Cache still inside STALE_MS: resume still refreshes a watched row once.
   const freshRow = mount(() => mod.useAntigravityCommandSummary("ag-resume-fresh", "run-fresh", "running", "r-fresh", true));
   await clock.flush();
   assert.equal(callsFor("ag-resume-fresh"), 1);
   setActive(false);
   setActive(true);
   await clock.flush();
-  assert.equal(callsFor("ag-resume-fresh"), 1, "fresh cache inside STALE_MS skips the resume fetch");
+  assert.equal(callsFor("ag-resume-fresh"), 2, "resume refreshes once even inside STALE_MS");
   assert.equal(clock.intervals.size, 1, "the running watcher still gets its poll timer back");
   freshRow.unmount();
   setActive(false);

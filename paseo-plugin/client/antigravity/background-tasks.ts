@@ -13,6 +13,7 @@
  *
  * @module dsh-paseo/client/antigravity/background-tasks
  */
+import { createVisibilityGate, type AgentVisibilityBridge } from "../visibility-gate";
 import { useEffect, useRef, useState } from "react";
 
 export interface AntigravityBackgroundTaskProgress {
@@ -51,10 +52,7 @@ export type AntigravityBackgroundTasksReader = (
   agentId: string,
 ) => Promise<AntigravityBackgroundTasksSnapshot>;
 
-export interface BackgroundTasksAppActiveBridge {
-  isAppActiveNow: () => boolean;
-  subscribeAppActive: (listener: (active: boolean) => void) => () => void;
-}
+export type BackgroundTasksAppActiveBridge = AgentVisibilityBridge;
 
 interface AgentTasksEntry {
   data: AntigravityBackgroundTasksSnapshot | null;
@@ -66,6 +64,7 @@ interface AgentTasksEntry {
   activeWatchers: number;
   consecutiveErrors: number;
   pollTimer: ReturnType<typeof setTimeout> | null;
+  unsubscribeVisibility: (() => void) | null;
 }
 
 const ACTIVE_POLL_MS = 1_500;
@@ -84,8 +83,6 @@ const EMPTY_SNAPSHOT: AntigravityBackgroundTasksSnapshot = {
 const BODY_TASK_ID_RE = /task id:\s*([^\s\r\n]+)/i;
 
 let activeReader: AntigravityBackgroundTasksReader | null = null;
-let appActiveBridge: BackgroundTasksAppActiveBridge | null = null;
-let unsubscribeAppActiveBridge: (() => void) | null = null;
 const readerListeners = new Set<() => void>();
 const agentCache = new Map<string, AgentTasksEntry>();
 const replyActivitySeq = new Map<string, number>();
@@ -188,26 +185,14 @@ export function useAntigravityReplyActivitySeq(
   return renderedSeq;
 }
 
-function isTasksAppActive(): boolean {
-  return appActiveBridge ? appActiveBridge.isAppActiveNow() : true;
-}
-
-function detachAppActiveBridge(): void {
-  if (unsubscribeAppActiveBridge !== null) {
-    const detach = unsubscribeAppActiveBridge;
-    unsubscribeAppActiveBridge = null;
-    detach();
-  }
-}
-
-function hasAnyActiveWork(): boolean {
-  for (const entry of agentCache.values()) {
-    if (entry.activeWatchers > 0 || entry.pendingRefresh) {
-      return true;
-    }
-  }
-  return false;
-}
+const visibility = createVisibilityGate<AgentTasksEntry>({
+  entries: agentCache,
+  isWatched: (entry) => entry.activeWatchers > 0,
+  pause: (entry) => clearEntryTimer(entry),
+  resume: (agentId, _entry, refresh) => {
+    if (refresh) fetchTasks(agentId, true);
+  },
+});
 
 function clearEntryTimer(entry: AgentTasksEntry): void {
   if (entry.pollTimer !== null) {
@@ -225,44 +210,17 @@ function nextPollDelayMs(entry: AgentTasksEntry): number {
 
 function scheduleNextPoll(agentId: string, entry: AgentTasksEntry): void {
   clearEntryTimer(entry);
-  if (activeReader === null || entry.activeWatchers <= 0 || !isTasksAppActive()) return;
+  if (activeReader === null || entry.activeWatchers <= 0 || !visibility.isActive(agentId)) return;
   const delay = nextPollDelayMs(entry);
   entry.pollTimer = setTimeout(() => {
     entry.pollTimer = null;
-    if (!isTasksAppActive()) {
+    if (!visibility.isActive(agentId)) {
       entry.pendingRefresh = true;
-      ensureAppActiveBridgeSubscription();
+      visibility.sync(agentId);
       return;
     }
     fetchTasks(agentId, true);
   }, delay);
-}
-
-function ensureAppActiveBridgeSubscription(): void {
-  if (unsubscribeAppActiveBridge !== null || appActiveBridge === null || !hasAnyActiveWork()) return;
-  unsubscribeAppActiveBridge = appActiveBridge.subscribeAppActive((active) => {
-    if (!active) {
-      for (const entry of agentCache.values()) {
-        clearEntryTimer(entry);
-      }
-      return;
-    }
-    // Snapshot entries before refreshing so LRU Map reordering cannot loop forever.
-    for (const [agentId, entry] of Array.from(agentCache.entries())) {
-      const pendingRefresh = entry.pendingRefresh;
-      const force = entry.pendingForce;
-      entry.pendingRefresh = false;
-      entry.pendingForce = false;
-      if (entry.activeWatchers > 0) {
-        fetchTasks(agentId, true);
-        continue;
-      }
-      if (pendingRefresh) {
-        fetchTasks(agentId, force || true);
-      }
-    }
-    if (!hasAnyActiveWork()) detachAppActiveBridge();
-  });
 }
 
 function notifyReaderListeners(): void {
@@ -270,7 +228,7 @@ function notifyReaderListeners(): void {
 }
 
 function clearAgentCache(): void {
-  detachAppActiveBridge();
+  visibility.releaseAll();
   for (const entry of agentCache.values()) {
     clearEntryTimer(entry);
     entry.activeWatchers = 0;
@@ -285,17 +243,15 @@ function clearAgentCache(): void {
 
 export function registerAntigravityBackgroundTasksReader(
   reader: AntigravityBackgroundTasksReader,
-  visibility?: BackgroundTasksAppActiveBridge,
+  bridge?: BackgroundTasksAppActiveBridge,
 ): () => void {
-  detachAppActiveBridge();
   activeReader = reader;
-  appActiveBridge = visibility ?? null;
-  ensureAppActiveBridgeSubscription();
+  visibility.attach(bridge ?? null);
   notifyReaderListeners();
   return () => {
     if (activeReader === reader) {
       activeReader = null;
-      appActiveBridge = null;
+      visibility.attach(null);
       clearAgentCache();
       notifyReaderListeners();
     }
@@ -319,14 +275,16 @@ function getEntry(agentId: string): AgentTasksEntry {
     activeWatchers: 0,
     consecutiveErrors: 0,
     pollTimer: null,
+    unsubscribeVisibility: null,
   };
   agentCache.set(agentId, entry);
   if (agentCache.size > MAX_AGENT_ENTRIES) {
     for (const [candidateId, candidate] of agentCache) {
       if (agentCache.size <= MAX_AGENT_ENTRIES) break;
       if (candidateId === agentId) continue;
-      if (candidate.listeners.size > 0 || candidate.activeWatchers > 0) continue;
+      if (candidate.listeners.size > 0 || candidate.activeWatchers > 0 || candidate.pendingRefresh) continue;
       clearEntryTimer(candidate);
+      visibility.release(candidate);
       agentCache.delete(candidateId);
     }
   }
@@ -398,10 +356,10 @@ function fetchTasks(agentId: string, force = false): void {
   const reader = activeReader;
   if (!reader) return;
   const entry = getEntry(agentId);
-  if (!isTasksAppActive()) {
+  if (!visibility.isActive(agentId)) {
     entry.pendingRefresh = true;
     if (force) entry.pendingForce = true;
-    ensureAppActiveBridgeSubscription();
+    visibility.sync(agentId);
     return;
   }
   if (entry.inflight) {
@@ -449,8 +407,8 @@ function fetchTasks(agentId: string, force = false): void {
       }
       if (entry.activeWatchers > 0) {
         scheduleNextPoll(agentId, entry);
-      } else if (!hasAnyActiveWork()) {
-        detachAppActiveBridge();
+      } else {
+        visibility.sync(agentId);
       }
     });
 }
@@ -458,14 +416,14 @@ function fetchTasks(agentId: string, force = false): void {
 function retainActiveWatch(agentId: string): () => void {
   const entry = getEntry(agentId);
   entry.activeWatchers += 1;
-  ensureAppActiveBridgeSubscription();
+  visibility.sync(agentId);
   fetchTasks(agentId, false);
   return () => {
     entry.activeWatchers = Math.max(0, entry.activeWatchers - 1);
     if (entry.activeWatchers === 0) {
       clearEntryTimer(entry);
     }
-    if (!hasAnyActiveWork()) detachAppActiveBridge();
+    visibility.sync(agentId);
   };
 }
 

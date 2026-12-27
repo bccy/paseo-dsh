@@ -96,7 +96,17 @@ const ARC_STYLE = {
  *
  * Both paths stop on unmount.
  */
-function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STROKE }: { color: string; ring?: number; stroke?: number }) {
+function RotatingArc({
+  color,
+  ring = STATUS_RING_SIZE,
+  stroke = STATUS_RING_STROKE,
+  active = true,
+}: {
+  color: string;
+  ring?: number;
+  stroke?: number;
+  active?: boolean;
+}) {
   const webRef = useRef<unknown>(null);
   const isWeb = Platform?.OS === "web";
   const canNative =
@@ -104,17 +114,17 @@ function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STRO
     typeof Animated?.View !== "undefined" &&
     typeof Animated?.Value === "function" &&
     typeof Animated.Value.prototype?.setValue === "function";
-  const appActive = useAppActive(canNative);
+  const appActive = useAppActive(canNative && active);
   // Every visible ring turns on one shared native phase, so a whole list of
   // running marks runs one native loop instead of one per ring.
   const phase = useNativeClock(
-    canNative && appActive,
+    canNative && active && appActive,
     "status-ring",
     STATUS_RING_CLOCK_PROFILE,
   );
 
   useLayoutEffect(() => {
-    if (!isWeb) return;
+    if (!isWeb || !active) return;
     const element = webRef.current;
     if (!isWebAnimatedElement(element)) return;
     const animation = element.animate(WEB_KEYFRAMES, WEB_TIMING);
@@ -124,7 +134,7 @@ function RotatingArc({ color, ring = STATUS_RING_SIZE, stroke = STATUS_RING_STRO
     return () => {
       animation.cancel();
     };
-  }, [isWeb]);
+  }, [isWeb, active]);
 
   // Cache native interpolation + transform in a ref so streaming parent
   // re-renders reuse the same native AnimatedInterpolation node instead of
@@ -182,6 +192,7 @@ export function StatusRingMark({
   color,
   backdrop,
   ring = STATUS_RING_SIZE,
+  active = true,
 }: {
   size: number;
   color: string;
@@ -191,6 +202,8 @@ export function StatusRingMark({
    * (`./corner-ring`) draws a smaller one; stroke and centre dot scale with it.
    */
   ring?: number;
+  /** Pause rotation while hosted inside a hidden retained tab (default `true`). */
+  active?: boolean;
 }) {
   const box = Math.max(size, ring);
   const stroke = ring < STATUS_RING_SIZE ? 1 : STATUS_RING_STROKE;
@@ -216,7 +229,7 @@ export function StatusRingMark({
           opacity: STATUS_RING_TRACK_OPACITY,
         }}
       />
-      <RotatingArc color={color} ring={ring} stroke={stroke} />
+      <RotatingArc color={color} ring={ring} stroke={stroke} active={active} />
       {/*
         The solid centre, the host's third layer (`status-ring/frame.tsx`'s
         `centerDot`). Without it the mark reads as a hole punched in the pill rather

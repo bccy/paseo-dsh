@@ -22,6 +22,7 @@ import {
   type ViewStyle,
 } from "react-native";
 import { useAppActive } from "./app-active";
+import { useAgentTabVisible } from "./agent-visibility";
 import { notifyAntigravityReplyActivity } from "./antigravity/background-tasks";
 import { normalizeRowTimestamp, yieldRowPulse } from "./newest";
 import { claimCascadeDelay } from "./row-cascade";
@@ -1535,7 +1536,9 @@ function useStreamingProseElement({
     s.heightSettledAfterComplete = true;
   }
   const needsLoop = !reducedMotion && hasRaf && (textNeedsLoop || heightNeedsLoop);
-  const appActive = useAppActive(needsLoop);
+  const fgActive = useAppActive(needsLoop);
+  const tabVisible = useAgentTabVisible(agentId, needsLoop && fgActive);
+  const appActive = fgActive && tabVisible;
   s.loopActive = needsLoop && appActive;
 
   const handleInnerLayout = useCallback(

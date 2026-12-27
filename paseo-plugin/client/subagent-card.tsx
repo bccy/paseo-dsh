@@ -43,6 +43,7 @@ import { errorHeadline as errorHeadlineText, useErrorTranslation } from "./error
 import type { Locale } from "./locale";
 import { AnimatedBodyParagraph, SCROLL_BOX_TEST_ID } from "./row-entrance";
 import { StatusRingMark } from "./status-ring";
+import { useAgentTabVisible } from "./agent-visibility";
 import { useLiveSubagentCard } from "./subagent-live";
 import { resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "./timeline-style-store";
 import {
@@ -630,6 +631,7 @@ function SubagentCard({
   const spacing = resolveTimelineRowSpacing(timelineStyle);
   const expandedMaxHeight = expandedMaxHeightProp ?? spacing.expandedMaxHeight;
   const liveSubagent = useLiveSubagentCard(enableLive ? agentId : "", callId, subagent);
+  const ringActive = useAgentTabVisible(agentId, liveSubagent.status === "running");
   const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
   const expanded = controlledExpanded ?? uncontrolledExpanded;
 
@@ -647,7 +649,7 @@ function SubagentCard({
   const statusLabel = liveSubagent.liveUnavailable ? copy.liveUnavailable : copy.statuses[liveSubagent.status];
   const statusIcon: string | ReactNode = liveSubagent.liveUnavailable ? "CircleAlert" :
     liveSubagent.status === "running"
-      ? <StatusRingMark size={12} ring={10} color={statusColor} />
+      ? <StatusRingMark size={12} ring={10} color={statusColor} active={ringActive} />
       : SETTLED_STATUS_ICON[liveSubagent.status];
 
   const { primaryTitle, secondaryLabel } = useMemo(

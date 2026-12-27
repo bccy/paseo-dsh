@@ -76,6 +76,7 @@ import { TeamBlockView } from "./team-card";
 import { TextShimmer } from "./text-shimmer";
 import { memoHostComponent, useTimelineStyleAndWindow } from "./timeline-style-store";
 import { useAppActive } from "./app-active";
+import { useAgentTabVisible } from "./agent-visibility";
 import { getCachedMcpToolLabel, useMcpToolLabelTranslation } from "./mcp-label-translate";
 import {
   blockCopy,
@@ -1869,7 +1870,10 @@ function InlineToolCall({
     mcpTranslationTarget !== undefined && getCachedMcpToolLabel(mcpTranslationTarget.cacheKey) === undefined;
   const needsCmdSummaryAppActive =
     commandSummaryTarget !== undefined && getCachedCommandSummary(commandSummaryTarget.cacheKey) === undefined;
-  const appActive = useAppActive(needsMcpAppActive || needsCmdSummaryAppActive);
+  const needsTranslateActive = needsMcpAppActive || needsCmdSummaryAppActive;
+  const fgActive = useAppActive(needsTranslateActive);
+  const tabVisible = useAgentTabVisible(agentId, needsTranslateActive && fgActive);
+  const appActive = fgActive && tabVisible;
   const translatedMcpLabel = useMcpToolLabelTranslation(mcpTranslationTarget, appActive);
   const commandSummaryState = useCommandSummaryTranslationState(
     commandSummaryTarget,
@@ -1963,6 +1967,7 @@ function InlineToolCall({
   const liveArrivalHint = isRunning || (agentId !== "" && hasRecentLiveActivity(agentId));
   const running = shouldPulse(data.status, useRowPulse(agentId, timestamp, rowKey, isRunning));
   const iconStatus = resolveRowIconStatus(data.status, running || agBgTask !== null);
+  const rowAnimActive = useAgentTabVisible(agentId, running || iconStatus === "running");
   const stat = useMemo(() => {
     if (data.diffBlock === null && data.diff && isWriteToolName(data.name)) {
       if (data.status === "failed" || data.status === "canceled") return null;
@@ -2116,6 +2121,7 @@ function InlineToolCall({
               status={iconStatus}
               size={iconSize}
               colors={colors}
+              active={rowAnimActive}
               accessibilityLabel={statusLabel || undefined}
             >
               {data.paseoMark ? (
@@ -2129,7 +2135,7 @@ function InlineToolCall({
               )}
             </RowStatusIcon>
             <TextShimmer
-              active={running}
+              active={running && rowAnimActive}
               contentStyle={styles.text}
               highlightColor={colors.foreground}
               surfaceColor={colors.surface0}

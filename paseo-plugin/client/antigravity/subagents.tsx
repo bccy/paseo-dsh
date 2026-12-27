@@ -47,6 +47,7 @@ import {
   type PricingState,
 } from "../../shared/pricing";
 import { useAppActive } from "../app-active";
+import { useAgentTabVisible } from "../agent-visibility";
 import { Badge } from "../console-ui";
 import { AnimatedBodyParagraph } from "../row-entrance";
 import { memoHostComponent, resolveTimelineRowSpacing, safeMemo, useTimelineStyle } from "../timeline-style-store";
@@ -178,9 +179,12 @@ export function useSubagents(
   agentId: string,
   enabled = true,
   origin: "swarm" | "all" = "swarm",
+  respectTabVisibility = true,
 ) {
   const list = useRpc(listSubagentsRpc);
-  const appActive = useAppActive(enabled);
+  const fgActive = useAppActive(enabled);
+  const tabVisible = useAgentTabVisible(agentId, respectTabVisibility && enabled && fgActive);
+  const appActive = fgActive && (!respectTabVisibility || tabVisible);
   return useQuery({
     queryKey: ["antigravity-accounts", "subagents", agentId, origin],
     queryFn: () => list(origin === "all" ? { agentId, origin } : { agentId }),
@@ -236,9 +240,9 @@ function shownState(summary: SubagentSummary | undefined, status: SubagentCard["
   return "starting";
 }
 
-function statusBadgeIcon(state: ShownState, color: string): string | ReactNode {
+function statusBadgeIcon(state: ShownState, color: string, active = true): string | ReactNode {
   if (state === "running" || state === "starting") {
-    return <StatusRingMark size={12} ring={10} color={color} />;
+    return <StatusRingMark size={12} ring={10} color={color} active={active} />;
   }
   return STATE_ICON[state];
 }
@@ -537,7 +541,12 @@ export function createSubagentViews(
         typeLabel ??
         (isNativeSubagent ? t("subagents.subagentFallback") : t("subagents.title"));
     const targetId = summary?.id || card.id || undefined;
-    const detailPollActive = useAppActive(expanded && Boolean(targetId) && state === "running");
+    const cardRingRunning = state === "running" || state === "starting";
+    const cardRingActive = useAgentTabVisible(agentId, cardRingRunning);
+    const detailPollNeeded = expanded && Boolean(targetId) && state === "running";
+    const detailFgActive = useAppActive(detailPollNeeded);
+    const detailTabVisible = useAgentTabVisible(agentId, detailPollNeeded && detailFgActive);
+    const detailPollActive = detailFgActive && detailTabVisible;
 
     const detailQuery = useQuery({
       queryKey: ["antigravity-accounts", "subagent", agentId, targetId, listOrigin],
@@ -698,7 +707,7 @@ export function createSubagentViews(
               <Badge
                 colors={colors}
                 tone={statusTone}
-                icon={statusBadgeIcon(state, statusColor)}
+                icon={statusBadgeIcon(state, statusColor, cardRingActive)}
                 label={t(`subagents.state.${state}`)}
                 style={{ height: 18, paddingHorizontal: 6, gap: 4, flexShrink: 0 }}
               />
@@ -1040,6 +1049,7 @@ export function createSubagentViews(
         () => partitionSubagents(subagents, archived),
         [subagents, archived],
       );
+      const popoverRingActive = useAgentTabVisible(agentId, live.length > 0);
       const orderedActive = useMemo(() => sortSubagentsForDisplay(active), [active]);
       const { duplicateNames, duplicateRoles } = useMemo(() => {
         const names = orderedActive.map((subagent) => displaySubagentName(subagent, t, locale));
@@ -1109,6 +1119,7 @@ export function createSubagentViews(
             disambiguator={disambiguator}
             theme={theme}
             compact={compact}
+            ringActive={popoverRingActive}
             t={t}
             locale={locale}
             pricing={pricing.data}
@@ -1159,7 +1170,11 @@ export function createSubagentViews(
                       compact
                       leading={
                         <View style={{ width: 11, height: 11, alignItems: "center", justifyContent: "center" }}>
-                          <StatusRingMark size={11} color={ringColorFor(theme.colors.surface0)} />
+                          <StatusRingMark
+                            size={11}
+                            color={ringColorFor(theme.colors.surface0)}
+                            active={popoverRingActive}
+                          />
                         </View>
                       }
                     />
@@ -1371,7 +1386,7 @@ export function createSubagentViews(
     const paramSubagentId = typeof params.subagentId === "string" && params.subagentId ? params.subagentId : null;
     const agent = useAgent(agentId, (snapshot) => ({ provider: snapshot.provider, title: snapshot.title }));
     const antigravity = Boolean(agentId) && isAntigravityProvider(agent?.provider);
-    const query = useSubagents(agentId, antigravity);
+    const query = useSubagents(agentId, antigravity, "swarm", false);
     const archived = useArchivedSubagents(agentId);
     const list = query.data?.subagents ?? [];
     const { active, archivedList, live, idle, settled } = useMemo(
@@ -1757,12 +1772,20 @@ export function createSubagentViews(
   };
 }
 
-function PopoverSubagentMark({ state, theme }: { state: SubagentState; theme: PopoverTheme }) {
+function PopoverSubagentMark({
+  state,
+  theme,
+  active = true,
+}: {
+  state: SubagentState;
+  theme: PopoverTheme;
+  active?: boolean;
+}) {
   const box = { width: MARK_BOX, height: MARK_BOX, alignItems: "center", justifyContent: "center" } as const;
   if (state === "running") {
     return (
       <View style={box}>
-        <StatusRingMark size={MARK_BOX} color={ringColorFor(theme.colors.surface0)} />
+        <StatusRingMark size={MARK_BOX} color={ringColorFor(theme.colors.surface0)} active={active} />
       </View>
     );
   }
@@ -1800,6 +1823,7 @@ function PopoverSubagentRow({
   disambiguator,
   theme,
   compact,
+  ringActive = true,
   t,
   locale,
   pricing,
@@ -1809,6 +1833,7 @@ function PopoverSubagentRow({
   disambiguator?: string | null;
   theme: PopoverTheme;
   compact: boolean;
+  ringActive?: boolean;
   t: Translate;
   locale: string;
   pricing: PricingState | undefined;
@@ -1843,7 +1868,7 @@ function PopoverSubagentRow({
     >
       {({ hovered = false, pressed }: HoverState) => (
         <>
-          <PopoverSubagentMark state={subagent.state} theme={theme} />
+          <PopoverSubagentMark state={subagent.state} theme={theme} active={ringActive} />
           <View style={rowTextColumn()}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
               <Text
@@ -2787,13 +2812,16 @@ function PopoverSubagentDetail({
   const read = useRpc(subagentDetailRpc);
   const [openArtifact, setOpenArtifact] = useState<string | null>(null);
 
-  const detailPollActive = useAppActive(summary.state === "running");
+  const detailPollNeeded = summary.state === "running";
+  const detailFgActive = useAppActive(detailPollNeeded);
+  const detailTabVisible = useAgentTabVisible(agentId, detailPollNeeded && detailFgActive);
+  const detailPollActive = detailFgActive && detailTabVisible;
 
   const query = useQuery({
     queryKey: ["antigravity-accounts", "subagent", agentId, summary.id],
     queryFn: () => read({ agentId, subagentId: summary.id }),
     staleTime: 1000,
-    refetchInterval: summary.state === "running" && detailPollActive ? 3000 : false,
+    refetchInterval: detailPollNeeded && detailPollActive ? 3000 : false,
   });
   const detail = query.data;
   const entries = detail?.entries ?? [];
@@ -2826,7 +2854,12 @@ function PopoverSubagentDetail({
   const pillLeading =
     summary.state === "running" ? (
       <View style={{ width: 12, height: 12, alignItems: "center", justifyContent: "center" }}>
-        <StatusRingMark size={12} ring={10} color={ringColorFor(theme.colors.surface0)} />
+        <StatusRingMark
+          size={12}
+          ring={10}
+          color={ringColorFor(theme.colors.surface0)}
+          active={detailTabVisible}
+        />
       </View>
     ) : (
       <View style={{ width: 12, height: 12, alignItems: "center", justifyContent: "center" }}>

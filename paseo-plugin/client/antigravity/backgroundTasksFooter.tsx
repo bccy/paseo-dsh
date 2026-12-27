@@ -13,6 +13,7 @@ import {
 } from "react-native";
 import { isAntigravityProvider } from "../../shared/antigravity/contracts";
 import { useAppActive } from "../app-active";
+import { useAgentTabVisible } from "../agent-visibility";
 import { ringColorFor } from "../jobs-popover-layout";
 import {
   AnimatedBodyParagraph,
@@ -108,8 +109,8 @@ function BottomProgressHairline({
   );
 
   useEffect(() => {
-    if (isWeb && isRunning) ensureHairlineStyles();
-  }, [isWeb, isRunning]);
+    if (isWeb && isRunning && appActive) ensureHairlineStyles();
+  }, [isWeb, isRunning, appActive]);
 
   const animCacheRef = useRef<{
     phase: typeof phase;
@@ -173,10 +174,12 @@ function BottomProgressHairline({
         }}
       >
         {isWeb ? (
-          <View
-            testID={HAIRLINE_TEST_ID}
-            style={{ height: 2, width: "34%", borderRadius: 1, backgroundColor: glintColor }}
-          />
+          appActive ? (
+            <View
+              testID={HAIRLINE_TEST_ID}
+              style={{ height: 2, width: "34%", borderRadius: 1, backgroundColor: glintColor }}
+            />
+          ) : null
         ) : animatedStyle !== null ? (
           <Animated.View
             style={[
@@ -312,7 +315,12 @@ function TaskProgressRow({
             ) : settledOutcome === "completed" ? (
               <Icon name="CircleCheck" size={14} color={tint(colors.statusSuccess, 0.78)} />
             ) : (
-              <StatusRingMark size={14} ring={11} color={tint(ringColorFor(colors.surface0), 0.72)} />
+              <StatusRingMark
+                size={14}
+                ring={11}
+                color={tint(ringColorFor(colors.surface0), 0.72)}
+                active={appActive}
+              />
             )}
             <Text
               numberOfLines={1}
@@ -549,7 +557,9 @@ export function BackgroundTasksFooter({ agentId, theme }: PluginChatFooterItemPr
     settledHold !== null &&
     replySeq <= settledHold.replySeqAtSettle;
   const hasVisibleTasks = showingLive || showingSettled;
-  const appActive = useAppActive(showingLive);
+  const fgActive = useAppActive(showingLive);
+  const tabVisible = useAgentTabVisible(agentId, showingLive && fgActive);
+  const appActive = fgActive && tabVisible;
   const [nowMs, setNowMs] = useState(() => Date.now());
   const { t } = useAntigravityTranslation();
 

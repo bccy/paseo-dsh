@@ -41,6 +41,10 @@ import { DEEPSEEK_MARK_SVG } from "./client/deepseek-mark-svg";
 import { guardCleanup, installFatalGuard, report } from "./client/dsh-plugins-guard";
 import { startAgentActivityMonitor } from "./client/agent-activity-monitor";
 import { isAppActiveNow, subscribeAppActive } from "./client/app-active";
+import {
+  createCombinedAgentVisibilityBridge,
+  registerAgentVisibilityHost,
+} from "./client/agent-visibility";
 import { StreamingAssistantMessage } from "./client/assistant-stream";
 import {
   createLiveStreamTracker,
@@ -224,18 +228,28 @@ function buildContributions(client: PluginClientContext): () => void {
   const notifyCapabilities = () => {
     for (const listener of Array.from(capabilitiesListeners)) listener();
   };
+  const unregisterAgentVisibilityHost =
+    typeof client.workspaceLayout === "function"
+      ? registerAgentVisibilityHost({
+          getWorkspaceLayout: (workspaceId) => client.workspaceLayout(workspaceId),
+        })
+      : () => {};
+  const agentVisibilityBridge = createCombinedAgentVisibilityBridge({
+    isAppActiveNow,
+    subscribeAppActive,
+  });
   const syncAgToolSummariesReader = (visible: boolean) => {
     if (visible && !disposed) {
       if (unregisterAgToolSummaries === null) {
         unregisterAgToolSummaries = registerAntigravityToolSummariesReader(
           (agentId) => client.rpc(toolSummariesRpc, { agentId }),
-          { isAppActiveNow, subscribeAppActive },
+          agentVisibilityBridge,
         );
       }
       if (unregisterAgBackgroundTasks === null) {
         unregisterAgBackgroundTasks = registerAntigravityBackgroundTasksReader(
           (agentId) => client.rpc(backgroundTasksRpc, { agentId }),
-          { isAppActiveNow, subscribeAppActive },
+          agentVisibilityBridge,
         );
       }
       return;
@@ -994,7 +1008,7 @@ function buildContributions(client: PluginClientContext): () => void {
   });
   const unregisterClaudeToolSummaries = registerClaudeToolSummariesReader(
     (agentId) => client.rpc(claudeToolSummariesRpc, { agentId }),
-    { isAppActiveNow, subscribeAppActive },
+    agentVisibilityBridge,
   );
 
   const cleanups = [
@@ -1019,6 +1033,7 @@ function buildContributions(client: PluginClientContext): () => void {
       syncAgToolSummariesReader(false);
       capabilitiesListeners.clear();
     },
+    unregisterAgentVisibilityHost,
     () => antigravity.dispose(),
     contributeStreamStats(client),
     contributeJobsPill(client, workspaceStatus.observer("jobs")),

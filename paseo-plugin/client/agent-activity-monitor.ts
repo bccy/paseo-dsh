@@ -38,6 +38,7 @@ import {
   notifyAntigravityToolActivity,
 } from "./antigravity/background-tasks";
 import { observeAgentDirectory } from "./agent-directory";
+import { recordAgentWorkspace, removeAgentWorkspace } from "./agent-visibility";
 
 /** Cap on concurrent live timeline watches for visible running agents. */
 const MAX_WATCHED_RUNNING_AGENTS = 24;
@@ -54,6 +55,7 @@ const DEFAULT_UNWATCH_GRACE_MS = 100;
 interface MonitorEntry {
   id: string;
   status?: string;
+  workspaceId?: string | null;
 }
 
 export interface AgentActivityMonitorOptions {
@@ -235,7 +237,19 @@ export function startAgentActivityMonitor(
     scheduleUnwatch(agentId);
   });
 
+  const recordedWorkspaces = new Set<string>();
+  const syncWorkspace = (agent: MonitorEntry): void => {
+    if (agent.workspaceId === undefined) return;
+    if (typeof agent.workspaceId === "string" && agent.workspaceId.trim() !== "") {
+      recordedWorkspaces.add(agent.id);
+    } else {
+      recordedWorkspaces.delete(agent.id);
+    }
+    recordAgentWorkspace(agent.id, agent.workspaceId);
+  };
+
   const syncAgent = (agent: MonitorEntry): void => {
+    syncWorkspace(agent);
     const active = isAgentLifecycleRunning(agent.status);
     activity.set(agent.id, active);
     setAgentRunningState(agent.id, active);
@@ -247,6 +261,10 @@ export function startAgentActivityMonitor(
   };
 
   const reset = () => {
+    for (const agentId of Array.from(recordedWorkspaces)) {
+      removeAgentWorkspace(agentId);
+    }
+    recordedWorkspaces.clear();
     activity.clear();
     observedTurns.clear();
     unwatchAll();
@@ -261,10 +279,15 @@ export function startAgentActivityMonitor(
       }
     },
     snapshotAgent(agent, changed) {
-      if (!changed && !observedTurns.has(agent.id)) syncAgent(agent);
+      if (!changed) {
+        syncWorkspace(agent);
+        if (!observedTurns.has(agent.id)) syncAgent(agent);
+      }
     },
     upsert: syncAgent,
     drop(agentId) {
+      recordedWorkspaces.delete(agentId);
+      removeAgentWorkspace(agentId);
       activity.delete(agentId);
       observedTurns.delete(agentId);
       clearAgentRunningState(agentId);

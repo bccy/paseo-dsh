@@ -38,6 +38,7 @@ import {
 import { EXPANDED_MAX_HEIGHT_DEFAULT } from "../shared/settings";
 import { notifyAntigravityReplyActivity } from "./antigravity/background-tasks";
 import { isAppActiveNow, useAppActive } from "./app-active";
+import { isAgentTabVisibleNow, useAgentTabVisible } from "./agent-visibility";
 import { animateNativeValue, nativeFrameTime as nowMonotonicMs } from "./native-frames";
 import { subscribeDurationTick } from "./shared-duration-ticker";
 import {
@@ -424,6 +425,7 @@ function useSmoothWebMarquee(
   resetKey: string | number,
   draining = false,
   onDrainComplete?: () => void,
+  agentId?: string,
 ): SmoothMarqueeController {
   const isWeb =
     Platform?.OS === "web" &&
@@ -448,7 +450,9 @@ function useSmoothWebMarquee(
   const onDrainCompleteRef = useRef<(() => void) | undefined>(onDrainComplete);
   onDrainCompleteRef.current = onDrainComplete;
   const effectiveActive = isWeb && active && text !== "";
-  const appActive = useAppActive(effectiveActive);
+  const fgActive = useAppActive(effectiveActive);
+  const tabVisible = useAgentTabVisible(agentId, effectiveActive && fgActive);
+  const appActive = fgActive && tabVisible;
   const activeRef = useRef<boolean>(effectiveActive && appActive);
   const prevResetKeyRef = useRef<string | number>(resetKey);
   const prevKeepAliveRef = useRef<boolean>(keepAlive);
@@ -810,6 +814,7 @@ function useNativeSmoothMarquee(
   resetKey: string | number,
   draining = false,
   onDrainComplete?: () => void,
+  agentId?: string,
 ): NativeMarqueeController {
   const canUseNative =
     typeof Platform?.OS === "string" &&
@@ -835,7 +840,9 @@ function useNativeSmoothMarquee(
     return chunks;
   }, [normalized]);
   const effectiveActive = canUseNative && active && lineWidth > 0 && allChunks.length > 0;
-  const appActive = useAppActive(effectiveActive);
+  const fgActive = useAppActive(effectiveActive);
+  const tabVisible = useAgentTabVisible(agentId, effectiveActive && fgActive);
+  const appActive = fgActive && tabVisible;
 
   const cancelMotion = useRef<(() => void) | null>(null);
 
@@ -1625,6 +1632,7 @@ function useLeftScrollText(
   active: boolean,
   keepAlive: boolean,
   resetKey: string | number,
+  agentId?: string,
 ): { text: string; active: boolean } {
   const hasRaf =
     typeof globalThis.requestAnimationFrame === "function" &&
@@ -1632,7 +1640,9 @@ function useLeftScrollText(
   const chars = useMemo(() => (normalized ? Array.from(normalized) : []), [normalized]);
   const targetLen = chars.length;
 
-  const appActive = useAppActive(active);
+  const fgActive = useAppActive(active);
+  const tabVisible = useAgentTabVisible(agentId, active && fgActive);
+  const appActive = fgActive && tabVisible;
   const effectiveActive = active && appActive;
   const cursorRef = useRef<number>(0);
   const targetRef = useRef<number>(targetLen);
@@ -1823,6 +1833,7 @@ function useExpandedBodyInkReveal(
   resetKey: string | number,
   contentKind: ExpandedBodyContentKind = isPlaceholder ? "placeholder" : "raw",
   jitterBuffered = false,
+  agentId?: string,
 ): ExpandedBodyInkState {
   const hasRaf =
     typeof globalThis.requestAnimationFrame === "function" &&
@@ -2044,7 +2055,9 @@ function useExpandedBodyInkReveal(
     };
   }
 
-  const appActive = useAppActive(needsAnim);
+  const fgActive = useAppActive(needsAnim);
+  const tabVisible = useAgentTabVisible(agentId, needsAnim && fgActive);
+  const appActive = fgActive && tabVisible;
   const needsAnimRef = useRef<boolean>(needsAnim && appActive);
   needsAnimRef.current = needsAnim && appActive;
   const jitterBufferedRef = useRef<boolean>(jitterBuffered);
@@ -2206,6 +2219,7 @@ function roundExpandedPhysicalPx(height: number): number {
 }
 
 function ExpandedThinkingBody({
+  agentId,
   text,
   growing,
   isPlaceholder,
@@ -2216,6 +2230,7 @@ function ExpandedThinkingBody({
   resetKey,
   style,
 }: {
+  agentId?: string;
   text: string;
   growing: boolean;
   isPlaceholder: boolean;
@@ -2229,7 +2244,15 @@ function ExpandedThinkingBody({
   const hasRaf =
     typeof globalThis.requestAnimationFrame === "function" &&
     typeof globalThis.cancelAnimationFrame === "function";
-  const ink = useExpandedBodyInkReveal(text, growing, isPlaceholder, resetKey, contentKind, jitterBuffered);
+  const ink = useExpandedBodyInkReveal(
+    text,
+    growing,
+    isPlaceholder,
+    resetKey,
+    contentKind,
+    jitterBuffered,
+    agentId,
+  );
   const chars = useMemo(() => Array.from(ink.activeText), [ink.activeText]);
   const frozen = useMemo(
     () => ink.frozenText !== "" ? (
@@ -2302,7 +2325,9 @@ function ExpandedThinkingBody({
     heightTarget > 0 &&
     hs.displayHeight > 0 &&
     hs.displayHeight < heightTarget - 0.35;
-  const heightAppActive = useAppActive(heightNeedsAnim);
+  const heightFgActive = useAppActive(heightNeedsAnim);
+  const heightTabVisible = useAgentTabVisible(agentId, heightNeedsAnim && heightFgActive);
+  const heightAppActive = heightFgActive && heightTabVisible;
   const heightActiveRef = useRef<boolean>(heightNeedsAnim && heightAppActive);
   heightActiveRef.current = heightNeedsAnim && heightAppActive;
   const maxHeightRef = useRef<number>(maxHeight);
@@ -2674,6 +2699,7 @@ function useThinkingDuration(
   text: string,
   lastActivityAt: number,
   continuedKeyShift: boolean,
+  agentId?: string,
 ): number {
   const cached = cacheKey === undefined ? undefined : durationRecords.get(cacheKey);
   const prevKeyRef = useRef<string | undefined>(cacheKey);
@@ -2690,7 +2716,10 @@ function useThinkingDuration(
     key: cacheKey,
     elapsedMs: cached?.elapsedMs ?? 0,
   }));
-  const appActive = useAppActive(growing && phase === "streaming");
+  const durationActive = growing && phase === "streaming";
+  const fgActive = useAppActive(durationActive);
+  const tabVisible = useAgentTabVisible(agentId, durationActive && fgActive);
+  const appActive = fgActive && tabVisible;
   const appActiveRef = useRef<boolean>(appActive);
   appActiveRef.current = appActive;
   const growingRef = useRef<boolean>(growing);
@@ -3070,7 +3099,7 @@ export function InlineThinking({
         stopScrollGlide(tracker);
         return;
       }
-      if (!isAppActiveNow()) {
+      if (!isAppActiveNow() || !isAgentTabVisibleNow(agentId)) {
         const finalY = roundExpandedPhysicalPx(tracker.glideTargetY);
         stopScrollGlide(tracker);
         tracker.lastProgrammaticY = finalY;
@@ -3153,7 +3182,9 @@ export function InlineThinking({
       typeof node.scrollTo === "function" &&
       effectiveViewportH > 0 &&
       tracker.contentHeight > effectiveViewportH &&
-      everStreamedWhileOpenRef.current;
+      everStreamedWhileOpenRef.current &&
+      isAppActiveNow() &&
+      isAgentTabVisibleNow(agentId);
 
     if (canSmooth) {
       const nextTargetY = Math.max(0, tracker.contentHeight - effectiveViewportH);
@@ -3456,9 +3487,14 @@ export function InlineThinking({
     }
   }, [isStreamingThinking, agentId, rowKey]);
   const isZhLocale = currentLocale() === "zh-CN";
-  const translationAppActive = useAppActive(
-    isZhLocale && (phase === "streaming" || growing || !isAppActiveNow()),
+  const translationWatchEnabled =
+    isZhLocale && (phase === "streaming" || growing || !isAppActiveNow() || !isAgentTabVisibleNow(agentId));
+  const translationFgActive = useAppActive(translationWatchEnabled);
+  const translationTabVisible = useAgentTabVisible(
+    agentId,
+    translationWatchEnabled && translationFgActive,
   );
+  const translationAppActive = translationFgActive && translationTabVisible;
   const settledPreview = useMemo(() => reasoningPreview(text, false), [text]);
   const isSingleLineThought = text.trim() === settledPreview.trim();
   const effectivePhase: "streaming" | "complete" = growing ? "streaming" : phase;
@@ -3786,6 +3822,7 @@ export function InlineThinking({
     retainedKey,
     marqueeDraining,
     completeMarqueeDrain,
+    agentId,
   );
   const nativeMarquee = useNativeSmoothMarquee(
     isNativeSmoothMarquee ? normalized : "",
@@ -3796,6 +3833,7 @@ export function InlineThinking({
     retainedKey,
     marqueeDraining,
     completeMarqueeDrain,
+    agentId,
   );
   const pacedStream = useLeftScrollText(
     scrollSource,
@@ -3803,6 +3841,7 @@ export function InlineThinking({
     useFallbackLeftScroll && isLiveCollapsedStream && scrollSource !== "",
     useFallbackLeftScroll && marqueeKeepAlive,
     retainedKey,
+    agentId,
   );
   const showMarquee = webMarquee.active || nativeMarquee.active;
   const rawLine = useMemo(
@@ -3971,9 +4010,13 @@ export function InlineThinking({
 
   // Mount shimmer sweep overlay only while collapsed, owning the live pulse,
   // and foreground-visible (zero highlight slice allocation while backgrounded,
-  // expanded, or settled).
-  const shimmerAppActive = useAppActive(!open && thinkingPulseOwner);
-  const shimmerActive = !open && thinkingPulseOwner && shimmerAppActive;
+  // hidden in a retained tab, expanded, or settled).
+  const shimmerWatch = !open && thinkingPulseOwner;
+  const shimmerFgActive = useAppActive(shimmerWatch);
+  const shimmerTabVisible = useAgentTabVisible(agentId, shimmerWatch && shimmerFgActive);
+  const shimmerAppActive = shimmerFgActive && shimmerTabVisible;
+  const shimmerActive = shimmerWatch && shimmerAppActive;
+  const iconAnimActive = useAgentTabVisible(agentId, thinkingIconStatus === "running");
 
   const marqueeHighlightLineStyle = useMemo(
     () => [styles.line, { color: theme.colors.foreground }],
@@ -4088,6 +4131,7 @@ export function InlineThinking({
             size={THINK_ICON_SIZE}
             colors={theme.colors}
             spinBase
+            active={iconAnimActive}
             accessibilityLabel={thinkingStatusLabel || undefined}
           >
             <Image
@@ -4136,6 +4180,7 @@ export function InlineThinking({
             </View>
           ) : null}
           <ThinkingDuration
+            agentId={agentId}
             growing={growing}
             phase={phase}
             cacheKey={durationKey}
@@ -4176,6 +4221,7 @@ export function InlineThinking({
             >
               <AnimatedBodyParagraph animate durationMs={260}>
                 <ExpandedThinkingBody
+                  agentId={agentId}
                   text={displayText}
                   growing={growing || translationActive}
                   isPlaceholder={isBodyPlaceholder}
@@ -4204,6 +4250,7 @@ export function InlineThinking({
  * pause in background) stays in `useThinkingDuration`; this is its render face.
  */
 function ThinkingDuration({
+  agentId,
   growing,
   phase,
   cacheKey,
@@ -4216,6 +4263,7 @@ function ThinkingDuration({
   boxStyle,
   textStyle,
 }: {
+  agentId?: string;
   growing: boolean;
   phase: "streaming" | "complete";
   cacheKey: string | undefined;
@@ -4236,6 +4284,7 @@ function ThinkingDuration({
     text,
     lastActivityAt,
     continuedKeyShift,
+    agentId,
   );
   const durationText = formatThinkingDuration(elapsedMs);
   const present = durationText !== "";

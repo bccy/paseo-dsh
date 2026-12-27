@@ -436,7 +436,8 @@ function createNativeThinkingHarness(translation, options = {}) {
   }
 
   const originalLoad = Module._load;
-  for (const p of [inlineThinkingPath, sweepNativePath, textShimmerPath, translatePath, ...(options.realRowEntrance ? [rowEntrancePath] : [])]) {
+  const agentVisibilityPath = require.resolve("../client/agent-visibility.ts");
+  for (const p of [inlineThinkingPath, agentVisibilityPath, sweepNativePath, textShimmerPath, translatePath, ...(options.realRowEntrance ? [rowEntrancePath] : [])]) {
     delete require.cache[p];
   }
   Module._load = function load(req, parent, isMain) {

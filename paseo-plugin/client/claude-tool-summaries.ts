@@ -8,6 +8,7 @@
  *
  * @module dsh-paseo/client/claude-tool-summaries
  */
+import { createVisibilityGate, type AgentVisibilityBridge } from "./visibility-gate";
 import { useEffect, useRef, useState } from "react";
 
 export interface ClaudeToolSummariesClientData {
@@ -18,10 +19,7 @@ export type ClaudeToolSummariesClientReader = (
   agentId: string,
 ) => Promise<ClaudeToolSummariesClientData>;
 
-export interface ClaudeSummariesAppActiveBridge {
-  isAppActiveNow: () => boolean;
-  subscribeAppActive: (listener: (active: boolean) => void) => () => void;
-}
+export type ClaudeSummariesAppActiveBridge = AgentVisibilityBridge;
 
 interface AgentCacheEntry {
   data: ClaudeToolSummariesClientData | null;
@@ -34,6 +32,7 @@ interface AgentCacheEntry {
   settleListeners: Set<() => void>;
   runningWatchers: number;
   pollTimer: ReturnType<typeof setInterval> | null;
+  unsubscribeVisibility: (() => void) | null;
 }
 
 const STALE_MS = 1_500;
@@ -46,8 +45,6 @@ const MAX_PERSISTED_DESC_CHARS = 160;
 
 let activeReader: ClaudeToolSummariesClientReader | null = null;
 let readerGeneration = 0;
-let appActiveBridge: ClaudeSummariesAppActiveBridge | null = null;
-let unsubscribeAppActiveBridge: (() => void) | null = null;
 const readerListeners = new Set<() => void>();
 const agentCache = new Map<string, AgentCacheEntry>();
 const persistedCallSummaries = new Map<string, string>();
@@ -136,68 +133,31 @@ function rememberPersistedSummaries(byCallId: Record<string, string>): void {
   scheduleStoragePersist();
 }
 
-function isSummariesAppActive(): boolean {
-  return appActiveBridge ? appActiveBridge.isAppActiveNow() : true;
-}
-
-function detachAppActiveBridge(): void {
-  if (unsubscribeAppActiveBridge !== null) {
-    const detach = unsubscribeAppActiveBridge;
-    unsubscribeAppActiveBridge = null;
-    detach();
-  }
-}
-
-function hasAnyActiveWork(): boolean {
-  for (const entry of agentCache.values()) {
-    if (entry.runningWatchers > 0 || entry.pendingRefresh) return true;
-  }
-  return false;
-}
-
-function ensureAppActiveBridgeSubscription(): void {
-  if (
-    unsubscribeAppActiveBridge !== null ||
-    appActiveBridge === null ||
-    activeReader === null ||
-    !hasAnyActiveWork()
-  ) {
-    return;
-  }
-  unsubscribeAppActiveBridge = appActiveBridge.subscribeAppActive((active) => {
-    if (!active) {
-      for (const entry of agentCache.values()) {
-        if (entry.pollTimer !== null) {
-          clearInterval(entry.pollTimer);
-          entry.pollTimer = null;
-        }
-      }
-      return;
+const visibility = createVisibilityGate<AgentCacheEntry>({
+  entries: agentCache,
+  isWatched: (entry) => entry.runningWatchers > 0,
+  pause: (entry) => {
+    if (entry.pollTimer !== null) {
+      clearInterval(entry.pollTimer);
+      entry.pollTimer = null;
     }
-    for (const [agentId, entry] of Array.from(agentCache.entries())) {
-      const pendingRefresh = entry.pendingRefresh;
-      const force = entry.pendingForce;
-      entry.pendingRefresh = false;
-      entry.pendingForce = false;
-      if (entry.runningWatchers > 0 && activeReader !== null) {
-        if (entry.pollTimer === null) {
-          entry.pollTimer = setInterval(() => fetchSummaries(agentId, false), RUNNING_POLL_MS);
-        }
-        fetchSummaries(agentId, force);
-        continue;
-      }
-      if (pendingRefresh && activeReader !== null) fetchSummaries(agentId, force);
+  },
+  resume: (agentId, entry, refresh) => {
+    if (activeReader === null) return;
+    // A finished tool still gets its deferred fetch, but never a new timer.
+    if (entry.runningWatchers > 0 && entry.pollTimer === null) {
+      entry.pollTimer = setInterval(() => fetchSummaries(agentId, false), RUNNING_POLL_MS);
     }
-    if (!hasAnyActiveWork()) detachAppActiveBridge();
-  });
-}
+    if (refresh) fetchSummaries(agentId, true);
+  },
+});
 
 function notifyReaderListeners(): void {
   for (const listener of Array.from(readerListeners)) listener();
 }
 
 function clearAgentCache(): void {
-  detachAppActiveBridge();
+  visibility.releaseAll();
   for (const entry of agentCache.values()) {
     if (entry.pollTimer !== null) {
       clearInterval(entry.pollTimer);
@@ -212,20 +172,19 @@ function clearAgentCache(): void {
 
 export function registerClaudeToolSummariesReader(
   reader: ClaudeToolSummariesClientReader,
-  visibility?: ClaudeSummariesAppActiveBridge,
+  bridge?: ClaudeSummariesAppActiveBridge,
 ): () => void {
   ensureStorageHydrated();
   clearAgentCache();
   activeReader = reader;
   readerGeneration += 1;
-  appActiveBridge = visibility ?? null;
-  ensureAppActiveBridgeSubscription();
+  visibility.attach(bridge ?? null);
   notifyReaderListeners();
   return () => {
     if (activeReader === reader) {
       activeReader = null;
       readerGeneration += 1;
-      appActiveBridge = null;
+      visibility.attach(null);
       clearAgentCache();
       notifyReaderListeners();
     }
@@ -250,17 +209,19 @@ function getEntry(agentId: string): AgentCacheEntry {
     settleListeners: new Set(),
     runningWatchers: 0,
     pollTimer: null,
+    unsubscribeVisibility: null,
   };
   agentCache.set(agentId, entry);
   if (agentCache.size > MAX_AGENT_ENTRIES) {
     for (const [candidateId, candidate] of agentCache) {
       if (agentCache.size <= MAX_AGENT_ENTRIES) break;
       if (candidateId === agentId) continue;
-      if (candidate.listeners.size > 0 || candidate.runningWatchers > 0) continue;
+      if (candidate.listeners.size > 0 || candidate.runningWatchers > 0 || candidate.pendingRefresh) continue;
       if (candidate.pollTimer !== null) {
         clearInterval(candidate.pollTimer);
         candidate.pollTimer = null;
       }
+      visibility.release(candidate);
       agentCache.delete(candidateId);
     }
   }
@@ -303,10 +264,10 @@ function fetchSummaries(agentId: string, force = false): boolean {
   const reader = activeReader;
   if (!reader) return false;
   const entry = getEntry(agentId);
-  if (!isSummariesAppActive()) {
+  if (!visibility.isActive(agentId)) {
     entry.pendingRefresh = true;
     if (force) entry.pendingForce = true;
-    ensureAppActiveBridgeSubscription();
+    visibility.sync(agentId);
     return false;
   }
   if (entry.inflight) {
@@ -351,8 +312,8 @@ function retainRunningPoll(agentId: string): () => void {
   if (activeReader === null) return () => {};
   const entry = getEntry(agentId);
   entry.runningWatchers += 1;
-  ensureAppActiveBridgeSubscription();
-  if (entry.pollTimer === null && isSummariesAppActive()) {
+  visibility.sync(agentId);
+  if (entry.pollTimer === null && visibility.isActive(agentId)) {
     entry.pollTimer = setInterval(() => fetchSummaries(agentId, false), RUNNING_POLL_MS);
   }
   return () => {
@@ -361,7 +322,7 @@ function retainRunningPoll(agentId: string): () => void {
       clearInterval(entry.pollTimer);
       entry.pollTimer = null;
     }
-    if (!hasAnyActiveWork()) detachAppActiveBridge();
+    visibility.sync(agentId);
   };
 }
 
@@ -525,7 +486,7 @@ export function useClaudeCommandSummaryState(
     eligible &&
     hasReader &&
     matched === "" &&
-    isSummariesAppActive() &&
+    visibility.isActive(activeAgentId ?? "") &&
     !mountRef.current.settled;
 
   return { summary: matched, pending };
@@ -549,7 +510,7 @@ export function useClaudeCommandSummary(
 export function __resetClaudeToolSummariesForTests(): void {
   activeReader = null;
   readerGeneration += 1;
-  appActiveBridge = null;
+  visibility.attach(null);
   clearAgentCache();
   persistedCallSummaries.clear();
   storageLoaded = false;
