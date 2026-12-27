@@ -190,7 +190,7 @@ const en = {
   coolingShort: "Cooling down",
   pill: "Antigravity account",
   pillSignedOut: "Antigravity account (not signed in)",
-  manage: "Manage accounts…",
+  manage: "Manage accounts",
   now: "Switch now (interrupts the turn)",
   after: "Switch on next session open",
   cancelPendingSwitch: "Cancel queued switch to “{{label}}”",

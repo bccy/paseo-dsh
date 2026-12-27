@@ -180,7 +180,7 @@ const zhCN = {
   coolingShort: "冷却中",
   pill: "Antigravity 账号",
   pillSignedOut: "Antigravity 账号（未登录）",
-  manage: "管理账号…",
+  manage: "管理账号",
   now: "立即切换（会中断当前这一轮）",
   after: "下次打开会话时切换",
   cancelPendingSwitch: "取消排队切换到「{{label}}」",
