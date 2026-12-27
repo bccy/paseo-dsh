@@ -11,8 +11,6 @@ const {
 } = require("../client/stream-reveal.ts");
 
 const {
-  HEIGHT_120HZ_ENTER_VEL_PT_S,
-  HEIGHT_120HZ_EXIT_VEL_PT_S,
   INK_ALPHA_MERGE_TOLERANCE,
   INK_CALM_FRAME_INTERVAL_MS,
   INK_FAST_FRAME_INTERVAL_MS,
@@ -3119,9 +3117,7 @@ test("StreamingProseBody and StreamingAssistantMessage support optional GenUI st
   }
 });
 
-test("StreamingProseBody shifts height glide to 120Hz during fast native bursts (>=84pt/s) while keeping prose at 60Hz", () => {
-  assert.ok(HEIGHT_120HZ_ENTER_VEL_PT_S > HEIGHT_120HZ_EXIT_VEL_PT_S);
-  assert.ok(HEIGHT_120HZ_ENTER_VEL_PT_S / 120 >= NATIVE_SCROLL_MIN_STEP_PT);
+test("StreamingProseBody caps height glide at 60Hz lockstep during fast native bursts to avoid 120Hz LegendList relayout storms", () => {
   const Module = require("node:module");
   const path = require("node:path");
   require("./register-typescript.cjs");
@@ -3274,7 +3270,7 @@ test("StreamingProseBody shifts height glide to 120Hz during fast native bursts 
     let sawHighSpeedOddTick = false;
 
     const stepMs = 1000 / 120;
-    // Run 60 VSyncs (500ms at 120Hz): velocity should surge well past 84pt/s and emit odd-tick height updates.
+    // Run 60 VSyncs (500ms at 120Hz): both height and prose stay lockstepped at <= 60Hz (~30 updates in 500ms).
     for (let i = 1; i <= 60; i += 1) {
       const pending = [...activeRafs.entries()];
       activeRafs.clear();
@@ -3288,10 +3284,10 @@ test("StreamingProseBody shifts height glide to 120Hz during fast native bursts 
       prevCursor = streamState.cursorFloat;
     }
 
-    assert.equal(sawHighSpeedOddTick, true, "expected odd 120Hz ticks to advance height while prose holds at 60Hz");
+    assert.equal(sawHighSpeedOddTick, false, "expected no odd 120Hz height-only relayout ticks while prose runs at 60Hz");
     assert.ok(
-      heightChanges > proseChanges + 10,
-      `expected height to update significantly faster than 60Hz prose during burst (${heightChanges} vs ${proseChanges})`,
+      heightChanges >= 24 && heightChanges <= 32,
+      `expected height glide to stay capped at 60Hz (~30 updates in 500ms), got ${heightChanges}`,
     );
     assert.ok(
       proseChanges >= 28 && proseChanges <= 32,

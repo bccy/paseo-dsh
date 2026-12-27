@@ -27,8 +27,6 @@ import { normalizeRowTimestamp, yieldRowPulse } from "./newest";
 import { claimCascadeDelay } from "./row-cascade";
 import { advanceFrameBudget, type FrameBudgetState } from "./stream-reveal";
 import {
-  HEIGHT_120HZ_ENTER_VEL_PT_S,
-  HEIGHT_120HZ_EXIT_VEL_PT_S,
   INK_BLOOM_DURATION_MS,
   INK_BLOOM_MIN_ALPHA,
   INK_CALM_FRAME_INTERVAL_MS,
@@ -1681,16 +1679,15 @@ function useStreamingProseElement({
 
     // Single rAF loop with two phase-anchored budgets sharing the exact same
     // VSync timestamp `rafTs`:
-    // - `heightBudget`: drives outer container linear height glide at 60.000Hz (`1000/60` ms),
-    //   automatically shifting up to native 120Hz VSync (`>= 84pt/s`, exit `<= 72pt/s`) during
-    //   fast multi-line bursts where every 8.33ms step clears the 0.6pt native scroll threshold
-    //   (odd 120Hz frames bail out of `ProseBlocksContent` in O(1) with zero CoreText work).
+    // - `heightBudget`: drives outer container linear height glide capped at
+    //   60.000Hz (`1000/60` ms) so fast multi-line bursts never fire 120Hz
+    //   `onItemSizeChanged` virtual-list relayout storms in long conversations,
+    //   while staying lockstepped with prose frames on ProMotion displays.
     // - `proseBudget`: drives fixed-grid continuous 0.01-step ink-bloom at 60.000Hz (`1000/60` ms,
     //   stepping down to 30.000Hz during calm slow tails) while hitting RN's `TextMeasureCache`.
     let heightBudget: FrameBudgetState | null = null;
     let proseBudget: FrameBudgetState | null = null;
     let lastProseIntervalMs = 0;
-    let highSpeedHeight120Hz = false;
     const tick = (rafTs?: number) => {
       s.rafId = null;
       if (!s.loopActive) {
@@ -1711,15 +1708,6 @@ function useStreamingProseElement({
         activeTargetHeight > 0 &&
         (heightGap > SMOOTH_HEIGHT_EPSILON_PT || Math.abs(s.heightVel) > SMOOTH_HEIGHT_VEL_EPSILON);
       const heightMoving = heightActive && (heightGap >= 0.8 || s.heightVel >= 12);
-      if (Platform?.OS !== "web" && heightMoving) {
-        if (!highSpeedHeight120Hz && s.heightVel >= HEIGHT_120HZ_ENTER_VEL_PT_S) {
-          highSpeedHeight120Hz = true;
-        } else if (highSpeedHeight120Hz && s.heightVel <= HEIGHT_120HZ_EXIT_VEL_PT_S) {
-          highSpeedHeight120Hz = false;
-        }
-      } else {
-        highSpeedHeight120Hz = false;
-      }
       const textAlreadyDone =
         s.targetLen <= 0 ||
         (s.cursorFloat >= s.targetLen + s.waveWidth - 0.05 && s.tailWaves.length === 0);
@@ -1736,7 +1724,6 @@ function useStreamingProseElement({
         s.heightVel = 0;
         s.lastFrame = null;
         s.lastInkStepMs = null;
-        highSpeedHeight120Hz = false;
         setFrameTick((v) => (v + 1) & 0x7fffffff);
         return;
       }
@@ -1749,15 +1736,8 @@ function useStreamingProseElement({
 
       let heightFrame: { readonly state: FrameBudgetState } | null = null;
       if (heightActive) {
-        if (highSpeedHeight120Hz) {
-          const prevActual = heightBudget?.lastActualMs ?? null;
-          if (prevActual === null || now - prevActual >= 4.5 || now < prevActual) {
-            heightFrame = { state: { anchorMs: now, lastActualMs: now } };
-          }
-        } else {
-          const heightIntervalMs = heightMoving ? INK_FAST_FRAME_INTERVAL_MS : proseIntervalMs;
-          heightFrame = advanceFrameBudget(heightBudget, now, heightIntervalMs);
-        }
+        const heightIntervalMs = heightMoving ? INK_FAST_FRAME_INTERVAL_MS : proseIntervalMs;
+        heightFrame = advanceFrameBudget(heightBudget, now, heightIntervalMs);
       } else {
         heightBudget = null;
         s.lastFrame = null;

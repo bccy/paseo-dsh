@@ -131,9 +131,6 @@ export const INK_CALM_FRAME_INTERVAL_MS = 1000 / 30;
 export const INK_GRID_CELL_CHARS = 2;
 /** Fixed absolute UTF-16 alignment stride for active-block transparent lookahead tails so tail fragment strings stay stable across frames. */
 export const INK_LOOKAHEAD_GRID_CHARS = 6;
-/** Native high-speed height-glide 120Hz hysteresis thresholds (pt/s): enter >=84pt/s (>=0.70pt per 8.33ms frame), exit <=72pt/s. */
-export const HEIGHT_120HZ_ENTER_VEL_PT_S = 84;
-export const HEIGHT_120HZ_EXIT_VEL_PT_S = 72;
 /** Default/reference wave width (~3 CJK lines); live streaming scales smoothly across ~1.5..5.5 lines. */
 export const INK_WAVE_WIDTH = 72;
 /** Smooth asymptotic wave-width bounds (~1.2 lines calm, ~3.5-4.5 lines cruising, ~6 lines extreme bursts). */
