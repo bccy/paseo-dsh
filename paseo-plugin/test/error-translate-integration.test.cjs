@@ -490,3 +490,156 @@ test("translateCommonToolError now covers cross-provider errors while keeping le
     setLocale(undefined);
   }
 });
+
+test("client hook shows the placeholder from the first frame and never restarts its window", async (context) => {
+  const { stub, mount } = createReactStub();
+  const mod = loadClientModule(context, "../client/error-translate.ts", stub);
+  context.after(() => {
+    delete require.cache[require.resolve("../client/error-translate.ts")];
+  });
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+  const slow = "A slow unrecognized demo subsystem failure";
+  const fast = "A quick unrecognized demo gadget failure";
+  context.after(
+    mod.registerErrorTranslator(({ text }) => (text === fast ? Promise.resolve("另一条译文") : new Promise(() => {}))),
+  );
+
+  const frames = [];
+  const hook = mount(() => {
+    const state = mod.useErrorTranslation(slow, "zh-CN");
+    frames.push(state.pending);
+    return state;
+  }, { autoRerender: true });
+  context.after(hook.unmount);
+  assert.equal(frames[0], true, "no English flash before the effect runs");
+  await nextTurn();
+  context.mock.timers.tick(2_200);
+  await nextTurn();
+  assert.equal(hook.current().pending, false);
+
+  await mod.requestErrorTranslation(fast);
+  await nextTurn();
+  assert.equal(hook.current().pending, false, "another row settling must not bring the placeholder back");
+});
+
+test("client keeps stack frames and over-limit text when translating", async (context) => {
+  const { stub } = createReactStub();
+  const mod = loadClientModule(context, "../client/error-translate.ts", stub);
+  context.after(() => {
+    delete require.cache[require.resolve("../client/error-translate.ts")];
+  });
+  const sent = [];
+  context.after(
+    mod.registerErrorTranslator(async ({ text }) => {
+      sent.push(text);
+      return "演示模块加载失败";
+    }),
+  );
+
+  const long = `The demo module failed to load\n${"more detail about the demo failure\n".repeat(200)}LAST LINE`;
+  const translated = await mod.requestErrorTranslation(long);
+  assert.ok(sent[0].length <= 3_900);
+  assert.ok(translated.startsWith("演示模块加载失败\n"));
+  assert.ok(translated.endsWith("LAST LINE"), "the part over the RPC limit is appended verbatim");
+
+  const stack = "The demo worker crashed unexpectedly\n    at run (/tmp/demo/worker.js:1:1)";
+  assert.equal(await mod.requestErrorTranslation(stack), "演示模块加载失败\n    at run (/tmp/demo/worker.js:1:1)");
+  assert.equal(sent[1], "The demo worker crashed unexpectedly");
+});
+
+test("client hook sends nothing for stack-only errors or a Chinese head over an English stack", async (context) => {
+  const { stub, mount } = createReactStub();
+  const mod = loadClientModule(context, "../client/error-translate.ts", stub);
+  context.after(() => {
+    delete require.cache[require.resolve("../client/error-translate.ts")];
+  });
+  let calls = 0;
+  context.after(mod.registerErrorTranslator(async () => { calls += 1; return "译文"; }));
+
+  for (const raw of [
+    'Traceback (most recent call last):\n  File "/tmp/demo/main.py", line 10, in <module>\n    run_worker()',
+    "数据库连接超时\n    at open (/tmp/demo/db.js:1:1)\n    at run (/tmp/demo/app.js:2:2)",
+  ]) {
+    const frames = [];
+    const hook = mount(() => {
+      const state = mod.useErrorTranslation(raw, "zh-CN");
+      frames.push(state.pending);
+      return state;
+    }, { autoRerender: true });
+    context.after(hook.unmount);
+    await nextTurn();
+    assert.ok(!frames.includes(true), "no placeholder when there is nothing to translate");
+  }
+  assert.equal(calls, 0);
+});
+
+test("client hook keeps the raw text after falling back, even once the cooldown expires", async (context) => {
+  const { stub, mount } = createReactStub();
+  const mod = loadClientModule(context, "../client/error-translate.ts", stub);
+  context.after(() => {
+    delete require.cache[require.resolve("../client/error-translate.ts")];
+  });
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+  const old = "An unrecognized demo widget failure happened";
+  context.after(
+    mod.registerErrorTranslator(async ({ text }) => (text === old ? "not chinese" : "另一条译文")),
+  );
+  const frames = [];
+  const hook = mount(() => {
+    const state = mod.useErrorTranslation(old, "zh-CN");
+    frames.push(state.pending);
+    return state;
+  }, { autoRerender: true });
+  context.after(hook.unmount);
+  await nextTurn();
+  await nextTurn();
+  context.mock.timers.tick(61_000);
+  const seen = frames.length;
+  await mod.requestErrorTranslation("A second unrecognized demo gadget failure");
+  await nextTurn();
+  await nextTurn();
+  assert.ok(!frames.slice(seen).includes(true), "a quiet retry must not cover the raw text again");
+});
+
+test("client splits an over-limit line at a word and never inside a surrogate pair", async (context) => {
+  const { stub } = createReactStub();
+  const mod = loadClientModule(context, "../client/error-translate.ts", stub);
+  context.after(() => {
+    delete require.cache[require.resolve("../client/error-translate.ts")];
+  });
+  const sent = [];
+  context.after(mod.registerErrorTranslator(async ({ text }) => { sent.push(text); return "演示失败"; }));
+
+  await mod.requestErrorTranslation(`demo failure ${"y".repeat(3_886)}🔥 tail`);
+  await mod.requestErrorTranslation(`demo failure happened ${"word ".repeat(900)}`);
+  for (const text of sent) {
+    const last = text.charCodeAt(text.length - 1);
+    assert.ok(text.length <= 3_900 && !(last >= 0xd800 && last <= 0xdbff), "no dangling surrogate");
+  }
+  assert.ok(sent[1].endsWith("word"), "cut between words");
+});
+
+test("client hook keeps a shown translation when the cache evicts it", async (context) => {
+  const { stub, mount } = createReactStub();
+  const mod = loadClientModule(context, "../client/error-translate.ts", stub);
+  context.after(() => {
+    delete require.cache[require.resolve("../client/error-translate.ts")];
+  });
+  context.after(mod.registerErrorTranslator(async () => "演示译文"));
+  const old = "An unrecognized demo widget failure happened";
+  const frames = [];
+  const hook = mount(() => {
+    const state = mod.useErrorTranslation(old, "zh-CN");
+    frames.push(state.remote);
+    return state;
+  }, { autoRerender: true });
+  context.after(hook.unmount);
+  await nextTurn();
+  await nextTurn();
+  assert.equal(hook.current().remote, "演示译文");
+  const shown = frames.length;
+  for (let i = 0; i <= 400; i += 1) await mod.requestErrorTranslation(`Filler demo failure number ${i} happened`);
+  await nextTurn();
+  assert.ok(frames.length > shown, "the row re-rendered after the eviction");
+  assert.ok(frames.slice(shown).every((remote) => remote === "演示译文"), "never back to the raw text");
+});

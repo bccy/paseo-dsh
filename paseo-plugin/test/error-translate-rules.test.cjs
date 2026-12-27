@@ -1054,3 +1054,265 @@ test("validateTranslatedError accepts valid Chinese and rejects bad outputs", ()
   assert.equal(validateTranslatedError("failed", "MYMEMORY WARNING: 超过配额"), false);
   assert.equal(validateTranslatedError("short err", "错".repeat(300)), false);
 });
+
+test("POSIX reason words only match where a reason ends", () => {
+  const missing = translateLocalError('cannot read "/tmp/a": no such file exists');
+  assert.ok(!missing.message.includes("文件已存在"), missing.message);
+  assert.equal(missing.complete, false);
+  assert.ok(translateLocalError('cannot write "/tmp/a": file already exists').message.includes("文件已存在"));
+
+  const parser = translateLocalError("web fetch failed: SyntaxError: Unexpected EOF while parsing JSON");
+  assert.ok(!parser.message.includes("连接意外中断"), parser.message);
+  assert.ok(translateLocalError('web fetch failed: Get "https://example.test": EOF').message.includes("EOF"));
+});
+
+test("replies that merely open like an error stay ordinary assistant messages", () => {
+  const replies = [
+    "Command timed out after 10 minutes, so I will split the build into smaller steps.",
+    "Exit code 1 usually means the grep found no matches, which is expected here.",
+    "Failed to authenticate? Run `gh auth login` and try again.",
+    "Rate limit exceeded errors are retried automatically by the client.",
+  ];
+  for (const text of replies) {
+    assert.equal(isStandaloneEnglishErrorMessage(text), false, text);
+  }
+  const reports = [
+    "Command timed out after 2m 0.0s",
+    "Exit code 1\nbash: foo: command not found",
+    "unexpected status 503 Service Unavailable: upstream down",
+    "You've hit your usage limit · resets 3pm",
+    "Prompt is too long",
+  ];
+  for (const text of reports) {
+    assert.equal(isStandaloneEnglishErrorMessage(text), true, text);
+  }
+});
+
+test("a rejected tool keeps the user's feedback", () => {
+  const res = translateLocalError(
+    "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\n别改这个文件",
+  );
+  assert.ok(res.message.includes("别改这个文件"), res.message);
+});
+
+test("long command output stays verbatim and is never handed to the model", () => {
+  const log = Array.from({ length: 12 }, (_, i) => `building module number ${i} of the demo project`).join("\n");
+  const long = translateLocalError(`Exit code 1\n${log}`);
+  assert.equal(long.complete, true);
+  assert.ok(long.message.endsWith(log));
+  assert.equal(translateLocalError("Exit code 1\nthe demo server refused the upload").complete, false);
+  assert.equal(translateLocalError("Exit code 127\nbash: foo: command not found").short, "命令退出（状态码 127）：找不到命令：foo");
+});
+
+test("model transport, gateway and quota failures translate locally", () => {
+  const url = "https://api.example.test/v1:streamGenerateContent?alt=sse";
+  const cases = [
+    [`API error (attempt 2): request failed: Post "${url}": EOF`, "第 2 次尝试", "EOF"],
+    [`request failed: Post "${url}": net/http: TLS handshake timeout`, "TLS 握手超时", "api.example.test"],
+    [`request failed: Post "${url}": Post "https://auth.example.test/token": dial tcp: lookup auth.example.test: no such host`, "无法解析域名", "auth.example.test"],
+    [`request failed: Post "${url}": read tcp 10.0.0.2:5000->10.0.0.3:443: read: connection reset by peer`, "连接被对端重置"],
+    ["API error (attempt 1): stream reading error: unexpected EOF", "读取响应流失败"],
+    ["Error: DeepSeek API error (HTTP 404): failed to fetch URL (request_id: abc-123)", "无法抓取该 URL", "abc-123"],
+    [
+      'Error: DeepSeek API error (HTTP 404): failed to fetch URL (request_id: abc-123)\n\nThe web request used endpoint "https://api.example.test/fetch". Fetch endpoint configuration is separate from chat. Only the user should choose it.',
+      "无法抓取该 URL",
+      "https://api.example.test/fetch",
+    ],
+    ["Connection error.: getaddrinfo EAI_AGAIN api.example.test", "域名解析失败"],
+    ["503 status code (no body)", "服务暂不可用"],
+    ['API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}', "服务端内部错误"],
+    ["agy bridge: Antigravity quota reached: Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h9m11s.", "第三方模型额度已用尽", "4h9m11s"],
+    ["⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 25m1s.", "个人额度已用尽", "25m1s"],
+  ];
+  for (const [raw, ...expected] of cases) {
+    const res = translateLocalError(raw);
+    assertValidTranslation(res, raw);
+    assert.equal(res.complete, true, raw);
+    for (const part of expected) assert.ok(res.message.includes(part), `${raw} => ${res.message}`);
+  }
+});
+
+test("tool, schema and MCP wrapper failures translate locally", () => {
+  const cases = [
+    ["Error: wait aborted", "等待已中止"],
+    ["Input validation error: Invalid arguments for tool create_agent: settings: Invalid input: expected object, received array", "应为对象，实际为数组"],
+    ["Input validation error: Invalid arguments for tool demo: title: Invalid input: expected string, received undefined", "缺少必填字段 title"],
+    [
+      'Error: mcp: demo/inspect reported an error: MCP error -32602: Input validation error: Invalid arguments for tool inspect: [{"path":["provider"],"message":"Invalid input: expected string, received undefined"}]',
+      "缺少必填字段 provider",
+    ],
+    ['calling "tools/call": Tool demo_list not found', "demo_list"],
+    ['{"serverId":"srv_demo","error":"Agent not found: demo-id"}', "找不到智能体 demo-id"],
+    ['Error: cannot read "/tmp/demo.png": binary file', "二进制文件"],
+    ['cannot kill task "demo/task-1": task is not running (status: DONE)', "任务未在运行"],
+  ];
+  for (const [raw, expected] of cases) {
+    const res = translateLocalError(raw);
+    assertValidTranslation(res, raw);
+    assert.equal(res.complete, true, raw);
+    assert.ok(res.message.includes(expected), `${raw} => ${res.message}`);
+  }
+  // Row headlines translate the first line only; no dangling bracket or heading.
+  assert.equal(
+    translateLocalError("Input validation error: Invalid arguments for tool demo: [").message,
+    "工具 demo 参数校验失败",
+  );
+  assert.equal(translateLocalError("Error: mcp: demo/click reported an error: ### Error").message, "MCP 工具 demo/click 返回错误");
+});
+
+test("batch edit reports translate line by line and keep quoted code", () => {
+  const code = "    12:   return target text not found;";
+  const res = translateLocalError(
+    [
+      "Partial edit applied (1/2 file(s) written; 1 file(s) failed — do NOT re-send applied files):",
+      "",
+      "Failed (retry ONLY these failed file(s); do NOT re-send applied files):",
+      "- demo/a.py hunk #1: target text not found. Re-read the file and copy the exact current target, including whitespace, or correct 'path'.",
+      "  Closest match near line 12 (lines 10-14):",
+      code,
+      "- demo/b.py hunk #2: target matched 2 times (lines: 3-4, 8-9). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.",
+      "",
+      "Applied:",
+      "- demo/c.py: updated (2 matches), lines +5",
+    ].join("\n"),
+  );
+  assertValidTranslation(res, "batch edit");
+  assert.equal(res.complete, true);
+  assert.equal(res.short, "编辑失败：demo/a.py 未找到目标文本");
+  assert.ok(res.message.split("\n").includes(code), "quoted code is untouched");
+  assert.ok(res.message.includes("目标匹配到 2 处"));
+  assert.ok(!res.message.includes("Re-read the file"));
+  const unknown = translateLocalError("Atomic edit aborted (0 files modified):\n- demo/a.py: something brand new went wrong here");
+  assert.equal(unknown.complete, false, "an unrecognized line still reaches the model");
+});
+
+test("redaction covers header, YAML and provider token shapes", () => {
+  const fake = (a, b) => a + b;
+  const samples = [
+    fake("x-api-key: ", "abcd1234efgh5678 rejected"),
+    fake('API_KEY: "', 'abcd1234efgh5678" not accepted'),
+    fake("Authorization: token ", "abcd1234efgh5678 was refused"),
+    fake("token ya29.", "abcd1234efgh5678ijkl expired"),
+    fake("invalid hf_", "abcdefghij0123456789abcd supplied"),
+    fake("glpat-", "abcd1234efgh5678ijkl lacks scope"),
+  ];
+  for (const sample of samples) {
+    const { text, redacted } = prepareErrorForTranslation(sample);
+    assert.equal(redacted, true, sample);
+    assert.ok(!text.includes("abcd1234efgh5678") && !text.includes("abcdefghij0123456789"), text);
+  }
+  const prose = "token: expired, max_tokens: 4096, password: required";
+  assert.equal(prepareErrorForTranslation(prose).text, prose);
+});
+
+test("redaction stays linear, spares technical values and covers dotted or colon tokens", () => {
+  const started = performance.now();
+  prepareErrorForTranslation("a-".repeat(20_000));
+  assert.ok(performance.now() - started < 500, "long hyphenated input must not backtrack quadratically");
+
+  for (const text of [
+    "Invalid token: utf-8-encoding",
+    "Unsupported secret: aes-256-gcm",
+    "context_token: cl100k_base is not supported",
+    "authorization: oauth2_flow failed",
+    "token: v1.2.3-beta not supported",
+    "password: user-provided value was rejected",
+  ]) {
+    assert.equal(prepareErrorForTranslation(text).text, text);
+  }
+  assert.equal(
+    prepareErrorForTranslation("failed to read password: /home/u1/pass.txt").text,
+    "failed to read password: <PATH_1>",
+  );
+
+  const fake = (a, b) => a + b;
+  for (const sample of [
+    fake("ya29.", "c.b0AXv0zT1234567890abcdef1234567890"),
+    fake("ya29.", "a0AfH6SMBx1234567890.secondpart987654"),
+    fake("x-api-key: ", "abc:1234567890abcdef"),
+    fake("x-api-key: ", "a1b2c3d4-e5f6g7h8-i9j0k1l2"),
+    fake("x-api-key: ", "abcd1234_efgh5678"),
+    fake("password: ", "P@ssw0rd!2026"),
+    fake("password: ", "pass1234w"),
+  ]) {
+    const { text } = prepareErrorForTranslation(`auth failed with ${sample} today`);
+    assert.ok(text.endsWith("*** today"), `${sample} => ${text}`);
+  }
+});
+
+test("standalone detection keeps the openings it used to intercept", () => {
+  for (const text of [
+    "unexpected status 401 Unauthorized",
+    "unexpected status 503 Service Unavailable",
+    "You've hit your usage limit, resets at 3pm.",
+    "You've hit your usage limit for Claude Pro. Your limit will reset at 3pm.",
+    "Selected model is at capacity.",
+    "Selected model is at capacity: try again later",
+  ]) {
+    assert.equal(isStandaloneEnglishErrorMessage(text), true, text);
+  }
+});
+
+test("free text never counts as a complete local translation", () => {
+  const incomplete = [
+    "wait_agent aborted: the subagent disconnected unexpectedly before sending a final report",
+    "Exit code 1\nError: something went wrong during build\n    at compile (/app/build.js:12:5)\n    at run (/app/build.js:44:3)\n    at main (/app/index.js:8:1)",
+    "agy bridge: Antigravity quota reached: Individual quota reached. Please upgrade your subscription to increase your limits. (Please switch to another account or contact support)",
+  ];
+  for (const raw of incomplete) assert.equal(translateLocalError(raw).complete, false, raw);
+  assert.equal(translateLocalError("wait_agent aborted: { kind: 'disposed' }").complete, true);
+  assert.equal(translateLocalError(`Exit code 1\nAPI Error: ${"the demo upload failed ".repeat(20)}`).complete, true);
+
+  for (const raw of [
+    "[sandbox: file access denied under read-only mode]\n[sandbox: escalation available for /etc/hosts]\nCannot write to protected path /etc/hosts",
+    'request failed: Post "https://api.example.test/v1": proxy returned 502: upstream connection refused; retry token expired',
+    'permission check failed for command "ls": Permission prompt for action \'command\' timed out waiting for user response after 1m 30s; treat as unanswered.',
+  ]) {
+    assert.equal(translateLocalError(raw), undefined, raw);
+  }
+});
+
+test("local summaries keep the targets and details the raw error names", () => {
+  const cases = [
+    [
+      "[sandbox: file access denied under read-only mode]\n[sandbox: escalation available — retry this exact operation once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]",
+      "提权后重试",
+    ],
+    [
+      'permission check failed for read_file "/etc/shadow": Permission denied for read_file(/etc/shadow). Matches hardcoded system protection boundary rule.',
+      "/etc/shadow",
+    ],
+    [
+      'permission check failed for unsandboxed "git status": Permission prompt for action \'command\' on target \'git status\' timed out waiting for user response after 1m 30s; the user did not respond, which is not an explicit denial. Do not retry.',
+      "git status",
+    ],
+    ["Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h 9m 11s.", "4h 9m 11s"],
+    ['request failed: Post "https://api.example.test/v1": dial tcp4 10.0.0.1:443: connect: connection refused', "连接被拒绝"],
+    [
+      "Individual quota reached. Please upgrade your subscription to increase your limits. (out of its allowance: not asked again before 15:53 UTC+8)",
+      "15:53 UTC+8 之前",
+    ],
+    [
+      "Individual quota reached. Please upgrade your subscription to increase your limits. (out of its allowance: not asked again before Dec 28 15:53 UTC+8)\nmagpie: (reset after 1h2m3s)",
+      "1h2m3s 后重置",
+    ],
+    [
+      'request failed: Post "https://api.example.test/v1": Post "https://auth.example.test/token": net/http: TLS handshake timeout',
+      "auth.example.test",
+    ],
+    ['Input validation error: Invalid arguments for tool demo: [{"path":[],"message":"Invalid input: expected object, received string"}]', "参数类型错误：应为对象"],
+    ["Input validation error: Invalid arguments for tool demo: settings: Invalid input: expected string, received null", "实际为空值"],
+    ["Error: mcp: demo/browser reported an error: ### Error handling failed: element detached from DOM", "Error handling failed"],
+    [
+      "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). The user provided the following reason for the rejection: please use a mock",
+      "please use a mock",
+    ],
+  ];
+  for (const [raw, expected] of cases) {
+    const res = translateLocalError(raw);
+    assertValidTranslation(res, raw);
+    assert.ok(res.message.includes(expected), `${raw} => ${res.message}`);
+  }
+  const numbered = translateLocalError("Atomic edit aborted (0 files modified):\n  1: missing required field 'path'");
+  assert.equal(numbered.complete, false, "a numbered line outside a quoted block is not code");
+});

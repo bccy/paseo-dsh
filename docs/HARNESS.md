@@ -445,6 +445,11 @@ node harness/offline-checks.cjs --list       # 只列出当前机器可执行清
   规则矩阵、前缀与 JSON envelope 解包、脱敏与 `<PATH_N>` 占位符往返、堆栈尾分离与换行拼接、同模板并发
   请求隔离、服务端私有缓存 `0o600` 与 fail-closed 校验、客户端 `error.translate` Hook 的本地同步/远程
   兜底/2.2 秒防闪/失败冷却/en 零请求，以及 `assistant_message`/`error`/`notification` 分类。
+  回归还固定了几条边界：POSIX 原因词只在原因结尾匹配；「Exit code 1 usually…」这类句子式回复
+  不拦截；堆栈帧之外超过 300 字或 3 行的命令输出原样保留、不送模型；客户端保留超长部分与堆栈尾；
+  已回退原文的行不得再显示占位（含别的行完成翻译、失败冷却过期）。带自由英文尾部的规则不得标
+  `complete`，否则模型兜底不会触发。脱敏须对长输入保持线性，并放过算法名、编码名与文件路径。
+  团队工具的拒绝句只走 `client/locale.ts` 的团队表，通用规则不重复。
   **动了 `shared/error-translate.ts`、`shared/translate.ts` 的 `error.translate`、`server/translate.ts` 的
   `translateError`、`client/error-translate.ts`、`client/error-notice.tsx` 或 `index.client.tsx` 的错误
   转换器/渲染器必跑；`error-notice` 也登记在 `timeline-kind-check.cjs`，通知转换器与 NoteLine 的源码

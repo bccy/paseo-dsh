@@ -18,6 +18,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   needsErrorTranslation,
+  splitErrorForTranslation,
   translateLocalError,
   validateTranslatedError,
   type LocalErrorTranslation,
@@ -65,6 +66,8 @@ let activeClientRequests = 0;
 const clientWaiters: Array<() => void> = [];
 const remoteCache = new Map<string, string>();
 const inflight = new Map<string, Promise<string | undefined>>();
+/** When each in-flight request started, so the placeholder window is never restarted. */
+const requestedAt = new Map<string, number>();
 const failureCooldown = new Map<string, number>();
 const listeners = new Set<() => void>();
 
@@ -192,13 +195,35 @@ async function runWithClientSlot<T>(task: () => Promise<T>): Promise<T> {
 }
 
 /**
+ * Split an error into the part sent over RPC and the part re-appended verbatim
+ * (stack frames, plus whatever exceeds the RPC limit), so nothing is dropped.
+ */
+function splitForRequest(text: string): { readonly head: string; readonly rest: string } {
+  const { head, tail } = splitErrorForTranslation(text);
+  let request = head;
+  let overflow = "";
+  if (head.length > MAX_RPC_TEXT) {
+    // Cut at a line, else a word, so a token or surrogate pair is not halved.
+    let cut = head.lastIndexOf("\n", MAX_RPC_TEXT);
+    if (cut <= MAX_RPC_TEXT / 2) cut = head.lastIndexOf(" ", MAX_RPC_TEXT);
+    if (cut <= MAX_RPC_TEXT / 2) {
+      const last = head.charCodeAt(MAX_RPC_TEXT - 1);
+      cut = last >= 0xd800 && last <= 0xdbff ? MAX_RPC_TEXT - 1 : MAX_RPC_TEXT;
+    }
+    request = head.slice(0, cut);
+    overflow = head.slice(cut).replace(/^(?:\n+| )/, "");
+  }
+  return { head: request.trim(), rest: [overflow, tail].filter((part) => part !== "").join("\n") };
+}
+
+/**
  * Request a deduplicated, concurrency-bounded Layer 2 Chinese translation for
  * an English error. Resolves to `undefined` when no translator is registered,
  * the error is already Chinese/technical-only, or the request fails.
  */
 export function requestErrorTranslation(raw: string): Promise<string | undefined> {
   const trimmed = raw.trim();
-  if (trimmed === "" || !needsErrorTranslation(trimmed)) return Promise.resolve(undefined);
+  if (trimmed === "") return Promise.resolve(undefined);
   const cacheKey = errorCacheKey(trimmed);
   const cached = remoteCache.get(cacheKey);
   if (cached !== undefined) return Promise.resolve(cached);
@@ -209,20 +234,18 @@ export function requestErrorTranslation(raw: string): Promise<string | undefined
   const pending = inflight.get(cacheKey);
   if (pending !== undefined) return pending;
 
-  const boundedText = trimmed.slice(0, MAX_RPC_TEXT);
-  const promise = runWithClientSlot(() =>
-    translator({ text: boundedText, target: "zh-CN" }),
-  )
+  // A stack-only error, or a Chinese head over an English stack, has nothing to send.
+  const { head, rest } = splitForRequest(trimmed);
+  if (!needsErrorTranslation(head)) return Promise.resolve(undefined);
+  requestedAt.set(cacheKey, Date.now());
+  const promise = runWithClientSlot(() => translator({ text: head, target: "zh-CN" }))
     .then((translated) => {
       const clean = typeof translated === "string" ? translated.trim() : "";
-      if (
-        clean !== "" &&
-        clean !== boundedText &&
-        validateTranslatedError(boundedText, clean)
-      ) {
+      if (clean !== "" && clean !== head && validateTranslatedError(head, clean)) {
+        const full = rest === "" ? clean : `${clean}\n${rest}`;
         failureCooldown.delete(cacheKey);
-        storeTranslatedError(cacheKey, clean);
-        return clean;
+        storeTranslatedError(cacheKey, full);
+        return full;
       }
       rememberFailure(cacheKey);
       return undefined;
@@ -233,6 +256,7 @@ export function requestErrorTranslation(raw: string): Promise<string | undefined
     })
     .finally(() => {
       inflight.delete(cacheKey);
+      requestedAt.delete(cacheKey);
     });
 
   inflight.set(cacheKey, promise);
@@ -252,6 +276,8 @@ interface HookSnapshot {
   readonly cacheKey: string;
   readonly remote: string | undefined;
   readonly pending: boolean;
+  /** The row already showed an outcome for `cacheKey`; never bring back the placeholder. */
+  readonly settled: boolean;
 }
 
 /**
@@ -275,19 +301,28 @@ export function useErrorTranslation(
     local !== undefined &&
     local.complete === false &&
     hasUntranslatedEnglishProse(local.message);
+  const requestHead = useMemo(() => splitForRequest(trimmed).head, [trimmed]);
   const wantsRemote =
     enabled &&
     locale === "zh-CN" &&
-    trimmed !== "" &&
-    needsErrorTranslation(trimmed) &&
+    needsErrorTranslation(requestHead) &&
     (local === undefined || localStillNeedsRemote);
   const [syncVersion, setSyncVersion] = useState<string>(
     () => `${translatorVersion}:${cacheVersion}`,
   );
+  // Before the effect has run, report the placeholder already so the first
+  // painted frame does not flash the English text.
+  const awaitsRequest = (): boolean =>
+    wantsRemote &&
+    activeTranslator !== null &&
+    !remoteCache.has(cacheKey) &&
+    !isInFailureCooldown(cacheKey) &&
+    Date.now() - (requestedAt.get(cacheKey) ?? Date.now()) < PENDING_VISIBLE_MS;
   const [snapshot, setSnapshot] = useState<HookSnapshot>(() => ({
     cacheKey,
     remote: cacheKey === "" ? undefined : getCachedErrorTranslation(cacheKey),
-    pending: false,
+    pending: awaitsRequest(),
+    settled: false,
   }));
 
   useEffect(() => {
@@ -299,49 +334,60 @@ export function useErrorTranslation(
   }, []);
 
   useEffect(() => {
-    if (!wantsRemote || cacheKey === "") {
-      setSnapshot((prev) =>
-        prev.cacheKey === cacheKey && prev.remote === undefined && !prev.pending
+    // Keeps the previous object when nothing changes, so React can bail out.
+    const commit = (translated: string | undefined, settle: boolean) =>
+      setSnapshot((prev) => {
+        const same = prev.cacheKey === cacheKey;
+        // One cacheKey is one raw text, so a translation already shown stays valid
+        // after the client cache evicts it.
+        const remote = translated ?? (same ? prev.remote : undefined);
+        const settled = settle || (same && prev.settled);
+        return same && prev.remote === remote && !prev.pending && prev.settled === settled
           ? prev
-          : { cacheKey, remote: undefined, pending: false },
-      );
+          : { cacheKey, remote, pending: false, settled };
+      });
+    if (!wantsRemote || cacheKey === "") {
+      commit(undefined, false);
       return undefined;
     }
     const cached = getCachedErrorTranslation(cacheKey);
     if (cached !== undefined) {
-      setSnapshot((prev) =>
-        prev.cacheKey === cacheKey && prev.remote === cached && !prev.pending
-          ? prev
-          : { cacheKey, remote: cached, pending: false },
-      );
+      commit(cached, true);
       return undefined;
     }
-    if (activeTranslator === null || isInFailureCooldown(cacheKey)) {
-      setSnapshot((prev) =>
-        prev.cacheKey === cacheKey && prev.remote === undefined && !prev.pending
-          ? prev
-          : { cacheKey, remote: undefined, pending: false },
-      );
+    if (activeTranslator === null) {
+      commit(undefined, false);
+      return undefined;
+    }
+    if (isInFailureCooldown(cacheKey)) {
+      commit(undefined, true);
       return undefined;
     }
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    setSnapshot({ cacheKey, remote: undefined, pending: true });
-    timer = setTimeout(() => {
-      timer = null;
-      if (cancelled) return;
-      setSnapshot((prev) =>
-        prev.cacheKey === cacheKey ? { ...prev, pending: false } : prev,
-      );
-    }, PENDING_VISIBLE_MS);
-    (timer as { unref?: () => void } | null)?.unref?.();
-    void requestErrorTranslation(trimmed).then((translated) => {
+    const request = requestErrorTranslation(trimmed);
+    // This effect re-runs whenever any row's translation settles; the window is
+    // measured from the request, and a row that fell back retries quietly.
+    const remaining = (requestedAt.get(cacheKey) ?? Date.now()) + PENDING_VISIBLE_MS - Date.now();
+    setSnapshot((prev) => {
+      const same = prev.cacheKey === cacheKey;
+      const settled = same && prev.settled;
+      return { cacheKey, remote: same ? prev.remote : undefined, pending: !settled && remaining > 0, settled };
+    });
+    if (remaining > 0) {
+      timer = setTimeout(() => {
+        timer = null;
+        if (!cancelled) commit(undefined, true);
+      }, remaining);
+      (timer as { unref?: () => void }).unref?.();
+    }
+    void request.then((translated) => {
       if (cancelled) return;
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
       }
-      setSnapshot({ cacheKey, remote: translated, pending: false });
+      commit(translated, true);
     });
     return () => {
       cancelled = true;
@@ -349,10 +395,14 @@ export function useErrorTranslation(
     };
   }, [wantsRemote, cacheKey, trimmed, syncVersion]);
 
-  const remote =
-    snapshot.cacheKey === cacheKey && wantsRemote ? snapshot.remote : undefined;
-  const pending =
-    snapshot.cacheKey === cacheKey && wantsRemote ? snapshot.pending : false;
+  // A recycled row renders once with the previous error's snapshot.
+  const current = snapshot.cacheKey === cacheKey;
+  const remote = !wantsRemote
+    ? undefined
+    : current
+      ? snapshot.remote
+      : getCachedErrorTranslation(cacheKey);
+  const pending = wantsRemote && (current ? snapshot.pending : awaitsRequest());
   return {
     local,
     remote,

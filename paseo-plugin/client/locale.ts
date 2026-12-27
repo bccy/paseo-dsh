@@ -1016,18 +1016,6 @@ export function translateCommonToolError(raw: string, locale: Locale = currentLo
   if (locale !== "zh-CN") return undefined;
   const trimmed = raw.trim();
   if (trimmed === "") return undefined;
-  const exitMatch = /^(?:Command exited with code|Exit code)\s+(\d+)$/i.exec(trimmed);
-  if (exitMatch !== null) return `命令退出（状态码 ${exitMatch[1]}）`;
-  const signalMatch = /^(?:Command exited with signal|Killed by signal)\s+([A-Z0-9_-]+)$/i.exec(trimmed);
-  if (signalMatch !== null) return `命令被信号终止（${signalMatch[1]}）`;
-  const timeoutMatch = /^Command timed out(?:\s+after\s+(.+))?$/i.exec(trimmed);
-  if (timeoutMatch !== null) {
-    const after = timeoutMatch[1]?.trim();
-    return after ? `命令执行超时（${after}）` : "命令执行超时";
-  }
-  if (/^Tool call failed$/i.test(trimmed)) return "工具调用失败";
-  if (/^Sub-agent failed$/i.test(trimmed)) return "子智能体执行失败";
-  if (/^(?:User rejected tool use|Tool use rejected)$/i.test(trimmed)) return "已拒绝执行该工具";
   const local = translateLocalError(trimmed);
   if (local !== undefined) return local.short;
   return undefined;

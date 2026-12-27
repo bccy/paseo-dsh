@@ -32,6 +32,15 @@ export interface PreparedErrorText {
 const MAX_SHORT_CHARS = 80;
 const MAX_TRANSLATE_DEPTH = 6;
 const MAX_STANDALONE_ERROR_CHARS = 4_000;
+/** Command output longer than this is logs or listings: kept verbatim, never sent to the model. */
+const MAX_TRAILING_PROSE_CHARS = 300;
+const MAX_TRAILING_PROSE_LINES = 3;
+/** `30000ms`, `60s`, `2m 0.0s` — nothing else, so prose after "after" never matches. */
+const DURATION_SOURCE = String.raw`(?:\d+(?:\.\d+)?\s*(?:ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)(?![a-z])\s*)+`;
+const COMMAND_TIMEOUT_RE = new RegExp(`^Command timed out(?:\\s+after\\s+(${DURATION_SOURCE}))?\\.?$`, "i");
+const HTTP_REASON_SOURCE =
+  "(?:Bad Request|Unauthorized|Payment Required|Forbidden|Not Found|Method Not Allowed|Request Timeout|Conflict|Payload Too Large|Unprocessable Entity|Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|Overloaded)";
+const HTTP_REASON_RE = new RegExp(`^${HTTP_REASON_SOURCE}\\.?$`, "i");
 const CJK_RE = /[\u3400-\u9fff]/;
 const PLACEHOLDER_TOKEN_RE = /<(?:PATH|URL|UUID|HASH)_\d+>/g;
 const HAS_PLACEHOLDER_TOKEN_RE = /<(?:PATH|URL|UUID|HASH)_\d+>/;
@@ -63,7 +72,8 @@ const POSIX_REASON_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/operation not permitted|\bEPERM\b|os error 1\b/i, "操作不被允许"],
   [/\bis a directory\b|\bEISDIR\b|os error 21\b/i, "目标是目录而非文件"],
   [/\bnot a directory\b|\bENOTDIR\b|os error 20\b/i, "路径中包含非目录项"],
-  [/file exists|\bEEXIST\b|os error 17\b/i, "文件已存在"],
+  // Anchored to a reason boundary so "no such file exists" is not read as EEXIST.
+  [/(?:^|[:,]\s*)file (?:already )?exists\b|\bEEXIST\b|os error 17\b/i, "文件已存在"],
   [/no space left on device|\bENOSPC\b|os error 28\b/i, "磁盘空间不足"],
   [/read-only file system|\bEROFS\b|os error 30\b/i, "文件系统为只读"],
   [/too many open files|\bEMFILE\b|\bENFILE\b/i, "打开的文件数超过上限"],
@@ -76,7 +86,9 @@ const POSIX_REASON_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/connection (?:timed out|timeout)|\bETIMEDOUT\b/i, "连接超时"],
   [/\bENOTFOUND\b|getaddrinfo.*not found|no such host/i, "无法解析主机地址"],
   [/\bECONNABORTED\b|socket hang up/i, "网络连接异常断开"],
-  [/unexpected EOF|\bEOF\b/i, "连接意外中断（EOF）"],
+  // Only a terminal EOF is a dropped connection; "Unexpected EOF while parsing
+  // JSON" is a syntax error and must keep its own wording.
+  [/(?:^|:\s*)(?:unexpected )?EOF\.?$/i, "连接意外中断（EOF）"],
   [/^not found$/i, "找不到目标"],
 ];
 
@@ -133,6 +145,22 @@ function isSimpleOpaqueDetail(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed === "") return true;
   return !needsErrorTranslation(trimmed);
+}
+
+/** A command-failure headline followed by whatever the command printed. */
+function withCommandOutput(head: string, output: string, depth: number): LocalErrorTranslation {
+  if (!output) return makeTranslation(head, head, true);
+  // Stack frames stay verbatim anyway, so only the prose before them is sized.
+  const prose = splitErrorForTranslation(output).head.trim();
+  const isLong =
+    prose.length > MAX_TRAILING_PROSE_CHARS || prose.split(/\r?\n/).length > MAX_TRAILING_PROSE_LINES;
+  if (!/\n/.test(output)) {
+    const inner = translateInner(output, depth + 1);
+    if (inner !== undefined) {
+      return makeTranslation(`${head}：${inner.short}`, `${head}\n${inner.message}`, isLong || inner.complete);
+    }
+  }
+  return makeTranslation(head, `${head}\n${output}`, isLong || isSimpleOpaqueDetail(prose));
 }
 
 /**
@@ -212,6 +240,12 @@ function tryParseJsonObject(raw: string): Record<string, unknown> | undefined {
     // Not valid JSON.
   }
   return undefined;
+}
+
+/** The `message` of a JSON error body, so a status wrapper never prints the raw envelope. */
+function readableDetail(rest: string): string {
+  const parsed = tryParseJsonObject(rest);
+  return (parsed && extractErrorFromJsonRecord(parsed)?.message) || rest;
 }
 
 function stripNonProseTokens(text: string): string {
@@ -722,7 +756,7 @@ function matchFileAccessError(raw: string): LocalErrorTranslation | undefined {
     const verb = verbMap[cannotFileMatch[1]!.toLowerCase()] ?? "操作";
     const filePath = cannotFileMatch[2]!;
     const rawReason = cannotFileMatch[3]!.trim();
-    const reasonZh = translatePosixReason(rawReason);
+    const reasonZh = translatePosixReason(rawReason) ?? matchFixedMessage(rawReason)?.message;
     if (reasonZh) {
       return makeTranslation(
         `无法${verb} "${filePath}"：${reasonZh}`,
@@ -929,8 +963,11 @@ function matchWebAndNetworkError(raw: string, depth: number): LocalErrorTranslat
 
 function matchArgsAndMcpError(raw: string, depth: number): LocalErrorTranslation | undefined {
   // Claude InputValidationError: `InputValidationError: Invalid arguments for tool Edit: old_string is required`
+  // MCP SDK (zod) wording: `Input validation error: Invalid arguments for tool x: f: Invalid input: ...`
   const inputValidation =
-    /^(?:InputValidationError:\s*)?Invalid arguments for tool\s+([^\s:]+):\s*([\s\S]+)$/i.exec(raw);
+    /^(?:(?:InputValidationError|Input validation error):\s*)?Invalid arguments for tool\s+([^\s:]+):\s*([\s\S]+)$/i.exec(
+      raw,
+    );
   if (inputValidation !== null) {
     const toolName = inputValidation[1]!;
     const detail = inputValidation[2]!.trim();
@@ -943,7 +980,12 @@ function matchArgsAndMcpError(raw: string, depth: number): LocalErrorTranslation
         true,
       );
     }
-    const inner = translateInner(detail, depth + 1);
+    // A row headline translates only the first line, which may stop at `[` or `{`.
+    if (/^[[{]$/.test(detail)) {
+      const head = `工具 ${toolName} 参数校验失败`;
+      return makeTranslation(head, head, true);
+    }
+    const inner = describeSchemaIssues(detail) ?? translateInner(detail, depth + 1);
     if (inner !== undefined) {
       return makeTranslation(
         `工具 ${toolName} 参数无效：${inner.short}`,
@@ -984,6 +1026,24 @@ function matchArgsAndMcpError(raw: string, depth: number): LocalErrorTranslation
       `参数无效：${detail}`,
       isSimpleOpaqueDetail(detail),
     );
+  }
+
+  // DSH MCP gateway: `mcp: server/tool reported an error: <body>`; the Go MCP
+  // client: `calling "tools/call": <body>`.
+  const mcpReported = /^mcp:\s*(\S+) reported an error:\s*([\s\S]+)$/i.exec(raw);
+  const goCall = mcpReported === null ? /^calling "([\w/]+)":\s*([\s\S]+)$/.exec(raw) : null;
+  if (mcpReported !== null || goCall !== null) {
+    const [, name, body] = (mcpReported ?? goCall)!;
+    const head = mcpReported !== null ? `MCP 工具 ${name} 返回错误` : `调用 ${name} 失败`;
+    // Browser tools open their body with a markdown `### Error` heading.
+    const rest = body!.trim().replace(/^#+[ \t]*Error[ \t]*(?:\r?\n\s*|$)/i, "");
+    if (rest === "") return makeTranslation(head, head, true);
+    const inner = translateInner(rest, depth + 1);
+    if (inner !== undefined) {
+      return makeTranslation(`${head}：${inner.short}`, `${head}：${inner.message}`, inner.complete);
+    }
+    const detail = readableDetail(rest);
+    return makeTranslation(`${head}：${detail}`, `${head}：${detail}`, isSimpleOpaqueDetail(detail));
   }
 
   // unknown tool "report_progress"
@@ -1284,33 +1344,18 @@ function matchRuntimeAndToolLifecycleError(raw: string, depth: number): LocalErr
 
   const exitMatch = /^(?:Command exited with code|Process exited with code|Exit code|exit status)\s+(\d+)\.?$/i.exec(firstLine);
   if (exitMatch !== null) {
-    const head = `命令退出（状态码 ${exitMatch[1]}）`;
-    return makeTranslation(
-      head,
-      trailingBlock ? `${head}\n${trailingBlock}` : head,
-      !trailingBlock || isSimpleOpaqueDetail(trailingBlock),
-    );
+    return withCommandOutput(`命令退出（状态码 ${exitMatch[1]}）`, trailingBlock, depth);
   }
 
   const signalMatch = /^(?:Command exited with signal|Killed by signal)\s+([A-Z0-9_-]+)\.?$/i.exec(firstLine);
   if (signalMatch !== null) {
-    const head = `命令被信号终止（${signalMatch[1]}）`;
-    return makeTranslation(
-      head,
-      trailingBlock ? `${head}\n${trailingBlock}` : head,
-      !trailingBlock || isSimpleOpaqueDetail(trailingBlock),
-    );
+    return withCommandOutput(`命令被信号终止（${signalMatch[1]}）`, trailingBlock, depth);
   }
 
-  const cmdTimeoutMatch = /^Command timed out(?:\s+after\s+(.+?))?\.?$/i.exec(firstLine);
+  const cmdTimeoutMatch = COMMAND_TIMEOUT_RE.exec(firstLine);
   if (cmdTimeoutMatch !== null) {
     const after = cmdTimeoutMatch[1]?.trim();
-    const head = after ? `命令执行超时（${after}）` : "命令执行超时";
-    return makeTranslation(
-      head,
-      trailingBlock ? `${head}\n${trailingBlock}` : head,
-      !trailingBlock || isSimpleOpaqueDetail(trailingBlock),
-    );
+    return withCommandOutput(after ? `命令执行超时（${after}）` : "命令执行超时", trailingBlock, depth);
   }
 
   if (/^Tool(?: call)? failed\.?$/i.test(raw)) {
@@ -1513,12 +1558,13 @@ function matchRuntimeAndToolLifecycleError(raw: string, depth: number): LocalErr
   if (/^(?:User rejected tool use|Tool use rejected)\.?$/i.test(raw)) {
     return makeTranslation("已拒绝执行该工具", "已拒绝执行该工具", true);
   }
-  if (/^The user doesn['’]t want to proceed with this tool use\.\s*The tool use was rejected\b[\s\S]*$/i.test(raw)) {
-    return makeTranslation(
-      "已拒绝执行该工具",
-      "用户已拒绝执行该工具，操作已停止并等待进一步指示。",
-      true,
-    );
+  const rejected = /^The user doesn['’]t want to proceed with this tool use\.\s*The tool use was rejected\b[\s\S]*$/i.exec(raw);
+  if (rejected !== null) {
+    // Whatever follows Claude's boilerplate is the user's own feedback: keep it.
+    const feedback =
+      /(?:the user said:|reason for the rejection:|wait for the user to tell you how to proceed\.)\s*([\s\S]+)$/i.exec(raw)?.[1]?.trim();
+    const head = "用户已拒绝执行该工具，操作已停止并等待进一步指示。";
+    return makeTranslation("已拒绝执行该工具", feedback ? `${head}\n附加说明：${feedback}` : head, true);
   }
   if (/^Sibling tool call errored\.?$/i.test(raw)) {
     return makeTranslation("同批次其他工具调用出错", "同批次其他工具调用出错，本次调用未继续执行", true);
@@ -1702,7 +1748,8 @@ function matchProviderAndSystemError(raw: string, depth: number): LocalErrorTran
     if (inner !== undefined) {
       return makeTranslation(`${head}：${inner.short}`, `${head}：${inner.message}`, inner.complete);
     }
-    return makeTranslation(`${head}：${rest}`, `${head}：${rest}`, isSimpleOpaqueDetail(rest));
+    const detail = readableDetail(rest);
+    return makeTranslation(`${head}：${detail}`, `${head}：${detail}`, isSimpleOpaqueDetail(detail));
   }
 
   // API Error: 403 ...
@@ -1717,7 +1764,8 @@ function matchProviderAndSystemError(raw: string, depth: number): LocalErrorTran
     if (inner !== undefined) {
       return makeTranslation(`${head}：${inner.short}`, `${head}：${inner.message}`, inner.complete);
     }
-    return makeTranslation(`${head}：${rest}`, `${head}：${rest}`, isSimpleOpaqueDetail(rest));
+    const detail = readableDetail(rest);
+    return makeTranslation(`${head}：${detail}`, `${head}：${detail}`, isSimpleOpaqueDetail(detail));
   }
 
   // API Error: <rest>
@@ -1846,9 +1894,7 @@ function matchProviderAndSystemError(raw: string, depth: number): LocalErrorTran
       // If `reasonPhrase` is a known standard HTTP phrase (or empty), the status label covers it completely.
       const knownPhrase =
         reasonPhrase === "" ||
-        /^(?:Bad Request|Unauthorized|Payment Required|Forbidden|Not Found|Method Not Allowed|Request Timeout|Conflict|Payload Too Large|Unprocessable Entity|Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|Overloaded)\.?$/i.test(
-          reasonPhrase,
-        );
+        HTTP_REASON_RE.test(reasonPhrase);
       return makeTranslation(
         knownPhrase ? head : `${head}：${reasonPhrase}`,
         knownPhrase ? head : `${head}：${reasonPhrase}`,
@@ -1940,6 +1986,293 @@ function matchProviderAndSystemError(raw: string, depth: number): LocalErrorTran
   return undefined;
 }
 
+type FixedRule = readonly [RegExp, (match: RegExpExecArray) => string];
+
+/** Whole-message rules for runtime errors whose wording is fixed apart from ids and numbers. */
+const FIXED_MESSAGE_RULES: ReadonlyArray<FixedRule> = [
+  // Claude
+  [/^Prompt is too long\.?$/i, () => "提示词过长，超出模型上下文上限"],
+  [/^Credit balance is too low\.?$/i, () => "账户额度不足"],
+  [/^Invalid API key\s*·\s*Please run \/login\.?$/i, () => "API 密钥无效，请运行 /login 重新登录"],
+  [/^\[Request interrupted by user(?: for tool use)?\]$/i, () => "请求已被用户中断"],
+  [/^Dismissed by user\.?$/i, () => "已被用户关闭"],
+  [/^Cancelled: parallel tool call ([\s\S]+) errored\.?$/i, (m) => `已取消：同批次的工具调用 ${m[1]} 出错`],
+  // Model gateways
+  [/^Overloaded\.?$/i, () => "服务过载"],
+  [/^Internal server error\.?$/i, () => "服务端内部错误"],
+  [/^Insufficient Balance\.?$/i, () => "账户余额不足"],
+  [/^Request timeout\.?$/i, () => "请求超时"],
+  [/^Request timed out\.?:\s*Connect Timeout Error[\s\S]*\(UND_ERR_CONNECT_TIMEOUT\)\.?$/i, () => "请求超时：建立连接超时（UND_ERR_CONNECT_TIMEOUT）"],
+  [/^(\d{3}) status code \(no body\)$/i, (m) => `HTTP ${m[1]}（${translateHttpStatus(Number(m[1])) ?? "请求失败"}），响应无内容`],
+  [/^failed to fetch URL\.?$/i, () => "无法抓取该 URL"],
+  [/^no summary returned from GenerateContent\.?$/i, () => "GenerateContent 未返回摘要"],
+  // DSH tools
+  [/^wait aborted\.?$/i, () => "等待已中止"],
+  [/^web fetch aborted\.?$/i, () => "网页抓取已中止"],
+  [/^session target is outside the caller workspace\.?$/i, () => "目标会话不在调用方工作区内"],
+  [/^subagent "([^"]+)" is unavailable\.?$/i, (m) => `子智能体 "${m[1]}" 不可用`],
+  [/^unknown job (\S+?)\.?$/i, (m) => `未知作业 ${m[1]}`],
+  [/^offset (\d+) is out of range for "([^"]+)" \((\d+) lines?\)\.?$/i, (m) => `offset ${m[1]} 超出 "${m[2]}" 的范围（共 ${m[3]} 行）`],
+  [/^tool "([^"]+)" returned invalid output: value is not lossless JSON\.?$/i, (m) => `工具 "${m[1]}" 返回了无效输出：值无法无损表示为 JSON`],
+  [/^complete and blocked require a direct human turn or the current goal round\.?$/i, () => "complete 与 blocked 只能在用户直接发起的回合或当前目标轮次中使用"],
+  [/^stale goal ref "([^"]+)" revision (\d+); current is "([^"]+)" revision (\d+)\.?$/i, (m) => `目标引用已过期："${m[1]}" 版本 ${m[2]}，当前为 "${m[3]}" 版本 ${m[4]}`],
+  [/^old_string and new_string must differ\.?$/i, () => "old_string 与 new_string 不能相同"],
+  [/^file has not been read\s*[—-]\s*read the file, then retry\.?$/i, () => "尚未读取该文件，请先读取后重试"],
+  [/^\[sandbox: file access denied under ([\w-]+) mode\]$/i, (m) => `沙箱：${m[1]} 模式下拒绝访问文件`],
+  [/^\[sandbox: file access denied under ([\w-]+) mode\]\s*\n\[sandbox: escalation available — retry this exact [\w ]+ once with sandbox_permissions[^\n\]]*\]$/i, (m) => `沙箱：${m[1]} 模式下拒绝访问文件（可申请提权后重试一次，需用户批准）`],
+  // Read-failure reasons quoted after `cannot read "<path>": `
+  [/^binary file\.?$/i, () => "二进制文件"],
+  [/^the bytes do not decode as a supported [\w/]+ image; the file may be truncated or corrupt\.?$/i, () => "无法按支持的图片格式解码，文件可能已截断或损坏"],
+  [/^the (\.\w+) extension declares (image\/[\w+-]+), but the bytes use a different image format;[\s\S]*$/i, (m) => `扩展名 ${m[1]} 声明为 ${m[2]}，但内容是另一种图片格式；请按实际格式重命名或转换`],
+  // Node fetch / provider SDKs
+  [/^(?:TypeError: )?fetch failed\.?$/i, () => "网络请求失败（fetch failed）"],
+  [/^Provider finish_reason: error$/i, () => "模型返回 finish_reason: error，本次生成出错"],
+  // Paseo host and tools
+  [/^Agent not found: (\S+)$/i, (m) => `找不到智能体 ${m[1]}`],
+  [/^Agent (\S+) not found\.?$/i, (m) => `找不到智能体 ${m[1]}`],
+  [/^Unknown agent '([^']+)'\.?$/i, (m) => `未知智能体 "${m[1]}"`],
+  [/^Workspace (\S+) not found\.?$/i, (m) => `找不到工作区 ${m[1]}`],
+  [/^Provider '([^']+)' is not available\.?$/i, (m) => `提供方 "${m[1]}" 不可用`],
+  [/^Cannot reach host\. Check the connection; retrying automatically\.?$/i, () => "无法连接主机，请检查网络；系统会自动重试"],
+  [/^file "([^"]+)" appears to be a binary file \(([^)]+)\) and cannot be read as text\.?$/i, (m) => `文件 "${m[1]}" 是二进制文件（${m[2]}），无法按文本读取`],
+  // Antigravity
+  [/^permission check failed for (\w+) "([\s\S]*?)": Permission denied for [\s\S]*?Matches hardcoded system protection boundary rule\.?$/i, (m) => `权限检查未通过：${m[1]} "${m[2]}" 命中系统内置保护规则，已拒绝访问`],
+  [
+    new RegExp(
+      `^permission check failed for (\\w+) "([\\s\\S]*?)": Permission prompt for action [\\s\\S]*? timed out waiting for user response after (${DURATION_SOURCE}); the user did not respond, which is not an explicit denial\\.[\\s\\S]*$`,
+      "i",
+    ),
+    (m) => `权限确认超时：${m[3]} 内无人响应（${m[1]} "${m[2]}"），这不代表明确拒绝`,
+  ],
+  [/^cannot kill task "([^"]+)": task is not running \(status: (\w+)\)\.?$/i, (m) => `无法终止任务 "${m[1]}"：任务未在运行（状态 ${m[2]}）`],
+];
+
+const SCHEMA_TYPE_ZH: Readonly<Record<string, string>> = {
+  string: "字符串",
+  number: "数字",
+  int: "整数",
+  boolean: "布尔值",
+  object: "对象",
+  record: "对象",
+  array: "数组",
+  null: "空值",
+};
+
+/** MCP servers report failed schema checks as a JSON array of zod issues. */
+function describeSchemaIssues(detail: string): LocalErrorTranslation | undefined {
+  if (!detail.startsWith("[") || !detail.endsWith("]")) return undefined;
+  let issues: unknown;
+  try {
+    issues = JSON.parse(detail) as unknown;
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(issues) || issues.length === 0) return undefined;
+  let complete = true;
+  const lines: string[] = [];
+  for (const issue of issues as Array<{ path?: unknown; message?: unknown } | null>) {
+    if (typeof issue?.message !== "string") return undefined;
+    const field = Array.isArray(issue.path) && issue.path.length > 0 ? issue.path.join(".") : "参数";
+    const known = matchFixedMessage(`${field}: ${issue.message}`);
+    if (known === undefined) complete = false;
+    lines.push(known?.message ?? `${field}：${issue.message}`);
+  }
+  return makeTranslation(lines[0]!, lines.join("\n"), complete);
+}
+
+function matchFixedMessage(raw: string): LocalErrorTranslation | undefined {
+  // zod issue: `settings: Invalid input: expected object, received string`
+  const issue = /^([^:\n]{1,80}?): Invalid input: expected (\w+), received (\w+)$/i.exec(raw);
+  if (issue !== null) {
+    const expected = SCHEMA_TYPE_ZH[issue[2]!.toLowerCase()] ?? ` ${issue[2]}`;
+    const received = issue[3]!.toLowerCase();
+    const root = issue[1] === "参数";
+    const text =
+      received === "undefined"
+        ? `缺少必填${root ? "参数" : `字段 ${issue[1]}`}（应为${expected}）`
+        : `${root ? "参数" : `字段 ${issue[1]} `}类型错误：应为${expected}，实际为${SCHEMA_TYPE_ZH[received] ?? ` ${issue[3]}`}`;
+    return makeTranslation(text, text, true);
+  }
+  const waitAbort = /^wait_agent aborted(?::\s*([\s\S]+))?$/i.exec(raw);
+  if (waitAbort !== null) {
+    const reason = waitAbort[1]?.trim();
+    const text = reason ? `wait_agent 已中止：${reason}` : "wait_agent 已中止";
+    // `{ kind: 'disposed' }` is a code; free prose still needs the model.
+    return makeTranslation(text, text, !reason || reason.startsWith("{") || isSimpleOpaqueDetail(reason));
+  }
+  for (const [pattern, render] of FIXED_MESSAGE_RULES) {
+    const match = pattern.exec(raw);
+    if (match !== null) {
+      const text = render(match);
+      return makeTranslation(text, text, true);
+    }
+  }
+  return undefined;
+}
+
+const QUOTA_REACHED_RE = new RegExp(
+  `^(?:agy bridge:\\s*)?(?:Antigravity quota reached:\\s*)?(Individual|Third-party) quota reached\\.\\s*Please (?:switch to Gemini models or )?upgrade your subscription to increase your limits\\.(?:\\s*Resets in (${DURATION_SOURCE})\\.)?(\\s*\\([\\s\\S]*\\))?$`,
+  "i",
+);
+
+/** Why a Go HTTP client call failed, from the innermost cause of its nested `url.Error`. */
+function describeGoNetworkCause(text: string): string | undefined {
+  const cause = text.replace(/^(?:(?:Post|Get) "[^"]*":\s*)+/i, "").trim();
+  if (/^(?:unexpected )?EOF$/i.test(cause)) return "连接意外中断（EOF）";
+  if (/^context deadline exceeded(?: \([^)]*\))?$/i.test(cause)) return "超过请求时限";
+  // Only Go's own `net` wording: a proxy's prose around the same words goes to the model.
+  const failure =
+    /^(?:net\/http|proxyconnect \w+|dial (?:tcp|udp)[46]?|(?:read|write) (?:tcp|udp)[46]?)\b[\s\S]*?(TLS handshake timeout|connection reset by peer|connection refused|i\/o timeout|no such host)$/i.exec(
+      cause,
+    )?.[1]?.toLowerCase();
+  if (failure === undefined) return undefined;
+  const lookup = /\blookup (\S+?)(?: on \S+)?: (?:no such host|i\/o timeout)$/i.exec(cause)?.[1];
+  if (lookup !== undefined) {
+    return `${failure === "no such host" ? "无法解析域名" : "域名解析超时"}（${lookup}）`;
+  }
+  if (failure === "tls handshake timeout") return "TLS 握手超时";
+  if (failure === "connection reset by peer") return "连接被对端重置";
+  if (failure === "connection refused") return "连接被拒绝";
+  return failure === "i/o timeout" ? "网络读写超时" : undefined;
+}
+
+/** Model API transport failures (Antigravity's Go client, DSH provider routes, quota walls). */
+function matchTransportError(raw: string, depth: number): LocalErrorTranslation | undefined {
+  const attempt = /^API error \(attempt (\d+)\):\s*([\s\S]+)$/i.exec(raw);
+  if (attempt !== null) {
+    const inner = translateInner(attempt[2]!, depth + 1);
+    if (inner === undefined) return undefined;
+    const head = `模型接口调用失败（第 ${attempt[1]} 次尝试）`;
+    const bare = (text: string) => text.replace(/^请求失败：/, "");
+    return makeTranslation(`${head}：${bare(inner.short)}`, `${head}：${bare(inner.message)}`, inner.complete);
+  }
+
+  // DSH web search / fetch append a fixed paragraph telling the model how the
+  // endpoint is configured.
+  const web = /^([\s\S]+?)\n\nThe web request used endpoint "([^"]+)"\.\s*(Search endpoint|Fetch derives|Fetch endpoint)[\s\S]*$/.exec(raw);
+  if (web !== null) {
+    const inner = translateInner(web[1]!, depth + 1);
+    if (inner === undefined) return undefined;
+    const advice =
+      web[3] === "Search endpoint"
+        ? "搜索接口与对话模型分开配置；如果这不是预期接口，请在 Plugins > Built-in plugin settings > Web search and fetch 中修改 Base URL，或设置 web-search-deepseek.baseURL。接口只应由用户决定。"
+        : web[3] === "Fetch endpoint"
+          ? "抓取接口与对话模型分开配置；如果这不是预期接口，请在 Plugins > Built-in plugin settings > Web search 中修改 Search / Fetch API base URL，或设置 web-deepseek-api.baseURL。接口只应由用户决定。"
+          : "抓取接口取自所用 DeepSeek 模型提供方的 base URL；如果这不是预期接口，请在 Models 页检查该 base URL，或设置 web-deepseek-api.fetchBaseURL 和 fetchApiKeyEnv。接口只应由用户决定。";
+    return makeTranslation(inner.short, `${inner.message}\n\n网页请求使用的接口：${web[2]}\n${advice}`, inner.complete);
+  }
+
+  const connection = /^Connection error\.?(?::\s*(?:(getaddrinfo|connect) (E[A-Z_]+) (\S+)))?$/i.exec(raw);
+  if (connection !== null) {
+    const [, , code, target] = connection;
+    const reason = code ? translateNetworkCode(code) : undefined;
+    const text = reason ? `连接错误：${reason}（${target}，${code}）` : "连接错误";
+    if (!code || reason) return makeTranslation(text, text, true);
+  }
+
+  const request = /^(?:request failed:\s*)?((?:Post|Get) "[^"]*":\s*[\s\S]+)$/i.exec(raw);
+  if (request !== null) {
+    const cause = describeGoNetworkCause(request[1]!);
+    if (cause === undefined) return undefined;
+    const urls = request[1]!.match(/(?:Post|Get) "[a-z]+:\/\/[^/:"]+/gi) ?? [];
+    const host = urls[urls.length - 1]?.replace(/^[\s\S]*:\/\//, "");
+    const target = host && !cause.includes(host) ? `（目标 ${host}）` : "";
+    return makeTranslation(`请求失败：${cause}`, `请求失败：${cause}${target}`, true);
+  }
+
+  const stream = /^stream reading error:\s*(.+)$/i.exec(raw);
+  if (stream !== null) {
+    const cause = describeGoNetworkCause(stream[1]!);
+    if (cause === undefined) return undefined;
+    return makeTranslation(`读取响应流失败：${cause}`, `读取响应流失败：${cause}`, true);
+  }
+
+  const provider = /^([A-Z][\w.-]*) API error \(HTTP (\d{3})\)(?::\s*([\s\S]+))?$/.exec(raw);
+  if (provider !== null) {
+    const status = Number(provider[2]);
+    const statusZh = translateHttpStatus(status);
+    const head = `${provider[1]} 接口错误（HTTP ${status}${statusZh ? ` ${statusZh}` : ""}）`;
+    const rest = provider[3]?.trim();
+    if (!rest) return makeTranslation(head, head, true);
+    const inner = translateInner(rest, depth + 1);
+    if (inner !== undefined) {
+      return makeTranslation(`${head}：${inner.short}`, `${head}：${inner.message}`, inner.complete);
+    }
+    const detail = readableDetail(rest);
+    return makeTranslation(`${head}：${detail}`, `${head}：${detail}`, isSimpleOpaqueDetail(detail));
+  }
+
+  const quota = QUOTA_REACHED_RE.exec(raw);
+  if (quota !== null) {
+    const thirdParty = quota[1]!.toLowerCase() === "third-party";
+    const scope = thirdParty ? "第三方模型" : "个人";
+    const advice = thirdParty ? "请切换到 Gemini 模型或升级订阅" : "请升级订阅以提高上限";
+    const reset = quota[2] ? `（${quota[2].trim()} 后重置）` : "";
+    const note = quota[3]?.trim() ?? "";
+    const known =
+      /^\(out of its allowance: not asked again before ([^()]+)\)(?:\s*magpie: \(reset after ([^()]+)\))?$/i.exec(note);
+    const noteZh = known
+      ? `（额度已用完，${known[1]} 之前不再尝试${known[2] ? `；magpie 显示 ${known[2]} 后重置` : ""}）`
+      : (quota[3] ?? "");
+    return makeTranslation(
+      `Antigravity ${scope}额度已用尽${reset}`,
+      `Antigravity ${scope}额度已用尽，${advice}${reset}${noteZh}`,
+      known !== null || isSimpleOpaqueDetail(note),
+    );
+  }
+
+  return undefined;
+}
+
+/**
+ * Antigravity's batch-edit failure report, line by line. Quoted file lines
+ * (`  123: ...`) are code and stay exactly as they are.
+ */
+const BATCH_EDIT_HEAD_RE = /^(?:Atomic edit aborted \(|Partial edit applied \(|no edits were applied;)/i;
+const BATCH_EDIT_LINE_RULES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^Atomic edit aborted \((\d+) files? modified\):$/i, "原子编辑已中止（修改了 $1 个文件）："],
+  [/^Partial edit applied \((\d+)\/(\d+) file\(s\) written; (\d+) file\(s\) failed — do NOT re-send applied files\):$/i, "部分编辑已应用（写入 $1/$2 个文件，$3 个失败；不要重发已应用的文件）："],
+  [/^no edits were applied; fix these and send all the edits again:$/i, "没有任何编辑生效，请修复以下问题后重新发送全部编辑："],
+  [/^Retry the full corrected batch\.$/i, "请修正后重试整批编辑。"],
+  [/^- edit (\d+): target content not found in the file; the Target must exactly match existing file text, including whitespace$/i, "- 编辑 $1：文件中未找到目标文本；Target 必须与现有内容完全一致（含空白字符）"],
+  [/^- edit (\d+)'s Target is inside edit (\d+)'s Target \(line (\d+)\); make edit \d+'s change in edit \d+'s Replacement and remove edit \d+$/i, "- 编辑 $1 的 Target 包含在编辑 $2 的 Target 内（第 $3 行）；请把编辑 $1 的改动并入编辑 $2 的 Replacement，并删除编辑 $1"],
+  [/^Failed \(retry all intended edits for these failed files; skip applied files\):$/i, "失败的文件（重做这些文件的全部编辑，跳过已应用的文件）："],
+  [/^Failed \(retry ONLY these failed file\(s\); do NOT re-send applied files\):$/i, "失败的文件（只重试这些文件，不要重发已应用的文件）："],
+  [/^Applied:$/i, "已应用："],
+  [/^Verify skipped because failed file\(s\) remain; fix only the failed file\(s\) and re-run verify\.$/i, "仍有文件失败，已跳过验证；只修复失败的文件后重新验证。"],
+  [/^- (.+?): updated \((\d+) match(?:es)?\), lines ([+-]\d+)$/i, "- $1：已更新（匹配 $2 处），行数 $3"],
+  [/^- (.+?): created, lines ([+-]\d+)$/i, "- $1：已创建，行数 $2"],
+  [/^(\s+)Closest match near line (\d+) \(lines (\d+-\d+)\):$/i, "$1最接近的匹配在第 $2 行附近（第 $3 行）："],
+  [/^(\s+)Nearby lines \((\d+-\d+)\):$/i, "$1附近内容（第 $2 行）："],
+  [/^- (.+?) hunk #(\d+): target text not found\. Re-read the file and copy the exact current target, including whitespace, or correct 'path'\.$/i, "- $1 第 $2 处修改：未找到目标文本。请重新读取文件并原样复制当前目标（含空白字符），或更正 'path'。"],
+  [/^- (.+?) hunk #(\d+): target text not found within lines (\d+-\d+)\. Exact match found outside range at (L[\dL-]+) — adjust startLine\/endLine or omit them\.$/i, "- $1 第 $2 处修改：第 $3 行内未找到目标文本，范围外的 $4 有精确匹配；请调整或省略 startLine/endLine。"],
+  [/^- (.+?) hunk #(\d+): target text not found within lines (\d+-\d+)\.$/i, "- $1 第 $2 处修改：第 $3 行内未找到目标文本。"],
+  [/^- (.+?) hunk #(\d+): target matched (\d+) times \(lines: ([^)]+)\)\. Narrow the line bounds or include more surrounding text\. Set replaceAll: true only if every match in scope should change\.$/i, "- $1 第 $2 处修改：目标匹配到 $3 处（行 $4）。请缩小行范围或包含更多上下文；仅当范围内每处都要改时才设置 replaceAll: true。"],
+];
+
+function matchBatchEditError(raw: string): LocalErrorTranslation | undefined {
+  if (!BATCH_EDIT_HEAD_RE.test(raw)) return undefined;
+  let complete = true;
+  let quoting = false;
+  const lines = raw.split(/\r?\n/).map((line) => {
+    if (line.trim() === "" || (quoting && /^\s+\d+:/.test(line))) return line;
+    quoting = /^\s+(?:Closest match near line|Nearby lines)\b/i.test(line);
+    const rule = BATCH_EDIT_LINE_RULES.find(([pattern]) => pattern.test(line));
+    if (rule !== undefined) return line.replace(rule[0], rule[1]);
+    complete = false;
+    return line;
+  });
+  if (!CJK_RE.test(lines[0]!)) return undefined;
+  const failure = /^- (.+?) hunk #\d+: target (text not found|matched (\d+) times)/m.exec(raw);
+  const reason = failure === null ? "" : failure[3] ? `目标匹配到 ${failure[3]} 处` : "未找到目标文本";
+  const head = lines[0]!.replace(/：$/, "");
+  return makeTranslation(
+    failure === null ? head : `编辑失败：${failure[1]} ${reason}`,
+    lines.join("\n"),
+    complete,
+  );
+}
+
 function translateInner(input: string, depth: number): LocalErrorTranslation | undefined {
   if (depth > MAX_TRANSLATE_DEPTH) return undefined;
   const trimmed = input.trim();
@@ -1964,8 +2297,32 @@ function translateInner(input: string, depth: number): LocalErrorTranslation | u
     return translateInner(agyToolEnvelope[1]!, depth + 1);
   }
 
+  // 2.55 Some providers quote the whole message (`"unexpected EOF"`)
+  const quoted = /^"([^"\n]+)"$/.exec(trimmed);
+  if (quoted !== null) {
+    return translateInner(quoted[1]!, depth + 1);
+  }
+
+  // 2.6 Antigravity marks executor notices with a warning sign
+  const warningSign = /^⚠\uFE0F?\s*([\s\S]+)$/.exec(trimmed);
+  if (warningSign !== null) {
+    return translateInner(warningSign[1]!, depth + 1);
+  }
+
+  // 2.7 A trailing request id is a support handle, not prose: translate around it.
+  const requestId = /^([\s\S]+?)\s*\((request_id: [^()]+)\)$/.exec(trimmed);
+  if (requestId !== null) {
+    const inner = translateInner(requestId[1]!, depth + 1);
+    if (inner !== undefined) {
+      return makeTranslation(inner.short, `${inner.message}（${requestId[2]}）`, inner.complete);
+    }
+  }
+
   // 3. Direct rule matches before stripping `Error:` (so `Error: [object Object]` etc. work cleanly)
   const direct =
+    matchFixedMessage(trimmed) ??
+    matchBatchEditError(trimmed) ??
+    matchTransportError(trimmed, depth) ??
     matchJsonEnvelope(trimmed, depth) ??
     matchFileAccessError(trimmed) ??
     matchWebAndNetworkError(trimmed, depth) ??
@@ -1997,8 +2354,25 @@ export function translateLocalError(raw: string): LocalErrorTranslation | undefi
   return translateInner(trimmed, 0);
 }
 
-const STANDALONE_ERROR_PREFIX_RE =
-  /^(?:API Error:|Error:|Fatal error:|InputValidationError:|Encountered error in tool (?:execution|validation):|Failed to authenticate\b|Reauthentication required\b|MCP handshake failed\b|rate limit exceeded\b|You['’]ve hit your usage limit\b|There['’]s an issue with the selected model \(|stream disconnected before completion\b|unexpected status\s+[45]\d\d\b|Provider connection (?:closed|refused)\b|Process launcher helper IPC disconnected unexpectedly\b|DeepSeek Harness exited\s*\(|Plugin process exited:|Plugin is not available:|Request timed out\.?$|Model unavailable:|Missing environment variable:|Selected model is at capacity\b|User location is not supported for the API use\b|The model stream was interrupted before it completed\b|The turn failed\.?$|the turn ended with\s+\w+\.?$|Compaction failed:|auth_not_found:|NOT_FOUND:|MCP error\s+-?\d+:|failed to (?:access|read|write|open) file:|web fetch failed:|apply_patch verification failed:|Command exited with (?:code|signal)\s+|Exit code\s+\d+|Command timed out\b|Tool(?: call)? failed\.?$|Sub-?agent failed\.?$|session "[^"]+" is already owned by an active write handle)/i;
+/** Openings only an error report uses: the prefix alone identifies it. */
+const STRUCTURED_ERROR_PREFIX_RE =
+  /^(?:API Error:|Error:|Fatal error:|InputValidationError:|Encountered error in tool (?:execution|validation):|Failed to authenticate\. API Error:|You['’]ve hit your usage limit\b|There['’]s an issue with the selected model \(|unexpected status\s+[45]\d\d(?:[ \t]+[A-Za-z][A-Za-z ]*)?:|DeepSeek Harness exited\s*\(|Plugin process exited:|Plugin is not available:|Request timed out\.?$|Model unavailable:|Missing environment variable:|Selected model is at capacity\. Please try a different model\b|The turn failed\.?$|the turn ended with\s+\w+\.?$|Compaction failed:|auth_not_found:|NOT_FOUND:|MCP error\s+-?\d+:|failed to (?:access|read|write|open) file:|web fetch failed:|apply_patch verification failed:|Tool(?: call)? failed\.?$|Sub-?agent failed\.?$|session "[^"]+" is already owned by an active write handle|Prompt is too long\.?$|Credit balance is too low\.?$|Invalid API key\s*·\s*Please run \/login\.?$)/i;
+
+/**
+ * Openings a normal reply can also start with ("Exit code 1 usually means…"):
+ * they count only when a delimiter or the end of the line follows.
+ */
+const SENTENCE_ERROR_PREFIX_RE = new RegExp(
+  String.raw`^(?:Failed to authenticate|Reauthentication required|MCP handshake failed|rate limit exceeded|stream disconnected before completion|unexpected status\s+[45]\d\d(?:\s+${HTTP_REASON_SOURCE})?|Selected model is at capacity|Provider connection (?:closed|refused)|Process launcher helper IPC disconnected unexpectedly|User location is not supported for the API use|The model stream was interrupted before it completed|Command exited with (?:code\s+\d+|signal\s+[A-Z0-9_-]+)|Exit code\s+\d+|Command timed out(?:\s+after\s+${DURATION_SOURCE})?)`,
+  "i",
+);
+const ERROR_BOUNDARY_RE = /^(?:\.?[ \t]*(?:\r?\n|$)|[ \t]*[:：(（·—]|[ \t]+-[ \t])/;
+
+function hasErrorSignature(text: string): boolean {
+  if (STRUCTURED_ERROR_PREFIX_RE.test(text)) return true;
+  const signature = SENTENCE_ERROR_PREFIX_RE.exec(text);
+  return signature !== null && ERROR_BOUNDARY_RE.test(text.slice(signature[0].length));
+}
 
 const HTTP_STATUS_ENVELOPE_RE = /^[45]\d\d\s*:\s*(?:\{[\s\S]*\}|\S[\s\S]*)$/;
 
@@ -2059,12 +2433,7 @@ export function isStandaloneEnglishErrorMessage(text: string): boolean {
     return false;
   }
 
-  // Strong error prefix signature
-  if (STANDALONE_ERROR_PREFIX_RE.test(trimmed)) {
-    return true;
-  }
-
-  return false;
+  return hasErrorSignature(trimmed);
 }
 
 const STACK_FRAME_START_RE =
@@ -2096,6 +2465,24 @@ export function splitErrorForTranslation(raw: string): { readonly head: string; 
   return { head, tail };
 }
 
+/** `sha256`, `oauth2`, `x509`: digits that name a format rather than randomness. */
+const TECHNICAL_WORD_RE = /^(?:sha\d{1,3}|aes\d{3}|rsa\d{3,4}|x509|md5|utf\d{1,2}|base\d{2}|oauth\d|es20\d\d)$/i;
+
+/**
+ * A credential has a long run mixing letters and digits, several such runs, or
+ * is long and mixed-case with digits; a password only needs a digit or symbol.
+ * Paths, URLs, algorithm and encoding names are not credentials.
+ */
+function looksLikeSecret(value: string, label: string): boolean {
+  if (/^(?:~|\.{1,2})?\/|^[A-Za-z]:\\|:\/\//.test(value)) return false;
+  if (/pass/i.test(label) && /[^A-Za-z_.-]/.test(value)) return true;
+  if (value.length >= 24 && /[a-z]/.test(value) && /[A-Z]/.test(value) && /\d/.test(value)) return true;
+  const mixed = (value.match(/[A-Za-z0-9]+/g) ?? []).filter(
+    (run) => /[A-Za-z]/.test(run) && /\d/.test(run) && !TECHNICAL_WORD_RE.test(run),
+  );
+  return mixed.some((run) => run.length >= 7) || mixed.filter((run) => run.length >= 4).length >= 2;
+}
+
 function redactSecrets(raw: string): { readonly text: string; readonly redacted: boolean } {
   let text = raw;
   let redacted = false;
@@ -2119,7 +2506,19 @@ function redactSecrets(raw: string): { readonly text: string; readonly redacted:
     /([?&](?:api_?key|access_?token|refresh_?token|token|secret|password|passwd|auth|sig|signature|key)=)([^&#\s"'<>]+)/gi,
     "$1***",
   );
+  // `x-api-key: …`, `API_KEY: "…"`, `Authorization: token …`. The keyword is
+  // matched without its prefix, which keeps long hyphenated input linear.
+  replaceWithFlag(
+    /((?:api[-_]?key|secret|token|password|authorization)["']?\s*[:=]\s*["']?(?:(?:token|bearer|basic)\s+)?)([^\s"'<>,;&|]{8,})/gi,
+    (match: string, label: string, value: string) => {
+      const secret = value.replace(/[.:!?)\]}]+$/, "");
+      return looksLikeSecret(secret, label) ? `${label}***${value.slice(secret.length)}` : match;
+    },
+  );
   // Common provider token prefixes
+  replaceWithFlag(/\bya29\.(?=[\w.-]{15})[\w-]+(?:\.[\w-]+)*/g, "***");
+  replaceWithFlag(/\b(?:hf_|npm_)[A-Za-z0-9]{20,}\b/g, "***");
+  replaceWithFlag(/\bglpat-[A-Za-z0-9_-]{16,}/g, "***");
   replaceWithFlag(/\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b/g, "***");
   replaceWithFlag(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "***");
   replaceWithFlag(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "***");
