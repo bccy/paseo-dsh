@@ -46,6 +46,7 @@ import {
 import { teamTaskSchema } from "../shared/team";
 import {
   extractMagpieWebInput,
+  extractMcpTextOutput,
   isMagpieWebSearchServer,
   magpieWebToolKind,
   parseMagpieWebFetchOutput,
@@ -2495,19 +2496,26 @@ function singleLineArg(args: Record<string, unknown>, ...keys: string[]): string
   return "";
 }
 
-const GENERIC_HUB_SUMMARY_KEYS = [
+const GENERIC_MCP_SUMMARY_KEYS = [
   "prompt",
   "description",
+  "pattern",
+  "patterns",
   "query",
+  "queries",
   "q",
   "url",
-  "uri",
+  "urls",
   "libraryName",
   "libraryId",
   "repo_id",
   "repoId",
+  "uri",
+  "uris",
   "path",
+  "paths",
   "file",
+  "files",
   "ruleId",
   "rule_id",
   "rule",
@@ -2525,19 +2533,71 @@ const GENERIC_HUB_SUMMARY_KEYS = [
   "topic",
 ] as const;
 
+const URI_ARG_KEYS = new Set(["uri", "uris"]);
+
+function compactDisplayUri(raw: string): string {
+  const trimmed = raw.trim();
+  const scoped = /^viking:\/\/(?:user|agent)\/[^/]+\/(.+)$/iu.exec(trimmed);
+  if (scoped !== null) return scoped[1]!;
+  return trimmed;
+}
+
+function formatArgValue(raw: unknown, isUriKey: boolean): string {
+  if (typeof raw === "string") {
+    const cleaned = raw.replace(/\s+/gu, " ").trim();
+    if (cleaned === "") return "";
+    return isUriKey ? compactDisplayUri(cleaned) : cleaned;
+  }
+  if (Array.isArray(raw)) {
+    const items: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of raw) {
+      if (typeof entry !== "string") continue;
+      const cleaned = entry.replace(/\s+/gu, " ").trim();
+      if (cleaned === "") continue;
+      const formatted = isUriKey ? compactDisplayUri(cleaned) : cleaned;
+      if (seen.has(formatted)) continue;
+      seen.add(formatted);
+      items.push(formatted);
+    }
+    if (items.length === 0) return "";
+    if (items.length <= 3) return items.join(", ");
+    const suffix = currentLocale() === "zh-CN" ? ` 等 ${items.length} 项` : ` (+${items.length - 2})`;
+    return `${items.slice(0, 2).join(", ")}${suffix}`;
+  }
+  return "";
+}
+
+function semanticArg(args: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const formatted = formatArgValue(args[key], URI_ARG_KEYS.has(key));
+    if (formatted !== "") return formatted;
+  }
+  return "";
+}
+
 /**
- * Generic semantic summary extraction for any `magpie-hub` tool (existing or
- * newly added in the future), avoiding per-tool switch lists while stripping
- * mechanical English parameter prefixes (`query:`, `libraryName:`, etc.).
+ * Generic semantic summary extraction for third-party MCP tools (OpenViking,
+ * `magpie-hub`, and any future MCP server): prefers high-signal parameters
+ * (including `string[]` arrays like `pattern`, `queries`, `uris`) over noisy
+ * flags like `mode: list` or `complexity: high`, stripping raw English key prefixes.
  */
-function magpieHubSummary(target: MagpieHubTarget): string {
-  const args = target.args;
+function genericMcpArgSummary(args: Record<string, unknown>): string {
+  const pattern = semanticArg(args, "pattern", "patterns");
+  if (pattern !== "") {
+    const rawScope = semanticArg(args, "uri", "path");
+    if (rawScope !== "" && rawScope !== "viking://") {
+      return `${pattern} · ${rawScope}`;
+    }
+    return pattern;
+  }
+
   const agent = singleLineArg(args, "agent", "agentId");
   const model = singleLineArg(args, "model");
   if (agent !== "" && model !== "") return `${agent} → ${model}`;
 
   const lib = singleLineArg(args, "libraryId");
-  const q = singleLineArg(args, "query", "topic");
+  const q = semanticArg(args, "query", "queries", "topic");
   if (lib !== "" && q !== "") return `${lib} · ${q}`;
 
   const key = singleLineArg(args, "key");
@@ -2546,7 +2606,131 @@ function magpieHubSummary(target: MagpieHubTarget): string {
     return `${key} = ${String(val)}`;
   }
 
-  return singleLineArg(args, ...GENERIC_HUB_SUMMARY_KEYS);
+  return semanticArg(args, ...GENERIC_MCP_SUMMARY_KEYS);
+}
+
+const OPENVIKING_GREP_WIRE_RE =
+  /^(?:mcp__openviking__|mcp_openviking_|openviking[.:/])grep$/i;
+
+function isOpenVikingGrepTarget(
+  name: string,
+  detail: ToolDetail | undefined,
+  mcp?: McpIdentity,
+): boolean {
+  if (mcp !== undefined && mcp.server.trim().toLowerCase() === "openviking" && mcp.tool.trim().toLowerCase() === "grep") {
+    return true;
+  }
+  if (OPENVIKING_GREP_WIRE_RE.test(name.trim())) return true;
+  const agy = antigravityMcpTarget(name, detail, mcp);
+  if (agy !== undefined && agy.server === "openviking" && agy.tool.trim().toLowerCase() === "grep") {
+    return true;
+  }
+  if (detail !== undefined && isRecord(detail.input)) {
+    const lower = name.trim().toLowerCase();
+    if (lower === "mcp_call_tool" || lower === "call_mcp_tool") {
+      const server = typeof detail.input.server === "string"
+        ? detail.input.server
+        : typeof detail.input.ServerName === "string"
+          ? detail.input.ServerName
+          : "";
+      const tool = typeof detail.input.tool === "string"
+        ? detail.input.tool
+        : typeof detail.input.ToolName === "string"
+          ? detail.input.ToolName
+          : "";
+      if (server.trim().toLowerCase() === "openviking" && tool.trim().toLowerCase() === "grep") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const OV_GREP_HEADER_RE = /^Found\s+(\d+)\s+match\(es\)/i;
+const OV_GREP_NO_MATCH_RE = /^No matches found\b/i;
+const OV_GREP_LIMIT_RE = /^(?:Result limit reached\b|Capped patterns:)/i;
+const OV_GREP_FILE_RE = /^(viking:\/\/\S+?)(?:\s+\(size=[^)]+\))?(?:\s+tags=\[[^\]]*\])?\s*$/;
+const OV_GREP_LINE_RE = /^\s+L(\d+)(?:\s+(\[[^\]]+\]))?:\s?(.*)$/;
+
+/**
+ * Parse OpenViking `grep` output into the native grouped `SearchBlockData`
+ * card so memory regex searches render with collapsible file groups, line
+ * numbers, truncation notice, and copy control.
+ */
+function parseOpenVikingGrepOutput(rawOutput: unknown): SearchBlockData | null {
+  const text = extractMcpTextOutput(rawOutput).replace(/\r\n/g, "\n").trim();
+  if (text === "") return null;
+  if (OV_GREP_NO_MATCH_RE.test(text)) {
+    return {
+      shape: "matches",
+      files: [],
+      paths: [],
+      shown: 0,
+      total: 0,
+      truncated: false,
+      text: "",
+    };
+  }
+
+  const lines = text.split("\n");
+  let headerTotal: number | null = null;
+  let truncated = false;
+  const files: SearchFile[] = [];
+  const fileMap = new Map<string, SearchFile>();
+  let currentFile: SearchFile | null = null;
+  let shown = 0;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed === "") continue;
+    const headerMatch = OV_GREP_HEADER_RE.exec(trimmed);
+    if (headerMatch !== null) {
+      headerTotal = Number.parseInt(headerMatch[1]!, 10);
+      continue;
+    }
+    if (OV_GREP_LIMIT_RE.test(trimmed)) {
+      truncated = true;
+      continue;
+    }
+    const fileMatch = OV_GREP_FILE_RE.exec(trimmed);
+    if (fileMatch !== null) {
+      const path = fileMatch[1]!;
+      let group = fileMap.get(path);
+      if (group === undefined) {
+        group = { path, matches: [], count: 0 };
+        fileMap.set(path, group);
+        files.push(group);
+      }
+      currentFile = group;
+      continue;
+    }
+    const lineMatch = OV_GREP_LINE_RE.exec(rawLine);
+    if (lineMatch !== null && currentFile !== null) {
+      const lineNumber = Number.parseInt(lineMatch[1]!, 10);
+      if (!Number.isSafeInteger(lineNumber) || lineNumber <= 0) continue;
+      const tag = lineMatch[2];
+      const content = lineMatch[3] ?? "";
+      currentFile.matches.push({
+        lineNumber,
+        line: tag !== undefined ? `${tag} ${content}` : content,
+      });
+      currentFile.count += 1;
+      shown += 1;
+    }
+  }
+
+  const populatedFiles = files.filter((f) => f.matches.length > 0);
+  if (populatedFiles.length === 0 && headerTotal === null) return null;
+  const total = headerTotal !== null && headerTotal >= shown ? headerTotal : shown;
+  return {
+    shape: "matches",
+    files: populatedFiles,
+    paths: [],
+    shown,
+    total,
+    truncated,
+    text: searchCopyText({ shape: "matches", files: populatedFiles, paths: [] }),
+  };
 }
 
 /**
@@ -5777,7 +5961,7 @@ export function toolCallData(
     agentMessage !== undefined ? "generic" : blockKind(type, str(detail, "toolName") || item.name);
   const hasPresentationMeta = Object.prototype.hasOwnProperty.call(metadata, PRESENTATION_META_KEY);
   const meta = metaOf(metadata);
-  const search =
+  let search =
     kind === "search"
       ? meta !== undefined
         ? parseSearch(meta)
@@ -5878,6 +6062,31 @@ export function toolCallData(
       }
     }
   }
+  const ovGrep =
+    agentMessage === undefined && isOpenVikingGrepTarget(item.name, detail, mcp);
+  let ovGrepClaimed = false;
+  let ovGrepPrimary = "";
+  if (ovGrep) {
+    const ovArgs = extractMagpieWebInput(item.name, detail.input);
+    const argSummary = genericMcpArgSummary(ovArgs);
+    if (argSummary !== "") {
+      primary = argSummary;
+      ovGrepPrimary = argSummary;
+    }
+    if (!failed && search === null) {
+      const parsedSearch = parseOpenVikingGrepOutput(
+        type === "search" ? detail.content : detail.output,
+      );
+      if (parsedSearch !== null) {
+        search = parsedSearch;
+        kind = "search";
+        ovGrepClaimed = true;
+        body = "";
+        code = false;
+        detailHeadline = "";
+      }
+    }
+  }
   if (type === "search" && agentMessage === undefined && search === null && web === null) {
     body = searchResultText(detail);
   }
@@ -5933,6 +6142,7 @@ export function toolCallData(
     goal === null &&
     team === null &&
     !magpieWebClaimed &&
+    !ovGrepClaimed &&
     !(item.name === "apply_patch" && (diffBlock !== null || stoppedPatch))
       ? buildFields(
           detail.input,
@@ -5949,16 +6159,32 @@ export function toolCallData(
     // alone. A structured result left the body above — the card's entries are
     // its rendering, and the copy control still carries the whole JSON.
     const hub = magpieHubTarget(item.name, detail, mcp);
-    const hubSummary = hub !== undefined ? magpieHubSummary(hub) : undefined;
+    const hubSummary = hub !== undefined ? genericMcpArgSummary(hub.args) : undefined;
     if (hub !== undefined && hub.proxied && detailHeadline === "") {
       detailHeadline = hub.rawTool;
+    }
+    let thirdPartySummary = "";
+    if (hub === undefined && magpieWebPrimary === "" && ovGrepPrimary === "" && isRecord(detail.input)) {
+      const thirdPartyTarget = extractGenericMcpToolFromRow({
+        name: item.name,
+        label: mcp !== undefined ? `${mcp.server}.${mcp.tool}` : "",
+        headline: detailHeadline,
+        summary: "",
+      });
+      if (thirdPartyTarget !== undefined) {
+        thirdPartySummary = genericMcpArgSummary(extractMagpieWebInput(item.name, detail.input));
+      }
     }
     primary =
       magpieWebPrimary !== ""
         ? magpieWebPrimary
-        : hubSummary !== undefined
-          ? hubSummary
-          : generic.summary;
+        : ovGrepPrimary !== ""
+          ? ovGrepPrimary
+          : hubSummary !== undefined
+            ? hubSummary
+            : thirdPartySummary !== ""
+              ? thirdPartySummary
+              : generic.summary;
     if (generic.fields.result.length > 0) body = "";
   }
   if (type === "unknown" && agentMessage === undefined && item.name === "apply_patch") {
@@ -5973,7 +6199,12 @@ export function toolCallData(
   // failed read is exactly the shape that used to leak `job_id: …`); for every
   // other mapper a failure must not read as a success receipt.
   const mapped =
-    type === "unknown" && agentMessage === undefined && goal === null && team === null && !magpieWebClaimed
+    type === "unknown" &&
+    agentMessage === undefined &&
+    goal === null &&
+    team === null &&
+    !magpieWebClaimed &&
+    !ovGrepClaimed
       ? toolMapping(item.name, detail.input, detail.output, failed, teamRoster, str(metadata, "jobTitle"), error)
       : null;
   if (mapped !== null) {

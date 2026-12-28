@@ -568,3 +568,158 @@ test("magpie-hub tools, workbuddy tasks, on-demand call_tool, and summaries loca
     setLocale("zh-CN");
   }
 });
+
+test("third-party MCP semantic summaries and OpenViking grep native search cards", () => {
+  try {
+    setLocale("zh-CN");
+
+    // 1. OpenViking search skips noisy `mode: list` and shows real query
+    const ovSearch = toolCallData(
+      {
+        name: "openviking.search",
+        mcp: { server: "openviking", tool: "search" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: { mode: "list", limit: 10, query: "AI 热门新闻" },
+          output: "Found 2 item(s)",
+        },
+      },
+      "complete",
+    );
+    assert.equal(resolveRowDisplayLabel(ovSearch), "搜索");
+    assert.equal(ovSearch.summary, "AI 热门新闻");
+
+    // 2. OpenViking batch read (`uris: string[]`) shows compact paths instead of empty summary
+    const ovBatchRead = toolCallData(
+      {
+        name: "openviking.read",
+        mcp: { server: "openviking", tool: "read" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: {
+            uris: [
+              "viking://user/alice/memories/events/2026/12/a.md",
+              "viking://user/alice/memories/events/2026/12/b.md",
+            ],
+          },
+          output: "content",
+        },
+      },
+      "complete",
+    );
+    assert.equal(resolveRowDisplayLabel(ovBatchRead), "读取");
+    assert.equal(
+      ovBatchRead.summary,
+      "memories/events/2026/12/a.md, memories/events/2026/12/b.md",
+    );
+
+    // 3. OpenViking tree keeps root `viking://` and strips `uri:` prefix
+    const ovTree = toolCallData(
+      {
+        name: "openviking.tree",
+        mcp: { server: "openviking", tool: "tree" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: { uri: "viking://" },
+          output: "viking://",
+        },
+      },
+      "complete",
+    );
+    assert.equal(resolveRowDisplayLabel(ovTree), "查看目录树");
+    assert.equal(ovTree.summary, "viking://");
+
+    // 4. OpenViking grep renders native grouped SearchBlockData with pattern summary
+    const grepOutput = [
+      "Found 2 match(es) across 2 pattern(s):",
+      "Result limit reached (2 matches per pattern); more matches may exist.",
+      "Capped patterns: 新闻",
+      "",
+      "viking://user/alice/memories/events/2026/12/news.md (size=2499 bytes)",
+      "  L2 [新闻]: 2026-12-28 AI 热门新闻汇总",
+      "  L5 [热点]: 安全与监管动态",
+    ].join("\n");
+    const ovGrep = toolCallData(
+      {
+        name: "openviking.grep",
+        mcp: { server: "openviking", tool: "grep" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: {
+            case_insensitive: true,
+            node_limit: 30,
+            pattern: ["新闻", "热点"],
+            uri: "viking://user/alice/memories/",
+          },
+          output: grepOutput,
+        },
+      },
+      "complete",
+    );
+    assert.equal(resolveRowDisplayLabel(ovGrep), "正则搜索");
+    assert.equal(ovGrep.summary, "新闻, 热点 · memories/");
+    assert.equal(ovGrep.kind, "search");
+    assert.equal(ovGrep.fields, null);
+    assert.equal(ovGrep.body, "");
+    assert.ok(ovGrep.search !== null);
+    assert.equal(ovGrep.search.shape, "matches");
+    assert.equal(ovGrep.search.shown, 2);
+    assert.equal(ovGrep.search.total, 2);
+    assert.equal(ovGrep.search.truncated, true);
+    assert.equal(ovGrep.search.files.length, 1);
+    assert.equal(
+      ovGrep.search.files[0].path,
+      "viking://user/alice/memories/events/2026/12/news.md",
+    );
+    assert.deepEqual(ovGrep.search.files[0].matches, [
+      { lineNumber: 2, line: "[新闻] 2026-12-28 AI 热门新闻汇总" },
+      { lineNumber: 5, line: "[热点] 安全与监管动态" },
+    ]);
+
+    // 5. OpenViking grep empty result renders native empty search card
+    const ovGrepEmpty = toolCallData(
+      {
+        name: "mcp__openviking__grep",
+        mcp: { server: "openviking", tool: "grep" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: { pattern: ["news"], uri: "viking://" },
+          output: "No matches found for pattern(s): news",
+        },
+      },
+      "complete",
+    );
+    assert.equal(ovGrepEmpty.summary, "news");
+    assert.equal(ovGrepEmpty.kind, "search");
+    assert.equal(ovGrepEmpty.fields, null);
+    assert.ok(ovGrepEmpty.search !== null);
+    assert.equal(ovGrepEmpty.search.files.length, 0);
+    assert.equal(ovGrepEmpty.search.shown, 0);
+
+    // 6. Failed OpenViking grep keeps error fallback
+    const ovGrepFailed = toolCallData(
+      {
+        name: "openviking.grep",
+        mcp: { server: "openviking", tool: "grep" },
+        status: "failed",
+        detail: {
+          type: "unknown",
+          input: { pattern: ["["], uri: "viking://" },
+          output: "Invalid regex",
+        },
+        error: { message: "Invalid regex" },
+      },
+      "complete",
+    );
+    assert.equal(ovGrepFailed.search, null);
+    assert.equal(ovGrepFailed.failed, true);
+    assert.equal(ovGrepFailed.summary, "[");
+  } finally {
+    setLocale("zh-CN");
+  }
+});
