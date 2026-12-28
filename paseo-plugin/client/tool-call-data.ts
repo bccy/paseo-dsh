@@ -2390,12 +2390,204 @@ function magpieWebTarget(
   return undefined;
 }
 
+function normalizeMagpieServer(server: string): string {
+  return server.trim().toLowerCase().replace(/_/g, "-");
+}
+
+function isMagpieHubServer(server: string): boolean {
+  return normalizeMagpieServer(server) === "magpie-hub";
+}
+
+function splitHubToolName(rawTool: string): { namespace: string; bareTool: string } {
+  const idx = rawTool.lastIndexOf("__");
+  if (idx > 0 && idx + 2 < rawTool.length) {
+    return {
+      namespace: rawTool.slice(0, idx).toLowerCase(),
+      bareTool: rawTool.slice(idx + 2),
+    };
+  }
+  return { namespace: "", bareTool: rawTool };
+}
+
+interface MagpieHubTarget {
+  /** Raw inner tool name inside magpie-hub (e.g. `"magpie-settings__list_models"`). */
+  rawTool: string;
+  namespace: string;
+  bareTool: string;
+  /** Arguments targeted at the inner tool (unwrapped from `call_tool.arguments`). */
+  args: Record<string, unknown>;
+  /** Whether this row arrived via `magpie-hub`'s `call_tool` on-demand proxy. */
+  proxied: boolean;
+}
+
+const MAGPIE_HUB_WIRE_RE =
+  /^(?:mcp__magpie[-_]hub__|mcp_magpie[-_]hub_|magpie[-_]hub[.:/])(.+)$/i;
+const MAGPIE_HUB_CALL_TOOL_RE =
+  /^(?:mcp__magpie[-_]hub__|mcp_magpie[-_]hub_|magpie[-_]hub[.:/])call_tool$/i;
+
+function magpieHubTarget(
+  name: string,
+  detail: ToolDetail | undefined,
+  mcp?: McpIdentity,
+): MagpieHubTarget | undefined {
+  let rawTool = "";
+  const outerInput = detail !== undefined && isRecord(detail.input) ? detail.input : {};
+  if (mcp !== undefined && isMagpieHubServer(mcp.server)) {
+    rawTool = mcp.tool.trim();
+  } else {
+    const wire = MAGPIE_HUB_WIRE_RE.exec(name.trim());
+    if (wire !== null) {
+      rawTool = wire[1]!.trim();
+    } else {
+      const agyMcp = antigravityMcpTarget(name, detail, mcp);
+      if (agyMcp !== undefined && isMagpieHubServer(agyMcp.server)) {
+        rawTool = agyMcp.tool.trim();
+      }
+    }
+  }
+  if (rawTool === "") return undefined;
+
+  if (rawTool.toLowerCase() === "call_tool") {
+    const innerName = typeof outerInput.name === "string" ? outerInput.name.trim() : "";
+    if (innerName !== "") {
+      const innerArgs = isRecord(outerInput.arguments) ? outerInput.arguments : {};
+      const { namespace, bareTool } = splitHubToolName(innerName);
+      return { rawTool: innerName, namespace, bareTool, args: innerArgs, proxied: true };
+    }
+  }
+
+  const { namespace, bareTool } = splitHubToolName(rawTool);
+  const args =
+    name.trim().toLowerCase() === "call_mcp_tool" && isRecord(outerInput.Arguments)
+      ? outerInput.Arguments
+      : name.trim().toLowerCase() === "mcp_call_tool" && isRecord(outerInput.arguments)
+        ? outerInput.arguments
+        : outerInput;
+  return { rawTool, namespace, bareTool, args, proxied: false };
+}
+
+function magpieHubTargetLabel(target: MagpieHubTarget, locale: Locale): string | undefined {
+  if (target.namespace === "paseo" || target.namespace.startsWith("paseo_")) {
+    const paseo = paseoMcpLabel(`mcp__paseo__${target.bareTool}`);
+    if (paseo !== undefined) return paseo;
+  }
+  const inferred = inferMcpToolLabel(target.bareTool, locale);
+  if (inferred !== undefined) return inferred;
+  return undefined;
+}
+
+function magpieHubTargetIcon(target: MagpieHubTarget): string {
+  if (target.namespace === "paseo" || target.namespace.startsWith("paseo_")) {
+    const paseo = paseoMcpIcon(`mcp__paseo__${target.bareTool}`);
+    if (paseo !== undefined) return paseo;
+  }
+  return inferMcpToolIcon(target.bareTool, target.namespace || "magpie-hub");
+}
+
+function singleLineArg(args: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const val = args[key];
+    if (typeof val === "string") {
+      const cleaned = val.replace(/\s+/gu, " ").trim();
+      if (cleaned !== "") return cleaned;
+    }
+  }
+  return "";
+}
+
+const GENERIC_HUB_SUMMARY_KEYS = [
+  "prompt",
+  "description",
+  "query",
+  "q",
+  "url",
+  "uri",
+  "libraryName",
+  "libraryId",
+  "repo_id",
+  "repoId",
+  "path",
+  "file",
+  "ruleId",
+  "rule_id",
+  "rule",
+  "key",
+  "model",
+  "agent",
+  "agentId",
+  "account",
+  "task",
+  "id",
+  "task_id",
+  "taskId",
+  "name",
+  "title",
+  "topic",
+] as const;
+
+/**
+ * Generic semantic summary extraction for any `magpie-hub` tool (existing or
+ * newly added in the future), avoiding per-tool switch lists while stripping
+ * mechanical English parameter prefixes (`query:`, `libraryName:`, etc.).
+ */
+function magpieHubSummary(target: MagpieHubTarget): string {
+  const args = target.args;
+  const agent = singleLineArg(args, "agent", "agentId");
+  const model = singleLineArg(args, "model");
+  if (agent !== "" && model !== "") return `${agent} → ${model}`;
+
+  const lib = singleLineArg(args, "libraryId");
+  const q = singleLineArg(args, "query", "topic");
+  if (lib !== "" && q !== "") return `${lib} · ${q}`;
+
+  const key = singleLineArg(args, "key");
+  const val = args.value;
+  if (key !== "" && (typeof val === "string" || typeof val === "number" || typeof val === "boolean")) {
+    return `${key} = ${String(val)}`;
+  }
+
+  return singleLineArg(args, ...GENERIC_HUB_SUMMARY_KEYS);
+}
+
+/**
+ * Extract the unwrapped inner tool target from a `magpie-hub` `call_tool` row
+ * so both `resolveRowDisplayLabel` and Layer 2 `resolveMcpTranslationTarget`
+ * see the real inner tool instead of the outer `"call_tool"` proxy.
+ */
+function magpieHubCallInnerTarget(
+  data: Pick<ToolCallData, "name" | "label" | "headline">,
+): GenericMcpToolTarget | undefined {
+  if (!MAGPIE_HUB_CALL_TOOL_RE.test(data.name.trim())) return undefined;
+  let rawInner = "";
+  const trimmedLabel = data.label.trim();
+  const labelMatch = /^magpie[-_]hub\.(.+)$/i.exec(trimmedLabel);
+  if (labelMatch !== null) {
+    rawInner = labelMatch[1]!.trim();
+  } else if (data.headline.trim() !== "") {
+    rawInner = data.headline.trim();
+  }
+  if (rawInner === "" || rawInner.toLowerCase() === "call_tool") return undefined;
+  const { namespace, bareTool } = splitHubToolName(rawInner);
+  return {
+    server: "magpie-hub",
+    namespace,
+    bareTool,
+    cacheKey: `magpie-hub:${rawInner.toLowerCase()}`,
+  };
+}
+
 export function toolLabel(name: string, detail?: ToolDetail, mcp?: McpIdentity): string {
   const magpieWeb = magpieWebTarget(name, detail, mcp);
   if (magpieWeb !== undefined) {
     const labels = localeText().toolLabels;
     const mapped = ownGet(labels, magpieWeb);
     if (mapped !== undefined) return mapped;
+  }
+  const hubTarget = magpieHubTarget(name, detail, mcp);
+  if (hubTarget !== undefined) {
+    const hubLabel = magpieHubTargetLabel(hubTarget, currentLocale());
+    if (hubLabel !== undefined) return hubLabel;
+    if (hubTarget.proxied) return `magpie-hub.${hubTarget.rawTool}`;
   }
   const gateway = gatewayPaseoTool(name, detail, mcp);
   if (gateway !== undefined) {
@@ -2519,6 +2711,10 @@ export function toolIcon(name: string, detail: ToolDetail | undefined, mcp?: Mcp
   const magpieWeb = magpieWebTarget(name, detail, mcp);
   if (magpieWeb !== undefined) {
     return magpieWeb === "web_search" ? "Globe" : "Eye";
+  }
+  const hubTarget = magpieHubTarget(name, detail, mcp);
+  if (hubTarget !== undefined && (detail === undefined || detail.type === "unknown" || normalized === "call_mcp_tool")) {
+    return magpieHubTargetIcon(hubTarget);
   }
   if (normalized === "thinking" && (detail === undefined || detail.type === "unknown")) return "Sparkle";
   if (normalized === "speak") return "MicVocal";
@@ -4701,6 +4897,23 @@ export function resolveRowDisplayLabel(
     const mapped = ownGet(text.toolLabels, magpieWire);
     if (mapped !== undefined) return mapped;
   }
+  // When `magpie-hub`'s `call_tool` was unwrapped during `toolCallData`,
+  // resolve the inner tool (instead of falling back to generic "调用工具").
+  if (MAGPIE_HUB_CALL_TOOL_RE.test(data.name.trim())) {
+    const inner = magpieHubCallInnerTarget(data);
+    if (inner !== undefined) {
+      if (inner.namespace === "paseo" || inner.namespace.startsWith("paseo_")) {
+        const paseo = paseoMcpLabel(`mcp__paseo__${inner.bareTool}`);
+        if (paseo !== undefined) return paseo;
+      }
+      const inferred = inferMcpToolLabel(inner.bareTool, locale);
+      if (inferred !== undefined) return inferred;
+      return data.label;
+    }
+    if (data.label !== "" && data.label !== data.name) {
+      return data.label;
+    }
+  }
   const builtIn =
     paseoMcpLabel(data.name) ??
     agyFastToolLabel(data.name) ??
@@ -4852,6 +5065,16 @@ export function resolveMcpTranslationTarget(
   const text = localeText();
   const normalizedName = data.name.trim().toLowerCase();
   if (normalizedName === "agent_message") return undefined;
+  if (MAGPIE_HUB_CALL_TOOL_RE.test(data.name.trim())) {
+    const inner = magpieHubCallInnerTarget(data);
+    if (inner === undefined) return undefined;
+    if (inner.namespace === "paseo" || inner.namespace.startsWith("paseo_")) {
+      if (paseoMcpLabel(`mcp__paseo__${inner.bareTool}`) !== undefined) return undefined;
+    }
+    if (agyFastToolLabel(inner.bareTool) !== undefined) return undefined;
+    if (inferMcpToolLabel(inner.bareTool, "zh-CN") !== undefined) return undefined;
+    return inner;
+  }
   if (normalizedName === "mcp_call_tool" || normalizedName === "call_mcp_tool") {
     const target = parseQualifiedMcpTarget(data.headline || data.summary);
     if (target !== undefined) {
@@ -5389,7 +5612,9 @@ export function toolCallData(
         // name beside the generic "Call MCP tool" label.
         const proxiedKnown =
           gatewayPaseoTool(item.name, detail, mcp) !== undefined ||
-          agyFastToolLabel(agyMcp.tool) !== undefined;
+          agyFastToolLabel(agyMcp.tool) !== undefined ||
+          (currentLocale() === "zh-CN" &&
+            inferMcpToolLabel(splitHubToolName(agyMcp.tool).bareTool, "zh-CN") !== undefined);
         body = str(detail, "output");
         primary = proxiedKnown ? antigravityMcpOutputSummary(agyMcp.tool, body) : agyMcp.tool;
         detailHeadline = agyMcp.tool;
@@ -5723,7 +5948,17 @@ export function toolCallData(
     // never a clipped JSON blob; when no argument qualifies, the label stands
     // alone. A structured result left the body above — the card's entries are
     // its rendering, and the copy control still carries the whole JSON.
-    primary = magpieWebPrimary !== "" ? magpieWebPrimary : generic.summary;
+    const hub = magpieHubTarget(item.name, detail, mcp);
+    const hubSummary = hub !== undefined ? magpieHubSummary(hub) : undefined;
+    if (hub !== undefined && hub.proxied && detailHeadline === "") {
+      detailHeadline = hub.rawTool;
+    }
+    primary =
+      magpieWebPrimary !== ""
+        ? magpieWebPrimary
+        : hubSummary !== undefined
+          ? hubSummary
+          : generic.summary;
     if (generic.fields.result.length > 0) body = "";
   }
   if (type === "unknown" && agentMessage === undefined && item.name === "apply_patch") {

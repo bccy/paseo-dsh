@@ -4,6 +4,7 @@ const { test } = require("node:test");
 
 const { setLocale } = require("../client/locale.ts");
 const {
+  resolveMcpTranslationTarget,
   resolveRowDisplayLabel,
   toolCallData,
   toolIcon,
@@ -355,6 +356,214 @@ test("client toolCallData renders Claude, Codex, and Antigravity magpie-web-sear
     // 7. Direct helper checks
     assert.equal(toolLabel("mcp__magpie-web-search__web_search"), "网页搜索");
     assert.equal(toolIcon("mcp__magpie-web-search__web_fetch", { type: "unknown" }), "Eye");
+  } finally {
+    setLocale("zh-CN");
+  }
+});
+
+test("magpie-hub tools, workbuddy tasks, on-demand call_tool, and summaries localize cleanly", () => {
+  try {
+    setLocale("zh-CN");
+
+    // 1. All 8 magpie-workbuddy-tasks tools hit Layer 1 directly (0ms, no EN fallback)
+    const wbCases = [
+      ["workbuddy_tasks_status", "查看任务状态"],
+      ["workbuddy_tasks_list", "列出任务"],
+      ["workbuddy_tasks_run", "执行任务"],
+      ["workbuddy_tasks_wait", "等待任务"],
+      ["workbuddy_tasks_claim", "领取任务奖励"],
+      ["workbuddy_tasks_streak", "查看连签"],
+      ["workbuddy_tasks_unfreeze", "解除任务冻结"],
+      ["workbuddy_tasks_campaign", "查看活动任务"],
+    ];
+    for (const [tool, expected] of wbCases) {
+      const full = `magpie-workbuddy-tasks__${tool}`;
+      const row = toolCallData(
+        {
+          name: `mcp__magpie-hub__${full}`,
+          mcp: { server: "magpie-hub", tool: full },
+          status: "completed",
+          detail: { type: "unknown", input: {}, output: "{}" },
+        },
+        "complete",
+      );
+      assert.equal(row.label, expected, tool);
+      assert.equal(resolveRowDisplayLabel(row), expected, tool);
+    }
+
+    // 2. set_setting uses natural Chinese instead of "设置设置" and formats key=value
+    const setSetting = toolCallData(
+      {
+        name: "magpie-hub.magpie-settings__set_setting",
+        mcp: { server: "magpie-hub", tool: "magpie-settings__set_setting" },
+        status: "completed",
+        detail: { type: "unknown", input: { key: "searchFirst", value: "api" }, output: "{}" },
+      },
+      "complete",
+    );
+    assert.equal(setSetting.label, "修改设置");
+    assert.equal(setSetting.summary, "searchFirst = api");
+
+    // 3. DSH on-demand `mcp__magpie-hub__call_tool` unwraps inner tool label, icon, and summary
+    const onDemandModels = toolCallData(
+      {
+        name: "mcp__magpie-hub__call_tool",
+        mcp: { server: "magpie-hub", tool: "call_tool" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: { name: "magpie-settings__list_models", arguments: { query: "opus" } },
+          output: "[]",
+        },
+      },
+      "complete",
+    );
+    assert.equal(onDemandModels.label, "列出模型");
+    assert.equal(resolveRowDisplayLabel(onDemandModels), "列出模型");
+    assert.equal(onDemandModels.icon, "Cpu");
+    assert.equal(onDemandModels.summary, "opus");
+
+    const onDemandConfig = toolCallData(
+      {
+        name: "mcp__magpie-hub__call_tool",
+        mcp: { server: "magpie-hub", tool: "call_tool" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: { name: "magpie-settings__get_config", arguments: {} },
+          output: "{}",
+        },
+      },
+      "complete",
+    );
+    assert.equal(onDemandConfig.label, "获取配置");
+    assert.equal(onDemandConfig.summary, "");
+
+    const onDemandPaseo = toolCallData(
+      {
+        name: "mcp__magpie-hub__call_tool",
+        mcp: { server: "magpie-hub", tool: "call_tool" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: { name: "paseo__browser_list_hosts", arguments: {} },
+          output: "{}",
+        },
+      },
+      "complete",
+    );
+    assert.equal(onDemandPaseo.label, "列出浏览器主机");
+
+    // 4. High-frequency magpie-hub summaries strip raw English key prefixes
+    const genImg = toolCallData(
+      {
+        name: "magpie-hub.magpie-image__generate_image",
+        mcp: { server: "magpie-hub", tool: "magpie-image__generate_image" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: { complexity: "high", prompt: "一只站在窗台上的喜鹊" },
+          output: "{}",
+        },
+      },
+      "complete",
+    );
+    assert.equal(genImg.label, "生成图片");
+    assert.equal(genImg.summary, "一只站在窗台上的喜鹊");
+
+    const ctxDocs = toolCallData(
+      {
+        name: "mcp_magpie-hub_context7__query-docs",
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: { libraryId: "/openai/codex", query: "web_search config" },
+          output: "ok",
+        },
+      },
+      "complete",
+    );
+    assert.equal(ctxDocs.label, "查询文档");
+    assert.equal(ctxDocs.summary, "/openai/codex · web_search config");
+
+    // 5. AGY call_mcp_tool shell detail drops redundant English tool tail once localized
+    const agyConfig = toolCallData(
+      {
+        name: "call_mcp_tool",
+        status: "completed",
+        detail: {
+          type: "shell",
+          command: "MCP Tool magpie-settings__get_config",
+          output: "{}",
+        },
+      },
+      "complete",
+    );
+    assert.equal(resolveRowDisplayLabel(agyConfig), "获取配置");
+    assert.equal(agyConfig.summary, "");
+
+    // 6. Single-underscore duplicate server prefix (`mcp_context7_context7_resolve-library-id`)
+    const dupPrefix = toolCallData(
+      {
+        name: "mcp_context7_context7_resolve-library-id",
+        status: "completed",
+        detail: { type: "unknown", input: { libraryName: "Next.js" }, output: "ok" },
+      },
+      "complete",
+    );
+    assert.equal(resolveRowDisplayLabel(dupPrefix), "解析库 ID");
+
+    // 7. Direct toolLabel() localizes third-party MCP names (used by subagents panel)
+    assert.equal(toolLabel("mcp__magpie-hub__magpie-settings__get_config"), "获取配置");
+    assert.equal(toolLabel("mcp__magpie-hub__magpie-workbuddy-tasks__workbuddy_tasks_status"), "查看任务状态");
+
+    // 8. Future esoteric MCP tools added to magpie-hub cleanly penetrate to Layer 2 via call_tool
+    //    and get clean generic summaries without any per-tool switch entry
+    const futureProxied = toolCallData(
+      {
+        name: "mcp__magpie-hub__call_tool",
+        mcp: { server: "magpie-hub", tool: "call_tool" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: {
+            name: "acme-service__frobnicate_gizmo",
+            arguments: { mode: "fast", prompt: "generate widget spec" },
+          },
+          output: "ok",
+        },
+      },
+      "complete",
+    );
+    assert.equal(futureProxied.label, "magpie-hub.acme-service__frobnicate_gizmo");
+    assert.equal(futureProxied.summary, "generate widget spec");
+    assert.deepEqual(resolveMcpTranslationTarget(futureProxied), {
+      server: "magpie-hub",
+      namespace: "acme-service",
+      bareTool: "frobnicate_gizmo",
+      cacheKey: "magpie-hub:acme-service__frobnicate_gizmo",
+    });
+
+    // Already-localized call_tool inner target does NOT trigger redundant Layer 2 RPC
+    assert.equal(resolveMcpTranslationTarget(onDemandModels), undefined);
+
+    // Future direct magpie-hub tool also strips English key prefixes automatically
+    const futureDirect = toolCallData(
+      {
+        name: "mcp__magpie-hub__notion__search_pages",
+        mcp: { server: "magpie-hub", tool: "notion__search_pages" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: { limit: 10, query: "季度复盘" },
+          output: "[]",
+        },
+      },
+      "complete",
+    );
+    assert.equal(futureDirect.label, "搜索页面");
+    assert.equal(futureDirect.summary, "季度复盘");
+    assert.equal(resolveMcpTranslationTarget(futureDirect), undefined);
   } finally {
     setLocale("zh-CN");
   }

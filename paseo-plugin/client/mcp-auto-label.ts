@@ -69,6 +69,18 @@ const EXACT_TOOL_LABELS_ZH: Readonly<Record<string, string>> = {
   privacy_upsert: "更新隐私规则",
   hub_repo_details: "查看仓库详情",
   hf_fs: "浏览 HF 文件系统",
+  set_setting: "修改设置",
+  set_agent_model: "设置智能体模型",
+  find_tools: "查找工具",
+  call_tool: "调用工具",
+  workbuddy_tasks_status: "查看任务状态",
+  workbuddy_tasks_list: "列出任务",
+  workbuddy_tasks_run: "执行任务",
+  workbuddy_tasks_wait: "等待任务",
+  workbuddy_tasks_claim: "领取任务奖励",
+  workbuddy_tasks_streak: "查看连签",
+  workbuddy_tasks_unfreeze: "解除任务冻结",
+  workbuddy_tasks_campaign: "查看活动任务",
 };
 
 /** Leading action verbs (lowercase normalized) -> concise Chinese verb. */
@@ -233,6 +245,8 @@ const VERB_LABELS_ZH: Readonly<Record<string, string>> = {
   reply: "回复",
   speak: "朗读",
   monitor: "监听",
+  claim: "领取",
+  unfreeze: "解冻",
 };
 
 /** Common object / domain nouns (singular & plural normalized) -> concise Chinese noun. */
@@ -550,14 +564,29 @@ export function tokenizeToolName(raw: string): string[] {
 /**
  * Unwrap nested hub prefixes (e.g. `context7__query-docs`,
  * `magpie-image__generate_image`) into `{ namespace, bareTool }`.
+ * Also strips a redundant `<outerServer>_` prefix when a client emits
+ * single-underscore names like `mcp_context7_context7_resolve-library-id`.
  */
-function unwrapHubNamespace(rawTool: string): { namespace: string; bareTool: string } {
+function unwrapHubNamespace(
+  rawTool: string,
+  outerServer = "",
+): { namespace: string; bareTool: string } {
   const idx = rawTool.lastIndexOf("__");
   if (idx > 0 && idx + 2 < rawTool.length) {
     return {
       namespace: rawTool.slice(0, idx).toLowerCase(),
       bareTool: rawTool.slice(idx + 2),
     };
+  }
+  const server = outerServer.trim().toLowerCase();
+  if (server !== "") {
+    const prefix = `${server}_`;
+    if (rawTool.toLowerCase().startsWith(prefix) && rawTool.length > prefix.length) {
+      return {
+        namespace: server,
+        bareTool: rawTool.slice(prefix.length),
+      };
+    }
   }
   return { namespace: "", bareTool: rawTool };
 }
@@ -649,7 +678,7 @@ export function extractGenericMcpToolFromRow(data: {
     const server = rest.slice(0, sep).toLowerCase();
     if (isBuiltinServer(server)) return undefined;
     const rawTool = rest.slice(sep + 1);
-    const { namespace, bareTool } = unwrapHubNamespace(rawTool);
+    const { namespace, bareTool } = unwrapHubNamespace(rawTool, server);
     return {
       server,
       namespace,
@@ -915,9 +944,11 @@ export function inferMcpToolIcon(bareTool: string, contextHint = ""): string {
   if (has("send", "post", "message", "messages", "comment", "comments")) return "Send";
   if (has("read", "view", "show", "inspect", "get", "detail", "details", "info")) return "Eye";
   if (has("list", "ls", "category", "categories", "index")) return "List";
+  if (has("claim", "streak", "campaign", "unfreeze")) return "Sparkles";
 
   // Server/namespace context fallback before generic puzzle icon
   if (hasCtx("image", "photo")) return "Image";
+  if (hasCtx("workbuddy")) return "ListTodo";
   if (hasCtx("memory", "viking", "openviking", "kioku")) return "Brain";
   if (hasCtx("context7", "docs")) return "BookOpen";
   if (hasCtx("git", "github", "repo", "huggingface", "hf")) return "Cloud";
