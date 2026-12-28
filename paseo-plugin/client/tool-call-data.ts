@@ -44,6 +44,14 @@ import {
   type SubagentStatus,
 } from "../shared/subagent-card";
 import { teamTaskSchema } from "../shared/team";
+import {
+  extractMagpieWebInput,
+  isMagpieWebSearchServer,
+  magpieWebToolKind,
+  parseMagpieWebFetchOutput,
+  parseMagpieWebSearchOutput,
+  type MagpieWebTool,
+} from "../shared/magpie-web-search";
 import { labelFor, rosterFromMetadata } from "./team-roster";
 import { teamTaskFields, teamTaskMark, type TeamTaskMark } from "./team-polling";
 
@@ -2364,7 +2372,31 @@ const DETAIL_TYPE_LABEL_KEYS: Record<string, string> = {
   sub_agent: "sub-agent",
 };
 
+function magpieWebTarget(
+  name: string,
+  detail: ToolDetail | undefined,
+  mcp?: McpIdentity,
+): MagpieWebTool | undefined {
+  const input = detail !== undefined && isRecord(detail.input) ? detail.input : undefined;
+  const direct = magpieWebToolKind(name, mcp, input);
+  if (direct !== undefined) return direct;
+  const agyMcp = antigravityMcpTarget(name, detail, mcp);
+  if (agyMcp !== undefined && isMagpieWebSearchServer(agyMcp.server)) {
+    const normalized = agyMcp.tool.trim().toLowerCase();
+    if (normalized === "web_search" || normalized === "web_fetch") {
+      return normalized;
+    }
+  }
+  return undefined;
+}
+
 export function toolLabel(name: string, detail?: ToolDetail, mcp?: McpIdentity): string {
+  const magpieWeb = magpieWebTarget(name, detail, mcp);
+  if (magpieWeb !== undefined) {
+    const labels = localeText().toolLabels;
+    const mapped = ownGet(labels, magpieWeb);
+    if (mapped !== undefined) return mapped;
+  }
   const gateway = gatewayPaseoTool(name, detail, mcp);
   if (gateway !== undefined) {
     const label = paseoMcpLabel(gateway);
@@ -2484,6 +2516,10 @@ export function toolIcon(name: string, detail: ToolDetail | undefined, mcp?: Mcp
   }
   const webRow = ownGet(WEB_ROW_ICONS, normalized) ?? ownGet(WEB_ROW_ICONS, canonical);
   if (webRow !== undefined) return webRow;
+  const magpieWeb = magpieWebTarget(name, detail, mcp);
+  if (magpieWeb !== undefined) {
+    return magpieWeb === "web_search" ? "Globe" : "Eye";
+  }
   if (normalized === "thinking" && (detail === undefined || detail.type === "unknown")) return "Sparkle";
   if (normalized === "speak") return "MicVocal";
   if (normalized === "task") return "Bot";
@@ -4623,7 +4659,16 @@ export function resolveRowDisplayLabel(
       }
       const fast = agyFastToolLabel(target.tool);
       if (fast !== undefined) return fast;
+      if (isMagpieWebSearchServer(target.server)) {
+        const lowerTool = target.tool.trim().toLowerCase();
+        if (lowerTool === "web_search" || lowerTool === "web_fetch") {
+          const mapped = ownGet(text.toolLabels, lowerTool);
+          if (mapped !== undefined) return mapped;
+        }
+      }
     }
+    const reLocalizedWeb = resolveWebToolLabel(data.label, text);
+    if (reLocalizedWeb !== undefined) return reLocalizedWeb;
     const generic = extractGenericMcpToolFromRow(data);
     if (generic !== undefined) {
       const autoLabel = inferMcpToolLabel(generic.bareTool, locale);
@@ -4651,6 +4696,11 @@ export function resolveRowDisplayLabel(
       return text.toolLabels[unwrappedKey];
     }
   }
+  const magpieWire = magpieWebToolKind(data.name);
+  if (magpieWire !== undefined) {
+    const mapped = ownGet(text.toolLabels, magpieWire);
+    if (mapped !== undefined) return mapped;
+  }
   const builtIn =
     paseoMcpLabel(data.name) ??
     agyFastToolLabel(data.name) ??
@@ -4666,6 +4716,21 @@ export function resolveRowDisplayLabel(
     if (autoLabel !== undefined) return autoLabel;
   }
   return data.label;
+}
+
+function resolveWebToolLabel(
+  label: string,
+  text: ReturnType<typeof localeText>,
+): string | undefined {
+  const texts = allText();
+  for (const key of ["web_search", "web_fetch"] as const) {
+    for (const loc of ["zh-CN", "en"] as const) {
+      if (texts[loc].toolLabels[key] === label) {
+        return text.toolLabels[key];
+      }
+    }
+  }
+  return undefined;
 }
 
 function resolveTypedDetailFallbackLabel(
@@ -5483,7 +5548,7 @@ export function toolCallData(
   // An agent message is prose: it draws the generic block whatever detail shape
   // the daemon happened to send beside it, so no structured parser can claim a
   // card it does not have.
-  const kind =
+  let kind =
     agentMessage !== undefined ? "generic" : blockKind(type, str(detail, "toolName") || item.name);
   const hasPresentationMeta = Object.prototype.hasOwnProperty.call(metadata, PRESENTATION_META_KEY);
   const meta = metaOf(metadata);
@@ -5505,7 +5570,7 @@ export function toolCallData(
       : null;
   const diffBlock = kind === "diff" ? parseDiffBlock(detail, metadata, type) : null;
   const webShape = type === "fetch" ? "fetch" : "search";
-  const web =
+  let web =
     kind === "web"
       ? meta !== undefined
         ? parseWeb(meta, webShape, detail)
@@ -5513,6 +5578,81 @@ export function toolCallData(
           ? parseWebFromDetail(detail, webShape)
           : null
       : null;
+  const magpieWeb = agentMessage === undefined ? magpieWebTarget(item.name, detail, mcp) : undefined;
+  let magpieWebClaimed = false;
+  let magpieWebPrimary = "";
+  if (magpieWeb !== undefined) {
+    const magpieArgs = extractMagpieWebInput(item.name, detail.input);
+    const rawOutput =
+      type === "search"
+        ? detail.content
+        : type === "fetch"
+          ? detail.result
+          : detail.output;
+    if (magpieWeb === "web_search") {
+      const argQuery = typeof magpieArgs.query === "string" ? magpieArgs.query.trim() : "";
+      if (argQuery !== "") {
+        primary = argQuery;
+        magpieWebPrimary = argQuery;
+      }
+      if (!failed && web === null) {
+        const parsed = parseMagpieWebSearchOutput(rawOutput);
+        if (parsed !== null) {
+          web = {
+            shape: "search",
+            sources: parsed.sources.map((source) => ({
+              url: source.url,
+              title: source.title,
+              label: linkLabel(source.url, source.title),
+              snippet: source.snippet,
+              publishedAt: "",
+            })),
+            answer: parsed.answer,
+            url: "",
+            statusCode: null,
+            truncated: parsed.truncated,
+          };
+          if (primary === "" && parsed.sources[0] !== undefined) {
+            primary = parsed.sources[0].title || parsed.sources[0].url;
+          }
+        }
+      }
+      if (web !== null) {
+        kind = "web";
+        magpieWebClaimed = true;
+        body = "";
+        code = false;
+        detailHeadline = "";
+      }
+    } else {
+      const argUrl = typeof magpieArgs.url === "string" ? magpieArgs.url.trim() : "";
+      if (argUrl !== "") {
+        primary = argUrl;
+        magpieWebPrimary = argUrl;
+      }
+      if (!failed && web === null) {
+        const parsed = parseMagpieWebFetchOutput(rawOutput, primary || str(detail, "url"));
+        if (parsed !== null) {
+          web = {
+            shape: "fetch",
+            sources: [],
+            answer: parsed.body,
+            url: parsed.url,
+            statusCode: null,
+            truncated: parsed.truncated,
+          };
+          if (primary === "") primary = parsed.url;
+        }
+      }
+      if (web !== null) {
+        kind = "web";
+        magpieWebClaimed = true;
+        body = "";
+        code = false;
+        detailHeadline = "";
+      }
+    }
+  }
   if (type === "search" && agentMessage === undefined && search === null && web === null) {
     body = searchResultText(detail);
   }
@@ -5567,6 +5707,7 @@ export function toolCallData(
     agentMessage === undefined &&
     goal === null &&
     team === null &&
+    !magpieWebClaimed &&
     !(item.name === "apply_patch" && (diffBlock !== null || stoppedPatch))
       ? buildFields(
           detail.input,
@@ -5582,7 +5723,7 @@ export function toolCallData(
     // never a clipped JSON blob; when no argument qualifies, the label stands
     // alone. A structured result left the body above — the card's entries are
     // its rendering, and the copy control still carries the whole JSON.
-    primary = generic.summary;
+    primary = magpieWebPrimary !== "" ? magpieWebPrimary : generic.summary;
     if (generic.fields.result.length > 0) body = "";
   }
   if (type === "unknown" && agentMessage === undefined && item.name === "apply_patch") {
@@ -5597,7 +5738,7 @@ export function toolCallData(
   // failed read is exactly the shape that used to leak `job_id: …`); for every
   // other mapper a failure must not read as a success receipt.
   const mapped =
-    type === "unknown" && agentMessage === undefined && goal === null && team === null
+    type === "unknown" && agentMessage === undefined && goal === null && team === null && !magpieWebClaimed
       ? toolMapping(item.name, detail.input, detail.output, failed, teamRoster, str(metadata, "jobTitle"), error)
       : null;
   if (mapped !== null) {

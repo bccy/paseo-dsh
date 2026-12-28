@@ -873,14 +873,16 @@ function WebBlockView({
             <Link href={data.url} style={styles.webUrl}>
               {data.url}
             </Link>
-            <View style={styles.webMetaRow}>
-              {/* `parseWeb` returns a fetch block only when its meta carried a
-                  numeric status code, so this is never null on this shape. */}
-              <Text style={styles.webMeta}>{`${copy.http} ${data.statusCode}`}</Text>
-              {data.truncated ? (
-                <Text style={styles.webTruncated}>{copy.contentTruncated}</Text>
-              ) : null}
-            </View>
+            {data.statusCode !== null || data.truncated ? (
+              <View style={styles.webMetaRow}>
+                {data.statusCode !== null ? (
+                  <Text style={styles.webMeta}>{`${copy.http} ${data.statusCode}`}</Text>
+                ) : null}
+                {data.truncated ? (
+                  <Text style={styles.webTruncated}>{copy.contentTruncated}</Text>
+                ) : null}
+              </View>
+            ) : null}
           </View>
           {fetchBody === "" ? null : (
             <ScrollView

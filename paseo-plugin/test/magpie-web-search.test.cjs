@@ -1,0 +1,361 @@
+require("./register-typescript.cjs");
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+
+const { setLocale } = require("../client/locale.ts");
+const {
+  resolveRowDisplayLabel,
+  toolCallData,
+  toolIcon,
+  toolLabel,
+} = require("../client/tool-call-data.ts");
+const { TimelineBuilder } = require("../server/timeline.ts");
+const {
+  parseMagpieWebFetchOutput,
+  parseMagpieWebSearchOutput,
+} = require("../shared/magpie-web-search.ts");
+
+const SAMPLE_SEARCH_OUTPUT = [
+  "1. GitHub - bccy/paseo-dsh: Paseo DSH plugin — https://github.com/bccy/paseo-dsh",
+  "Direct provider plugin for DeepSeek Harness.",
+  "Supports native cards and streaming.",
+  "",
+  "2. DeepSeek Docs - API Reference — https://api-docs.deepseek.com/guides/search",
+  "Official search documentation.",
+  "",
+  "3. https://example.com/untitled",
+  "Snippet without title.",
+].join("\n");
+
+const SAMPLE_FETCH_OUTPUT = [
+  "URL: https://example.com/docs",
+  "Title: Example Docs",
+  "",
+  "# Heading",
+  "Body paragraph.",
+].join("\n");
+
+const SAMPLE_FETCH_TRUNCATED = [
+  "URL: https://example.com/long",
+  "Title: Long Page",
+  "",
+  "First slice of content...",
+  "",
+  "[250436 more characters: call web_fetch with offset=200 to read on]",
+].join("\n");
+
+test("shared parser handles Magpie web_search and web_fetch formats and edge cases", () => {
+  const search = parseMagpieWebSearchOutput(SAMPLE_SEARCH_OUTPUT);
+  assert.ok(search !== null);
+  assert.equal(search.sources.length, 3);
+  assert.deepEqual(search.sources[0], {
+    title: "GitHub - bccy/paseo-dsh: Paseo DSH plugin",
+    url: "https://github.com/bccy/paseo-dsh",
+    snippet: "Direct provider plugin for DeepSeek Harness.\nSupports native cards and streaming.",
+  });
+  assert.deepEqual(search.sources[1], {
+    title: "DeepSeek Docs - API Reference",
+    url: "https://api-docs.deepseek.com/guides/search",
+    snippet: "Official search documentation.",
+  });
+  assert.deepEqual(search.sources[2], {
+    title: "",
+    url: "https://example.com/untitled",
+    snippet: "Snippet without title.",
+  });
+
+  // MCP content block array wrapper (Claude/Codex style)
+  const wrapped = parseMagpieWebSearchOutput({
+    content: [{ type: "text", text: SAMPLE_SEARCH_OUTPUT }],
+  });
+  assert.equal(wrapped?.sources.length, 3);
+
+  // Non-matching error / empty outputs return null for safe fallback
+  assert.equal(parseMagpieWebSearchOutput("No results found."), null);
+  assert.equal(parseMagpieWebSearchOutput(""), null);
+
+  // web_fetch parsing
+  const fetched = parseMagpieWebFetchOutput(SAMPLE_FETCH_OUTPUT);
+  assert.ok(fetched !== null);
+  assert.equal(fetched.url, "https://example.com/docs");
+  assert.equal(fetched.title, "Example Docs");
+  assert.equal(fetched.body, "Example Docs\n\n# Heading\nBody paragraph.");
+  assert.equal(fetched.truncated, false);
+
+  const truncFetched = parseMagpieWebFetchOutput(SAMPLE_FETCH_TRUNCATED);
+  assert.ok(truncFetched !== null);
+  assert.equal(truncFetched.truncated, true);
+
+  // Prose containing the plain word "truncated" should not false-positive
+  const plainTruncatedWord = parseMagpieWebFetchOutput(
+    "URL: https://example.com/notes\nTitle: Notes\n\nStrings are truncated at 80 chars.",
+  );
+  assert.equal(plainTruncatedWord?.truncated, false);
+
+  // Balanced parentheses in URLs (e.g. Wikipedia) are preserved; unmatched trailing ')' is stripped
+  const wikiSearch = parseMagpieWebSearchOutput(
+    "1. Foo (bar) — https://en.wikipedia.org/wiki/Foo_(bar)\nWiki snippet.\n2. Stray — https://example.com/path)\nStray paren.",
+  );
+  assert.equal(wikiSearch?.sources[0]?.url, "https://en.wikipedia.org/wiki/Foo_(bar)");
+  assert.equal(wikiSearch?.sources[1]?.url, "https://example.com/path");
+
+  assert.equal(parseMagpieWebFetchOutput("plain text with no url"), null);
+});
+
+test("DSH TimelineBuilder projects magpie-web-search to native search/fetch details and cards", () => {
+  const builder = new TimelineBuilder();
+  // Running call
+  const runningItems = builder.consume({
+    type: "tool/call",
+    seq: 1,
+    data: {
+      callId: "c1",
+      name: "mcp__magpie-web-search__web_search",
+      arguments: { query: "paseo dsh", count: 8 },
+    },
+  });
+  assert.equal(runningItems.length, 1);
+  assert.equal(runningItems[0].type, "tool_call");
+  assert.deepEqual(runningItems[0].mcp, { server: "magpie-web-search", tool: "web_search" });
+  assert.equal(runningItems[0].detail.type, "search");
+  assert.equal(runningItems[0].detail.toolName, "web_search");
+  assert.equal(runningItems[0].detail.query, "paseo dsh");
+
+  // Completed result
+  const doneItems = builder.consume({
+    type: "tool/result",
+    seq: 2,
+    data: {
+      toolCallId: "c1",
+      message: { content: [{ type: "text", text: SAMPLE_SEARCH_OUTPUT }] },
+    },
+  });
+  assert.equal(doneItems.length, 1);
+  const done = doneItems[0];
+  assert.equal(done.detail.type, "search");
+  assert.equal(done.detail.webResults.length, 3);
+  assert.equal(done.detail.webResults[0].url, "https://github.com/bccy/paseo-dsh");
+  assert.equal(done.detail.webResults[2].title, "https://example.com/untitled");
+  assert.equal(done.metadata.presentationMeta.sources.length, 3);
+  assert.equal(
+    done.metadata.presentationMeta.sources[0].snippet,
+    "Direct provider plugin for DeepSeek Harness.\nSupports native cards and streaming.",
+  );
+
+  // End-to-end into client toolCallData
+  try {
+    setLocale("zh-CN");
+    const row = toolCallData(done, "complete");
+    assert.equal(row.kind, "web");
+    assert.equal(row.icon, "Globe");
+    assert.equal(row.label, "网页搜索");
+    assert.equal(row.summary, "paseo dsh");
+    assert.ok(row.web !== null);
+    assert.equal(row.web.shape, "search");
+    assert.equal(row.web.sources.length, 3);
+    assert.equal(row.fields, null);
+  } finally {
+    setLocale("zh-CN");
+  }
+
+  // web_fetch end-to-end (no fabricated statusCode)
+  builder.consume({
+    type: "tool/call",
+    seq: 3,
+    data: {
+      callId: "c2",
+      name: "mcp__magpie-web-search__web_fetch",
+      arguments: { url: "https://example.com/long" },
+    },
+  });
+  const fetchDone = builder.consume({
+    type: "tool/result",
+    seq: 4,
+    data: {
+      toolCallId: "c2",
+      message: { content: [{ type: "text", text: SAMPLE_FETCH_TRUNCATED }] },
+    },
+  })[0];
+  assert.equal(fetchDone.detail.type, "fetch");
+  assert.equal(fetchDone.detail.url, "https://example.com/long");
+  assert.equal(fetchDone.detail.truncated, true);
+  assert.equal("code" in fetchDone.detail, false);
+
+  const fetchRow = toolCallData(fetchDone, "complete");
+  assert.equal(fetchRow.kind, "web");
+  assert.equal(fetchRow.icon, "Eye");
+  assert.equal(fetchRow.label, "网页获取");
+  assert.equal(fetchRow.summary, "https://example.com/long");
+  assert.ok(fetchRow.web !== null);
+  assert.equal(fetchRow.web.shape, "fetch");
+  assert.equal(fetchRow.web.statusCode, null);
+  assert.equal(fetchRow.web.truncated, true);
+  assert.match(fetchRow.web.answer, /Long Page/);
+  assert.equal(fetchRow.fields, null);
+
+  // Gateway mcp_call_tool path on DSH server
+  builder.consume({
+    type: "tool/call",
+    seq: 5,
+    data: {
+      callId: "c3",
+      name: "mcp_call_tool",
+      arguments: {
+        server: "magpie-web-search",
+        tool: "web_search",
+        arguments: { query: "gateway search" },
+      },
+    },
+  });
+  const gwDone = builder.consume({
+    type: "tool/result",
+    seq: 6,
+    data: {
+      toolCallId: "c3",
+      message: { content: [{ type: "text", text: SAMPLE_SEARCH_OUTPUT }] },
+    },
+  })[0];
+  assert.deepEqual(gwDone.mcp, { server: "magpie-web-search", tool: "web_search" });
+  assert.equal(gwDone.detail.type, "search");
+  assert.equal(gwDone.detail.query, "gateway search");
+  assert.equal(gwDone.detail.webResults.length, 3);
+});
+
+test("client toolCallData renders Claude, Codex, and Antigravity magpie-web-search as native web cards", () => {
+  try {
+    setLocale("zh-CN");
+
+    // 1. Codex (underscore server name, running & completed unknown detail)
+    const codexRunning = toolCallData(
+      {
+        name: "mcp__magpie_web_search__web_search",
+        mcp: { server: "magpie_web_search", tool: "web_search" },
+        status: "running",
+        detail: { type: "unknown", input: { query: "Swift 6.2 actor isolation" } },
+      },
+      "streaming",
+    );
+    assert.equal(codexRunning.label, "网页搜索");
+    assert.equal(codexRunning.icon, "Globe");
+    assert.equal(codexRunning.summary, "Swift 6.2 actor isolation");
+
+    const codexDone = toolCallData(
+      {
+        name: "mcp__magpie_web_search__web_search",
+        mcp: { server: "magpie_web_search", tool: "web_search" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: { query: "Swift 6.2 actor isolation" },
+          output: [{ type: "text", text: SAMPLE_SEARCH_OUTPUT }],
+        },
+      },
+      "complete",
+    );
+    assert.equal(codexDone.kind, "web");
+    assert.equal(codexDone.fields, null);
+    assert.equal(codexDone.body, "");
+    assert.equal(codexDone.web?.shape, "search");
+    assert.equal(codexDone.web?.sources.length, 3);
+
+    // 2. Claude web_fetch (unknown detail with MCP CallToolResult output)
+    const claudeFetch = toolCallData(
+      {
+        name: "mcp__magpie-web-search__web_fetch",
+        mcp: { server: "magpie-web-search", tool: "web_fetch" },
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: { url: "https://example.com/docs" },
+          output: { content: [{ type: "text", text: SAMPLE_FETCH_OUTPUT }] },
+        },
+      },
+      "complete",
+    );
+    assert.equal(claudeFetch.kind, "web");
+    assert.equal(claudeFetch.icon, "Eye");
+    assert.equal(claudeFetch.label, "网页获取");
+    assert.equal(claudeFetch.summary, "https://example.com/docs");
+    assert.equal(claudeFetch.web?.shape, "fetch");
+    assert.equal(claudeFetch.web?.statusCode, null);
+    assert.equal(claudeFetch.fields, null);
+
+    // 3. Antigravity lazy call_mcp_tool (shell detail from ACP)
+    const agyShellSearch = toolCallData(
+      {
+        name: "call_mcp_tool",
+        status: "completed",
+        detail: {
+          type: "shell",
+          command: "MCP Tool magpie-web-search.web_search",
+          output: SAMPLE_SEARCH_OUTPUT,
+        },
+      },
+      "complete",
+    );
+    assert.equal(agyShellSearch.kind, "web");
+    assert.equal(agyShellSearch.icon, "Globe");
+    assert.equal(agyShellSearch.label, "网页搜索");
+    assert.equal(agyShellSearch.web?.sources.length, 3);
+    assert.equal(resolveRowDisplayLabel(agyShellSearch), "网页搜索");
+    setLocale("en");
+    assert.equal(resolveRowDisplayLabel(agyShellSearch), "Search");
+    setLocale("zh-CN");
+
+    // 4. Antigravity call_mcp_tool (unknown detail with ServerName/ToolName/Arguments)
+    const agyUnknownFetch = toolCallData(
+      {
+        name: "call_mcp_tool",
+        status: "completed",
+        detail: {
+          type: "unknown",
+          input: {
+            ServerName: "magpie-web-search",
+            ToolName: "web_fetch",
+            Arguments: { url: "https://example.com/docs" },
+          },
+          output: SAMPLE_FETCH_OUTPUT,
+        },
+      },
+      "complete",
+    );
+    assert.equal(agyUnknownFetch.kind, "web");
+    assert.equal(agyUnknownFetch.icon, "Eye");
+    assert.equal(agyUnknownFetch.label, "网页获取");
+    assert.equal(agyUnknownFetch.summary, "https://example.com/docs");
+    assert.equal(agyUnknownFetch.web?.shape, "fetch");
+    assert.equal(agyUnknownFetch.web?.statusCode, null);
+
+    // 5. Fallback on failed or unparseable magpie-web-search output
+    const failedSearch = toolCallData(
+      {
+        name: "mcp__magpie-web-search__web_search",
+        status: "failed",
+        detail: { type: "unknown", input: { query: "broken" }, output: "Upstream 502" },
+        error: { message: "Upstream 502" },
+      },
+      "complete",
+    );
+    assert.equal(failedSearch.web, null);
+    assert.equal(failedSearch.failed, true);
+    assert.equal(failedSearch.error, "Upstream 502");
+
+    // 6. Native web_fetch without presentationMeta/code remains untouched
+    const nativeFetch = toolCallData(
+      {
+        name: "web_fetch",
+        status: "completed",
+        detail: { type: "fetch", url: "https://example.com", result: "raw body" },
+      },
+      "complete",
+    );
+    assert.equal(nativeFetch.web, null);
+    assert.equal(nativeFetch.body, "raw body");
+
+    // 7. Direct helper checks
+    assert.equal(toolLabel("mcp__magpie-web-search__web_search"), "网页搜索");
+    assert.equal(toolIcon("mcp__magpie-web-search__web_fetch", { type: "unknown" }), "Eye");
+  } finally {
+    setLocale("zh-CN");
+  }
+});

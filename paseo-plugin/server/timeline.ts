@@ -63,6 +63,12 @@ import {
   type SubagentStatus,
   type SubagentTelemetry,
 } from "../shared/subagent-card";
+import {
+  extractMagpieWebInput,
+  magpieWebToolKind,
+  parseMagpieWebFetchOutput,
+  parseMagpieWebSearchOutput,
+} from "../shared/magpie-web-search";
 
 interface DshEvent {
   type: string;
@@ -788,6 +794,24 @@ function queryList(raw: unknown): string | undefined {
  * than to the call.
  */
 function toolDetail(name: string, input: Record<string, unknown>, output?: string): ToolDetail {
+  const magpieWeb = magpieWebToolKind(name, mcpIdentityForTool(name, input), input);
+  if (magpieWeb === "web_search") {
+    const args = extractMagpieWebInput(name, input);
+    return {
+      type: "search",
+      query: stringField(args, "query") ?? "",
+      toolName: "web_search",
+      ...(output === undefined ? {} : { content: output }),
+    };
+  }
+  if (magpieWeb === "web_fetch") {
+    const args = extractMagpieWebInput(name, input);
+    return {
+      type: "fetch",
+      url: stringField(args, "url") ?? "",
+      ...(output === undefined ? {} : { result: output }),
+    };
+  }
   const filePath = stringField(input, "file_path") ?? stringField(input, "filePath");
   switch (name) {
     case "bash":
@@ -2024,12 +2048,47 @@ export class TimelineBuilder {
     // result there is: `message.content` is already the rendered text. It ends up
     // on the item's `metadata`, not on the detail — the detail schema strips
     // unknown fields at this process's boundary (see {@link ToolDetail}).
-    const { detail, presentationMeta } = withPresentationMeta(
+    let { detail, presentationMeta } = withPresentationMeta(
       toolDetail(name, input, output === "" ? undefined : output),
       name,
       data.meta,
       this.#warn,
     );
+    const mcp = mcpIdentityForTool(name, input);
+    if (!failed && presentationMeta === undefined && output !== "") {
+      const magpieWeb = magpieWebToolKind(name, mcp, input);
+      if (magpieWeb === "web_search" && detail.type === "search") {
+        const parsed = parseMagpieWebSearchOutput(output);
+        if (parsed !== null) {
+          detail = {
+            ...detail,
+            webResults: parsed.sources.map((source) => ({
+              title: source.title !== "" ? source.title : source.url,
+              url: source.url,
+            })),
+            truncated: parsed.truncated,
+          };
+          presentationMeta = {
+            sources: parsed.sources.map((source) => ({
+              url: source.url,
+              ...(source.title !== "" ? { title: source.title } : {}),
+              ...(source.snippet !== "" ? { snippet: source.snippet } : {}),
+            })),
+            truncated: parsed.truncated,
+            ...(parsed.answer !== "" ? { answer: parsed.answer } : {}),
+          };
+        }
+      } else if (magpieWeb === "web_fetch" && detail.type === "fetch") {
+        const parsed = parseMagpieWebFetchOutput(output, detail.url);
+        if (parsed !== null) {
+          detail = {
+            ...detail,
+            url: detail.url !== "" ? detail.url : parsed.url,
+            ...(parsed.truncated ? { truncated: true } : {}),
+          };
+        }
+      }
+    }
 
     let dshSubagent: DshSubagentMetadata | undefined;
     if (isSubagentToolName(name)) {
@@ -2059,7 +2118,6 @@ export class TimelineBuilder {
         out.push(...this.#put({ type: "todo", id: `todo:${callId}`, items }));
       }
     }
-    const mcp = mcpIdentityForTool(name, input);
     out.push(
       ...this.#put({
         type: "tool_call",
