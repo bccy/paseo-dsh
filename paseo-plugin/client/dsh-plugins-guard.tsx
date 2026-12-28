@@ -13,7 +13,7 @@
  *
  * @module dsh-paseo/client/dsh-plugins-guard
  */
-import { Component, type ReactNode } from "react";
+import { Component, type ComponentClass, type ReactNode } from "react";
 import { Text, View } from "react-native";
 
 /** Never let a diagnostic path throw the app over. */
@@ -46,36 +46,73 @@ export function guardCleanup(label: string, run: () => () => void): () => void {
   }
 }
 
+export interface PluginsBoundaryProps {
+  fallback: ReactNode | ((error: Error | null) => ReactNode);
+  children: ReactNode;
+}
+
+interface PluginsBoundaryState {
+  failed: boolean;
+  error: Error | null;
+}
+
 /**
  * Catches render failures inside the page.
  *
- * The screen registration already sits inside the host's own boundary, but the
- * failure mode it protects against is the whole app: an uncaught render error
- * goes through React Native's fatal handler in a release build, and the page is
- * the newest, least exercised component this plugin hands the host. Redrawing
- * the fallback costs one component and keeps the rest of the app usable.
+ * Uses ES5 prototype inheritance instead of an ES6 `class` declaration because
+ * Paseo's mobile Hermes runtime evaluates `clientBundle` via `Function(...)`
+ * without Babel transpilation, where ES6 `class` syntax throws a SyntaxError.
+ * If `Component` cannot be invoked via `.call(...)` (e.g. a non-callable host
+ * class in a restricted test stub), falls back to a passthrough component so
+ * the screen still renders instead of throwing.
  */
-export class PluginsBoundary extends Component<
-  { fallback: ReactNode | ((error: Error | null) => ReactNode); children: ReactNode },
-  { failed: boolean; error: Error | null }
-> {
-  state: { failed: boolean; error: Error | null } = { failed: false, error: null };
+function createPluginsBoundary(): ComponentClass<PluginsBoundaryProps, PluginsBoundaryState> {
+  if (typeof Component !== "function" || !Component.prototype) {
+    const Passthrough = function PluginsBoundaryPassthrough(props: PluginsBoundaryProps): ReactNode {
+      return props.children;
+    };
+    return Passthrough as unknown as ComponentClass<PluginsBoundaryProps, PluginsBoundaryState>;
+  }
 
-  static getDerivedStateFromError(error: Error): { failed: boolean; error: Error | null } {
+  function PluginsBoundaryImpl(
+    this: Component<PluginsBoundaryProps, PluginsBoundaryState>,
+    props: PluginsBoundaryProps,
+  ) {
+    try {
+      Component.call(this, props, undefined);
+    } catch {
+      (this as unknown as { props: PluginsBoundaryProps }).props = props;
+    }
+    this.state = { failed: false, error: null };
+  }
+
+  PluginsBoundaryImpl.prototype = Object.create(Component.prototype);
+  PluginsBoundaryImpl.prototype.constructor = PluginsBoundaryImpl;
+  PluginsBoundaryImpl.displayName = "PluginsBoundary";
+
+  PluginsBoundaryImpl.getDerivedStateFromError = function getDerivedStateFromError(
+    error: Error,
+  ): PluginsBoundaryState {
     return { failed: true, error };
-  }
+  };
 
-  componentDidCatch(error: Error): void {
+  PluginsBoundaryImpl.prototype.componentDidCatch = function componentDidCatch(error: Error): void {
     report("dsh plugins screen", error);
-  }
+  };
 
-  render(): ReactNode {
+  PluginsBoundaryImpl.prototype.render = function render(
+    this: Component<PluginsBoundaryProps, PluginsBoundaryState>,
+  ): ReactNode {
     if (!this.state.failed) return this.props.children;
     return typeof this.props.fallback === "function"
       ? this.props.fallback(this.state.error)
       : this.props.fallback;
-  }
+  };
+
+  return PluginsBoundaryImpl as unknown as ComponentClass<PluginsBoundaryProps, PluginsBoundaryState>;
 }
+
+export const PluginsBoundary = createPluginsBoundary();
 
 /** Format an error into a short diagnostic snippet for the fallback card. */
 export function formatBoundaryError(error: Error | null): string | undefined {

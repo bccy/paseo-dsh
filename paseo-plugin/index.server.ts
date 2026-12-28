@@ -2,7 +2,12 @@ import { accessSync, constants, statSync } from "node:fs";
 import { open, readdir, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
-import type { PluginHandlerContext, PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/server";
+import type {
+  PluginHandlerContext,
+  PluginHookChecks,
+  PluginHookEvents,
+  PluginServerContext,
+} from "@getpaseo/plugin/server";
 import { buildCapabilitiesSnapshot, capabilitiesGetRpc } from "./shared/capabilities";
 import { claudeToolSummariesRpc } from "./shared/claude-tool-summaries";
 import { goalControl, goalSnapshot, isTerminalGoalErrorCode, type GoalAnswer } from "./shared/goal";
@@ -220,8 +225,12 @@ export default function contribute(server: PluginServerContext) {
     );
   }
 
-  // Every callback the host hands us carries the same plugin-scoped Paseo API
-  // instance; keeping it is what lets a rewind report reach the timeline.
+  // Paseo v0.23.0 exposes a plugin-scoped service-account handle directly on
+  // `server.paseo`, eliminating the pre-first-hook window and avoiding
+  // caller-scoped downscoping; retain callback capture for older hosts.
+  if ("paseo" in server && server.paseo) {
+    capturePaseo(server.paseo);
+  }
   const capture = (context: PluginHandlerContext): void => {
     capturePaseo(context.paseo);
   };
@@ -230,7 +239,7 @@ export default function contribute(server: PluginServerContext) {
   // dispatch from the audited observation hooks below.
   const genui = contributeGenUiServer(server, { onContext: capture });
   const cleanups = CAPTURE_HOOKS.map((name) =>
-    server.addHook(name, async (event: unknown, context: PluginHandlerContext) => {
+    server.addHook(name, (async (event: unknown, context: PluginHandlerContext) => {
       if (name === "agent.turn.before") {
         genui.handleTurnBefore(event as PluginHookEvents["agent.turn.before"], context);
         return;
@@ -240,11 +249,13 @@ export default function contribute(server: PluginServerContext) {
         return;
       }
       if (name === "agent.permission.before") {
-        await genui.handlePermissionBefore(event as PluginHookEvents["agent.permission.before"], context);
-        return;
+        return await genui.handlePermissionBefore(
+          event as PluginHookChecks["agent.permission.before"]["payload"],
+          context,
+        );
       }
       capture(context);
-    }),
+    }) as never),
   );
 
   const notifications = createNotificationDispatcher(server.notifications);

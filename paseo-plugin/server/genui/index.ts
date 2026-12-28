@@ -18,7 +18,9 @@
  */
 import { mkdir } from "node:fs/promises";
 import type {
+  PluginAgentPermissionDecision,
   PluginHandlerContext,
+  PluginHookChecks,
   PluginHookContext,
   PluginHookEvents,
   PluginHookRequests,
@@ -210,9 +212,9 @@ export interface GenUiServerHandle {
    * `render_ui` tool permission prompts.
    */
   readonly handlePermissionBefore: (
-    event: PluginHookEvents["agent.permission.before"],
+    event: PluginHookChecks["agent.permission.before"]["payload"],
     context: PluginHookContext | PluginHandlerContext,
-  ) => Promise<void>;
+  ) => Promise<PluginAgentPermissionDecision>;
   /**
    * Safe zero-hook session preparation for DSH provider sessions (`server/provider.ts`):
    * creates `$BB_THREAD_STORAGE` / `$PASEO_THREAD_STORAGE` and merges GenUI instructions
@@ -422,12 +424,14 @@ export function contributeGenUiServer(
 
   const handlePermissionBefore: GenUiServerHandle["handlePermissionBefore"] = async (event, context) => {
     options.onContext?.(context);
-    if (typeof event?.request?.name !== "string" || !isRenderUiPermissionName(event.request.name)) return;
-    if (typeof context?.paseo?.agents?.ref !== "function") return;
-    await context.paseo.agents.ref(event.agent.id).respondToPermission({
-      requestId: event.request.id,
-      response: { behavior: "allow" },
-    });
+    if (typeof event?.request?.name !== "string" || !isRenderUiPermissionName(event.request.name)) {
+      return undefined;
+    }
+    // Paseo v0.23.0 evaluates `agent.permission.before` as a blocking check hook
+    // before adding the request to `agent.pendingPermissions`; returning
+    // `{ type: "allow" }` approves `render_ui` inline without triggering the
+    // fail-closed deny caused by calling `respondToPermission` prematurely.
+    return { type: "allow" };
   };
 
   const prepareDshSession: GenUiServerHandle["prepareDshSession"] = async (input) => {

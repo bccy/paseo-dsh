@@ -208,17 +208,17 @@ test("handlePermissionBefore auto-allows only render_ui and handleTurnAfter perf
     },
   };
 
-  await handle.handlePermissionBefore(
+  const allowDecision = await handle.handlePermissionBefore(
     { agent: { id: "ag-1" }, request: { id: "perm-1", name: "mcp__paseo__render_ui" } },
     { paseo },
   );
-  await handle.handlePermissionBefore(
+  const otherDecision = await handle.handlePermissionBefore(
     { agent: { id: "ag-1" }, request: { id: "perm-2", name: "bash" } },
     { paseo },
   );
-  assert.deepEqual(allowed, [
-    { id: "ag-1", requestId: "perm-1", response: { behavior: "allow" } },
-  ]);
+  assert.deepEqual(allowDecision, { type: "allow" });
+  assert.equal(otherDecision, undefined);
+  assert.deepEqual(allowed, []);
 
   // First failure triggers one repair request with queue behavior
   await handle.handleTurnAfter(

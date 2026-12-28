@@ -58,6 +58,11 @@ function tokensLine(data: StreamStats): string | undefined {
   return parts.length === 0 ? undefined : `Tokens  ${parts.join(" · ")}`;
 }
 
+function sessionTokensLine(data: StreamStats): string | undefined {
+  if (data.sessionTokens === undefined || data.sessionTokens <= 0) return undefined;
+  return `会话累计  ${formatNumber(data.sessionTokens)} tokens`;
+}
+
 function routeLine(data: StreamStats): string | undefined {
   if (data.provider === undefined && data.model === undefined) return undefined;
   const route = [data.provider, data.model].filter((part) => part !== undefined).join(" / ");
@@ -109,7 +114,13 @@ function StreamStatsRow({ agentId, timestamp, item, theme, layout }: PluginTimel
   }
   if (segments.length === 0) return null;
 
-  const details = [contextLine(data), tokensLine(data), routeLine(data), toolsLine(data)].filter(
+  const details = [
+    contextLine(data),
+    tokensLine(data),
+    sessionTokensLine(data),
+    routeLine(data),
+    toolsLine(data),
+  ].filter(
     (line): line is string => line !== undefined,
   );
   const rowKey = `stream-stats:${normalizeRowTimestamp(timestamp)}:${data.turns ?? ""}:${data.steps ?? ""}:${data.outputTokens ?? ""}`;

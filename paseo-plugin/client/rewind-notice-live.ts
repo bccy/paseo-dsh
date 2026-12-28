@@ -88,130 +88,44 @@ interface WatchCandidate {
  *
  * One instance per client bundle; `start()` establishes the directory
  * observation, `watch()` adds agents, `take()` is the row's one-shot question.
+ * Implemented without ES6 `class` syntax so mobile Hermes `Function(...)`
+ * evaluation never rejects the client bundle with a SyntaxError.
  */
-export class RewindLiveMonitor {
-  readonly #paseo: PaseoApi;
-  readonly #now: () => number;
-  readonly #onError: (message: string, error?: unknown) => void;
-  readonly #subscriptions = new Map<string, () => void>();
+export interface RewindLiveMonitor {
+  start(): Promise<void>;
+  watch(agentId: string): void;
+  take(agentId: string, noticeId: string): boolean;
+  watchedAgents(): string[];
+  dispose(): void;
+}
+
+interface RewindLiveMonitorConstructor {
+  new (paseo: PaseoApi, options?: RewindLiveMonitorOptions): RewindLiveMonitor;
+}
+
+export function createRewindLiveMonitor(
+  paseo: PaseoApi,
+  options: RewindLiveMonitorOptions = {},
+): RewindLiveMonitor {
+  const now = options.now ?? (() => Date.now());
+  const onError = options.onError ?? (() => {});
+  const subscriptions = new Map<string, () => void>();
   /** The directory observation, released on dispose. */
-  #directory: { release(): Promise<void> } | undefined;
+  let directory: { release(): Promise<void> } | undefined;
   /** `${agentId}\u0000${noticeId}` → arrival record. */
-  readonly #live = new Map<string, RewindLiveRecord>();
-  #disposed = false;
+  const live = new Map<string, RewindLiveRecord>();
+  let disposed = false;
 
-  constructor(paseo: PaseoApi, options: RewindLiveMonitorOptions = {}) {
-    this.#paseo = paseo;
-    this.#now = options.now ?? (() => Date.now());
-    this.#onError = options.onError ?? (() => {});
-    options.signal?.addEventListener("abort", () => this.dispose(), { once: true });
-  }
-
-  /**
-   * Observe the agent directory and watch its recent, active agents.
-   *
-   * Resolves once the observation is installed (not when a subscription is
-   * ready); a failed directory read is reported and leaves the monitor usable
-   * through {@link watch} alone.
-   */
-  async start(): Promise<void> {
-    if (this.#disposed) return;
-    try {
-      const result = await this.#paseo.agents.list({
-        scope: "active",
-        page: { limit: 50 },
-        sort: [{ key: "updated_at", direction: "desc" }],
-        subscribe: {},
-      });
-      if (this.#disposed) {
-        await result.subscription.release().catch(() => undefined);
-        return;
-      }
-      this.#directory = result.subscription;
-      // The snapshot is delivered through the subscription, but the entries the
-      // list call already returned are the same set — considering them now makes
-      // the watch set independent of that delivery's timing.
-      this.#considerDirectory(result.entries);
-      result.subscription.subscribe({
-        snapshot: (snapshot) => {
-          this.#considerDirectory(snapshot.entries);
-        },
-        update: (message) => {
-          if (message.type !== "agent_update") return;
-          const payload = message.payload;
-          if (payload.kind === "remove") {
-            this.#unwatch(payload.agentId);
-            return;
-          }
-          this.#considerDirectory([{ agent: payload.agent }]);
-        },
-        error: (error) => {
-          this.#onError("the agent directory observation failed", error);
-        },
-      });
-    } catch (error) {
-      this.#onError("could not observe the agent directory; rewind capsules rely on row mounts", error);
-    }
-  }
-
-  /**
-   * Watch one agent's live timeline (idempotent).
-   *
-   * Called by the report row's mount and by the directory pass. A failed
-   * subscription is logged and dropped; the next call retries.
-   */
-  watch(agentId: string): void {
-    if (this.#disposed || agentId === "" || this.#subscriptions.has(agentId)) return;
-    let subscription: PaseoAgentTimelineSubscription;
-    try {
-      subscription = this.#paseo.agents.ref(agentId).timeline.subscribe((event) => {
-        this.#record(agentId, event);
-      });
-    } catch (error) {
-      this.#onError(`could not subscribe to agent ${agentId}'s timeline`, error);
-      return;
-    }
-    const established = subscription;
-    this.#subscriptions.set(agentId, () => {
-      void established.release().catch(() => undefined);
-    });
-    established.ready.catch((error: unknown) => {
-      // Release and allow a retry: a subscription that never established cannot
-      // deliver anything, and keeping it would block the next attempt.
-      const release = this.#subscriptions.get(agentId);
-      this.#subscriptions.delete(agentId);
-      release?.();
-      this.#onError(`agent ${agentId}'s timeline subscription failed`, error);
-    });
-  }
-
-  /** Whether this exact row arrived live and may raise one capsule now. */
-  take(agentId: string, noticeId: string): boolean {
-    const key = `${agentId}\u0000${noticeId}`;
-    const record = this.#live.get(key);
-    if (record === undefined) return false;
-    this.#live.delete(key);
-    return this.#now() - record.at <= REWIND_LIVE_HANDOFF_MS;
-  }
-
-  /** Agents this monitor currently holds a live subscription for. */
-  watchedAgents(): string[] {
-    return [...this.#subscriptions.keys()];
-  }
-
-  /** Release every subscription. */
-  dispose(): void {
-    this.#disposed = true;
-    for (const release of this.#subscriptions.values()) release();
-    this.#subscriptions.clear();
-    this.#live.clear();
-    const directory = this.#directory;
-    this.#directory = undefined;
-    void directory?.release().catch(() => undefined);
+  /** Drop one agent's subscription (it left the directory). */
+  function unwatch(agentId: string): void {
+    const release = subscriptions.get(agentId);
+    if (release === undefined) return;
+    subscriptions.delete(agentId);
+    release();
   }
 
   /** Record one timeline event when it is our report row. */
-  #record(agentId: string, message: PaseoAgentTimelineEvent): void {
+  function record(agentId: string, message: PaseoAgentTimelineEvent): void {
     const event = message.event;
     if (event.type !== "timeline") return;
     const item = event.item;
@@ -222,21 +136,63 @@ export class RewindLiveMonitor {
       : undefined;
     if (typeof noticeId !== "string" || noticeId === "") {
       // A row without an id cannot be matched to a mount; the row still renders.
-      this.#onError(`agent ${agentId} received a rewind report row with no noticeId; no capsule for it`);
+      onError(`agent ${agentId} received a rewind report row with no noticeId; no capsule for it`);
       return;
     }
     const key = `${agentId}\u0000${noticeId}`;
-    if (this.#live.has(key)) return;
-    this.#live.set(key, { agentId, noticeId, at: this.#now() });
-    if (this.#live.size > MAX_LIVE_RECORDS) {
-      const oldest = this.#live.keys().next().value;
-      if (oldest !== undefined) this.#live.delete(oldest);
+    if (live.has(key)) return;
+    live.set(key, { agentId, noticeId, at: now() });
+    if (live.size > MAX_LIVE_RECORDS) {
+      const oldest = live.keys().next().value;
+      if (oldest !== undefined) live.delete(oldest);
     }
   }
 
+  /**
+   * Watch one agent's live timeline (idempotent).
+   *
+   * Called by the report row's mount and by the directory pass. A failed
+   * subscription is logged and dropped; the next call retries.
+   */
+  function watch(agentId: string): void {
+    if (disposed || agentId === "" || subscriptions.has(agentId)) return;
+    let subscription: PaseoAgentTimelineSubscription;
+    try {
+      subscription = paseo.agents.ref(agentId).timeline.subscribe((event) => {
+        record(agentId, event);
+      });
+    } catch (error) {
+      onError(`could not subscribe to agent ${agentId}'s timeline`, error);
+      return;
+    }
+    const established = subscription;
+    subscriptions.set(agentId, () => {
+      void established.release().catch(() => undefined);
+    });
+    established.ready.catch((error: unknown) => {
+      // Release and allow a retry: a subscription that never established cannot
+      // deliver anything, and keeping it would block the next attempt.
+      const release = subscriptions.get(agentId);
+      subscriptions.delete(agentId);
+      release?.();
+      onError(`agent ${agentId}'s timeline subscription failed`, error);
+    });
+  }
+
   /** Watch the recent, active agents of this provider, up to the bound. */
-  #considerDirectory(entries: readonly { agent: { id: string; provider: string; status: string; updatedAt: string; archivedAt?: string | null; internal?: boolean } }[]): void {
-    if (this.#disposed) return;
+  function considerDirectory(
+    entries: readonly {
+      agent: {
+        id: string;
+        provider: string;
+        status: string;
+        updatedAt: string;
+        archivedAt?: string | null;
+        internal?: boolean;
+      };
+    }[],
+  ): void {
+    if (disposed) return;
     const candidates: WatchCandidate[] = [];
     for (const entry of entries) {
       const agent = entry.agent;
@@ -246,28 +202,105 @@ export class RewindLiveMonitor {
         (agent.archivedAt !== null && agent.archivedAt !== undefined) ||
         agent.status === "closed"
       ) {
-        this.#unwatch(agent.id);
+        unwatch(agent.id);
         continue;
       }
       const updatedAt = Date.parse(agent.updatedAt);
-      if (!Number.isFinite(updatedAt) || this.#now() - updatedAt > WATCH_RECENT_MS) continue;
+      if (!Number.isFinite(updatedAt) || now() - updatedAt > WATCH_RECENT_MS) continue;
       candidates.push({ id: agent.id, updatedAt });
     }
     candidates.sort((left, right) => right.updatedAt - left.updatedAt);
     for (const candidate of candidates) {
-      if (this.#subscriptions.size >= MAX_WATCHED_AGENTS) break;
-      this.watch(candidate.id);
+      if (subscriptions.size >= MAX_WATCHED_AGENTS) break;
+      watch(candidate.id);
     }
   }
 
-  /** Drop one agent's subscription (it left the directory). */
-  #unwatch(agentId: string): void {
-    const release = this.#subscriptions.get(agentId);
-    if (release === undefined) return;
-    this.#subscriptions.delete(agentId);
-    release();
+  /**
+   * Observe the agent directory and watch its recent, active agents.
+   *
+   * Resolves once the observation is installed (not when a subscription is
+   * ready); a failed directory read is reported and leaves the monitor usable
+   * through {@link watch} alone.
+   */
+  async function start(): Promise<void> {
+    if (disposed) return;
+    try {
+      const result = await paseo.agents.list({
+        scope: "active",
+        page: { limit: 50 },
+        sort: [{ key: "updated_at", direction: "desc" }],
+        subscribe: {},
+      });
+      if (disposed) {
+        await result.subscription.release().catch(() => undefined);
+        return;
+      }
+      directory = result.subscription;
+      // The snapshot is delivered through the subscription, but the entries the
+      // list call already returned are the same set — considering them now makes
+      // the watch set independent of that delivery's timing.
+      considerDirectory(result.entries);
+      result.subscription.subscribe({
+        snapshot: (snapshot) => {
+          considerDirectory(snapshot.entries);
+        },
+        update: (message) => {
+          if (message.type !== "agent_update") return;
+          const payload = message.payload;
+          if (payload.kind === "remove") {
+            unwatch(payload.agentId);
+            return;
+          }
+          considerDirectory([{ agent: payload.agent }]);
+        },
+        error: (error) => {
+          onError("the agent directory observation failed", error);
+        },
+      });
+    } catch (error) {
+      onError("could not observe the agent directory; rewind capsules rely on row mounts", error);
+    }
   }
+
+  /** Whether this exact row arrived live and may raise one capsule now. */
+  function take(agentId: string, noticeId: string): boolean {
+    const key = `${agentId}\u0000${noticeId}`;
+    const liveRecord = live.get(key);
+    if (liveRecord === undefined) return false;
+    live.delete(key);
+    return now() - liveRecord.at <= REWIND_LIVE_HANDOFF_MS;
+  }
+
+  /** Agents this monitor currently holds a live subscription for. */
+  function watchedAgents(): string[] {
+    return [...subscriptions.keys()];
+  }
+
+  /** Release every subscription. */
+  function dispose(): void {
+    disposed = true;
+    for (const release of subscriptions.values()) release();
+    subscriptions.clear();
+    live.clear();
+    const currentDirectory = directory;
+    directory = undefined;
+    void currentDirectory?.release().catch(() => undefined);
+  }
+
+  options.signal?.addEventListener("abort", () => dispose(), { once: true });
+
+  return { start, watch, take, watchedAgents, dispose };
 }
+
+function RewindLiveMonitorCtor(
+  paseo: PaseoApi,
+  options: RewindLiveMonitorOptions = {},
+): RewindLiveMonitor {
+  return createRewindLiveMonitor(paseo, options);
+}
+
+export const RewindLiveMonitor = RewindLiveMonitorCtor as unknown as RewindLiveMonitorConstructor;
 
 /** The monitor the current client bundle started, if any. */
 let active: RewindLiveMonitor | null = null;
@@ -283,7 +316,8 @@ export function startRewindLiveMonitor(
   paseo: PaseoApi,
   options: RewindLiveMonitorOptions & { arm?: () => Promise<unknown> } = {},
 ): () => void {
-  const monitor = new RewindLiveMonitor(paseo, options);
+  if (active !== null) active.dispose();
+  const monitor = createRewindLiveMonitor(paseo, options);
   active = monitor;
   void options.arm?.().catch((error: unknown) => {
     options.onError?.("could not arm the server half for rewind reports", error);

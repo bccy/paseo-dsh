@@ -152,59 +152,77 @@ function addReplacing(
   };
 }
 
-/** Stateful fold mirroring DSH `tokenUsageProjectionDefinition`. */
-export class TokenUsageFold {
-  #totals: TokenUsageBuckets = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  #last: { turn: number; step: number; buckets: TokenUsageBuckets } | null = null;
-
-  get totals(): Readonly<TokenUsageBuckets> {
-    return this.#totals;
-  }
-
-  reset(): void {
-    this.#totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    this.#last = null;
-  }
-
-  /** Close the active `(turn, step)` replacement slot when `llm/retry-started` matches it. */
-  onRetryStarted(data: Record<string, unknown>): boolean {
-    const key = usageStepKeyOf(data);
-    if (key === null || this.#last === null) return false;
-    if (this.#last.turn === key.turn && this.#last.step === key.step) {
-      this.#last = null;
-      return true;
-    }
-    return false;
-  }
-
-  /** Fold validated buckets; legacy unkeyed rows (`key === null`) append without clearing `#last`. */
+/** Stateful fold mirroring DSH `tokenUsageProjectionDefinition` (ES6-class-free for Hermes safety). */
+export interface TokenUsageFold {
+  readonly totals: Readonly<TokenUsageBuckets>;
+  reset(): void;
+  onRetryStarted(data: Record<string, unknown>): boolean;
   applyBuckets(
     key: UsageStepKey | null,
     buckets: TokenUsageBuckets | null,
     options?: { closeSlot?: boolean },
-  ): { mode: "none" | "append" | "replace"; changed: boolean } {
-    if (buckets === null) {
-      return { mode: "none", changed: false };
-    }
-    if (key === null) {
-      this.#totals = addReplacing(this.#totals, undefined, buckets);
-      return { mode: "append", changed: totalUsageTokens(buckets) > 0 };
-    }
-    const closeSlot = options?.closeSlot === true;
-    const previous =
-      this.#last !== null && this.#last.turn === key.turn && this.#last.step === key.step
-        ? this.#last.buckets
-        : undefined;
-    const nextLast = closeSlot ? null : { turn: key.turn, step: key.step, buckets };
-    if (previous !== undefined && bucketsEqual(previous, buckets)) {
-      this.#last = nextLast;
-      return { mode: "replace", changed: false };
-    }
-    this.#totals = addReplacing(this.#totals, previous, buckets);
-    this.#last = nextLast;
-    return {
-      mode: previous !== undefined ? "replace" : "append",
-      changed: previous !== undefined ? true : totalUsageTokens(buckets) > 0,
-    };
-  }
+  ): { mode: "none" | "append" | "replace"; changed: boolean };
 }
+
+interface TokenUsageFoldConstructor {
+  new (): TokenUsageFold;
+}
+
+export function createTokenUsageFold(): TokenUsageFold {
+  let totals: TokenUsageBuckets = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  let last: { turn: number; step: number; buckets: TokenUsageBuckets } | null = null;
+
+  return {
+    get totals(): Readonly<TokenUsageBuckets> {
+      return totals;
+    },
+    reset(): void {
+      totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+      last = null;
+    },
+    onRetryStarted(data: Record<string, unknown>): boolean {
+      const key = usageStepKeyOf(data);
+      if (key === null || last === null) return false;
+      if (last.turn === key.turn && last.step === key.step) {
+        last = null;
+        return true;
+      }
+      return false;
+    },
+    applyBuckets(
+      key: UsageStepKey | null,
+      buckets: TokenUsageBuckets | null,
+      options?: { closeSlot?: boolean },
+    ): { mode: "none" | "append" | "replace"; changed: boolean } {
+      if (buckets === null) {
+        return { mode: "none", changed: false };
+      }
+      if (key === null) {
+        totals = addReplacing(totals, undefined, buckets);
+        return { mode: "append", changed: totalUsageTokens(buckets) > 0 };
+      }
+      const closeSlot = options?.closeSlot === true;
+      const previous =
+        last !== null && last.turn === key.turn && last.step === key.step
+          ? last.buckets
+          : undefined;
+      const nextLast = closeSlot ? null : { turn: key.turn, step: key.step, buckets };
+      if (previous !== undefined && bucketsEqual(previous, buckets)) {
+        last = nextLast;
+        return { mode: "replace", changed: false };
+      }
+      totals = addReplacing(totals, previous, buckets);
+      last = nextLast;
+      return {
+        mode: previous !== undefined ? "replace" : "append",
+        changed: previous !== undefined ? true : totalUsageTokens(buckets) > 0,
+      };
+    },
+  };
+}
+
+function TokenUsageFoldCtor(): TokenUsageFold {
+  return createTokenUsageFold();
+}
+
+export const TokenUsageFold = TokenUsageFoldCtor as unknown as TokenUsageFoldConstructor;
