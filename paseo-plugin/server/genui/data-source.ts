@@ -5,6 +5,7 @@ import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { collectLoads, compile, parseDataFile, type LoadedData } from "../../shared/genui/core";
 import { COMPONENTS, componentSignature, type ComponentName } from "../../shared/genui/core/catalog";
+import { fileMimeType } from "../../shared/genui/logic/file-card";
 import { imageSize } from "./web/image";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -12,6 +13,7 @@ type PaseoApi = PluginHandlerContext["paseo"];
 export const MAX_DATA_BYTES = 2 * 1024 * 1024;
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+export const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 
 const BB_STORAGE_PREFIXES = ["$BB_THREAD_STORAGE/", "$BB_THREAD_STORAGE\\"] as const;
 const PASEO_STORAGE_PREFIXES = ["$PASEO_THREAD_STORAGE/", "$PASEO_THREAD_STORAGE\\"] as const;
@@ -51,8 +53,11 @@ export type LoadedImage =
   | { readonly ok: false; readonly error: string; readonly off?: boolean };
 
 type FileContent =
-  | { ok: true; content: string; encoding: "utf8" | "base64" }
+  | { ok: true; content: string; encoding: "utf8" | "base64"; size: number; resolvedPath: string }
   | { ok: false; error: string };
+
+/** `auto` picks base64 for images and audio; `base64` always; `stat` reads nothing. */
+type ReadMode = "auto" | "base64" | "stat";
 
 type FileReader = (requested: string, maxBytes: number) => Promise<FileContent>;
 
@@ -121,7 +126,7 @@ interface Attempt {
 }
 
 type AttemptOutcome =
-  | { ok: true; content: string; encoding: "utf8" | "base64" }
+  | { ok: true; content: string; encoding: "utf8" | "base64"; size: number; resolvedPath: string }
   | { ok: false; error: string; outsideRoot?: boolean };
 
 /**
@@ -135,6 +140,7 @@ async function readConfinedFile(
   requested: string,
   maxBytes: number,
   refusalError: string,
+  mode: ReadMode = "auto",
 ): Promise<AttemptOutcome> {
   if (!contains(root, target)) {
     return { ok: false, error: refusalError, outsideRoot: true };
@@ -168,17 +174,21 @@ async function readConfinedFile(
     handle = await open(realTarget, openFlags);
     const info = await handle.stat();
     if (!info.isFile()) return { ok: false, error: "not a regular file" };
+    if (mode === "stat") {
+      return { ok: true, content: "", encoding: "utf8", size: info.size, resolvedPath: realTarget };
+    }
     if (info.size > maxBytes) {
       return { ok: false, error: `${info.size} bytes is over the ${maxBytes}-byte limit` };
     }
     const extension = /\.([^./\\]+)$/.exec(requested)?.[1]?.toLowerCase() ?? "";
     const binary =
+      mode === "base64" ||
       (Object.hasOwn(IMAGE_TYPES, extension) && extension !== "svg") ||
       Object.hasOwn(AUDIO_TYPES, extension);
     const content = await handle.readFile();
     return binary
-      ? { ok: true, content: content.toString("base64"), encoding: "base64" }
-      : { ok: true, content: content.toString("utf8"), encoding: "utf8" };
+      ? { ok: true, content: content.toString("base64"), encoding: "base64", size: content.length, resolvedPath: realTarget }
+      : { ok: true, content: content.toString("utf8"), encoding: "utf8", size: content.length, resolvedPath: realTarget };
   } catch (cause) {
     const code = typeof cause === "object" && cause !== null && "code" in cause ? cause.code : null;
     return {
@@ -208,6 +218,7 @@ async function readAgentFile(
   agentId: string,
   requested: string,
   maxBytes: number,
+  mode: ReadMode = "auto",
 ): Promise<FileContent> {
   const storageRoot = agentStorageDir(agentId);
   await mkdir(storageRoot, { recursive: true }).catch(() => undefined);
@@ -241,7 +252,7 @@ async function readAgentFile(
 
   let firstFailure: FileContent | undefined;
   for (const attempt of attempts) {
-    const result = await readConfinedFile(attempt.root, attempt.target, requested, maxBytes, AGENT_REFUSAL);
+    const result = await readConfinedFile(attempt.root, attempt.target, requested, maxBytes, AGENT_REFUSAL, mode);
     if (result.ok) return result;
     if (result.outsideRoot) return { ok: false, error: AGENT_REFUSAL };
     firstFailure ??= { ok: false, error: result.error };
@@ -284,6 +295,23 @@ export function loadAgentFile(
   { raw = false }: { raw?: boolean } = {},
 ): Promise<LoadedData> {
   return loadWith((target, maxBytes) => readAgentFile(paseo, agentId, target, maxBytes), requested, raw);
+}
+
+export type AgentFileInfo =
+  | { readonly ok: true; readonly size: number; readonly resolvedPath: string }
+  | { readonly ok: false; readonly error: string };
+
+/** Size and canonical host path of a file the agent may load, under the same confinement as `Load`; reads no content. */
+export async function statAgentFile(paseo: PaseoApi, agentId: string, requested: string): Promise<AgentFileInfo> {
+  const file = await readAgentFile(paseo, agentId, requested, Number.POSITIVE_INFINITY, "stat");
+  return file.ok ? { ok: true, size: file.size, resolvedPath: file.resolvedPath } : file;
+}
+
+/** The file as a base64 data URL for the File card's download button, same confinement as `Load`. */
+export async function downloadAgentFile(paseo: PaseoApi, agentId: string, requested: string): Promise<LoadedImage> {
+  const file = await readAgentFile(paseo, agentId, requested, MAX_DOWNLOAD_BYTES, "base64");
+  if (!file.ok) return file;
+  return { ok: true, dataUrl: `data:${fileMimeType(requested)};base64,${file.content}` };
 }
 
 export function loadAgentImage(

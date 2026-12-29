@@ -1256,7 +1256,7 @@ export function TimelineBlockItem({
       stateKey={stateKey}
       scope={{ agentId }}
       send={send}
-      openFile={layout.platform === "web" ? openFile : null}
+      openFile={workspaceLayout || layout.platform === "web" ? openFile : null}
       playAudio={playAudio}
       theme={theme}
       compact={layout.compact}

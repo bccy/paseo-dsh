@@ -79,6 +79,21 @@ export const loadAudioRpc = defineRpc({
   output: loadedImageSchema,
 });
 
+export const fileInfoRpc = defineRpc({
+  name: "genui.file_info",
+  input: z.object({ agentId: agentIdSchema, path: filePath }),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok: z.literal(true), size: z.number(), resolvedPath: z.string().optional() }),
+    z.object({ ok: z.literal(false), error: z.string() }),
+  ]),
+});
+
+export const fileDownloadRpc = defineRpc({
+  name: "genui.file_download",
+  input: z.object({ agentId: agentIdSchema, path: filePath }),
+  output: loadedImageSchema,
+});
+
 export const renderMarkdownRpc = defineRpc({
   name: "genui.render_markdown",
   input: z.object({ agentId: agentIdSchema, text: z.string() }),

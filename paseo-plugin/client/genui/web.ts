@@ -237,6 +237,7 @@ const windowsRoot = /^(?:[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i;
 // Paths belong to the agent's host, which may use a different OS than the client.
 function filePath(path: string, cwd?: string): string | null {
   if (!path.trim() || path.includes("\0")) return null;
+  if (path === "~" || path.startsWith("~/") || path.startsWith("~\\")) return path;
   if (path.startsWith("/") || windowsRoot.test(path)) return path;
   if (!cwd || /^[a-z][\w+.-]*:/i.test(path)) return null;
   const windows = windowsRoot.test(cwd);

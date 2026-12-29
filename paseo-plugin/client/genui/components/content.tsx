@@ -1,4 +1,7 @@
 import { ExternalLink, Icon as PaseoIcon, Modal, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { useRpc } from "@getpaseo/plugin/client";
+import { fileDownloadRpc, fileInfoRpc } from "../../../shared/genui/rpc";
+import { fileBadge, fileBaseName, fileKindLabel, formatFileSize } from "../../../shared/genui/logic/file-card";
 import { ImageLightbox } from "./image-lightbox";
 import React, { useContext, useEffect, useRef, useState } from "react";
 import { Image as RNImage, Platform, Pressable, StyleSheet, View } from "react-native";
@@ -450,12 +453,78 @@ export function Image({ props }: { props: Props }) {
   return <LoadedImageView src={src} alt={alt} height={220} />;
 }
 
-export function File({ props }: { props: Props }) {
-  const { theme, openFile } = useUiRuntime();
-  const filePath = text(props.path);
-  const line = finiteNumber(props.line);
-  const label = line !== null ? `${filePath}:${Math.round(line)}` : filePath;
+/** Wraps a pressable in the `<a>` Paseo uses for chat file links, so link-catching plugins still see it on web. */
+function webFileLink(href: string, open: () => void, child: React.ReactElement): React.ReactElement {
+  if (Platform.OS !== "web") return child;
+  // Paseo renders chat file links as `<a style="display: contents">`. Plugins such as
+  // wiki-viewer catch clicks on those and replay the click when they decline, so the
+  // anchor's own handler is the fallback that opens a Paseo file tab.
+  return React.createElement(
+    "a",
+    {
+      href,
+      style: { display: "contents" },
+      onClick: (event: { preventDefault(): void }) => {
+        event.preventDefault();
+        open();
+      },
+    },
+    child,
+  );
+}
 
+/** Saves a base64 data URL through a Blob object URL (avoiding browser data-URL size caps); web only. */
+function saveDataUrl(dataUrl: string, name: string): boolean {
+  interface Anchor {
+    href: string;
+    download: string;
+    rel: string;
+    click(): void;
+    remove(): void;
+  }
+  const env = globalThis as unknown as {
+    document?: { createElement(tag: "a"): Anchor; body: { appendChild(node: Anchor): unknown } };
+    atob?: (encoded: string) => string;
+    Blob?: new (parts: readonly unknown[], options?: { type?: string }) => unknown;
+    URL?: { createObjectURL?: (blob: unknown) => string; revokeObjectURL?: (url: string) => void };
+  };
+  const doc = env.document;
+  if (!doc) return false;
+
+  let href = dataUrl;
+  let objectUrl: string | null = null;
+  const match = /^data:([^;,]+)?(?:;charset=[^;,]+)?;base64,([\s\S]*)$/.exec(dataUrl);
+  if (match && typeof env.atob === "function" && typeof env.Blob === "function" && typeof env.URL?.createObjectURL === "function") {
+    try {
+      const binary = env.atob(match[2] ?? "");
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      const blob = new env.Blob([bytes], { type: match[1] || "application/octet-stream" });
+      objectUrl = env.URL.createObjectURL(blob);
+      href = objectUrl;
+    } catch {
+      objectUrl = null;
+      href = dataUrl;
+    }
+  }
+
+  const anchor = doc.createElement("a");
+  anchor.href = href;
+  anchor.download = name;
+  anchor.rel = "noopener";
+  doc.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  if (objectUrl && typeof env.URL?.revokeObjectURL === "function") {
+    const urlToRevoke = objectUrl;
+    const revoke = env.URL.revokeObjectURL.bind(env.URL);
+    setTimeout(() => revoke(urlToRevoke), 60_000);
+  }
+  return true;
+}
+
+function FileChip({ label, open }: { label: string; open: () => void }) {
+  const { theme } = useUiRuntime();
   const onWeb = Platform.OS === "web";
   const chip = (
     <Pressable
@@ -464,7 +533,7 @@ export function File({ props }: { props: Props }) {
         // react-native-web stops click propagation in Pressable, so the anchor below never
         // sees the click: cancel its navigation here and open the file from here.
         if (onWeb) event.preventDefault();
-        if (openFile) void openFile(filePath, line ?? undefined);
+        open();
       }}
       style={{
         alignSelf: "flex-start",
@@ -485,22 +554,195 @@ export function File({ props }: { props: Props }) {
       </RNText>
     </Pressable>
   );
-  if (!onWeb) return chip;
+  return webFileLink(label, open, chip);
+}
 
-  // Paseo renders chat file links as `<a style="display: contents">`. Plugins such as
-  // wiki-viewer catch clicks on those and replay the click when they decline, so the
-  // anchor's own handler is the fallback that opens a Paseo file tab.
-  return React.createElement(
-    "a",
-    {
-      href: label,
-      style: { display: "contents" },
-      onClick: (event: { preventDefault(): void }) => {
-        event.preventDefault();
-        if (openFile) void openFile(filePath, line ?? undefined);
+export function File({ props }: { props: Props }) {
+  const { theme, openFile, agentId, locale } = useUiRuntime();
+  const inTable = useContext(InTableContext);
+  const typography = useRuntimeTypography();
+  const toast = useToast();
+  const fileInfo = useRpc(fileInfoRpc);
+  const fileDownload = useRpc(fileDownloadRpc);
+  const isZh = locale === "zh-CN";
+  const filePath = text(props.path);
+  const line = finiteNumber(props.line);
+  const label = line !== null ? `${filePath}:${Math.round(line)}` : filePath;
+
+  const [size, setSize] = useState<number | null>(null);
+  const [resolvedPath, setResolvedPath] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setSize(null);
+    setResolvedPath(null);
+    if (inTable || agentId === null || filePath.length === 0) return;
+    let live = true;
+    void fileInfo({ agentId, path: filePath }).then(
+      (res) => {
+        if (!live || !res.ok) return;
+        setSize(res.size);
+        setResolvedPath(res.resolvedPath ?? null);
       },
-    },
-    chip,
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [agentId, fileInfo, filePath, inTable]);
+
+  const openTarget = resolvedPath ?? filePath;
+  const openLabel = line !== null ? `${openTarget}:${Math.round(line)}` : openTarget;
+  const open = () => {
+    if (!openFile) return false;
+    return openFile(openTarget, line ?? undefined);
+  };
+
+  // Tables keep the one-line chip; the card is too tall for a cell.
+  if (inTable) return <FileChip label={label} open={() => void open()} />;
+
+  const onWeb = Platform.OS === "web";
+  const name = fileBaseName(filePath);
+  const badge = fileBadge(filePath);
+  const meta = [
+    fileKindLabel(badge.kind, isZh),
+    size !== null ? formatFileSize(size) : null,
+    line !== null ? (isZh ? `第 ${Math.round(line)} 行` : `line ${Math.round(line)}`) : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const canDirectDownload = onWeb && agentId !== null;
+  const canOpenForDownload = !onWeb && openFile !== null;
+  const showDownloadIcon = canDirectDownload || canOpenForDownload;
+
+  const onAction = () => {
+    if (canDirectDownload) {
+      if (busy) return;
+      setBusy(true);
+      void fileDownload({ agentId, path: filePath })
+        .then((res) => {
+          if (!res.ok) throw new Error(res.error);
+          if (!saveDataUrl(res.dataUrl, name)) {
+            throw new Error(isZh ? "当前环境不支持下载" : "Download is not available here");
+          }
+        })
+        .catch((error: unknown) => {
+          toast.error(error instanceof Error ? error.message : String(error));
+        })
+        .finally(() => setBusy(false));
+      return;
+    }
+    if (canOpenForDownload) {
+      void Promise.resolve(open()).then((opened) => {
+        if (opened) {
+          toast.show(
+            isZh ? "已打开文件，可点「下载」或右上角「…」保存" : "File opened — tap Download or … to save",
+            { durationMs: 2800 },
+          );
+        }
+      });
+      return;
+    }
+    void copyText(filePath).then(
+      () => toast.show(isZh ? "已复制路径" : "Path copied"),
+      () => toast.error(isZh ? "无法复制路径" : "Could not copy the path"),
+    );
+  };
+
+  const tileSize = 40;
+  const body = (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={isZh ? `打开 ${name}` : `Open ${name}`}
+      onPress={(event) => {
+        if (onWeb) event.preventDefault();
+        void open();
+      }}
+      style={({ pressed }) => ({
+        flex: 1,
+        minWidth: 0,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 12,
+        paddingLeft: 14,
+        paddingRight: 8,
+        paddingVertical: 12,
+        opacity: pressed && openFile ? 0.85 : 1,
+      })}
+    >
+      <View
+        style={{
+          width: tileSize,
+          height: tileSize,
+          borderRadius: 9,
+          backgroundColor: badge.color,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <RNText
+          style={{
+            color: "#FFFFFF",
+            fontWeight: "700",
+            fontSize: badge.glyph.length > 1 ? 11 : 18,
+          }}
+        >
+          {badge.glyph}
+        </RNText>
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <RNText
+          numberOfLines={1}
+          style={{
+            color: theme.colors.foreground,
+            fontSize: scaleGenUiFontSize(15, typography.uiScale),
+            fontWeight: "600",
+          }}
+        >
+          {name}
+        </RNText>
+        <RNText
+          numberOfLines={1}
+          style={{ color: theme.colors.foregroundMuted, fontSize: scaleGenUiFontSize(12, typography.uiScale) }}
+        >
+          {meta}
+        </RNText>
+      </View>
+    </Pressable>
+  );
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        borderRadius: 14,
+        backgroundColor: theme.colors.surface2,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: theme.colors.border,
+      }}
+    >
+      {webFileLink(openLabel, () => void open(), body)}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={
+          showDownloadIcon ? (isZh ? `下载 ${name}` : `Download ${name}`) : isZh ? "复制路径" : "Copy path"
+        }
+        hitSlop={8}
+        disabled={busy}
+        onPress={onAction}
+        style={({ pressed }) => ({
+          paddingHorizontal: 14,
+          paddingVertical: 12,
+          opacity: busy ? 0.4 : pressed ? 0.6 : 1,
+        })}
+      >
+        <PaseoIcon
+          name={showDownloadIcon ? "Download" : "Copy"}
+          size={18}
+          color={theme.colors.foregroundMuted}
+        />
+      </Pressable>
+    </View>
   );
 }
 

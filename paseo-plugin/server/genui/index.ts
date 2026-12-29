@@ -45,6 +45,8 @@ import {
   loadAudioRpc,
   loadDataRpc,
   loadImageRpc,
+  fileInfoRpc,
+  fileDownloadRpc,
   projectChangesRpc,
   projectCommitsRpc,
   projectEnvironmentRpc,
@@ -72,6 +74,8 @@ import {
   examplesReport,
   listGallery,
   loadAgentAudio,
+  statAgentFile,
+  downloadAgentFile,
   loadAgentFile,
   loadAgentImage,
   loadGalleryAudio,
@@ -557,6 +561,15 @@ export function contributeGenUiServer(
   server.handle(loadAudioRpc, ({ agentId, path }, ctx) => {
     options.onContext?.(ctx);
     return loadAgentAudio(ctx.paseo, agentId, path);
+  });
+
+  server.handle(fileInfoRpc, ({ agentId, path }, ctx) => {
+    options.onContext?.(ctx);
+    return statAgentFile(ctx.paseo, agentId, path);
+  });
+  server.handle(fileDownloadRpc, ({ agentId, path }, ctx) => {
+    options.onContext?.(ctx);
+    return downloadAgentFile(ctx.paseo, agentId, path);
   });
 
   server.handle(renderMarkdownRpc, async ({ agentId, text }, ctx) => {
