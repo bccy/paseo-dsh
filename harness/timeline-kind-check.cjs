@@ -125,6 +125,7 @@ function readKinds(source) {
     }
     if (id === './client/rewind-notice-live') return { startRewindLiveMonitor: () => noop };
     if (id === './client/custom-themes') return { contributeCustomThemes: () => noop };
+    if (id === './client/document-preview') return { contributeDocumentPreview: () => noop };
     if (id === './client/subagent-live') return { bindSubagentLiveClient: () => noop };
     if (id === './client/timeline-style-store') return { publishTimelineStyle: noop };
     if (id === './client/console-diagnostics') return { ConsoleDiagnosticsSection: () => null };
