@@ -97,3 +97,66 @@ test("openWorkspaceFile opens relative, absolute and home paths through workspac
     { workspaceId: "ws-1", target: { panelId: "paseo/file", params: { path: "~/notes.md" } } },
   ]);
 });
+
+test("contributeDocumentPreview registers native DocumentFrame extensions per platform and excludes spreadsheets", (t) => {
+  const originalLoad = Module._load;
+  const docPreviewPath = require.resolve("../client/document-preview.tsx");
+
+  function loadForOs(osName) {
+    delete require.cache[docPreviewPath];
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === "react-native") return { Platform: { OS: osName }, Text: () => null, View: () => null };
+      if (request === "@getpaseo/plugin/client") {
+        return { PluginFileDeletedError: Error, useFileUrl: () => ({ status: "loading" }) };
+      }
+      if (request === "@getpaseo/plugin/client/ui") {
+        return { DocumentFrame: () => null, Loading: () => null };
+      }
+      return originalLoad.call(this, request, parent, isMain);
+    };
+    return require(docPreviewPath);
+  }
+
+  t.after(() => {
+    Module._load = originalLoad;
+    delete require.cache[docPreviewPath];
+  });
+
+  const iosPanels = [];
+  const iosMod = loadForOs("ios");
+  iosMod.contributeDocumentPreview({
+    addFilePanel(panel) {
+      iosPanels.push(panel);
+      return () => {};
+    },
+  });
+  assert.equal(iosPanels.length, 1);
+  assert.equal(iosPanels[0].id, "document-preview");
+  for (const ext of ["pdf", "pptx", "ppt", "key", "docx", "doc", "pages", "rtf"]) {
+    assert.ok(iosPanels[0].files.extensions.includes(ext), `iOS should claim .${ext}`);
+  }
+  for (const ext of ["xlsx", "xls", "numbers"]) {
+    assert.ok(!iosPanels[0].files.extensions.includes(ext), `iOS should not claim .${ext}`);
+  }
+
+  const webPanels = [];
+  const webMod = loadForOs("web");
+  webMod.contributeDocumentPreview({
+    addFilePanel(panel) {
+      webPanels.push(panel);
+      return () => {};
+    },
+  });
+  assert.equal(webPanels.length, 1);
+  assert.deepEqual(webPanels[0].files.extensions, ["pdf"]);
+
+  const androidPanels = [];
+  const androidMod = loadForOs("android");
+  androidMod.contributeDocumentPreview({
+    addFilePanel(panel) {
+      androidPanels.push(panel);
+      return () => {};
+    },
+  });
+  assert.equal(androidPanels.length, 0);
+});

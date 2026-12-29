@@ -28,6 +28,7 @@ import { useSyncExternalStore } from "react";
 import { z } from "zod";
 import { contributeAntigravityClient } from "./client/antigravity";
 import { contributeCustomThemes } from "./client/custom-themes";
+import { contributeDocumentPreview } from "./client/document-preview";
 import { ConsoleDiagnosticsSection } from "./client/console-diagnostics";
 import {
   CONSOLE_SCREEN_ID,
@@ -120,6 +121,7 @@ import {
 import { startRewindLiveMonitor } from "./client/rewind-notice-live";
 import { retainRowEntranceObservers } from "./client/row-entrance";
 import { bindSubagentLiveClient } from "./client/subagent-live";
+import { publishTimelineStyle } from "./client/timeline-style-store";
 import { InlineToolCall } from "./client/tool-call";
 import { toolCallData } from "./client/tool-call-data";
 import {
@@ -132,7 +134,7 @@ import {
   REWIND_NOTICE_VERSION,
   rewindNoticeArm,
 } from "./shared/rewind-notice";
-import { languageSettings } from "./shared/settings";
+import { languageSettings, timelineStyleSettings } from "./shared/settings";
 
 /**
  * The sidebar header row that opens the unified Console on its default tab
@@ -197,6 +199,27 @@ function bootstrapLanguage(client: PluginClientContext): void {
     })
     .catch((error) => {
       report("language settings", error);
+    });
+}
+
+/**
+ * Eagerly seed the shared timeline style store at plugin load so customized
+ * spacing settles before (or alongside) the first timeline row mounts, instead
+ * of waiting for a mounted leader row's `useEffect` + `useSettings` round-trip.
+ */
+function bootstrapTimelineStyle(
+  client: PluginClientContext,
+  isDisposed: () => boolean,
+): void {
+  void Promise.resolve()
+    .then(() => client.rpc(settingsRpc(timelineStyleSettings.id).read, {}))
+    .then((state) => {
+      if (isDisposed() || state.status !== "ready") return;
+      const parsed = timelineStyleSettings.schema.safeParse(state.values);
+      if (parsed.success) publishTimelineStyle(parsed.data);
+    })
+    .catch((error) => {
+      report("timeline style settings", error);
     });
 }
 
@@ -1041,6 +1064,7 @@ function buildContributions(client: PluginClientContext): () => void {
     contributeTeamPill(client, workspaceStatus.observer("team")),
     contributeWorkspaceBadges(client, workspaceStatus),
     contributeCustomThemes(client),
+    guardCleanup("document preview", () => contributeDocumentPreview(client)),
     guardCleanup("timeline settings", () =>
       contributeTimelineSettings(client, ConsoleSettingsEntry)),
     guardCleanup("display settings command", () =>
@@ -1135,6 +1159,7 @@ function buildContributions(client: PluginClientContext): () => void {
   // registration has succeeded, so a failed initialization never leaks
   // background requests or retry timers.
   bootstrapLanguage(client);
+  bootstrapTimelineStyle(client, () => disposed);
   refreshCapabilities(0);
 
   // The jobs pill registers one pill and one poll timer per agent, so its

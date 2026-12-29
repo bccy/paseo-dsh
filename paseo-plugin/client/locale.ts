@@ -1900,7 +1900,7 @@ const TEXT: Record<Locale, UiText> = {
       fields: {
         rowMarginY: {
           label: "Extra spacing between rows",
-          hint: "Added on top of the host's row spacing for tool rows and the streaming thinking row. Default 0; negative values tighten the gap. Range -16 to 24.",
+          hint: "Added on top of the host's row spacing for tool rows and the streaming thinking row. Default 4; negative values tighten the gap. Range -16 to 24.",
         },
         toolRowPaddingY: {
           label: "Tool row vertical padding (inside the row)",
@@ -2859,7 +2859,7 @@ const TEXT: Record<Locale, UiText> = {
       fields: {
         rowMarginY: {
           label: "行之间的额外间距",
-          hint: "同时叠加在工具行和正在输出的思考行之上。默认 0；可填负数收紧间距。范围 -16 ~ 24。",
+          hint: "同时叠加在工具行和正在输出的思考行之上。默认 4；可填负数收紧间距。范围 -16 ~ 24。",
         },
         toolRowPaddingY: {
           label: "工具行上下内边距（行内留白）",

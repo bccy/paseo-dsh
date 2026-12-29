@@ -77,7 +77,7 @@ export const TIMELINE_STYLE_FIELD_BOUNDS: Record<
  */
 export const TIMELINE_STYLE_PRESETS: Readonly<Record<TimelinePresetKey, TimelineStyleValues>> = {
   compact: {
-    rowMarginY: -6,
+    rowMarginY: 1,
     toolRowPaddingY: 0,
     toolRowMinHeight: 20,
     toolRowGap: 4,
@@ -87,7 +87,7 @@ export const TIMELINE_STYLE_PRESETS: Readonly<Record<TimelinePresetKey, Timeline
   },
   default: TIMELINE_STYLE_DEFAULTS,
   relaxed: {
-    rowMarginY: 4,
+    rowMarginY: 8,
     toolRowPaddingY: 3,
     toolRowMinHeight: 30,
     toolRowGap: 8,

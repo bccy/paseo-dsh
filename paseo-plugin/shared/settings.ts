@@ -1,14 +1,16 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const ROW_MARGIN_Y_DEFAULT = 4;
 export const EXPANDED_MAX_HEIGHT_DEFAULT = 260;
 
 /**
  * Host-scoped presentation knobs for the DSH timeline rows and the tool drawer.
  *
- * Defaults preserve this fork's current `client/tokens.ts` layout rather than
- * forcing upstream's `-8` margin: users start from the existing rhythm and can
- * tighten or widen spacing explicitly from Display settings.
+ * Since Paseo 0.23.0 stacks plugin-projected work rows (`tool_call`, `thought`,
+ * `todo_list`) with zero host gap (`gapBelow = 0`), defaulting `rowMarginY` to
+ * `4` yields an 8px inter-row rhythm on the very first frame without waiting
+ * for the asynchronous host settings RPC (avoiding a post-reload layout jump).
  */
 export const timelineStyleSettings = defineSettings({
   id: "timeline-style",
@@ -26,14 +28,14 @@ export const timelineStyleSettings = defineSettings({
     } = values;
     // v1-v4 kept tool-row and streaming-row margins separate; v5 collapses them
     // into `rowMarginY`. Preserve explicit tuning in priority order, falling
-    // back to this fork's default (`0`) when none was stored.
+    // back to the current default (`ROW_MARGIN_Y_DEFAULT`) when none was stored.
     const merged = typeof rowMarginY === "number"
       ? rowMarginY
       : typeof toolRowMarginY === "number"
         ? toolRowMarginY
         : typeof liveRowMarginY === "number"
           ? liveRowMarginY
-          : 0;
+          : ROW_MARGIN_Y_DEFAULT;
     rest["rowMarginY"] = merged;
     if (typeof rest["expandedMaxHeight"] !== "number") {
       rest["expandedMaxHeight"] = EXPANDED_MAX_HEIGHT_DEFAULT;
@@ -41,7 +43,7 @@ export const timelineStyleSettings = defineSettings({
     return rest;
   },
   schema: z.object({
-    rowMarginY: z.number().min(-16).max(24).default(0),
+    rowMarginY: z.number().min(-16).max(24).default(ROW_MARGIN_Y_DEFAULT),
     toolRowPaddingY: z.number().min(0).max(12).default(0),
     toolRowMinHeight: z.number().min(12).max(64).default(24),
     toolRowGap: z.number().min(0).max(24).default(6),
@@ -80,7 +82,7 @@ export type LanguageValues = z.output<typeof languageSettings.schema>;
 export type LanguageChoice = LanguageValues["language"];
 
 export const TIMELINE_STYLE_DEFAULTS: TimelineStyleValues = {
-  rowMarginY: 0,
+  rowMarginY: ROW_MARGIN_Y_DEFAULT,
   toolRowPaddingY: 0,
   toolRowMinHeight: 24,
   toolRowGap: 6,

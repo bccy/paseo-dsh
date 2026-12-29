@@ -5,6 +5,7 @@ const { test } = require("node:test");
 const {
   EXPANDED_MAX_HEIGHT_DEFAULT,
   LANGUAGE_DEFAULTS,
+  ROW_MARGIN_Y_DEFAULT,
   TIMELINE_STYLE_DEFAULTS,
   TIMELINE_STYLE_KEYS,
   languageSettings,
@@ -22,13 +23,14 @@ const {
   subscribeLocale,
 } = require("../client/locale.ts");
 
-test("TIMELINE_STYLE_DEFAULTS mirrors schema defaults and preserves fork layout", () => {
+test("TIMELINE_STYLE_DEFAULTS mirrors schema defaults and preserves Paseo 0.23+ layout", () => {
   const defaults = timelineStyleSettings.schema.parse({});
+  assert.equal(ROW_MARGIN_Y_DEFAULT, 4);
   assert.equal(EXPANDED_MAX_HEIGHT_DEFAULT, 260);
   assert.deepEqual(
     TIMELINE_STYLE_DEFAULTS,
     {
-      rowMarginY: 0,
+      rowMarginY: 4,
       toolRowPaddingY: 0,
       toolRowMinHeight: 24,
       toolRowGap: 6,
@@ -36,7 +38,7 @@ test("TIMELINE_STYLE_DEFAULTS mirrors schema defaults and preserves fork layout"
       commandMaxHeightRatio: 0.25,
       commandMinHeight: 150,
     },
-    "defaults must keep the fork's tokens.ts spacing",
+    "defaults must provide Paseo 0.23+ inter-row rhythm without post-reload jump",
   );
   assert.deepEqual(TIMELINE_STYLE_DEFAULTS, defaults, "TIMELINE_STYLE_DEFAULTS must mirror the schema");
   assert.ok(TIMELINE_STYLE_KEYS.includes("expandedMaxHeight"), "TIMELINE_STYLE_KEYS must include expandedMaxHeight");
@@ -124,7 +126,7 @@ test("v1-v5 migrate collapses legacy margin fields, backfills expandedMaxHeight,
   );
   assert.deepEqual(
     timelineStyleSettings.migrate({}, 1),
-    { rowMarginY: 0, expandedMaxHeight: 260 },
+    { rowMarginY: 4, expandedMaxHeight: 260 },
   );
   assert.equal(timelineStyleSettings.migrate(null, 1), null);
   assert.deepEqual(timelineStyleSettings.migrate([1, 2], 1), [1, 2]);

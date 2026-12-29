@@ -2947,7 +2947,7 @@ console.log("the row settles when the last frame both grows and completes");
       let pendingStyleResolve = null;
       let pendingLangResolve = null;
       let currentStyleValues = {
-        rowMarginY: 0,
+        rowMarginY: 4,
         toolRowPaddingY: 0,
         toolRowMinHeight: 24,
         toolRowGap: 6,
@@ -3337,8 +3337,10 @@ console.log("the row settles when the last frame both grows and completes");
         })
         .then(() => {
           check(
-            "tapping Restore defaults saves TIMELINE_STYLE_DEFAULTS (expandedMaxHeight=260)",
-            styleSaves.length === 4 && styleSaves[3].data.expandedMaxHeight === 260,
+            "tapping Restore defaults saves TIMELINE_STYLE_DEFAULTS (rowMarginY=4, expandedMaxHeight=260)",
+            styleSaves.length === 4 &&
+              styleSaves[3].data.rowMarginY === 4 &&
+              styleSaves[3].data.expandedMaxHeight === 260,
             JSON.stringify(styleSaves[3]),
           );
           localeMod.setLanguageOverride("auto");
