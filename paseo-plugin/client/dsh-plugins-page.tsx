@@ -352,6 +352,8 @@ const FAILURE_CODES = new Set<string>([
   "job-missing",
   "spawn-failed",
   "command-failed",
+  "incompatible-version",
+  "operation-in-progress",
   "request-failed",
 ]);
 
@@ -381,6 +383,8 @@ function failureParts(
     && (failure.code === "command-failed"
       || failure.code === "check-failed"
       || failure.code === "invalid-platform"
+      || failure.code === "incompatible-version"
+      || failure.code === "operation-in-progress"
       || failure.code === "request-failed")
   ) {
     return { headline, detail: failure.detail };
@@ -830,6 +834,9 @@ function createStyles(colors: Colors, compact: boolean) {
       borderRadius: radius.md,
       padding: space.md,
       gap: space.sm,
+    },
+    requirementsBox: {
+      gap: 2,
     },
     loadingCard: {
       padding: space.lg,
@@ -2387,6 +2394,20 @@ function DshPluginsBody({
                       />
                     )}
                   {inspection.client ? <Muted colors={colors} small>{text.bundle.clientNote}</Muted> : null}
+                  {inspection.requirements ? (
+                    <View style={styles.requirementsBox}>
+                      <Muted colors={colors} small>
+                        {`${text.install.requirements} ${
+                          inspection.requirements.enginesDsh !== undefined
+                            ? `engines.dsh ${inspection.requirements.enginesDsh}`
+                            : Object.entries(inspection.requirements.dshPeers ?? {})
+                              .map(([peer, range]) => `${peer} ${range}`)
+                              .join(" · ")
+                        }`}
+                      </Muted>
+                      <Muted colors={colors} small>{text.install.requirementsNote}</Muted>
+                    </View>
+                  ) : null}
                   <Callout colors={colors} tone="warning" title={text.install.trust} />
                   <View style={styles.modalActions}>
                     <Button

@@ -194,6 +194,8 @@ export interface DshPluginsText {
     unknown: string;
     trust: string;
     notBundle: string;
+    requirements: string;
+    requirementsNote: string;
   };
   job: {
     installAction: string;
@@ -1818,6 +1820,8 @@ const TEXT: Record<Locale, UiText> = {
         unknown: "Unknown package",
         trust: "This is third-party code. It runs inside every new DSH session. Install only packages you trust.",
         notBundle: "This package does not declare dsh.bundle, so it would not take effect in this profile.",
+        requirements: "Declared DSH requirements:",
+        requirementsNote: "DSH checks these requirements on install; incompatible versions are rejected unless you explicitly allow that exact version.",
       },
       job: {
         installAction: "Installation",
@@ -1858,6 +1862,8 @@ const TEXT: Record<Locale, UiText> = {
         "job-missing": "The task is no longer available.",
         "spawn-failed": "Could not start dsh.",
         "command-failed": "The dsh command failed.",
+        "incompatible-version": "This plugin version does not meet the current DSH compatibility requirements. Update the plugin or install a version compatible with this DSH release. If you still need to proceed, grant an exact-version exemption with `dsh plugin allow-version` or the DSH plugin manager and try again. Allowing an incompatible plugin may cause crashes or data loss.",
+        "operation-in-progress": "Another installation is still running in this profile. Wait for it to finish, or stop the recorded process before trying again.",
         "request-failed": "The request failed.",
         "render": "This screen failed to render. Reopen it; if it happens again, check the daemon log.",
       },
@@ -2777,6 +2783,8 @@ const TEXT: Record<Locale, UiText> = {
         unknown: "未知包",
         trust: "这是第三方代码，会在每个新会话的 DSH 进程里运行。只安装你信任的包。",
         notBundle: "这个包没有声明 dsh.bundle，装进 profile 不会生效。",
+        requirements: "声明的 DSH 版本要求：",
+        requirementsNote: "DSH 会在安装时检查这些要求；不满足的版本会被拒绝，除非你明确允许那个精确版本。",
       },
       job: {
         installAction: "安装",
@@ -2817,6 +2825,8 @@ const TEXT: Record<Locale, UiText> = {
         "job-missing": "任务不存在或已过期。",
         "spawn-failed": "无法启动 dsh。",
         "command-failed": "dsh 命令执行失败。",
+        "incompatible-version": "插件版本不满足当前 DSH 的兼容性要求。请更新插件，或安装与当前 DSH 兼容的版本。如确需继续，请用 `dsh plugin allow-version` 或 DSH 插件管理器为这个精确的插件版本和当前 DSH 版本授予豁免，然后重试。允许不兼容的插件可能导致崩溃或数据丢失。",
+        "operation-in-progress": "这个 profile 仍有安装操作在运行。请等它结束，或停止记录中的进程后再试。",
         "request-failed": "请求失败。",
         "render": "这个页面渲染失败。重新打开试试；如果反复出现，请检查 daemon 日志。",
       },

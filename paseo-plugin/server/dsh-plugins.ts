@@ -92,10 +92,13 @@ import { dshHome, profileDir, profileName } from "./bootstrap";
 import { redactSecrets } from "./diagnostics";
 import { resolveDshCommand } from "./dsh-command.mjs";
 import { resolveDshBinary } from "./dsh-process";
+import { isCanonicalSemVer, satisfiesSemVerRange } from "./dsh-semver";
 
 const BASE_BUNDLE = "@deepseek-ai/dsh-base";
 const BRIDGE_BUNDLE = "dsh-paseo-bridge";
 const PROTECTED_BUNDLES = new Set([BASE_BUNDLE, BRIDGE_BUNDLE]);
+const PROFILE_COMPATIBILITY_FILENAME = "compatibility.json";
+const EXEMPTION_PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 
 const OUTPUT_LIMIT = 16 * 1024;
 const CAPTURE_LIMIT = 2 * 1024 * 1024;
@@ -117,6 +120,7 @@ interface RunResult {
   code: number;
   timedOut: boolean;
   stdout: string;
+  stderr: string;
   output: string;
 }
 
@@ -201,6 +205,77 @@ export interface SpawnDshOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   detached: boolean;
+}
+
+/** 一条 DSH CLI 兼容性拒绝所带的结构化信息（来自其 allow-version 指引行）。 */
+export interface PluginCompatibilityRejection {
+  packages: Array<{
+    name: string;
+    version: string;
+    runtimeVersion: string;
+    requirements: Record<string, string>;
+  }>;
+  /** 中性技术信息（包名、版本、要求键值），不是 daemon 的英文说明句子。 */
+  detail: string;
+}
+
+/**
+ * 识别 DSH 插件命令因版本兼容策略而拒绝安装的稳定信号。
+ *
+ * 两版 DSH（0.3.0-rc.5 与 0.4.0-rc.1+）在 `result.incompatible` 非空时，CLI 都会在
+ * stderr 打印一条 `dsh plugin --profile … allow-version <pkg>@<version> --dsh-version
+ * <runtime> --accept-risk` 指引。这里匹配的是这条可执行命令（而非整段英文告警），
+ * 普通 pnpm/registry/权限失败、超时以及“已安装插件不兼容”的 warning 都不会命中。
+ */
+export function parsePluginCompatibilityRejection(stderr: string): PluginCompatibilityRejection | undefined {
+  const text = stripVTControlCharacters(stderr).replace(/\r\n?/g, "\n");
+  const requirementByKey = new Map<string, Record<string, string>>();
+  const warningPattern = /(?:^|\n)(?:dsh: installation rejected: )?Plugin (\S+)@(\S+) is incompatible with dsh (\S+): requirements (\{[^\n]*\})\. Running it may cause crashes or data loss\./g;
+  for (const match of text.matchAll(warningPattern)) {
+    try {
+      const parsed: unknown = JSON.parse(match[4]);
+      if (!isRecord(parsed)) continue;
+      const requirements: Record<string, string> = {};
+      for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value === "string") requirements[key] = value;
+      }
+      requirementByKey.set(`${match[1]}@${match[2]}`, requirements);
+    } catch {
+      // 要求详情是附加信息；即使告警文本无法解析，下面的命令指引仍足以分类。
+    }
+  }
+
+  const packages: PluginCompatibilityRejection["packages"] = [];
+  const seen = new Set<string>();
+  const hintPattern = /^dsh: [^\n]*?\bdsh plugin --profile .+? allow-version (\S+) --dsh-version (\S+) --accept-risk\s*$/gm;
+  for (const match of text.matchAll(hintPattern)) {
+    const spec = match[1];
+    const runtimeVersion = match[2];
+    const separator = spec.lastIndexOf("@");
+    if (separator <= 0 || separator === spec.length - 1) continue;
+    const name = spec.slice(0, separator);
+    const version = spec.slice(separator + 1);
+    const key = `${name}@${version}\0${runtimeVersion}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    packages.push({
+      name,
+      version,
+      runtimeVersion,
+      requirements: requirementByKey.get(`${name}@${version}`) ?? {},
+    });
+  }
+  if (packages.length === 0) return undefined;
+
+  const detail = packages.map((entry) => {
+    const requirements = Object.entries(entry.requirements).map(([key, value]) => `${key}: ${value}`);
+    return [
+      `${entry.name}@${entry.version}`,
+      `DSH ${entry.runtimeVersion}`,
+      ...requirements,
+    ].join(" · ");
+  }).join("\n");
+  return { packages, detail };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -526,17 +601,135 @@ function bundlePlatformSupport(
   return { supported: true };
 }
 
-/** Verify a bundle's `engines.dsh` does not explicitly exclude the 0.3.x line. */
-function bundleDshCompatibility(pkg: Record<string, unknown>): { compatible: true } | { compatible: false; reason: string } {
-  const engines = isRecord(pkg.engines) ? pkg.engines : undefined;
-  const spec = typeof engines?.dsh === "string" ? engines.dsh.trim() : "";
-  if (spec === "") return { compatible: true };
-  // Reject explicit 0.2.x-only ranges (e.g. `^0.2.1`, `0.2.x`, `>=0.2.0 <0.3.0`)
-  // that DSH 0.3.x skips at boot as incompatible bundles.
-  if (/(?:^|\s)\^0\.2\./.test(spec) || /(?:^|\s)~0\.2\./.test(spec) || /<\s*0\.3(?:\.0)?\b/.test(spec)) {
-    return { compatible: false, reason: `engines.dsh "${spec}" does not include DSH 0.3.x` };
+/**
+ * 读取 registry 清单里用户可理解的 DSH 版本要求。若声明了 `engines.dsh`，按 DSH
+ * 自身规则它单独决定（不再看 peerDependencies）；否则列出 `@deepseek-ai/dsh*` peers。
+ * 这里只展示声明，不替代 DSH 的 semver 判定（含 prerelease、workspace 协议）。
+ */
+function declaredDshRequirements(pkg: Record<string, unknown>): InspectSpecOutput["requirements"] | undefined {
+  const engines = isRecord(pkg.engines) ? stringValue(pkg.engines.dsh)?.trim() : undefined;
+  if (engines !== undefined && engines !== "") return { enginesDsh: redactPackageText(engines) };
+  const peers: Record<string, string> = {};
+  if (isRecord(pkg.peerDependencies)) {
+    for (const [name, range] of Object.entries(pkg.peerDependencies)) {
+      if (
+        (name === "@deepseek-ai/dsh" || name.startsWith("@deepseek-ai/dsh-"))
+        && typeof range === "string"
+        && range.trim() !== ""
+      ) {
+        peers[redactPackageText(name)] = redactPackageText(range.trim());
+      }
+    }
   }
-  return { compatible: true };
+  return Object.keys(peers).length === 0 ? undefined : { dshPeers: peers };
+}
+
+/**
+ * 读取 profile 目录下独立的 `compatibility.json` 精确版本豁免。
+ * 缺失、不可读、非法 JSON 或非对象时返回空字典；单条非法记录被跳过，其余合法记录保留。
+ */
+function readProfileVersionExemptions(dir: string): Record<string, string[]> {
+  const filename = join(dir, PROFILE_COMPATIBILITY_FILENAME);
+  let text: string;
+  try {
+    text = readFileSync(filename, "utf8");
+  } catch {
+    return Object.create(null) as Record<string, string[]>;
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return Object.create(null) as Record<string, string[]>;
+  }
+  if (!isRecord(value)) {
+    return Object.create(null) as Record<string, string[]>;
+  }
+  const exemptions = Object.create(null) as Record<string, string[]>;
+  for (const [key, versions] of Object.entries(value)) {
+    const separator = key.lastIndexOf("@");
+    if (
+      separator <= 0
+      || !EXEMPTION_PACKAGE_NAME.test(key.slice(0, separator))
+      || !isCanonicalSemVer(key.slice(separator + 1))
+    ) {
+      continue;
+    }
+    if (!Array.isArray(versions) || !versions.every((v) => typeof v === "string" && isCanonicalSemVer(v))) {
+      continue;
+    }
+    exemptions[key] = versions;
+  }
+  return exemptions;
+}
+
+/**
+ * 按 DSH 0.4 `plugin-compatibility.ts` 规则计算未满足的版本要求。
+ * 若声明了 `engines.dsh` 则单独决定并忽略 `peerDependencies`；否则检查 `@deepseek-ai/dsh*` peers。
+ */
+function unmetDshRequirements(
+  pkg: Record<string, unknown>,
+  dshVersion: string,
+): Record<string, string> {
+  if (Object.hasOwn(pkg, "engines") && isRecord(pkg.engines) && Object.hasOwn(pkg.engines, "dsh")) {
+    const range = pkg.engines.dsh;
+    if (typeof range !== "string") {
+      return { "engines.dsh": range === undefined ? "undefined" : (JSON.stringify(range) ?? String(range)) };
+    }
+    if (range.trim() === "" || !satisfiesSemVerRange(dshVersion, range)) {
+      return { "engines.dsh": range };
+    }
+    return {};
+  }
+  if (!Object.hasOwn(pkg, "peerDependencies") || !isRecord(pkg.peerDependencies)) {
+    return {};
+  }
+  const unmet: Record<string, string> = {};
+  for (const [depName, range] of Object.entries(pkg.peerDependencies)) {
+    if (depName !== "@deepseek-ai/dsh" && !depName.startsWith("@deepseek-ai/dsh-")) continue;
+    if (typeof range !== "string") {
+      unmet[depName] = range === undefined ? "undefined" : (JSON.stringify(range) ?? String(range));
+      continue;
+    }
+    if (range === "workspace:^" || range === "workspace:~" || range === "workspace:*") continue;
+    if (range.trim() === "" || !satisfiesSemVerRange(dshVersion, range)) {
+      unmet[depName] = range;
+    }
+  }
+  return unmet;
+}
+
+/**
+ * 启用 bundle 前的兼容性预检；当运行时版本缺失或不是严格 SemVer 时跳过。
+ */
+function assertBundleCompatible(
+  dir: string,
+  bundleName: string,
+  pkg: Record<string, unknown>,
+  dshVersion: string | undefined,
+): void {
+  if (dshVersion === undefined || !isCanonicalSemVer(dshVersion)) return;
+  const unmet = unmetDshRequirements(pkg, dshVersion);
+  const unmetEntries = Object.entries(unmet);
+  if (unmetEntries.length === 0) return;
+
+  const rawName = Object.hasOwn(pkg, "name") ? pkg.name : undefined;
+  const pkgName = typeof rawName === "string" && rawName.trim() !== "" ? rawName : bundleName;
+  const rawVersion = Object.hasOwn(pkg, "version") ? pkg.version : undefined;
+  const pkgVersion = typeof rawVersion === "string" && rawVersion.trim() !== "" ? rawVersion : undefined;
+
+  if (pkgVersion !== undefined) {
+    const exemptions = readProfileVersionExemptions(dir);
+    const key = `${pkgName}@${pkgVersion}`;
+    if (Object.hasOwn(exemptions, key) && exemptions[key].includes(dshVersion)) {
+      return;
+    }
+  }
+
+  const identity = pkgVersion === undefined ? pkgName : `${pkgName}@${pkgVersion}`;
+  const requirements = unmetEntries.map(([key, value]) => `${key}: ${value}`);
+  const detail = [identity, `DSH ${dshVersion}`, ...requirements].join(" · ");
+  throw new ManagerError("incompatible-version", redactPackageText(detail));
 }
 
 /** Best-effort row ids from a bundle's patch file; a parse failure yields []. */
@@ -916,6 +1109,65 @@ function takeOverExitedLock(lockPath: string): boolean {
   }
 }
 
+/** 已启动但尚未收尾的 pnpm 运行记录；孤儿进程仍可能写 profile。 */
+interface RecordedRun {
+  pid: number;
+  grouped: boolean;
+}
+
+function runTreeAlive(tree: RecordedRun): boolean {
+  const target = process.platform !== "win32" && tree.grouped ? -tree.pid : tree.pid;
+  try {
+    process.kill(target, 0);
+    return true;
+  } catch (error) {
+    // 与 DSH 锁探活一致：只有 ESRCH 证明进程已不在；EPERM 等仍说明有活进程。
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/**
+ * 直接编辑 `dsh.profile.bundles` 前遵循 DSH 0.4 的 `.plugin-manager/run.json`
+ * 约定：先前安装进程若已退出但 pnpm 进程树仍在，DSH 会拒绝新操作；这里同样
+ * 拒绝而不是与仍在写 profile 的进程并发。已结束的运行记录会被清掉。
+ */
+function assertNoActivePackageRun(dir: string): void {
+  const path = join(dir, ".plugin-manager", "run.json");
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new ManagerError("operation-in-progress", "run.json");
+  }
+  let tree: RecordedRun | undefined;
+  try {
+    const value: unknown = JSON.parse(text);
+    if (
+      isRecord(value)
+      && typeof value.pid === "number"
+      && Number.isSafeInteger(value.pid)
+      && value.pid > 0
+      && typeof value.grouped === "boolean"
+    ) {
+      tree = { pid: value.pid, grouped: value.grouped };
+    }
+  } catch {
+    tree = undefined;
+  }
+  if (tree === undefined) {
+    throw new ManagerError("operation-in-progress", "run.json");
+  }
+  if (runTreeAlive(tree)) {
+    throw new ManagerError("operation-in-progress", `pid ${tree.pid}`);
+  }
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // 与 DSH 一样：记录已指向结束的进程，删不掉也不妨碍后续接管。
+  }
+}
+
 /**
  * Hold the profile's writer lock around one read-modify-write.
  *
@@ -966,6 +1218,7 @@ export async function withPackageLock<T>(
 
   try {
     assertCurrent();
+    assertNoActivePackageRun(dir);
     return await action(assertCurrent);
   } finally {
     // Release only a lock this process still holds. DSH takes a dead holder's
@@ -1187,6 +1440,8 @@ export class DshPlugins {
       throw new ManagerError("protected", bundleName);
     }
 
+    const dshVersion = enabled ? await this.#getDshVersion() : undefined;
+
     return withPackageLock(this.dir, (assertCurrent) => {
       const manifest = readProfileManifest(this.dir);
       const current = selectedBundles(manifest);
@@ -1203,8 +1458,7 @@ export class DshPlugins {
         }
         const platform = bundlePlatformSupport(resolved.manifest);
         if (!platform.supported) throw new ManagerError("invalid-platform", platform.reason);
-        const compat = bundleDshCompatibility(resolved.manifest);
-        if (!compat.compatible) throw new ManagerError("not-a-bundle", compat.reason);
+        assertBundleCompatible(this.dir, bundleName, resolved.manifest, dshVersion);
         const deduped = current.filter((item, idx) => current.indexOf(item) === idx);
         if (deduped.includes(bundleName)) {
           return { ok: true, changed: false, enabled: true };
@@ -1263,12 +1517,14 @@ export class DshPlugins {
     if (redactPackageText(name) !== name || (version && redactPackageText(version) !== version)) {
       return { ok: false, client: false, errorCode: "registry-invalid" };
     }
+    const requirements = declaredDshRequirements(manifest);
     return {
       ok: true,
       name,
       version,
       description: redactPackageText(stringValue(manifest.description) ?? ""),
       client: hasClientUi(manifest),
+      ...(requirements === undefined ? {} : { requirements }),
     };
   }
 
@@ -1473,7 +1729,7 @@ export class DshPlugins {
           INSTALL_TIMEOUT_MS,
           job,
         );
-        if (result.code !== 0) throw new ManagerError("command-failed", this.#commandFailure(result).errorDetail);
+        if (result.code !== 0) throw this.#packageFailure(result);
         return;
       }
       case "remove": {
@@ -1489,7 +1745,7 @@ export class DshPlugins {
           throw new ManagerError("not-removable", name);
         }
         const result = await this.#runPlugin(["remove", name], INSTALL_TIMEOUT_MS, job);
-        if (result.code !== 0) throw new ManagerError("command-failed", this.#commandFailure(result).errorDetail);
+        if (result.code !== 0) throw this.#packageFailure(result);
         return;
       }
       case "update": {
@@ -1541,7 +1797,7 @@ export class DshPlugins {
       INSTALL_TIMEOUT_MS,
       job,
     );
-    if (result.code !== 0) throw new ManagerError("command-failed", this.#commandFailure(result).errorDetail);
+    if (result.code !== 0) throw this.#packageFailure(result);
     this.#updates.delete(name);
   }
 
@@ -1656,6 +1912,21 @@ export class DshPlugins {
     };
   }
 
+  /**
+   * 把 DSH 插件命令的非零退出映射为 RPC 错误：只有 DSH 自己给出兼容性拒绝
+   * 告警以及面向该次拒绝的 allow-version 命令指引时才归类 incompatible-version；
+   * 其余仍是 command-failed，保留原始尾部供排查。超时或被终止不归类。
+   */
+  #packageFailure(result: RunResult): ManagerError {
+    if (!result.timedOut) {
+      const rejection = parsePluginCompatibilityRejection(`${result.stderr}\n${result.stdout}`);
+      if (rejection !== undefined) {
+        return new ManagerError("incompatible-version", redactPackageText(rejection.detail));
+      }
+    }
+    return new ManagerError("command-failed", this.#commandFailure(result).errorDetail);
+  }
+
   async #getDshVersion(): Promise<string | undefined> {
     this.#dshVersionPromise ??= this.#readDshVersion();
     return this.#dshVersionPromise;
@@ -1664,7 +1935,7 @@ export class DshPlugins {
   async #readDshVersion(): Promise<string | undefined> {
     try {
       const result = await this.#runDsh(["--version"], 5_000);
-      const match = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(`${result.stdout}\n${result.output}`);
+      const match = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/.exec(`${result.stdout}\n${result.output}`);
       return match && redactPackageText(match[1]) === match[1] ? match[1] : undefined;
     } catch {
       return undefined;
@@ -1700,6 +1971,7 @@ export class DshPlugins {
       if (job !== undefined) job.child = child;
 
       let stdout: string | undefined = "";
+      let stderr = "";
       let output = "";
       let timedOut = false;
       let settled = false;
@@ -1729,7 +2001,7 @@ export class DshPlugins {
         err.finish();
         if (job !== undefined && job.child === child) job.child = undefined;
         if (failure) reject(failure);
-        else resolve({ code, timedOut, stdout: stdout ?? "", output });
+        else resolve({ code, timedOut, stdout: stdout ?? "", stderr, output });
       };
 
       child.stdout?.setEncoding("utf8");
@@ -1740,7 +2012,9 @@ export class DshPlugins {
         out.push(chunk);
       });
       child.stderr?.on("data", (chunk: string) => {
-        if (!settled) err.push(chunk);
+        if (settled) return;
+        stderr = (stderr + chunk).slice(-CAPTURE_LIMIT);
+        err.push(chunk);
       });
       child.on("error", (error) => {
         this.#children.delete(child);
